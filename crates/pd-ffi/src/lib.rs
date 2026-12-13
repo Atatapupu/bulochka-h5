@@ -1354,9 +1354,77 @@ pub extern "C" fn pd_iter_hands_filtered(
     cb: Option<PdHandBatchV2Cb>,
     user_data: *mut c_void,
 ) -> i64 {
-    ffi_guard_i64("pd_iter_hands_filtered", || {
+    iter_hands_filtered_impl(
+        "pd_iter_hands_filtered",
+        db,
+        player_id,
+        game_type_filter,
+        min_players,
+        batch_size,
+        0,
+        1,
+        cb,
+        user_data,
+    )
+}
+
+/// Sharded variant of [`pd_iter_hands_filtered`]: visits only live segments whose ordinal position
+/// satisfies `seg_pos % shard_count == shard_index` (`0 <= shard_index < shard_count`, `shard_count >= 1`).
+/// `N` worker processes running shards `0..N` together scan every matching hand exactly once.
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_iter_hands_sharded(
+    db: *mut PdDbHandle,
+    player_id: u64,
+    game_type_filter: i32,
+    min_players: u32,
+    batch_size: u32,
+    shard_index: u32,
+    shard_count: u32,
+    cb: Option<PdHandBatchV2Cb>,
+    user_data: *mut c_void,
+) -> i64 {
+    iter_hands_filtered_impl(
+        "pd_iter_hands_sharded",
+        db,
+        player_id,
+        game_type_filter,
+        min_players,
+        batch_size,
+        shard_index,
+        shard_count,
+        cb,
+        user_data,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn iter_hands_filtered_impl(
+    fn_name: &'static str,
+    db: *mut PdDbHandle,
+    player_id: u64,
+    game_type_filter: i32,
+    min_players: u32,
+    batch_size: u32,
+    shard_index: u32,
+    shard_count: u32,
+    cb: Option<PdHandBatchV2Cb>,
+    user_data: *mut c_void,
+) -> i64 {
+    ffi_guard_i64(fn_name, || {
         clear_last_error();
-        let db_guard = match read_db(db, "pd_iter_hands_filtered") {
+        if shard_count == 0 {
+            set_last_error(format!("{fn_name}: shard_count must be >= 1"));
+            return -1;
+        }
+        if shard_index >= shard_count {
+            set_last_error(format!(
+                "{fn_name}: shard_index ({shard_index}) must be < shard_count ({shard_count})"
+            ));
+            return -1;
+        }
+        let sc = shard_count as usize;
+        let si = shard_index as usize;
+        let db_guard = match read_db(db, fn_name) {
             Ok(g) => g,
             Err(e) => {
                 set_last_error(e);
@@ -1364,7 +1432,7 @@ pub extern "C" fn pd_iter_hands_filtered(
             }
         };
         let Some(callback) = cb else {
-            set_last_error("pd_iter_hands_filtered: null callback");
+            set_last_error(format!("{fn_name}: null callback"));
             return -1;
         };
 
@@ -1436,7 +1504,10 @@ pub extern "C" fn pd_iter_hands_filtered(
             flush(batch, total, stopped);
         };
 
-        for seg in db_guard.segments() {
+        for (seg_pos, seg) in db_guard.segments().iter().enumerate() {
+            if sc > 1 && (seg_pos % sc) != si {
+                continue;
+            }
             let hdr = seg.header();
             if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
                 continue;
@@ -5081,6 +5152,224 @@ mod tests {
             .unwrap_or("")
             .contains("failed to parse popup"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    extern "C" fn collect_v2_cb(
+        items: *const PdHandBatchItemV2,
+        count: usize,
+        user_data: *mut c_void,
+    ) -> i32 {
+        let out = unsafe { &mut *(user_data as *mut Vec<(u64, u32)>) };
+        let slice = unsafe { std::slice::from_raw_parts(items, count) };
+        for it in slice {
+            let hand = unsafe { &*it.hand };
+            out.push((hand.hand_uid, it.segment_id));
+        }
+        0
+    }
+
+    #[test]
+    fn v5098_pd_iter_hands_sharded_partition_and_validation() {
+        use pd_model::{canonicalize_and_verify, ActionKind, BoardSet, Currency, GameFormat, GameType, HoleCards, RawEvent, RawParsedHand, RawSeat, Room, Street};
+
+        let dir = temp_dir("sharded");
+        let db_path = dir.join("sharded.pddb");
+        let mut db = Database::open_or_create(&db_path).unwrap();
+        let bb = 10_000;
+        let mk = |idx: i64| {
+            let bs = BoardSet::EMPTY;
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: format!("sh_{idx}"),
+                tournament_id: None,
+                table_name: "T".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_700_000_000 + idx,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Chips,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "ShardHero".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Ah Kh"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "ShardVill".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 5_000),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb),
+                ],
+                boards: bs,
+                raw_text: format!("PS #{idx}"),
+            };
+            canonicalize_and_verify(raw, 0, 0).unwrap()
+        };
+        for seg_idx in 0..4 {
+            db.ingest_hands(
+                &format!("seg_{seg_idx}.txt"),
+                vec![mk(seg_idx * 2), mk(seg_idx * 2 + 1)],
+                vec![],
+            )
+            .unwrap();
+        }
+        let hero_pid = db.resolve_player_id(Room::PokerStars, "ShardHero").unwrap().unwrap();
+        drop(db);
+
+        let path_c = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+        let db_ptr = pd_open_db(path_c.as_ptr(), 1);
+        assert!(!db_ptr.is_null());
+
+        for target_pid in [0u64, hero_pid] {
+            let mut full: Vec<(u64, u32)> = Vec::new();
+            let rc_full = pd_iter_hands_filtered(
+                db_ptr,
+                target_pid,
+                -1,
+                0,
+                4,
+                Some(collect_v2_cb),
+                (&mut full as *mut Vec<(u64, u32)>).cast(),
+            );
+            assert_eq!(rc_full, 8);
+            full.sort_unstable();
+
+            // 1. shard_count = 3 over 4 segments -> disjoint exact partition
+            let mut shard_union: Vec<(u64, u32)> = Vec::new();
+            let mut per_shard_sets: Vec<Vec<(u64, u32)>> = Vec::new();
+            for s in 0..3u32 {
+                let mut part: Vec<(u64, u32)> = Vec::new();
+                let rc = pd_iter_hands_sharded(
+                    db_ptr,
+                    target_pid,
+                    -1,
+                    0,
+                    4,
+                    s,
+                    3,
+                    Some(collect_v2_cb),
+                    (&mut part as *mut Vec<(u64, u32)>).cast(),
+                );
+                assert!(rc >= 0);
+                assert_eq!(rc as usize, part.len());
+                shard_union.extend_from_slice(&part);
+                per_shard_sets.push(part);
+            }
+            assert_eq!(shard_union.len(), full.len());
+            shard_union.sort_unstable();
+            assert_eq!(shard_union, full);
+            for a in 0..per_shard_sets.len() {
+                for b in (a + 1)..per_shard_sets.len() {
+                    for item in &per_shard_sets[a] {
+                        assert!(!per_shard_sets[b].contains(item), "duplicate across shards");
+                    }
+                }
+            }
+
+            // 2. shard_count = 10 > 4 segments -> trailing shards visit 0 cleanly
+            let mut many_union: Vec<(u64, u32)> = Vec::new();
+            let mut non_empty = 0usize;
+            for s in 0..10u32 {
+                let mut part: Vec<(u64, u32)> = Vec::new();
+                let rc = pd_iter_hands_sharded(
+                    db_ptr,
+                    target_pid,
+                    -1,
+                    0,
+                    4,
+                    s,
+                    10,
+                    Some(collect_v2_cb),
+                    (&mut part as *mut Vec<(u64, u32)>).cast(),
+                );
+                assert!(rc >= 0);
+                if rc > 0 {
+                    non_empty += 1;
+                }
+                many_union.extend_from_slice(&part);
+            }
+            assert_eq!(non_empty, 4);
+            many_union.sort_unstable();
+            assert_eq!(many_union, full);
+        }
+
+        // 3. Invalid shard arguments -> -1 with last_error mentioning `pd_iter_hands_sharded`
+        let mut dummy: Vec<(u64, u32)> = Vec::new();
+        assert_eq!(
+            pd_iter_hands_sharded(
+                db_ptr,
+                0,
+                -1,
+                0,
+                4,
+                0,
+                0,
+                Some(collect_v2_cb),
+                (&mut dummy as *mut Vec<(u64, u32)>).cast(),
+            ),
+            -1
+        );
+        let err0 = unsafe { CStr::from_ptr(pd_last_error()) }.to_string_lossy().into_owned();
+        assert!(err0.contains("pd_iter_hands_sharded"), "err0={err0}");
+
+        assert_eq!(
+            pd_iter_hands_sharded(
+                db_ptr,
+                0,
+                -1,
+                0,
+                4,
+                3,
+                3,
+                Some(collect_v2_cb),
+                (&mut dummy as *mut Vec<(u64, u32)>).cast(),
+            ),
+            -1
+        );
+        let err1 = unsafe { CStr::from_ptr(pd_last_error()) }.to_string_lossy().into_owned();
+        assert!(err1.contains("pd_iter_hands_sharded"), "err1={err1}");
+
+        pd_close_db(db_ptr);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

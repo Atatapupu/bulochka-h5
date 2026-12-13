@@ -158,6 +158,13 @@ pub(crate) fn event_block_hands_for_version(version: u32) -> usize {
 /// Number of `PlayerHandRec` records grouped into each v2 zstd-compressed `player_hands.zst` block.
 pub const PLAYER_BLOCK_RECS: usize = 4_096;
 
+/// Maximum byte window read in a single `events.zst` super-chunk I/O call (caps per-thread buffer growth).
+pub const EVENT_SUPERCHUNK_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+const PLAYER_SUPERCHUNK_BLOCKS: usize = 64;
+const PLAYER_SUPERCHUNK_MAX_BYTES: usize = 32 * 1024 * 1024;
+const SUPERCHUNK_MAX_GAP_BYTES: u64 = 1024 * 1024;
+
 /// Number of raw hand texts grouped into each zstd compression block.
 pub const RAW_BLOCK_HANDS: usize = 1_024;
 
@@ -1784,6 +1791,112 @@ impl SegmentReader {
         }
     }
 
+    /// Bulk sequential read of up to `max_blocks` contiguous compressed event blocks starting at
+    /// `start_block` from `events.zst` in ONE positional read syscall into reusable `comp_buf`.
+    /// Enforces monotonic layout, bounded inter-block gaps, and `EVENT_SUPERCHUNK_MAX_BYTES` cap.
+    /// Returns `Ok(Some((actual_end_block, base_file_offset, byte_len)))` on v2/v3, or `Ok(None)`
+    /// on v1 / OOB / non-contiguous / oversized single block (caller falls back to per-block reads).
+    pub fn read_event_superchunk_raw(
+        &self,
+        start_block: usize,
+        max_blocks: usize,
+        comp_buf: &mut Vec<u8>,
+    ) -> Result<Option<(usize, u64, usize)>> {
+        let SegmentPayload::V2 {
+            events_zst_file,
+            events_zst_len,
+            event_blocks_mmap,
+            ..
+        } = &self.payload
+        else {
+            return Ok(None);
+        };
+        let blocks: &[EventBlockEntry] = bytemuck::cast_slice(event_blocks_mmap.as_bytes());
+        let Some(span) = plan_superchunk_span(
+            blocks,
+            start_block,
+            max_blocks,
+            *events_zst_len,
+            EVENT_SUPERCHUNK_MAX_BYTES,
+            &self.dir,
+            "events.zst",
+            |e| (e.block_offset, e.compressed_len),
+        )?
+        else {
+            return Ok(None);
+        };
+        if span.total_bytes == 0 {
+            return Ok(Some((span.actual_end, span.base_off, 0)));
+        }
+        if comp_buf.len() < span.total_bytes {
+            comp_buf.resize(span.total_bytes, 0);
+        }
+        read_file_exact_at(
+            events_zst_file,
+            span.base_off,
+            &mut comp_buf[..span.total_bytes],
+            &self.dir,
+            "events.zst",
+        )?;
+        Ok(Some((span.actual_end, span.base_off, span.total_bytes)))
+    }
+
+    /// Decompress event block `block_idx` directly from a previously loaded compressed super-chunk
+    /// slice `&comp_slice` (zero syscalls). Falls back seamlessly to `read_event_block_into`
+    /// if `block_idx` lies outside the loaded byte window or on v1 segments.
+    pub fn decompress_event_block_from_superchunk(
+        &self,
+        block_idx: usize,
+        base_file_offset: u64,
+        comp_slice: &[u8],
+        buf: &mut Vec<EventV2Rec>,
+    ) -> Result<Option<(usize, usize, u64, usize)>> {
+        let Some((h_start, h_end)) = self.event_block_hand_range(block_idx) else {
+            return Ok(None);
+        };
+        match &self.payload {
+            SegmentPayload::V1 { .. } => self.read_event_block_into(block_idx, buf),
+            SegmentPayload::V2 {
+                event_blocks_mmap, ..
+            } => {
+                let blocks: &[EventBlockEntry] =
+                    bytemuck::cast_slice(event_blocks_mmap.as_bytes());
+                let Some(entry) = blocks.get(block_idx) else {
+                    return Ok(None);
+                };
+                if entry.event_count == 0 {
+                    return Ok(Some((h_start, h_end, entry.first_event_offset, 0)));
+                }
+                if entry.compressed_len > 0 {
+                    if let Some(rel_start_u64) = entry.block_offset.checked_sub(base_file_offset) {
+                        if let Ok(rel_start) = usize::try_from(rel_start_u64) {
+                            if let Some(rel_end) = rel_start.checked_add(entry.compressed_len as usize)
+                            {
+                                if rel_end <= comp_slice.len() {
+                                    let len = decompress_pod_block_into::<EventV2Rec>(
+                                        &comp_slice[rel_start..rel_end],
+                                        entry.event_count as usize,
+                                        &self.dir,
+                                        "events.zst",
+                                        buf,
+                                    )?;
+                                    return Ok(Some((
+                                        h_start,
+                                        h_end,
+                                        entry.first_event_offset,
+                                        len,
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                let len = self.decompress_event_block_into(block_idx, buf)?;
+                Ok(Some((h_start, h_end, entry.first_event_offset, len)))
+            }
+        }
+    }
+
     /// Lock-free, bounded-RAM ephemeral decompression of a single event block.
     /// Returns `Ok(Some((hand_start_idx, hand_end_idx, first_event_offset, events)))` without pinning
     /// any memory in `OnceLock` caches (flat ~30 MB peak RAM even across 500M-hand databases).
@@ -2011,6 +2124,143 @@ impl SegmentReader {
                     }
                     let len = self.decompress_player_block_into(b, blk_buf)?;
                     f(&blk_buf[..len]);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Bulk-read streaming iteration over all `PlayerHandRec` blocks in this segment.
+    /// Reads up to 64 contiguous compressed `player_hands.zst` blocks (`<= 32 MiB`) per single OS
+    /// positional read into reusable `comp_buf`, cutting Windows `seek_read` syscalls while
+    /// avoiding `compression_pool` contention when callers already parallelize across segments.
+    pub fn for_each_player_block_bulk_cancellable<F>(
+        &self,
+        cancel: Option<&AtomicBool>,
+        blk_buf: &mut Vec<PlayerHandRec>,
+        comp_buf: &mut Vec<u8>,
+        mut f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[PlayerHandRec]),
+    {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(StorageError::Cancelled);
+        }
+        match &self.payload {
+            SegmentPayload::V1 { .. } => {
+                self.for_each_player_block_into_cancellable(cancel, blk_buf, f)
+            }
+            SegmentPayload::V2 {
+                player_hands_zst_file,
+                player_hands_zst_len,
+                player_blocks_mmap,
+                all_player_hands_slot,
+                ..
+            } => {
+                if let Some(existing) = all_player_hands_slot.get() {
+                    for chunk in existing.chunks(PLAYER_BLOCK_RECS) {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return Err(StorageError::Cancelled);
+                        }
+                        f(chunk);
+                    }
+                    return Ok(());
+                }
+                let blocks: &[PlayerBlockEntry] =
+                    bytemuck::cast_slice(player_blocks_mmap.as_bytes());
+                let mut start_b = 0usize;
+                while start_b < blocks.len() {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(StorageError::Cancelled);
+                    }
+                    let span_opt = plan_superchunk_span(
+                        blocks,
+                        start_b,
+                        PLAYER_SUPERCHUNK_BLOCKS,
+                        *player_hands_zst_len,
+                        PLAYER_SUPERCHUNK_MAX_BYTES,
+                        &self.dir,
+                        "player_hands.zst",
+                        |e| (e.block_offset, e.compressed_len),
+                    )?;
+                    if let Some(span) = span_opt {
+                        if span.total_bytes > 0 {
+                            if comp_buf.len() < span.total_bytes {
+                                comp_buf.resize(span.total_bytes, 0);
+                            }
+                            read_file_exact_at(
+                                player_hands_zst_file,
+                                span.base_off,
+                                &mut comp_buf[..span.total_bytes],
+                                &self.dir,
+                                "player_hands.zst",
+                            )?;
+                            let comp_slice = &comp_buf[..span.total_bytes];
+                            for (rel_idx, entry) in blocks[start_b..span.actual_end].iter().enumerate() {
+                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                    return Err(StorageError::Cancelled);
+                                }
+                                if entry.rec_count == 0 {
+                                    continue;
+                                }
+                                let b_idx = start_b + rel_idx;
+                                let mut decoded_len: Option<usize> = None;
+                                if entry.compressed_len > 0 {
+                                    if let Some(rel_start_u64) =
+                                        entry.block_offset.checked_sub(span.base_off)
+                                    {
+                                        if let Ok(rel_start) = usize::try_from(rel_start_u64) {
+                                            if let Some(rel_end) =
+                                                rel_start.checked_add(entry.compressed_len as usize)
+                                            {
+                                                if rel_end <= comp_slice.len() {
+                                                    let n = decompress_pod_block_into::<PlayerHandRec>(
+                                                        &comp_slice[rel_start..rel_end],
+                                                        entry.rec_count as usize,
+                                                        &self.dir,
+                                                        "player_hands.zst",
+                                                        blk_buf,
+                                                    )?;
+                                                    decoded_len = Some(n);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                let len = match decoded_len {
+                                    Some(n) => n,
+                                    None => self.decompress_player_block_into(b_idx, blk_buf)?,
+                                };
+                                f(&blk_buf[..len]);
+                            }
+                        } else {
+                            for b in start_b..span.actual_end {
+                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                    return Err(StorageError::Cancelled);
+                                }
+                                if blocks[b].rec_count == 0 {
+                                    continue;
+                                }
+                                let len = self.decompress_player_block_into(b, blk_buf)?;
+                                f(&blk_buf[..len]);
+                            }
+                        }
+                        start_b = span.actual_end;
+                    } else {
+                        let fallback_end = (start_b + PLAYER_SUPERCHUNK_BLOCKS).min(blocks.len());
+                        for b in start_b..fallback_end {
+                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                return Err(StorageError::Cancelled);
+                            }
+                            if blocks[b].rec_count == 0 {
+                                continue;
+                            }
+                            let len = self.decompress_player_block_into(b, blk_buf)?;
+                            f(&blk_buf[..len]);
+                        }
+                        start_b = fallback_end;
+                    }
                 }
                 Ok(())
             }
@@ -3460,4 +3710,89 @@ fn validate_hand_players_mmap(mm: &MmapFile, n_hands: usize, n_player_hands: usi
     let offsets_end = 24 + (n_hands + 1) * 8;
     bytemuck::try_cast_slice::<u8, u64>(&bytes[24..offsets_end]).is_ok()
         && bytemuck::try_cast_slice::<u8, u32>(&bytes[offsets_end..]).is_ok()
+}
+
+struct SuperchunkSpan {
+    actual_end: usize,
+    base_off: u64,
+    total_bytes: usize,
+}
+
+fn plan_superchunk_span<T, F>(
+    blocks: &[T],
+    start_block: usize,
+    max_blocks: usize,
+    file_len: u64,
+    max_bytes: usize,
+    dir: &Path,
+    file_name: &str,
+    offset_and_len: F,
+) -> Result<Option<SuperchunkSpan>>
+where
+    F: Fn(&T) -> (u64, u32),
+{
+    if start_block >= blocks.len() || max_blocks == 0 {
+        return Ok(None);
+    }
+    let end_limit = start_block.saturating_add(max_blocks).min(blocks.len());
+    let mut base_off: Option<u64> = None;
+    let mut end_off: u64 = 0;
+    let mut actual_end = start_block;
+    for entry in &blocks[start_block..end_limit] {
+        let (blk_off, comp_len) = offset_and_len(entry);
+        if comp_len == 0 {
+            actual_end += 1;
+            continue;
+        }
+        let e = blk_off
+            .checked_add(comp_len as u64)
+            .ok_or_else(|| StorageError::Corrupt {
+                path: dir.join(file_name),
+                detail: format!("superchunk block offset overflow: {blk_off} + {comp_len}"),
+            })?;
+        if e > file_len {
+            return Err(StorageError::Corrupt {
+                path: dir.join(file_name),
+                detail: format!(
+                    "superchunk slice {blk_off}..{e} exceeds file len {file_len}"
+                ),
+            });
+        }
+        match base_off {
+            None => {
+                if (comp_len as usize) > max_bytes {
+                    return Ok(None);
+                }
+                base_off = Some(blk_off);
+                end_off = e;
+                actual_end += 1;
+            }
+            Some(cur_base) => {
+                if blk_off < cur_base {
+                    return Ok(None);
+                }
+                if blk_off > end_off.saturating_add(SUPERCHUNK_MAX_GAP_BYTES) {
+                    break;
+                }
+                let cand_end = end_off.max(e);
+                if (cand_end - cur_base) > max_bytes as u64 {
+                    break;
+                }
+                end_off = cand_end;
+                actual_end += 1;
+            }
+        }
+    }
+    let Some(cur_base) = base_off else {
+        return Ok(Some(SuperchunkSpan {
+            actual_end,
+            base_off: 0,
+            total_bytes: 0,
+        }));
+    };
+    Ok(Some(SuperchunkSpan {
+        actual_end,
+        base_off: cur_base,
+        total_bytes: (end_off - cur_base) as usize,
+    }))
 }

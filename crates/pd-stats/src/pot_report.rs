@@ -951,6 +951,8 @@ fn cmp_won(a: &PotTopHand, b: &PotTopHand) -> Ordering {
     b.net_bb
         .total_cmp(&a.net_bb)
         .then_with(|| b.hand_uid.cmp(&a.hand_uid))
+        .then_with(|| a.player_id.cmp(&b.player_id))
+        .then_with(|| a.seat_idx.cmp(&b.seat_idx))
 }
 
 #[inline]
@@ -958,6 +960,8 @@ fn cmp_lost(a: &PotTopHand, b: &PotTopHand) -> Ordering {
     a.net_bb
         .total_cmp(&b.net_bb)
         .then_with(|| b.hand_uid.cmp(&a.hand_uid))
+        .then_with(|| a.player_id.cmp(&b.player_id))
+        .then_with(|| a.seat_idx.cmp(&b.seat_idx))
 }
 
 #[inline]
@@ -965,13 +969,20 @@ fn cmp_largest_pot(a: &PotTopHand, b: &PotTopHand) -> Ordering {
     b.pot_bb
         .total_cmp(&a.pot_bb)
         .then_with(|| b.hand_uid.cmp(&a.hand_uid))
+        .then_with(|| b.net_bb.total_cmp(&a.net_bb))
+        .then_with(|| a.player_id.cmp(&b.player_id))
+        .then_with(|| a.seat_idx.cmp(&b.seat_idx))
 }
 
 #[inline]
 fn cmp_ev_diff(a: &PotTopHand, b: &PotTopHand) -> Ordering {
     let da = (a.net_bb - a.ev_bb).abs();
     let db = (b.net_bb - b.ev_bb).abs();
-    db.total_cmp(&da).then_with(|| b.hand_uid.cmp(&a.hand_uid))
+    db.total_cmp(&da)
+        .then_with(|| b.hand_uid.cmp(&a.hand_uid))
+        .then_with(|| b.net_bb.total_cmp(&a.net_bb))
+        .then_with(|| a.player_id.cmp(&b.player_id))
+        .then_with(|| a.seat_idx.cmp(&b.seat_idx))
 }
 
 // ============================================================================

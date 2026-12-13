@@ -4,7 +4,10 @@ use crate::distributions::{
     SizingBasis, SizingBucketDef,
 };
 use crate::error::{Result, StatsError};
-use crate::query::{canonical_hero_position, canonical_table_position, QueryFilter, Subject};
+use crate::query::{
+    canonical_hero_position, canonical_table_position, AliasMember, CompiledFilter, QueryFilter,
+    Subject,
+};
 use crate::vm::{
     collect_seg_groups_from_refs, db_has_live_overlays, load_tombstoned_set, poll_cancel,
     stats_pool, CompiledBatch, EvalView, HandScratch, PlainStatDef, StatRegistry, StatResult,
@@ -13,7 +16,7 @@ use crate::vm::{
 use pd_equity::classify::PostflopCategory;
 use pd_model::{ActionKind, Card, EventV2Rec, HandRec, PlayerHandRec, Position, Room, Street};
 use pd_storage::segment::{EventCursor, PlayerEventCache};
-use pd_storage::Database;
+use pd_storage::{Database, SegmentReader};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -1757,7 +1760,38 @@ where
     let tombstoned = load_tombstoned_set(db)?;
     let has_tombstones = !tombstoned.is_empty();
     let has_overlays = db_has_live_overlays(db);
+    let overlays = db.card_overlay_view();
     let cancel_flag = AtomicBool::new(false);
+
+    if let Some(members) = subject.explicit_members() {
+        if members.is_empty() {
+            return Ok(out);
+        }
+        if db.segments().len() >= 2 && rayon::current_thread_index().is_none() {
+            if let Some(samples) = collect_member_samples_parallel(
+                db,
+                &members,
+                &batch,
+                &global_filter,
+                &tombstoned,
+                has_tombstones,
+                &overlays,
+                has_overlays,
+                n_slots,
+                max_per_stat,
+                SAMPLE_SCAN_MAX_HANDS,
+                &cancel_flag,
+                is_cancelled,
+            )? {
+                for (slot, uids) in samples.into_iter().enumerate() {
+                    for req_id in &slot_to_req_ids[slot] {
+                        out.insert(req_id.clone(), uids.clone());
+                    }
+                }
+                return Ok(out);
+            }
+        }
+    }
 
     let mut samples: Vec<Vec<u64>> = vec![Vec::with_capacity(max_per_stat); n_slots];
     let mut remaining_slots = n_slots;
@@ -1806,12 +1840,13 @@ where
     };
 
     // Bounded newest-first ephemeral scan: guarantees < 80 ms per subject even on 500M-hand DBs!
-    let max_hands_inspected: usize = 120_000;
+    let max_hands_inspected: usize = SAMPLE_SCAN_MAX_HANDS;
     let mut inspected: usize = 0;
     let mut done = false;
 
     match subject.explicit_members() {
         Some(members) => {
+            let mut ev_buf: Vec<EventV2Rec> = Vec::new();
             'outer: for seg in db.segments().iter().rev() {
                 if done || inspected >= max_hands_inspected {
                     break;
@@ -1819,58 +1854,19 @@ where
                 if poll_cancel(&cancel_flag, is_cancelled) {
                     return Err(StatsError::Cancelled);
                 }
-                let hdr = seg.header();
-                if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                let Some(recs) = collect_seg_member_sample_recs(
+                    seg,
+                    &members,
+                    &global_filter,
+                    &tombstoned,
+                    has_tombstones,
+                    &cancel_flag,
+                )?
+                else {
                     continue;
-                }
-                if !global_filter.segment_may_match(hdr) {
-                    continue;
-                }
+                };
                 let hands = seg.hands();
-                let is_v2 = seg.is_v2();
-                let mut cur_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
-
-                // Gather matching member records in this segment and sort descending by hand_local_idx
-                // so each 256-hand event block is decompressed AT MOST ONCE!
-                let seg_members: Vec<(u64, Option<i64>, Option<i64>)> = members
-                    .iter()
-                    .filter(|m| {
-                        m.min_timestamp_utc.is_none_or(|lo| hdr.max_timestamp_utc >= lo)
-                            && m.max_timestamp_utc.is_none_or(|hi| hdr.min_timestamp_utc <= hi)
-                            && seg.player_csr_entry(m.player_id).is_some()
-                    })
-                    .map(|m| (m.player_id, m.min_timestamp_utc, m.max_timestamp_utc))
-                    .collect();
-                if seg_members.is_empty() {
-                    continue;
-                }
-                let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
-                    &seg_members,
-                    0,
-                    false,
-                    Some(&cancel_flag),
-                    |raw_rec, min_ts, max_ts| {
-                        if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                            return false;
-                        }
-                        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                            return false;
-                        };
-                        if let Some(lo) = min_ts {
-                            if hand.timestamp_utc < lo {
-                                return false;
-                            }
-                        }
-                        if let Some(hi) = max_ts {
-                            if hand.timestamp_utc > hi {
-                                return false;
-                            }
-                        }
-                        global_filter.matches_hand_non_card(hand, raw_rec)
-                    },
-                )?;
-                recs.sort_unstable_by(|a, b| b.hand_local_idx.cmp(&a.hand_local_idx));
-
+                let mut cursor = EventCursor::new(seg, &mut ev_buf, None);
                 for (idx_r, raw_rec) in recs.into_iter().enumerate() {
                     if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
                         return Err(StatsError::Cancelled);
@@ -1880,33 +1876,19 @@ where
                     };
                     let mut rec = raw_rec;
                     if has_overlays {
-                        db.apply_card_overlay(&mut rec);
+                        overlays.apply(&mut rec);
                     }
                     if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                         continue;
                     }
-                    let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
-                        &[]
-                    } else if !is_v2 {
-                        seg.hand_events(hand)
-                    } else {
-                        let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                        if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
-                            if poll_cancel(&cancel_flag, is_cancelled) {
-                                return Err(StatsError::Cancelled);
-                            }
-                            cur_blk = seg
-                                .read_event_block_ephemeral(b_idx)?
-                                .map(|(_, _, base_off, buf)| (b_idx, base_off, buf));
-                        }
-                        if let Some((_, base_off, ref buf)) = cur_blk {
-                            let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                            let e_off = s_off.saturating_add(hand.event_count as usize);
-                            buf.get(s_off..e_off).unwrap_or(&[])
+                    let ev_slice: &[EventV2Rec] =
+                        if hand.event_count > 0 && batch.hand_needs_replay_for_hand(hand, &rec, &global_filter) {
+                            cursor.read(raw_rec.hand_local_idx, || {
+                                poll_cancel(&cancel_flag, is_cancelled)
+                            })?
                         } else {
                             &[]
-                        }
-                    };
+                        };
                     inspected += 1;
                     done = visit(hand, &rec, ev_slice);
                     if done || inspected >= max_hands_inspected {
@@ -2004,6 +1986,284 @@ where
         }
     }
     Ok(out)
+}
+
+const SAMPLE_SCAN_MAX_HANDS: usize = 120_000;
+
+fn collect_seg_member_sample_recs(
+    seg: &SegmentReader,
+    members: &[AliasMember],
+    global_filter: &CompiledFilter,
+    tombstoned: &HashSet<u32>,
+    has_tombstones: bool,
+    cancel_flag: &AtomicBool,
+) -> Result<Option<Vec<PlayerHandRec>>> {
+    let hdr = seg.header();
+    if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+        return Ok(None);
+    }
+    if !global_filter.segment_may_match(hdr) {
+        return Ok(None);
+    }
+    let seg_members: Vec<(u64, Option<i64>, Option<i64>)> = members
+        .iter()
+        .filter(|m| {
+            m.min_timestamp_utc.is_none_or(|lo| hdr.max_timestamp_utc >= lo)
+                && m.max_timestamp_utc.is_none_or(|hi| hdr.min_timestamp_utc <= hi)
+                && seg.player_csr_entry(m.player_id).is_some()
+        })
+        .map(|m| (m.player_id, m.min_timestamp_utc, m.max_timestamp_utc))
+        .collect();
+    if seg_members.is_empty() {
+        return Ok(None);
+    }
+    let hands = seg.hands();
+    let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+        &seg_members,
+        0,
+        false,
+        Some(cancel_flag),
+        |raw_rec, min_ts, max_ts| {
+            if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                return false;
+            }
+            let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                return false;
+            };
+            if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                return false;
+            }
+            if let Some(lo) = min_ts {
+                if hand.timestamp_utc < lo {
+                    return false;
+                }
+            }
+            if let Some(hi) = max_ts {
+                if hand.timestamp_utc > hi {
+                    return false;
+                }
+            }
+            global_filter.matches_hand_non_card(hand, raw_rec)
+        },
+    )?;
+    if recs.is_empty() {
+        return Ok(None);
+    }
+    recs.sort_unstable_by(|a, b| {
+        b.hand_local_idx
+            .cmp(&a.hand_local_idx)
+            .then_with(|| a.player_id.cmp(&b.player_id))
+            .then_with(|| a.seat_idx.cmp(&b.seat_idx))
+    });
+    Ok(Some(recs))
+}
+
+struct SegSampleHits {
+    inspected: usize,
+    hits: Vec<(u32, u32, u64)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn member_sample_hits_in_segment<F>(
+    seg: &SegmentReader,
+    members: &[AliasMember],
+    batch: &CompiledBatch,
+    global_filter: &CompiledFilter,
+    tombstoned: &HashSet<u32>,
+    has_tombstones: bool,
+    overlays: &pd_storage::CardOverlayView<'_>,
+    has_overlays: bool,
+    n_slots: usize,
+    max_per_stat: usize,
+    max_hands: usize,
+    cancel_flag: &AtomicBool,
+    is_cancelled: &F,
+) -> Result<SegSampleHits>
+where
+    F: Fn() -> bool + Sync,
+{
+    let mut out = SegSampleHits {
+        inspected: 0,
+        hits: Vec::new(),
+    };
+    if poll_cancel(cancel_flag, is_cancelled) {
+        return Err(StatsError::Cancelled);
+    }
+    let Some(recs) = collect_seg_member_sample_recs(
+        seg,
+        members,
+        global_filter,
+        tombstoned,
+        has_tombstones,
+        cancel_flag,
+    )?
+    else {
+        return Ok(out);
+    };
+    if max_hands == 0 {
+        return Ok(out);
+    }
+
+    let hands = seg.hands();
+    let mut ev_buf: Vec<EventV2Rec> = Vec::new();
+    let mut cursor = EventCursor::new(seg, &mut ev_buf, None);
+    let mut scratch = HandScratch::new();
+    let mut fired = vec![0u32; n_slots];
+    let mut epoch = 0u32;
+    let mut accs = vec![crate::StatAccumulator::default(); n_slots];
+    let mut prev_actions = vec![0u64; n_slots];
+    let mut local: Vec<Vec<u64>> = vec![Vec::new(); n_slots];
+    let mut local_remaining = n_slots;
+
+    for (idx_r, raw_rec) in recs.into_iter().enumerate() {
+        if (idx_r & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+            return Err(StatsError::Cancelled);
+        }
+        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+            continue;
+        };
+        let mut rec = raw_rec;
+        if has_overlays {
+            overlays.apply(&mut rec);
+        }
+        if global_filter.only_with_hole_cards && rec.hole_len == 0 {
+            continue;
+        }
+        let ev_slice: &[EventV2Rec] =
+            if hand.event_count > 0 && batch.hand_needs_replay_for_hand(hand, &rec, global_filter) {
+                cursor.read(raw_rec.hand_local_idx, || {
+                    poll_cancel(cancel_flag, is_cancelled)
+                })?
+            } else {
+                &[]
+            };
+        let k = out.inspected;
+        out.inspected += 1;
+        if global_filter.matches_hand(hand, &rec) {
+            epoch = epoch.wrapping_add(1);
+            if epoch == 0 {
+                fired.fill(0);
+                epoch = 1;
+            }
+            for s in 0..n_slots {
+                prev_actions[s] = accs[s].actions;
+            }
+            batch.eval_hand_into(
+                hand,
+                &rec,
+                ev_slice,
+                global_filter,
+                &mut scratch,
+                &mut fired,
+                epoch,
+                &mut accs,
+            );
+            for s in 0..n_slots {
+                if local[s].len() < max_per_stat
+                    && accs[s].actions > prev_actions[s]
+                    && !local[s].contains(&hand.hand_uid)
+                {
+                    local[s].push(hand.hand_uid);
+                    out.hits.push((k as u32, s as u32, hand.hand_uid));
+                    if local[s].len() >= max_per_stat {
+                        local_remaining = local_remaining.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        if local_remaining == 0 || out.inspected >= max_hands {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_member_samples_parallel<F>(
+    db: &Database,
+    members: &[AliasMember],
+    batch: &CompiledBatch,
+    global_filter: &CompiledFilter,
+    tombstoned: &HashSet<u32>,
+    has_tombstones: bool,
+    overlays: &pd_storage::CardOverlayView<'_>,
+    has_overlays: bool,
+    n_slots: usize,
+    max_per_stat: usize,
+    max_hands: usize,
+    cancel_flag: &AtomicBool,
+    is_cancelled: &F,
+) -> Result<Option<Vec<Vec<u64>>>>
+where
+    F: Fn() -> bool + Sync,
+{
+    let segs: Vec<&SegmentReader> = db.segments().iter().rev().collect();
+    let pool = stats_pool();
+    let max_window = (pool.current_num_threads() * 4).max(8);
+    let mut window = 8usize;
+    let mut samples: Vec<Vec<u64>> = vec![Vec::with_capacity(max_per_stat); n_slots];
+    let mut remaining_slots = n_slots;
+    let mut inspected = 0usize;
+    let mut pos = 0usize;
+
+    'outer: while pos < segs.len() {
+        if poll_cancel(cancel_flag, is_cancelled) {
+            return Err(StatsError::Cancelled);
+        }
+        let end = (pos + window).min(segs.len());
+        let chunk = &segs[pos..end];
+        let budget = max_hands - inspected;
+        let results: Vec<Result<SegSampleHits>> = pool.install(|| {
+            chunk
+                .par_iter()
+                .map(|seg| {
+                    member_sample_hits_in_segment(
+                        seg,
+                        members,
+                        batch,
+                        global_filter,
+                        tombstoned,
+                        has_tombstones,
+                        overlays,
+                        has_overlays,
+                        n_slots,
+                        max_per_stat,
+                        budget,
+                        cancel_flag,
+                        is_cancelled,
+                    )
+                })
+                .collect()
+        });
+        for r in results {
+            let r = r?;
+            for (k, s, uid) in r.hits {
+                if inspected + k as usize >= max_hands {
+                    break 'outer;
+                }
+                let s = s as usize;
+                if samples[s].len() < max_per_stat {
+                    if samples[s].contains(&uid) {
+                        return Ok(None);
+                    }
+                    samples[s].push(uid);
+                    if samples[s].len() >= max_per_stat {
+                        remaining_slots = remaining_slots.saturating_sub(1);
+                        if remaining_slots == 0 {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            inspected += r.inspected;
+            if inspected >= max_hands {
+                break 'outer;
+            }
+        }
+        pos = end;
+        window = (window * 2).min(max_window);
+    }
+    Ok(Some(samples))
 }
 
 #[cfg(test)]

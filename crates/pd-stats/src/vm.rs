@@ -5547,14 +5547,1177 @@ impl HandScratch {
     pub fn replay(&mut self, hand: &HandRec, player: &PlayerHandRec, events: &[EventV2Rec]) {
         self.replay_with_opts(hand, player, events, ReplayOpts::FULL);
     }
+}
 
-    pub fn replay_with_opts(
+/// Replays a single hand's event stream once, forwarding per-hero updates to `SingleSeatSink` or `MultiSeatSink`.
+trait ReplaySink {
+    fn seed_stacks(
+        &self,
+        seat_stack: &mut [i64; 16],
+        seat_stack_known: &mut [bool; 16],
+        seat_initial_stack: &mut [i64; 16],
+        seat_initial_known: &mut [bool; 16],
+    );
+    fn on_street_enter(&mut self, scratch: &mut HandScratch, st_i: usize, folded: &[bool; 16]);
+    fn on_post(
+        &mut self,
+        scratch: &mut HandScratch,
+        seat: u8,
+        invested_after: Units,
+        is_straddle: bool,
+    );
+    fn on_uncalled_return(&mut self, seat: u8, amount: Units);
+    fn on_synthesized_fold(&mut self, seat: u8, st_u8: u8);
+    fn wants_decision(&self, seat: u8, st_u8: u8) -> bool;
+    fn hero_net_inv_and_ev(&self, seat: u8, actor_invested_before: Units) -> (Units, Units, Units);
+    #[allow(clippy::too_many_arguments)]
+    fn push_decision(
+        &mut self,
+        scratch: &mut HandScratch,
+        seat: u8,
+        st_u8: u8,
+        act: ActionKind,
+        is_strict_ai: bool,
+        own_stack_before: Units,
+        eff_stack_at_decision: Units,
+        eff_stack_vpiped: Units,
+        pairwise_eff_stack: Units,
+        dec: DecisionCtx,
+        invested_after: Units,
+    );
+    fn finalize_street(&mut self, scratch: &mut HandScratch, seat_nth: &[u8; 16], last_nf: u16);
+    #[allow(clippy::too_many_arguments)]
+    fn on_fold_action(
+        &mut self,
+        scratch: &HandScratch,
+        seat: u8,
+        st_u8: u8,
+        need_after_hero_fold: bool,
+        seat_nth: &[u8; 16],
+        last_nf: u16,
+        seat_initial_known: &[bool; 16],
+        seat_initial_stack: &[i64; 16],
+        n_players: usize,
+    ) -> bool;
+    fn on_vpip_call(&mut self, scratch: &mut HandScratch, seat: u8);
+    fn on_vpip_pfr_aggr(&mut self, scratch: &mut HandScratch, seat: u8);
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &mut self,
+        scratch: &mut HandScratch,
+        hand: &HandRec,
+        opts: ReplayOpts,
+        stopped_early: bool,
+        street_started: &[bool; 4],
+        seat_initial_known: &[bool; 16],
+        seat_initial_stack: &[i64; 16],
+        n_players: usize,
+    );
+}
+
+#[inline]
+fn finalize_street_decisions(
+    decisions: &mut [DecisionCtx],
+    start: usize,
+    hero_nth: u8,
+    last_nf: u16,
+) {
+    for d in &mut decisions[start..] {
+        d.is_last_for_hero_on_street = hero_nth > 0 && d.nth + 1 == hero_nth;
+        d.is_last_nonfold_on_street = d.action != ActionKind::Fold && d.event_idx == last_nf;
+    }
+}
+
+#[inline]
+fn compute_max_other_initial(
+    seat: usize,
+    n_players: usize,
+    seat_initial_known: &[bool; 16],
+    seat_initial_stack: &[i64; 16],
+) -> (bool, Units) {
+    let mut max_other: Units = 0;
+    let mut any_other = false;
+    for j in 0..n_players.min(16) {
+        if j != seat && seat_initial_known[j] {
+            if !any_other || seat_initial_stack[j] > max_other {
+                max_other = seat_initial_stack[j];
+                any_other = true;
+            }
+        }
+    }
+    (any_other, max_other)
+}
+
+#[inline]
+fn init_pf_rank_from_positions(
+    seat_positions: &[u8; 16],
+    n_players: usize,
+    bb_seat: u8,
+    hero_seat: u8,
+    hero_canon_pos: u8,
+    pf_rank: &mut [u8; 16],
+) -> bool {
+    if n_players < 2 {
+        return false;
+    }
+    let first_pf = if n_players == 2 {
+        if (bb_seat as usize) < n_players {
+            Some(bb_seat as usize)
+        } else if (hero_seat as usize) < n_players {
+            Some(if hero_canon_pos == Position::Bb as u8 {
+                hero_seat as usize
+            } else {
+                1 - (hero_seat as usize)
+            })
+        } else {
+            None
+        }
+    } else {
+        (0..n_players)
+            .find(|&j| seat_positions[j] == Position::Sb as u8)
+            .or_else(|| (0..n_players).find(|&j| seat_positions[j] == Position::Bb as u8))
+            .or_else(|| {
+                (0..n_players)
+                    .find(|&j| seat_positions[j] == Position::Btn as u8)
+                    .map(|btn| (btn + 1) % n_players)
+            })
+    };
+    if let Some(fp) = first_pf {
+        for j in 0..n_players {
+            pf_rank[j] = ((j + n_players - fp) % n_players) as u8;
+        }
+        true
+    } else {
+        false
+    }
+}
+
+struct SingleSeatSink<'a> {
+    player: &'a PlayerHandRec,
+    hero_seat: u8,
+    invested_so_far: Units,
+    returned_so_far: Units,
+    first_dec_recorded: bool,
+    hero_folded_on_street: u8,
+    dec_street_start: usize,
+}
+
+impl ReplaySink for SingleSeatSink<'_> {
+    #[inline]
+    fn seed_stacks(
+        &self,
+        seat_stack: &mut [i64; 16],
+        seat_stack_known: &mut [bool; 16],
+        seat_initial_stack: &mut [i64; 16],
+        seat_initial_known: &mut [bool; 16],
+    ) {
+        let s = self.hero_seat as usize;
+        if s < 16 {
+            seat_stack[s] = self.player.starting_stack;
+            seat_stack_known[s] = true;
+            seat_initial_stack[s] = self.player.starting_stack;
+            seat_initial_known[s] = true;
+        }
+    }
+
+    #[inline]
+    fn on_street_enter(&mut self, scratch: &mut HandScratch, st_i: usize, folded: &[bool; 16]) {
+        scratch.hero_net_invested_at_street[st_i] = self.invested_so_far - self.returned_so_far;
+        if (self.hero_seat as usize) < 16 && !folded[self.hero_seat as usize] {
+            match st_i {
+                1 => scratch.saw_flop = true,
+                2 => scratch.saw_turn = true,
+                3 => scratch.saw_river = true,
+                _ => {}
+            }
+        }
+    }
+
+    #[inline]
+    fn on_post(
+        &mut self,
+        scratch: &mut HandScratch,
+        seat: u8,
+        invested_after: Units,
+        is_straddle: bool,
+    ) {
+        if seat == self.hero_seat {
+            if is_straddle {
+                scratch.hero_posted_straddle = true;
+            }
+            self.invested_so_far = invested_after;
+        }
+    }
+
+    #[inline]
+    fn on_uncalled_return(&mut self, seat: u8, amount: Units) {
+        if seat == self.hero_seat {
+            self.returned_so_far += amount;
+        }
+    }
+
+    #[inline]
+    fn on_synthesized_fold(&mut self, seat: u8, st_u8: u8) {
+        if seat == self.hero_seat && self.hero_folded_on_street == 0xFF {
+            self.hero_folded_on_street = st_u8;
+        }
+    }
+
+    #[inline]
+    fn wants_decision(&self, seat: u8, st_u8: u8) -> bool {
+        seat == self.hero_seat
+            && (st_u8 == 0 || (self.player.preflop_flags & pf_flags::SAW_FLOP) != 0)
+    }
+
+    #[inline]
+    fn hero_net_inv_and_ev(&self, _seat: u8, actor_invested_before: Units) -> (Units, Units, Units) {
+        (
+            actor_invested_before - self.returned_so_far,
+            self.player.ev_net_units,
+            self.player.net_units,
+        )
+    }
+
+    #[inline]
+    fn push_decision(
+        &mut self,
+        scratch: &mut HandScratch,
+        _seat: u8,
+        st_u8: u8,
+        act: ActionKind,
+        is_strict_ai: bool,
+        own_stack_before: Units,
+        eff_stack_at_decision: Units,
+        eff_stack_vpiped: Units,
+        pairwise_eff_stack: Units,
+        dec: DecisionCtx,
+        invested_after: Units,
+    ) {
+        if st_u8 == 0 {
+            scratch.acted_pre = true;
+        } else if st_u8 == 1 {
+            scratch.acted_flop = true;
+        }
+        if is_strict_ai {
+            scratch.hero_had_allin = true;
+        }
+        if !self.first_dec_recorded {
+            self.first_dec_recorded = true;
+            scratch.first_dec_own_stack = own_stack_before;
+            scratch.first_dec_eff_stack = eff_stack_at_decision;
+            scratch.first_dec_eff_vpip = eff_stack_vpiped;
+            scratch.first_dec_pairwise = pairwise_eff_stack;
+        }
+        scratch.decisions.push(dec);
+        let st_i = st_u8 as usize;
+        let hl = scratch.hero_street_len[st_i] as usize;
+        if hl < 8 {
+            scratch.hero_street_actions[st_i][hl] = act as u8;
+            scratch.hero_street_len[st_i] = (hl + 1) as u8;
+        }
+        self.invested_so_far = invested_after;
+    }
+
+    #[inline]
+    fn finalize_street(&mut self, scratch: &mut HandScratch, seat_nth: &[u8; 16], last_nf: u16) {
+        if (self.hero_seat as usize) < 16 {
+            finalize_street_decisions(
+                &mut scratch.decisions,
+                self.dec_street_start,
+                seat_nth[self.hero_seat as usize],
+                last_nf,
+            );
+        }
+        self.dec_street_start = scratch.decisions.len();
+    }
+
+    #[inline]
+    fn on_fold_action(
+        &mut self,
+        _scratch: &HandScratch,
+        seat: u8,
+        st_u8: u8,
+        need_after_hero_fold: bool,
+        _seat_nth: &[u8; 16],
+        _last_nf: u16,
+        _seat_initial_known: &[bool; 16],
+        _seat_initial_stack: &[i64; 16],
+        _n_players: usize,
+    ) -> bool {
+        if seat == self.hero_seat {
+            self.hero_folded_on_street = st_u8;
+            return !need_after_hero_fold;
+        }
+        false
+    }
+
+    #[inline]
+    fn on_vpip_call(&mut self, scratch: &mut HandScratch, seat: u8) {
+        if seat == self.hero_seat {
+            scratch.vpip = true;
+        }
+    }
+
+    #[inline]
+    fn on_vpip_pfr_aggr(&mut self, scratch: &mut HandScratch, seat: u8) {
+        if seat == self.hero_seat {
+            scratch.vpip = true;
+            scratch.pfr = true;
+        }
+    }
+
+    #[inline]
+    fn finish(
+        &mut self,
+        scratch: &mut HandScratch,
+        hand: &HandRec,
+        opts: ReplayOpts,
+        stopped_early: bool,
+        street_started: &[bool; 4],
+        seat_initial_known: &[bool; 16],
+        seat_initial_stack: &[i64; 16],
+        n_players: usize,
+    ) {
+        if hand.board_lens[0] >= 3 && self.hero_folded_on_street != 0 {
+            scratch.saw_flop = true;
+        }
+        if (!stopped_early || opts.max_street >= 1)
+            && hand.board_lens[0] >= 4
+            && self.hero_folded_on_street > 1
+        {
+            scratch.saw_turn = true;
+        }
+        if (!stopped_early || opts.max_street >= 2)
+            && hand.board_lens[0] >= 5
+            && self.hero_folded_on_street > 2
+        {
+            scratch.saw_river = true;
+        }
+        if !stopped_early {
+            for st_i in 1..=3usize {
+                if hand.board_lens[0] >= (st_i as u8) + 2 && !street_started[st_i] {
+                    scratch.hero_net_invested_at_street[st_i] =
+                        self.invested_so_far - self.returned_so_far;
+                }
+            }
+        }
+        if !self.first_dec_recorded {
+            scratch.first_dec_own_stack = self.player.starting_stack;
+            scratch.first_dec_eff_stack = self.player.starting_stack;
+            scratch.first_dec_eff_vpip = self.player.starting_stack;
+            scratch.first_dec_pairwise = self.player.starting_stack;
+        }
+        let (any_other_initial, max_other_initial) = compute_max_other_initial(
+            self.hero_seat as usize,
+            n_players,
+            seat_initial_known,
+            seat_initial_stack,
+        );
+        scratch.starting_eff_stack = if any_other_initial {
+            self.player.starting_stack.min(max_other_initial)
+        } else {
+            self.player.starting_stack.min(scratch.first_dec_eff_stack)
+        };
+    }
+}
+
+struct SeatReplaySlot {
+    decisions: Vec<DecisionCtx>,
+    dec_street_start: usize,
+    hero_street_actions: [[u8; 8]; 4],
+    hero_street_len: [u8; 4],
+    hero_net_invested_at_street: [Units; 4],
+    acted_pre: bool,
+    acted_flop: bool,
+    vpip: bool,
+    pfr: bool,
+    saw_flop: bool,
+    saw_turn: bool,
+    saw_river: bool,
+    went_to_sd: bool,
+    is_walk: bool,
+    hero_had_allin: bool,
+    hero_posted_straddle: bool,
+    starting_eff_stack: Units,
+    first_dec_own_stack: Units,
+    first_dec_eff_stack: Units,
+    first_dec_eff_vpip: Units,
+    first_dec_pairwise: Units,
+    invested_so_far: Units,
+    returned_so_far: Units,
+    first_dec_recorded: bool,
+    folded_on_street: u8,
+    early_stopped_on_fold: bool,
+    fold_max_other_initial: Units,
+    fold_any_other_initial: bool,
+    fold_opener_seat: u8,
+    fold_pfa_seat: u8,
+    ev_net_units: Units,
+    net_units: Units,
+    starting_stack: Units,
+    preflop_flags: u64,
+}
+
+impl SeatReplaySlot {
+    fn new() -> Self {
+        Self {
+            decisions: Vec::with_capacity(8),
+            dec_street_start: 0,
+            hero_street_actions: [[0; 8]; 4],
+            hero_street_len: [0; 4],
+            hero_net_invested_at_street: [0; 4],
+            acted_pre: false,
+            acted_flop: false,
+            vpip: false,
+            pfr: false,
+            saw_flop: false,
+            saw_turn: false,
+            saw_river: false,
+            went_to_sd: false,
+            is_walk: false,
+            hero_had_allin: false,
+            hero_posted_straddle: false,
+            starting_eff_stack: 0,
+            first_dec_own_stack: 0,
+            first_dec_eff_stack: 0,
+            first_dec_eff_vpip: 0,
+            first_dec_pairwise: 0,
+            invested_so_far: 0,
+            returned_so_far: 0,
+            first_dec_recorded: false,
+            folded_on_street: 0xFF,
+            early_stopped_on_fold: false,
+            fold_max_other_initial: 0,
+            fold_any_other_initial: false,
+            fold_opener_seat: 0xFF,
+            fold_pfa_seat: 0xFF,
+            ev_net_units: 0,
+            net_units: 0,
+            starting_stack: 0,
+            preflop_flags: 0,
+        }
+    }
+
+    #[inline]
+    fn reset_for_player(&mut self, player: &PlayerHandRec) {
+        self.decisions.clear();
+        self.dec_street_start = 0;
+        self.hero_street_len = [0; 4];
+        self.hero_net_invested_at_street = [0; 4];
+        self.acted_pre = false;
+        self.acted_flop = false;
+        self.vpip = false;
+        self.pfr = false;
+        self.saw_flop = (player.preflop_flags & pf_flags::SAW_FLOP) != 0;
+        self.saw_turn = (player.preflop_flags & pf_flags::SAW_TURN) != 0;
+        self.saw_river = (player.preflop_flags & pf_flags::SAW_RIVER) != 0;
+        self.went_to_sd = (player.preflop_flags & pf_flags::WENT_TO_SD) != 0;
+        self.is_walk = (player.preflop_flags & pf_flags::BB_WALK) != 0;
+        self.hero_had_allin = (player.preflop_flags & pf_flags::HAD_ALLIN) != 0;
+        self.hero_posted_straddle = (player.preflop_flags & pf_flags::POSTED_STRADDLE) != 0;
+        self.starting_eff_stack = 0;
+        self.first_dec_own_stack = 0;
+        self.first_dec_eff_stack = 0;
+        self.first_dec_eff_vpip = 0;
+        self.first_dec_pairwise = 0;
+        self.invested_so_far = 0;
+        self.returned_so_far = 0;
+        self.first_dec_recorded = false;
+        self.folded_on_street = 0xFF;
+        self.early_stopped_on_fold = false;
+        self.fold_max_other_initial = 0;
+        self.fold_any_other_initial = false;
+        self.fold_opener_seat = 0xFF;
+        self.fold_pfa_seat = 0xFF;
+        self.ev_net_units = player.ev_net_units;
+        self.net_units = player.net_units;
+        self.starting_stack = player.starting_stack;
+        self.preflop_flags = player.preflop_flags;
+    }
+}
+
+struct MultiSeatSink<'a> {
+    seats: &'a mut [SeatReplaySlot; 16],
+    target_mask: u16,
+    active_targets_mask: u16,
+}
+
+impl ReplaySink for MultiSeatSink<'_> {
+    #[inline]
+    fn seed_stacks(
+        &self,
+        _seat_stack: &mut [i64; 16],
+        _seat_stack_known: &mut [bool; 16],
+        _seat_initial_stack: &mut [i64; 16],
+        _seat_initial_known: &mut [bool; 16],
+    ) {
+        // Must NOT pre-seed all targets' initial stacks before events: matches single-seat semantics
+        // when an early folder finishes before another target has appeared in the event stream.
+    }
+
+    #[inline]
+    fn on_street_enter(&mut self, _scratch: &mut HandScratch, st_i: usize, folded: &[bool; 16]) {
+        let mut m = self.target_mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let slot = &mut self.seats[s];
+            if slot.early_stopped_on_fold {
+                continue;
+            }
+            slot.hero_net_invested_at_street[st_i] = slot.invested_so_far - slot.returned_so_far;
+            if !folded[s] {
+                match st_i {
+                    1 => slot.saw_flop = true,
+                    2 => slot.saw_turn = true,
+                    3 => slot.saw_river = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn on_post(
+        &mut self,
+        _scratch: &mut HandScratch,
+        seat: u8,
+        invested_after: Units,
+        is_straddle: bool,
+    ) {
+        if seat < 16 && (self.target_mask & (1u16 << seat)) != 0 {
+            let slot = &mut self.seats[seat as usize];
+            if !slot.early_stopped_on_fold {
+                slot.invested_so_far = invested_after;
+                if is_straddle {
+                    slot.hero_posted_straddle = true;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn on_uncalled_return(&mut self, seat: u8, amount: Units) {
+        if seat < 16 && (self.target_mask & (1u16 << seat)) != 0 {
+            let slot = &mut self.seats[seat as usize];
+            if !slot.early_stopped_on_fold {
+                slot.returned_so_far += amount;
+            }
+        }
+    }
+
+    #[inline]
+    fn on_synthesized_fold(&mut self, seat: u8, st_u8: u8) {
+        if seat < 16 && (self.target_mask & (1u16 << seat)) != 0 {
+            let slot = &mut self.seats[seat as usize];
+            if !slot.early_stopped_on_fold && slot.folded_on_street == 0xFF {
+                slot.folded_on_street = st_u8;
+            }
+        }
+    }
+
+    #[inline]
+    fn wants_decision(&self, seat: u8, st_u8: u8) -> bool {
+        if seat >= 16 || (self.target_mask & (1u16 << seat)) == 0 {
+            return false;
+        }
+        let slot = &self.seats[seat as usize];
+        !slot.early_stopped_on_fold && (st_u8 == 0 || (slot.preflop_flags & pf_flags::SAW_FLOP) != 0)
+    }
+
+    #[inline]
+    fn hero_net_inv_and_ev(&self, seat: u8, actor_invested_before: Units) -> (Units, Units, Units) {
+        let slot = &self.seats[seat as usize];
+        (
+            actor_invested_before - slot.returned_so_far,
+            slot.ev_net_units,
+            slot.net_units,
+        )
+    }
+
+    #[inline]
+    fn push_decision(
+        &mut self,
+        _scratch: &mut HandScratch,
+        seat: u8,
+        st_u8: u8,
+        act: ActionKind,
+        is_strict_ai: bool,
+        own_stack_before: Units,
+        eff_stack_at_decision: Units,
+        eff_stack_vpiped: Units,
+        pairwise_eff_stack: Units,
+        dec: DecisionCtx,
+        invested_after: Units,
+    ) {
+        let slot = &mut self.seats[seat as usize];
+        if st_u8 == 0 {
+            slot.acted_pre = true;
+        } else if st_u8 == 1 {
+            slot.acted_flop = true;
+        }
+        if is_strict_ai {
+            slot.hero_had_allin = true;
+        }
+        if !slot.first_dec_recorded {
+            slot.first_dec_recorded = true;
+            slot.first_dec_own_stack = own_stack_before;
+            slot.first_dec_eff_stack = eff_stack_at_decision;
+            slot.first_dec_eff_vpip = eff_stack_vpiped;
+            slot.first_dec_pairwise = pairwise_eff_stack;
+        }
+        slot.decisions.push(dec);
+        let st_i = st_u8 as usize;
+        let hl = slot.hero_street_len[st_i] as usize;
+        if hl < 8 {
+            slot.hero_street_actions[st_i][hl] = act as u8;
+            slot.hero_street_len[st_i] = (hl + 1) as u8;
+        }
+        slot.invested_so_far = invested_after;
+    }
+
+    #[inline]
+    fn finalize_street(&mut self, _scratch: &mut HandScratch, seat_nth: &[u8; 16], last_nf: u16) {
+        let mut m = self.target_mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let slot = &mut self.seats[s];
+            if !slot.early_stopped_on_fold {
+                finalize_street_decisions(
+                    &mut slot.decisions,
+                    slot.dec_street_start,
+                    seat_nth[s],
+                    last_nf,
+                );
+                slot.dec_street_start = slot.decisions.len();
+            }
+        }
+    }
+
+    #[inline]
+    fn on_fold_action(
+        &mut self,
+        scratch: &HandScratch,
+        seat: u8,
+        st_u8: u8,
+        need_after_hero_fold: bool,
+        seat_nth: &[u8; 16],
+        last_nf: u16,
+        seat_initial_known: &[bool; 16],
+        seat_initial_stack: &[i64; 16],
+        n_players: usize,
+    ) -> bool {
+        if seat >= 16 || (self.target_mask & (1u16 << seat)) == 0 {
+            return false;
+        }
+        let s = seat as usize;
+        let slot = &mut self.seats[s];
+        slot.folded_on_street = st_u8;
+        if !need_after_hero_fold && !slot.early_stopped_on_fold {
+            finalize_street_decisions(
+                &mut slot.decisions,
+                slot.dec_street_start,
+                seat_nth[s].saturating_add(1),
+                last_nf,
+            );
+            slot.dec_street_start = slot.decisions.len();
+            slot.early_stopped_on_fold = true;
+            slot.fold_opener_seat = scratch.opener_seat;
+            slot.fold_pfa_seat = scratch.pfa_seat;
+            let (any_o, max_o) = compute_max_other_initial(
+                s,
+                n_players,
+                seat_initial_known,
+                seat_initial_stack,
+            );
+            slot.fold_any_other_initial = any_o;
+            slot.fold_max_other_initial = max_o;
+            self.active_targets_mask &= !(1u16 << s);
+            return self.active_targets_mask == 0;
+        }
+        false
+    }
+
+    #[inline]
+    fn on_vpip_call(&mut self, _scratch: &mut HandScratch, seat: u8) {
+        if seat < 16 && (self.target_mask & (1u16 << seat)) != 0 {
+            let slot = &mut self.seats[seat as usize];
+            if !slot.early_stopped_on_fold {
+                slot.vpip = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn on_vpip_pfr_aggr(&mut self, _scratch: &mut HandScratch, seat: u8) {
+        if seat < 16 && (self.target_mask & (1u16 << seat)) != 0 {
+            let slot = &mut self.seats[seat as usize];
+            if !slot.early_stopped_on_fold {
+                slot.vpip = true;
+                slot.pfr = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(
+        &mut self,
+        _scratch: &mut HandScratch,
+        hand: &HandRec,
+        opts: ReplayOpts,
+        stopped_early: bool,
+        street_started: &[bool; 4],
+        seat_initial_known: &[bool; 16],
+        seat_initial_stack: &[i64; 16],
+        n_players: usize,
+    ) {
+        let mut m = self.target_mask;
+        while m != 0 {
+            let s = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let slot = &mut self.seats[s];
+            let slot_stopped = stopped_early || slot.early_stopped_on_fold;
+            if hand.board_lens[0] >= 3 && slot.folded_on_street != 0 {
+                slot.saw_flop = true;
+            }
+            if (!slot_stopped || opts.max_street >= 1)
+                && hand.board_lens[0] >= 4
+                && slot.folded_on_street > 1
+            {
+                slot.saw_turn = true;
+            }
+            if (!slot_stopped || opts.max_street >= 2)
+                && hand.board_lens[0] >= 5
+                && slot.folded_on_street > 2
+            {
+                slot.saw_river = true;
+            }
+            if !stopped_early && !slot.early_stopped_on_fold {
+                for st_i in 1..=3usize {
+                    if hand.board_lens[0] >= (st_i as u8) + 2 && !street_started[st_i] {
+                        slot.hero_net_invested_at_street[st_i] =
+                            slot.invested_so_far - slot.returned_so_far;
+                    }
+                }
+            }
+            if !slot.first_dec_recorded {
+                slot.first_dec_own_stack = slot.starting_stack;
+                slot.first_dec_eff_stack = slot.starting_stack;
+                slot.first_dec_eff_vpip = slot.starting_stack;
+                slot.first_dec_pairwise = slot.starting_stack;
+            }
+            let (any_other, max_other) =
+                if !opts.need_after_hero_fold && slot.early_stopped_on_fold {
+                    (slot.fold_any_other_initial, slot.fold_max_other_initial)
+                } else {
+                    compute_max_other_initial(s, n_players, seat_initial_known, seat_initial_stack)
+                };
+            slot.starting_eff_stack = if any_other {
+                slot.starting_stack.min(max_other)
+            } else {
+                slot.starting_stack.min(slot.first_dec_eff_stack)
+            };
+        }
+    }
+}
+
+/// Multi-seat hand replay buffer for full-pool scans (`Subject::AllPlayers` / `RoomFilter`).
+/// Replays each hand's `EventV2Rec` stream ONCE across all matching seated players while preserving
+/// exact 1:1 parity with [`HandScratch::replay_with_opts`].
+pub(crate) struct MultiSeatScratch {
+    pub(crate) scratch: HandScratch,
+    seats: [SeatReplaySlot; 16],
+}
+
+impl MultiSeatScratch {
+    pub(crate) fn new() -> Self {
+        Self {
+            scratch: HandScratch::new(),
+            seats: std::array::from_fn(|_| SeatReplaySlot::new()),
+        }
+    }
+
+    pub(crate) fn replay_hand_multi_seat(
         &mut self,
         hand: &HandRec,
-        player: &PlayerHandRec,
+        players: &[PlayerHandRec],
         events: &[EventV2Rec],
         opts: ReplayOpts,
+    ) -> bool {
+        if players.len() < 2 || events.is_empty() {
+            return false;
+        }
+        let n_players = hand.n_players as usize;
+        if n_players < 2 || n_players > 16 {
+            return false;
+        }
+        let mut target_mask: u16 = 0;
+        let dead_sb0 = (players[0].preflop_flags & pf_flags::DEAD_SB_HAND) != 0;
+        for p in players {
+            let s = p.seat_idx as usize;
+            if s >= n_players {
+                return false;
+            }
+            let bit = 1u16 << s;
+            if (target_mask & bit) != 0 {
+                return false;
+            }
+            if ((p.preflop_flags & pf_flags::DEAD_SB_HAND) != 0) != dead_sb0 {
+                return false;
+            }
+            target_mask |= bit;
+        }
+
+        let mut pf_rank = [0u8; 16];
+        let mut pf_rank_valid = false;
+        if opts.need_seat_positions {
+            let (sb_seat, bb_seat) = scan_blind_seats(events);
+            // Rare 0-chip blind hands where seat positions anchor off hero_seat fall back cleanly.
+            if (n_players == 2 && (bb_seat as usize) >= n_players)
+                || ((bb_seat as usize) >= n_players && (sb_seat as usize) >= n_players)
+            {
+                return false;
+            }
+            let anchor = players
+                .iter()
+                .find(|p| canonical_hero_position(hand, p) != 0)
+                .unwrap_or(&players[0]);
+            let anchor_pos = canonical_hero_position(hand, anchor);
+            if n_players == 2 {
+                if anchor_pos != Position::Sb as u8 && anchor_pos != Position::Bb as u8 {
+                    return false;
+                }
+                for p in players {
+                    let cp = canonical_hero_position(hand, p);
+                    if cp != Position::Sb as u8 && cp != Position::Bb as u8 {
+                        return false;
+                    }
+                }
+            }
+            self.scratch.seat_positions = [0; 16];
+            self.scratch.seat_positions[anchor.seat_idx as usize] = anchor_pos;
+            infer_seat_positions(
+                n_players,
+                sb_seat,
+                bb_seat,
+                anchor.seat_idx,
+                anchor_pos,
+                dead_sb0,
+                &mut self.scratch.seat_positions,
+            );
+            for p in players {
+                let cp = canonical_hero_position(hand, p);
+                if cp == 0 || self.scratch.seat_positions[p.seat_idx as usize] != cp {
+                    return false;
+                }
+            }
+            pf_rank_valid = init_pf_rank_from_positions(
+                &self.scratch.seat_positions,
+                n_players,
+                bb_seat,
+                anchor.seat_idx,
+                anchor_pos,
+                &mut pf_rank,
+            );
+        }
+
+        self.scratch.reset_shared_for_replay(opts);
+        for p in players {
+            self.seats[p.seat_idx as usize].reset_for_player(p);
+        }
+        let mut sink = MultiSeatSink {
+            seats: &mut self.seats,
+            target_mask,
+            active_targets_mask: target_mask,
+        };
+        replay_events_core(
+            &mut self.scratch,
+            &mut sink,
+            hand,
+            events,
+            opts,
+            &pf_rank,
+            pf_rank_valid,
+        );
+        true
+    }
+
+    #[inline]
+    pub(crate) fn with_seat_scratch<R, F: FnOnce(&HandScratch) -> R>(
+        &mut self,
+        seat_idx: u8,
+        need_after_hero_fold: bool,
+        f: F,
+    ) -> R {
+        let s = seat_idx as usize;
+        let slot = &mut self.seats[s];
+        std::mem::swap(&mut self.scratch.decisions, &mut slot.decisions);
+        self.scratch.hero_street_actions = slot.hero_street_actions;
+        self.scratch.hero_street_len = slot.hero_street_len;
+        self.scratch.hero_net_invested_at_street = slot.hero_net_invested_at_street;
+        self.scratch.acted_pre = slot.acted_pre;
+        self.scratch.acted_flop = slot.acted_flop;
+        self.scratch.vpip = slot.vpip;
+        self.scratch.pfr = slot.pfr;
+        self.scratch.saw_flop = slot.saw_flop;
+        self.scratch.saw_turn = slot.saw_turn;
+        self.scratch.saw_river = slot.saw_river;
+        self.scratch.went_to_sd = slot.went_to_sd;
+        self.scratch.is_walk = slot.is_walk;
+        self.scratch.hero_had_allin = slot.hero_had_allin;
+        self.scratch.hero_posted_straddle = slot.hero_posted_straddle;
+        self.scratch.starting_eff_stack = slot.starting_eff_stack;
+        self.scratch.first_dec_own_stack = slot.first_dec_own_stack;
+        self.scratch.first_dec_eff_stack = slot.first_dec_eff_stack;
+        self.scratch.first_dec_eff_vpip = slot.first_dec_eff_vpip;
+        self.scratch.first_dec_pairwise = slot.first_dec_pairwise;
+        let saved_opener = self.scratch.opener_seat;
+        let saved_pfa = self.scratch.pfa_seat;
+        if !need_after_hero_fold && slot.early_stopped_on_fold {
+            self.scratch.opener_seat = slot.fold_opener_seat;
+            self.scratch.pfa_seat = slot.fold_pfa_seat;
+        }
+
+        let out = f(&self.scratch);
+
+        self.scratch.opener_seat = saved_opener;
+        self.scratch.pfa_seat = saved_pfa;
+        std::mem::swap(&mut self.scratch.decisions, &mut self.seats[s].decisions);
+        out
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_seat_into(
+        &mut self,
+        batch: &CompiledBatch,
+        hand: &HandRec,
+        player: &PlayerHandRec,
+        global_filter: &CompiledFilter,
+        need_after_hero_fold: bool,
+        fired: &mut [u32],
+        line_cache: &mut [u32],
+        fired_epoch: u32,
+        accs: &mut [StatAccumulator],
     ) {
+        self.with_seat_scratch(player.seat_idx, need_after_hero_fold, |scratch| {
+            batch.eval_replayed_hand_into(
+                hand,
+                player,
+                global_filter,
+                scratch,
+                fired,
+                line_cache,
+                fired_epoch,
+                accs,
+            );
+        });
+    }
+}
+
+pub(crate) const POOL_NORMAL_SEG_MAX_PH: u64 = 450_000;
+pub(crate) const POOL_EVENT_SUPERCHUNK_BLOCKS: usize = 64;
+
+pub(crate) const ZERO_PLAYER_HAND_REC: PlayerHandRec = PlayerHandRec {
+    player_id: 0,
+    hand_uid: 0,
+    hand_local_idx: 0,
+    upload_id: 0,
+    starting_stack: 0,
+    bounty_units: 0,
+    net_units: 0,
+    ev_net_units: 0,
+    rake_units: 0,
+    splash_units: 0,
+    preflop_flags: 0,
+    seat_idx: 0,
+    seat_no: 0,
+    position: 0,
+    hole_len: 0,
+    hole_cards: [0; 6],
+    flop_hand_class: 0,
+    turn_hand_class: 0,
+    river_hand_class: 0,
+    _pad: [0; 3],
+};
+
+#[inline]
+pub(crate) fn next_fired_epoch(epoch: &mut u32, fired: &mut [u32], line_cache: &mut [u32]) -> u32 {
+    *epoch = epoch.wrapping_add(1);
+    if *epoch >= 0x3FFF_FFFF {
+        fired.fill(0);
+        line_cache.fill(0);
+        *epoch = 1;
+    }
+    *epoch
+}
+
+/// Reusable sparse-to-dense event block reader with 64-block v2 super-chunk caching.
+pub(crate) struct EventSuperchunkCursor<'a> {
+    seg: &'a SegmentReader,
+    is_v2: bool,
+    cur_blk: Option<(usize, u64, usize)>,
+    super_window: Option<(usize, usize, u64, usize)>,
+    ev_raw_buf: Vec<u8>,
+    ev_buf: Vec<EventV2Rec>,
+}
+
+impl<'a> EventSuperchunkCursor<'a> {
+    #[inline]
+    pub(crate) fn new(seg: &'a SegmentReader) -> Self {
+        Self {
+            seg,
+            is_v2: seg.is_v2(),
+            cur_blk: None,
+            super_window: None,
+            ev_raw_buf: Vec::new(),
+            ev_buf: Vec::new(),
+        }
+    }
+
+    pub(crate) fn read_for_hand<F>(
+        &mut self,
+        hand: &HandRec,
+        hand_local_idx: u32,
+        remaining_after: usize,
+        last_b_idx: usize,
+        poll_abort: F,
+    ) -> Result<&[EventV2Rec]>
+    where
+        F: Fn() -> bool,
+    {
+        if hand.event_count == 0 {
+            return Ok(&[]);
+        }
+        if !self.is_v2 {
+            return Ok(self.seg.hand_events(hand));
+        }
+        let b_idx = self.seg.event_block_for_hand_idx(hand_local_idx);
+        if self.cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
+            if poll_abort() {
+                return Err(StatsError::Cancelled);
+            }
+            let in_window = self
+                .super_window
+                .is_some_and(|(s, e, _, _)| b_idx >= s && b_idx < e);
+            let loaded = if in_window {
+                let (_, _, base_off, raw_len) = self.super_window.unwrap();
+                self.seg.decompress_event_block_from_superchunk(
+                    b_idx,
+                    base_off,
+                    &self.ev_raw_buf[..raw_len],
+                    &mut self.ev_buf,
+                )?
+            } else if remaining_after >= 4 && last_b_idx > b_idx {
+                let span_blocks = (last_b_idx - b_idx + 1).min(POOL_EVENT_SUPERCHUNK_BLOCKS);
+                if let Some((actual_end, base_off, raw_len)) =
+                    self.seg
+                        .read_event_superchunk_raw(b_idx, span_blocks, &mut self.ev_raw_buf)?
+                {
+                    if b_idx < actual_end {
+                        self.super_window = Some((b_idx, actual_end, base_off, raw_len));
+                        self.seg.decompress_event_block_from_superchunk(
+                            b_idx,
+                            base_off,
+                            &self.ev_raw_buf[..raw_len],
+                            &mut self.ev_buf,
+                        )?
+                    } else {
+                        self.super_window = None;
+                        self.seg.read_event_block_into(b_idx, &mut self.ev_buf)?
+                    }
+                } else {
+                    self.super_window = None;
+                    self.seg.read_event_block_into(b_idx, &mut self.ev_buf)?
+                }
+            } else {
+                self.super_window = None;
+                self.seg.read_event_block_into(b_idx, &mut self.ev_buf)?
+            };
+            self.cur_blk = loaded.map(|(_, _, boff, len)| (b_idx, boff, len));
+        }
+        if let Some((_, boff, elen)) = self.cur_blk {
+            let rs = hand.event_offset.saturating_sub(boff) as usize;
+            let re = rs.saturating_add(hand.event_count as usize);
+            Ok(self.ev_buf[..elen].get(rs..re).unwrap_or(&[]))
+        } else {
+            Ok(&[])
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn eval_hand_targets_into(
+    batch: &CompiledBatch,
+    hand: &HandRec,
+    targets: &[PlayerHandRec],
+    ev_slice: &[EventV2Rec],
+    global_filter: &CompiledFilter,
+    replay_opts: ReplayOpts,
+    multi: &mut MultiSeatScratch,
+    fired: &mut [u32],
+    line_cache: &mut [u32],
+    epoch: &mut u32,
+    accs: &mut [StatAccumulator],
+) {
+    if targets.len() >= 2 && multi.replay_hand_multi_seat(hand, targets, ev_slice, replay_opts) {
+        for rec in targets {
+            let ep = next_fired_epoch(epoch, fired, line_cache);
+            multi.eval_seat_into(
+                batch,
+                hand,
+                rec,
+                global_filter,
+                replay_opts.need_after_hero_fold,
+                fired,
+                line_cache,
+                ep,
+                accs,
+            );
+        }
+    } else {
+        for rec in targets {
+            let ep = next_fired_epoch(epoch, fired, line_cache);
+            batch.eval_hand_into_cached(
+                hand,
+                rec,
+                ev_slice,
+                global_filter,
+                &mut multi.scratch,
+                fired,
+                line_cache,
+                ep,
+                accs,
+            );
+        }
+    }
+}
+
+#[inline]
+fn scan_blind_seats(events: &[EventV2Rec]) -> (u8, u8) {
+    let mut sb_seat = 0xFFu8;
+    let mut bb_seat = 0xFFu8;
+    for ev in events {
+        if ev.street == Street::Meta as u8 {
+            continue;
+        }
+        let a = ActionKind::from_u8(ev.action);
+        if a == ActionKind::PostSb && sb_seat == 0xFF && ev.actor_seat < 16 {
+            sb_seat = ev.actor_seat;
+        } else if a == ActionKind::PostBb && bb_seat == 0xFF && ev.actor_seat < 16 {
+            bb_seat = ev.actor_seat;
+        } else if ev.street > 0 || a.is_decision() {
+            break;
+        }
+    }
+    (sb_seat, bb_seat)
+}
+
+impl HandScratch {
+    #[inline]
+    fn reset_shared_for_replay(&mut self, opts: ReplayOpts) {
         if opts.line_mask != 0 {
             for s in 0..4 {
                 if (opts.line_mask & (1u8 << s)) != 0 {
@@ -5565,24 +6728,33 @@ impl HandScratch {
                 self.all_tokens.clear();
             }
         }
-        self.decisions.clear();
-        self.hero_street_len = [0; 4];
         self.first_bettor = [0xFF; 4];
         self.nb_street = [0; 4];
         self.aggr_count_street = [0; 4];
         self.n_street_start = [0; 4];
         self.n_active_start = [0; 4];
         self.street_initial_pot = [0; 4];
-        self.hero_net_invested_at_street = [0; 4];
         self.pfa_seat = 0xFF;
         self.opener_seat = 0xFF;
         self.open_to_units = 0;
         self.open_first_in = None;
         self.pf_raises = 0;
         self.n_limpers_total = 0;
+    }
+
+    pub fn replay_with_opts(
+        &mut self,
+        hand: &HandRec,
+        player: &PlayerHandRec,
+        events: &[EventV2Rec],
+        opts: ReplayOpts,
+    ) {
+        self.reset_shared_for_replay(opts);
+        self.decisions.clear();
+        self.hero_street_len = [0; 4];
+        self.hero_net_invested_at_street = [0; 4];
         self.acted_pre = false;
         self.acted_flop = false;
-        // Compute VPIP/PFR strictly from Street::Preflop voluntary actions (never postflop calls/bets!).
         self.vpip = false;
         self.pfr = false;
         self.saw_flop = (player.preflop_flags & pf_flags::SAW_FLOP) != 0;
@@ -5604,21 +6776,7 @@ impl HandScratch {
             if (hero_seat as usize) < 16 {
                 self.seat_positions[hero_seat as usize] = hero_canon_pos;
             }
-            let mut sb_seat = 0xFFu8;
-            let mut bb_seat = 0xFFu8;
-            for ev in events {
-                if ev.street == Street::Meta as u8 {
-                    continue;
-                }
-                let a = ActionKind::from_u8(ev.action);
-                if a == ActionKind::PostSb && sb_seat == 0xFF && ev.actor_seat < 16 {
-                    sb_seat = ev.actor_seat;
-                } else if a == ActionKind::PostBb && bb_seat == 0xFF && ev.actor_seat < 16 {
-                    bb_seat = ev.actor_seat;
-                } else if ev.street > 0 || a.is_decision() {
-                    break;
-                }
-            }
+            let (sb_seat, bb_seat) = scan_blind_seats(events);
             let dead_sb = (player.preflop_flags & pf_flags::DEAD_SB_HAND) != 0;
             infer_seat_positions(
                 n_players,
@@ -5629,654 +6787,582 @@ impl HandScratch {
                 dead_sb,
                 &mut self.seat_positions,
             );
-            if n_players >= 2 {
-                let first_pf = if n_players == 2 {
-                    if (bb_seat as usize) < n_players {
-                        Some(bb_seat as usize)
-                    } else if (hero_seat as usize) < n_players {
-                        Some(if hero_canon_pos == Position::Bb as u8 {
-                            hero_seat as usize
-                        } else {
-                            1 - (hero_seat as usize)
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    (0..n_players)
-                        .find(|&j| self.seat_positions[j] == Position::Sb as u8)
-                        .or_else(|| {
-                            (0..n_players).find(|&j| self.seat_positions[j] == Position::Bb as u8)
-                        })
-                        .or_else(|| {
-                            (0..n_players)
-                                .find(|&j| self.seat_positions[j] == Position::Btn as u8)
-                                .map(|btn| (btn + 1) % n_players)
-                        })
-                };
-                if let Some(fp) = first_pf {
-                    for j in 0..n_players {
-                        pf_rank[j] = ((j + n_players - fp) % n_players) as u8;
-                    }
-                    pf_rank_valid = true;
-                }
-            }
+            pf_rank_valid = init_pf_rank_from_positions(
+                &self.seat_positions,
+                n_players,
+                bb_seat,
+                hero_seat,
+                hero_canon_pos,
+                &mut pf_rank,
+            );
         }
 
-        let mut folded = [false; 16];
-        let mut allin = [false; 16];
-        let mut allin_before_street = [false; 16];
-        let mut vpiped = [false; 16];
-        let mut straddle_seats_mask: u16 = 0;
-        let mut seat_stack = [0i64; 16];
-        let mut seat_stack_known = [false; 16];
-        let mut seat_initial_stack = [0i64; 16];
-        let mut seat_initial_known = [false; 16];
-        let mut seat_street_bet = [0i64; 16];
-        let mut seat_raise_level = [0u8; 16];
-        let mut seat_acted_street = [false; 16];
-        let mut seat_acted_bet = [-1i64; 16];
-        let mut seat_nth = [0u8; 16];
-        let mut seat_prev_flags = [0u8; 16];
-        let mut street_nonfold_cnt = [0u8; 4];
-        let mut street_has_nonfold = false;
-
-        if (hero_seat as usize) < 16 {
-            seat_stack[hero_seat as usize] = player.starting_stack;
-            seat_stack_known[hero_seat as usize] = true;
-            seat_initial_stack[hero_seat as usize] = player.starting_stack;
-            seat_initial_known[hero_seat as usize] = true;
-        }
-
-        let mut cur_street = 0u8;
-        let mut cur_bet: Units = 0;
-        let mut last_full_inc: Units = hand.bb_units.max(1);
-        let mut full_level: Units = hand.bb_units;
-        let mut n_bets: u8 = 0;
-        let mut n_callers: u8 = 0;
-        let mut n_checked: u8 = 0;
-        let mut n_short: u8 = 0;
-        let mut had_raise_on_street = false;
-        let mut aggr_seat: u8 = 0xFF;
-        let mut full_aggr_seat: u8 = 0xFF;
-        let mut aggr_eff_allin = false;
-        let mut aggr_h2n_allin = false;
-        let mut aggr_bet_eff: Units = 0;
-        let mut aggr_pot_before: Units = 0;
-        let mut facing_aggr_bet_eff: Units = 0;
-        let mut facing_aggr_pot_before: Units = 0;
-        let mut facing_aggr_prev_bet: Units = 0;
-        let mut facing_aggr_total_bet: Units = 0;
-        let mut facing_aggr_to_call: Units = 0;
-        let mut facing_aggr_eff_new_bet: Units = 0;
-        let mut facing_aggr_is_raise = false;
-        let mut short_last = false;
-        let mut street_started = [false; 4];
-        street_started[0] = true;
-        self.n_street_start[0] = hand.n_players;
-        self.n_active_start[0] = hand.n_players;
-
-        let mut hero_invested_so_far: Units = 0;
-        let mut hero_returned_so_far: Units = 0;
-        let mut first_dec_recorded = false;
-        let mut hero_folded_on_street: u8 = 0xFF;
-        let mut all_tok_street_start: usize = 0;
-        let mut dec_street_start: usize = 0;
-        let mut last_nonfold_ev_idx: u16 = u16::MAX;
-        let mut street_finalized = false;
-        let mut stopped_early = false;
-        let mut running_pot: Units = 0;
-        let finalize_street_decisions = |decisions: &mut [DecisionCtx],
-                                         start: usize,
-                                         hero_nth: u8,
-                                         last_nf: u16| {
-            for d in &mut decisions[start..] {
-                d.is_last_for_hero_on_street = hero_nth > 0 && d.nth + 1 == hero_nth;
-                d.is_last_nonfold_on_street = d.action != ActionKind::Fold && d.event_idx == last_nf;
-            }
+        let mut sink = SingleSeatSink {
+            player,
+            hero_seat,
+            invested_so_far: 0,
+            returned_so_far: 0,
+            first_dec_recorded: false,
+            hero_folded_on_street: 0xFF,
+            dec_street_start: 0,
         };
+        replay_events_core(self, &mut sink, hand, events, opts, &pf_rank, pf_rank_valid);
+    }
+}
 
-        for (ev_idx, ev) in events.iter().enumerate() {
-            let st_u8 = ev.street;
-            let act = ActionKind::from_u8(ev.action);
-            if st_u8 == Street::Meta as u8 {
-                if act == ActionKind::UncalledReturn {
-                    running_pot = (ev.pot_before - ev.amount).max(0);
-                }
-                continue;
-            }
-            let invalid_legacy_street = st_u8 < 4
-                && (st_u8 < cur_street
-                    || (st_u8 > 0 && hand.board_lens[0] < st_u8 + 2));
-            if st_u8 > opts.max_street || invalid_legacy_street {
-                if cur_street < 4 {
-                    self.nb_street[cur_street as usize] = n_bets;
-                    if (hero_seat as usize) < 16 {
-                        finalize_street_decisions(
-                            &mut self.decisions,
-                            dec_street_start,
-                            seat_nth[hero_seat as usize],
-                            last_nonfold_ev_idx,
-                        );
-                    }
-                    if opts.line_mask != 0 {
-                        finalize_street_tokens(
-                            &mut self.street_tokens[cur_street as usize],
-                            &mut self.all_tokens,
-                            all_tok_street_start,
-                            &seat_nth,
-                        );
-                    }
-                    street_finalized = true;
-                }
-                // Showdown events (street 4) follow every betting event, so the running state
-                // is complete and the later-street back-fill below must still run.
-                if st_u8 > opts.max_street && st_u8 < 4 {
-                    stopped_early = true;
-                }
-                break;
-            }
-            let seat = ev.actor_seat;
+fn replay_events_core<S: ReplaySink>(
+    scratch: &mut HandScratch,
+    sink: &mut S,
+    hand: &HandRec,
+    events: &[EventV2Rec],
+    opts: ReplayOpts,
+    pf_rank: &[u8; 16],
+    pf_rank_valid: bool,
+) {
+    let n_players = (hand.n_players as usize).min(16);
+    let mut folded = [false; 16];
+    let mut allin = [false; 16];
+    let mut allin_before_street = [false; 16];
+    let mut vpiped = [false; 16];
+    let mut straddle_seats_mask: u16 = 0;
+    let mut seat_stack = [0i64; 16];
+    let mut seat_stack_known = [false; 16];
+    let mut seat_initial_stack = [0i64; 16];
+    let mut seat_initial_known = [false; 16];
+    let mut seat_street_bet = [0i64; 16];
+    let mut seat_raise_level = [0u8; 16];
+    let mut seat_acted_street = [false; 16];
+    let mut seat_acted_bet = [-1i64; 16];
+    let mut seat_nth = [0u8; 16];
+    let mut seat_prev_flags = [0u8; 16];
+    let mut street_nonfold_cnt = [0u8; 4];
+    let mut street_has_nonfold = false;
 
-            // Transition between betting streets
-            if st_u8 < 4 && st_u8 != cur_street {
-                self.nb_street[cur_street as usize] = n_bets;
-                if (hero_seat as usize) < 16 {
-                    finalize_street_decisions(
-                        &mut self.decisions,
-                        dec_street_start,
-                        seat_nth[hero_seat as usize],
-                        last_nonfold_ev_idx,
-                    );
-                }
-                dec_street_start = self.decisions.len();
-                last_nonfold_ev_idx = u16::MAX;
+    sink.seed_stacks(
+        &mut seat_stack,
+        &mut seat_stack_known,
+        &mut seat_initial_stack,
+        &mut seat_initial_known,
+    );
+
+    let mut cur_street = 0u8;
+    let mut cur_bet: Units = 0;
+    let mut last_full_inc: Units = hand.bb_units.max(1);
+    let mut full_level: Units = hand.bb_units;
+    let mut n_bets: u8 = 0;
+    let mut n_callers: u8 = 0;
+    let mut n_checked: u8 = 0;
+    let mut n_short: u8 = 0;
+    let mut had_raise_on_street = false;
+    let mut aggr_seat: u8 = 0xFF;
+    let mut full_aggr_seat: u8 = 0xFF;
+    let mut aggr_eff_allin = false;
+    let mut aggr_h2n_allin = false;
+    let mut aggr_bet_eff: Units = 0;
+    let mut aggr_pot_before: Units = 0;
+    let mut facing_aggr_bet_eff: Units = 0;
+    let mut facing_aggr_pot_before: Units = 0;
+    let mut facing_aggr_prev_bet: Units = 0;
+    let mut facing_aggr_total_bet: Units = 0;
+    let mut facing_aggr_to_call: Units = 0;
+    let mut facing_aggr_eff_new_bet: Units = 0;
+    let mut facing_aggr_is_raise = false;
+    let mut short_last = false;
+    let mut street_started = [false; 4];
+    street_started[0] = true;
+    scratch.n_street_start[0] = hand.n_players;
+    scratch.n_active_start[0] = hand.n_players;
+
+    let mut all_tok_street_start: usize = 0;
+    let mut last_nonfold_ev_idx: u16 = u16::MAX;
+    let mut street_finalized = false;
+    let mut stopped_early = false;
+    let mut running_pot: Units = 0;
+
+    for (ev_idx, ev) in events.iter().enumerate() {
+        let st_u8 = ev.street;
+        let act = ActionKind::from_u8(ev.action);
+        if st_u8 == Street::Meta as u8 {
+            if act == ActionKind::UncalledReturn {
+                running_pot = (ev.pot_before - ev.amount).max(0);
+            }
+            continue;
+        }
+        let invalid_legacy_street =
+            st_u8 < 4 && (st_u8 < cur_street || (st_u8 > 0 && hand.board_lens[0] < st_u8 + 2));
+        if st_u8 > opts.max_street || invalid_legacy_street {
+            if cur_street < 4 {
+                scratch.nb_street[cur_street as usize] = n_bets;
+                sink.finalize_street(scratch, &seat_nth, last_nonfold_ev_idx);
                 if opts.line_mask != 0 {
                     finalize_street_tokens(
-                        &mut self.street_tokens[cur_street as usize],
-                        &mut self.all_tokens,
+                        &mut scratch.street_tokens[cur_street as usize],
+                        &mut scratch.all_tokens,
                         all_tok_street_start,
                         &seat_nth,
                     );
-                    all_tok_street_start = self.all_tokens.len();
                 }
-                cur_street = st_u8;
-                cur_bet = 0;
-                last_full_inc = hand.bb_units.max(1);
-                full_level = 0;
-                n_bets = 0;
-                n_callers = 0;
-                n_checked = 0;
-                n_short = 0;
-                had_raise_on_street = false;
-                aggr_seat = 0xFF;
-                full_aggr_seat = 0xFF;
-                aggr_eff_allin = false;
-                aggr_h2n_allin = false;
-                aggr_bet_eff = 0;
-                aggr_pot_before = 0;
-                facing_aggr_bet_eff = 0;
-                facing_aggr_pot_before = 0;
-                facing_aggr_prev_bet = 0;
-                facing_aggr_total_bet = 0;
-                facing_aggr_to_call = 0;
-                facing_aggr_eff_new_bet = 0;
-                facing_aggr_is_raise = false;
-                short_last = false;
-                seat_street_bet = [0; 16];
-                seat_acted_street = [false; 16];
-                seat_acted_bet = [-1i64; 16];
-                seat_nth = [0; 16];
-                seat_prev_flags = [0; 16];
-                allin_before_street = allin;
-                street_has_nonfold = false;
+                street_finalized = true;
+            }
+            if st_u8 > opts.max_street && st_u8 < 4 {
+                stopped_early = true;
+            }
+            break;
+        }
+        let seat = ev.actor_seat;
 
-                let st_i = cur_street as usize;
-                if !street_started[st_i] {
-                    street_started[st_i] = true;
-                    let mut live_cnt = 0u8;
-                    let mut act_cnt = 0u8;
-                    for s in 0..n_players {
-                        if !folded[s] {
-                            live_cnt += 1;
-                            if !allin[s] {
-                                act_cnt += 1;
-                            }
+        if st_u8 < 4 && st_u8 != cur_street {
+            scratch.nb_street[cur_street as usize] = n_bets;
+            sink.finalize_street(scratch, &seat_nth, last_nonfold_ev_idx);
+            last_nonfold_ev_idx = u16::MAX;
+            if opts.line_mask != 0 {
+                finalize_street_tokens(
+                    &mut scratch.street_tokens[cur_street as usize],
+                    &mut scratch.all_tokens,
+                    all_tok_street_start,
+                    &seat_nth,
+                );
+                all_tok_street_start = scratch.all_tokens.len();
+            }
+            cur_street = st_u8;
+            cur_bet = 0;
+            last_full_inc = hand.bb_units.max(1);
+            full_level = 0;
+            n_bets = 0;
+            n_callers = 0;
+            n_checked = 0;
+            n_short = 0;
+            had_raise_on_street = false;
+            aggr_seat = 0xFF;
+            full_aggr_seat = 0xFF;
+            aggr_eff_allin = false;
+            aggr_h2n_allin = false;
+            aggr_bet_eff = 0;
+            aggr_pot_before = 0;
+            facing_aggr_bet_eff = 0;
+            facing_aggr_pot_before = 0;
+            facing_aggr_prev_bet = 0;
+            facing_aggr_total_bet = 0;
+            facing_aggr_to_call = 0;
+            facing_aggr_eff_new_bet = 0;
+            facing_aggr_is_raise = false;
+            short_last = false;
+            seat_street_bet = [0; 16];
+            seat_acted_street = [false; 16];
+            seat_acted_bet = [-1i64; 16];
+            seat_nth = [0; 16];
+            seat_prev_flags = [0; 16];
+            allin_before_street = allin;
+            street_has_nonfold = false;
+
+            let st_i = cur_street as usize;
+            if !street_started[st_i] {
+                street_started[st_i] = true;
+                let mut live_cnt = 0u8;
+                let mut act_cnt = 0u8;
+                for s in 0..n_players {
+                    if !folded[s] {
+                        live_cnt += 1;
+                        if !allin[s] {
+                            act_cnt += 1;
                         }
                     }
-                    self.n_street_start[st_i] = live_cnt;
-                    self.n_active_start[st_i] = act_cnt;
-                    self.street_initial_pot[st_i] = if ev.street_initial_pot > 0 {
-                        ev.street_initial_pot
-                    } else {
-                        ev.pot_before
-                    };
-                    self.hero_net_invested_at_street[st_i] =
-                        hero_invested_so_far - hero_returned_so_far;
-                    if (hero_seat as usize) < 16 && !folded[hero_seat as usize] {
-                        match st_i {
-                            1 => self.saw_flop = true,
-                            2 => self.saw_turn = true,
-                            3 => self.saw_river = true,
-                            _ => {}
-                        }
-                    }
                 }
-            }
-
-            if seat >= 16 {
-                if act == ActionKind::SplashDrop {
-                    running_pot = ev.pot_before;
-                }
-                continue;
-            }
-            running_pot = ev.pot_before;
-            let s = seat as usize;
-
-            // Track seat stack continuously for exact pairwise postflop stack & true starting effective stack
-            if !seat_initial_known[s] {
-                seat_initial_stack[s] = ev.own_stack_before + ev.actor_invested_before;
-                seat_initial_known[s] = true;
-            }
-            seat_stack[s] = ev.own_stack_before;
-            seat_stack_known[s] = true;
-
-            if act.is_post() {
-                running_pot = ev.pot_before + ev.amount;
-                seat_stack[s] = (ev.own_stack_before - ev.amount).max(0);
-                if matches!(
-                    act,
-                    ActionKind::PostSb
-                        | ActionKind::PostBb
-                        | ActionKind::PostStraddle
-                        | ActionKind::PostAutoAllin
-                ) {
-                    seat_street_bet[s] = ev.total_street_bet;
-                    if ev.total_street_bet > cur_bet {
-                        cur_bet = ev.total_street_bet;
-                        full_level = cur_bet;
-                    }
-                }
-                if act == ActionKind::PostStraddle {
-                    straddle_seats_mask |= 1u16 << s;
-                    if seat == hero_seat {
-                        self.hero_posted_straddle = true;
-                    }
-                }
-                if (ev.flags & ev_flags::STRICT_ALLIN) != 0 || seat_stack[s] == 0 {
-                    allin[s] = true;
-                }
-                if seat == hero_seat {
-                    hero_invested_so_far = ev.actor_invested_before + ev.amount;
-                }
-                continue;
-            }
-
-            if act == ActionKind::UncalledReturn {
-                running_pot = (ev.pot_before - ev.amount).max(0);
-                seat_stack[s] = ev.own_stack_before + ev.amount;
-                if seat == hero_seat {
-                    hero_returned_so_far += ev.amount;
-                }
-                continue;
-            }
-
-            if !act.is_decision() || st_u8 >= 4 {
-                continue;
-            }
-            if act == ActionKind::Fold
-                && (ev.flags & ev_flags::SYNTHESIZED_FOLD) != 0
-                && (allin[s] || ev.own_stack_before == 0)
-            {
-                folded[s] = true;
-                if seat == hero_seat && hero_folded_on_street == 0xFF {
-                    hero_folded_on_street = st_u8;
-                }
-                continue;
-            }
-
-            let st = Street::from_u8(st_u8);
-            let st_i = st_u8 as usize;
-            let to_call = (cur_bet - seat_street_bet[s]).max(0);
-            let is_strict_ai = (ev.flags & ev_flags::STRICT_ALLIN) != 0;
-            let mut is_h2n_ai = (ev.flags & ev_flags::H2N_ALLIN_15BB) != 0;
-            let mut is_eff_ai = (ev.flags & ev_flags::EFFECTIVE_ALLIN) != 0 || is_strict_ai;
-            let mut other_active_opps = 0u8;
-            for j in 0..n_players {
-                if j != s && !folded[j] && !allin[j] {
-                    other_active_opps += 1;
-                }
-            }
-            let call_is_strict_eff_allin = to_call > 0
-                && (ev.own_stack_before <= to_call
-                    || ev.eff_stack_at_decision <= to_call
-                    || other_active_opps == 0);
-            let call_is_h2n_allin = call_is_strict_eff_allin
-                || (to_call > 0
-                    && aggr_h2n_allin
-                    && (ev.eff_stack_at_decision - to_call) <= (hand.bb_units * 3) / 2);
-            if act == ActionKind::Call {
-                if call_is_strict_eff_allin {
-                    is_eff_ai = true;
-                }
-                if call_is_h2n_allin {
-                    is_h2n_ai = true;
-                }
-            }
-            let (dec_is_ip_all, dec_is_oop_all, dec_is_ip_vpiped, dec_is_oop_vpiped) =
-                if pf_rank_valid && s < n_players {
-                    let my_r = pf_rank[s];
-                    let mut any_opp = false;
-                    let mut all_before = true;
-                    let mut all_after = true;
-                    let mut any_vpip = false;
-                    let mut all_vpip_before = true;
-                    let mut all_vpip_after = true;
-                    for j in 0..n_players {
-                        if j == s || folded[j] {
-                            continue;
-                        }
-                        if !allin_before_street[j] {
-                            any_opp = true;
-                            if pf_rank[j] > my_r {
-                                all_before = false;
-                            }
-                            if pf_rank[j] < my_r {
-                                all_after = false;
-                            }
-                        }
-                        if vpiped[j] {
-                            any_vpip = true;
-                            if pf_rank[j] > my_r {
-                                all_vpip_before = false;
-                            }
-                            if pf_rank[j] < my_r {
-                                all_vpip_after = false;
-                            }
-                        }
-                    }
-                    (
-                        any_opp && all_before,
-                        any_opp && all_after,
-                        any_vpip && all_vpip_before,
-                        any_vpip && all_vpip_after,
-                    )
+                scratch.n_street_start[st_i] = live_cnt;
+                scratch.n_active_start[st_i] = act_cnt;
+                scratch.street_initial_pot[st_i] = if ev.street_initial_pot > 0 {
+                    ev.street_initial_pot
                 } else {
-                    let ip = (ev.flags & ev_flags::IS_IP_ALL) != 0;
-                    let oop = (ev.flags & ev_flags::IS_OOP_ALL) != 0;
-                    (ip, oop, ip, oop)
+                    ev.pot_before
                 };
-            let eff_amt_for_ev = if ev.effective_amount > 0 {
-                ev.effective_amount
+                sink.on_street_enter(scratch, st_i, &folded);
+            }
+        }
+
+        if seat >= 16 {
+            if act == ActionKind::SplashDrop {
+                running_pot = ev.pot_before;
+            }
+            continue;
+        }
+        running_pot = ev.pot_before;
+        let s = seat as usize;
+
+        if !seat_initial_known[s] {
+            seat_initial_stack[s] = ev.own_stack_before + ev.actor_invested_before;
+            seat_initial_known[s] = true;
+        }
+        seat_stack[s] = ev.own_stack_before;
+        seat_stack_known[s] = true;
+
+        if act.is_post() {
+            running_pot = ev.pot_before + ev.amount;
+            seat_stack[s] = (ev.own_stack_before - ev.amount).max(0);
+            if matches!(
+                act,
+                ActionKind::PostSb
+                    | ActionKind::PostBb
+                    | ActionKind::PostStraddle
+                    | ActionKind::PostAutoAllin
+            ) {
+                seat_street_bet[s] = ev.total_street_bet;
+                if ev.total_street_bet > cur_bet {
+                    cur_bet = ev.total_street_bet;
+                    full_level = cur_bet;
+                }
+            }
+            if act == ActionKind::PostStraddle {
+                straddle_seats_mask |= 1u16 << s;
+            }
+            if (ev.flags & ev_flags::STRICT_ALLIN) != 0 || seat_stack[s] == 0 {
+                allin[s] = true;
+            }
+            sink.on_post(
+                scratch,
+                seat,
+                ev.actor_invested_before + ev.amount,
+                act == ActionKind::PostStraddle,
+            );
+            continue;
+        }
+
+        if act == ActionKind::UncalledReturn {
+            running_pot = (ev.pot_before - ev.amount).max(0);
+            seat_stack[s] = ev.own_stack_before + ev.amount;
+            sink.on_uncalled_return(seat, ev.amount);
+            continue;
+        }
+
+        if !act.is_decision() || st_u8 >= 4 {
+            continue;
+        }
+        if act == ActionKind::Fold
+            && (ev.flags & ev_flags::SYNTHESIZED_FOLD) != 0
+            && (allin[s] || ev.own_stack_before == 0)
+        {
+            folded[s] = true;
+            sink.on_synthesized_fold(seat, st_u8);
+            continue;
+        }
+
+        let st = Street::from_u8(st_u8);
+        let st_i = st_u8 as usize;
+        let to_call = (cur_bet - seat_street_bet[s]).max(0);
+        let is_strict_ai = (ev.flags & ev_flags::STRICT_ALLIN) != 0;
+        let mut is_h2n_ai = (ev.flags & ev_flags::H2N_ALLIN_15BB) != 0;
+        let mut is_eff_ai = (ev.flags & ev_flags::EFFECTIVE_ALLIN) != 0 || is_strict_ai;
+        let mut other_active_opps = 0u8;
+        for j in 0..n_players {
+            if j != s && !folded[j] && !allin[j] {
+                other_active_opps += 1;
+            }
+        }
+        let call_is_strict_eff_allin = to_call > 0
+            && (ev.own_stack_before <= to_call
+                || ev.eff_stack_at_decision <= to_call
+                || other_active_opps == 0);
+        let call_is_h2n_allin = call_is_strict_eff_allin
+            || (to_call > 0
+                && aggr_h2n_allin
+                && (ev.eff_stack_at_decision - to_call) <= (hand.bb_units * 3) / 2);
+        if act == ActionKind::Call {
+            if call_is_strict_eff_allin {
+                is_eff_ai = true;
+            }
+            if call_is_h2n_allin {
+                is_h2n_ai = true;
+            }
+        }
+        let (dec_is_ip_all, dec_is_oop_all, dec_is_ip_vpiped, dec_is_oop_vpiped) =
+            if pf_rank_valid && s < n_players {
+                let my_r = pf_rank[s];
+                let mut any_opp = false;
+                let mut all_before = true;
+                let mut all_after = true;
+                let mut any_vpip = false;
+                let mut all_vpip_before = true;
+                let mut all_vpip_after = true;
+                for j in 0..n_players {
+                    if j == s || folded[j] {
+                        continue;
+                    }
+                    if !allin_before_street[j] {
+                        any_opp = true;
+                        if pf_rank[j] > my_r {
+                            all_before = false;
+                        }
+                        if pf_rank[j] < my_r {
+                            all_after = false;
+                        }
+                    }
+                    if vpiped[j] {
+                        any_vpip = true;
+                        if pf_rank[j] > my_r {
+                            all_vpip_before = false;
+                        }
+                        if pf_rank[j] < my_r {
+                            all_vpip_after = false;
+                        }
+                    }
+                }
+                (
+                    any_opp && all_before,
+                    any_opp && all_after,
+                    any_vpip && all_vpip_before,
+                    any_vpip && all_vpip_after,
+                )
             } else {
-                ev.amount
+                let ip = (ev.flags & ev_flags::IS_IP_ALL) != 0;
+                let oop = (ev.flags & ev_flags::IS_OOP_ALL) != 0;
+                (ip, oop, ip, oop)
             };
-            let is_aggr_act = matches!(act, ActionKind::Bet | ActionKind::Raise);
-            if is_aggr_act {
-                let eff_rem_after = (ev.eff_stack_at_decision - eff_amt_for_ev).max(0);
-                if eff_rem_after <= (hand.bb_units * 3) / 2 {
-                    is_h2n_ai = true;
-                }
+        let eff_amt_for_ev = if ev.effective_amount > 0 {
+            ev.effective_amount
+        } else {
+            ev.amount
+        };
+        let is_aggr_act = matches!(act, ActionKind::Bet | ActionKind::Raise);
+        if is_aggr_act {
+            let eff_rem_after = (ev.eff_stack_at_decision - eff_amt_for_ev).max(0);
+            if eff_rem_after <= (hand.bb_units * 3) / 2 {
+                is_h2n_ai = true;
             }
-            let effective_total_street_bet = seat_street_bet[s] + eff_amt_for_ev;
-            let first_in_pre =
-                st_u8 == 0 && n_bets == 0 && n_callers == 0 && n_checked == 0 && seat_nth[s] == 0;
-            let raise_inc = (ev.total_street_bet - cur_bet).max(0);
-            let is_incomplete_ai = (ev.flags & ev_flags::INCOMPLETE_ALLIN) != 0
-                || (act == ActionKind::Raise
-                    && is_strict_ai
-                    && raise_inc < last_full_inc
-                    && !first_in_pre);
-            let is_full_raise = is_aggr_act && !is_incomplete_ai;
+        }
+        let effective_total_street_bet = seat_street_bet[s] + eff_amt_for_ev;
+        let first_in_pre =
+            st_u8 == 0 && n_bets == 0 && n_callers == 0 && n_checked == 0 && seat_nth[s] == 0;
+        let raise_inc = (ev.total_street_bet - cur_bet).max(0);
+        let is_incomplete_ai = (ev.flags & ev_flags::INCOMPLETE_ALLIN) != 0
+            || (act == ActionKind::Raise
+                && is_strict_ai
+                && raise_inc < last_full_inc
+                && !first_in_pre);
+        let is_full_raise = is_aggr_act && !is_incomplete_ai;
 
-            // Record Hero decision context strictly BEFORE mutating state for this event
-            // (guard postflop on `SAW_FLOP` so legacy pre-5.0.46 DBs missing a FLOP header never leak into batched postflop stats)
-            if seat == hero_seat && (st_u8 == 0 || (player.preflop_flags & pf_flags::SAW_FLOP) != 0)
+        if sink.wants_decision(seat, st_u8) {
+            let own_total_street = ev.own_stack_before + seat_street_bet[s];
+            let eff_total_street = ev.eff_stack_at_decision + seat_street_bet[s];
+            let eff_total_street_vpiped = ev.eff_stack_vpiped + seat_street_bet[s];
+            let remaining_after = (ev.own_stack_before - ev.amount).max(0);
+
+            let pairwise_eff_stack = if ev.players_in_pot <= 2 {
+                ev.eff_stack_at_decision
+            } else if aggr_seat < 16 && aggr_seat != seat && seat_stack_known[aggr_seat as usize] {
+                let opp_s = aggr_seat as usize;
+                let opp_eff = seat_stack[opp_s] + (seat_street_bet[opp_s] - seat_street_bet[s]).max(0);
+                ev.own_stack_before.min(opp_eff)
+            } else if scratch.pfa_seat < 16
+                && scratch.pfa_seat != seat
+                && !folded[scratch.pfa_seat as usize]
+                && seat_stack_known[scratch.pfa_seat as usize]
             {
-                if st_u8 == 0 {
-                    self.acted_pre = true;
-                } else if st_u8 == 1 {
-                    self.acted_flop = true;
-                }
-                if is_strict_ai {
-                    self.hero_had_allin = true;
-                }
-                let own_total_street = ev.own_stack_before + seat_street_bet[s];
-                let eff_total_street = ev.eff_stack_at_decision + seat_street_bet[s];
-                let eff_total_street_vpiped = ev.eff_stack_vpiped + seat_street_bet[s];
-                let remaining_after = (ev.own_stack_before - ev.amount).max(0);
+                let opp_s = scratch.pfa_seat as usize;
+                let opp_eff = seat_stack[opp_s] + (seat_street_bet[opp_s] - seat_street_bet[s]).max(0);
+                ev.own_stack_before.min(opp_eff)
+            } else {
+                ev.eff_stack_at_decision
+            };
 
-                // Compute pairwise effective stack against the active opponent / aggressor
-                let pairwise_eff_stack = if ev.players_in_pot <= 2 {
-                    ev.eff_stack_at_decision
-                } else if aggr_seat < 16 && aggr_seat != hero_seat && seat_stack_known[aggr_seat as usize] {
-                    let opp_s = aggr_seat as usize;
-                    let opp_eff = seat_stack[opp_s] + (seat_street_bet[opp_s] - seat_street_bet[s]).max(0);
-                    ev.own_stack_before.min(opp_eff)
-                } else if self.pfa_seat < 16
-                    && self.pfa_seat != hero_seat
-                    && !folded[self.pfa_seat as usize]
-                    && seat_stack_known[self.pfa_seat as usize]
-                {
-                    let opp_s = self.pfa_seat as usize;
-                    let opp_eff = seat_stack[opp_s] + (seat_street_bet[opp_s] - seat_street_bet[s]).max(0);
-                    ev.own_stack_before.min(opp_eff)
-                } else {
-                    ev.eff_stack_at_decision
-                };
+            let (hero_net_inv_before, ev_net_u, net_u) =
+                sink.hero_net_inv_and_ev(seat, ev.actor_invested_before);
+            let ev_from_node_units = if act == ActionKind::Fold {
+                0
+            } else {
+                ev_net_u + hero_net_inv_before
+            };
+            let net_from_node_units = if act == ActionKind::Fold {
+                0
+            } else {
+                net_u + hero_net_inv_before
+            };
 
-                if !first_dec_recorded {
-                    first_dec_recorded = true;
-                    self.first_dec_own_stack = ev.own_stack_before;
-                    self.first_dec_eff_stack = ev.eff_stack_at_decision;
-                    self.first_dec_eff_vpip = ev.eff_stack_vpiped;
-                    self.first_dec_pairwise = pairwise_eff_stack;
-                }
-
-                // Exact EV from decision node (fold ALWAYS == 0!)
-                let hero_net_inv_before = ev.actor_invested_before - hero_returned_so_far;
-                let ev_from_node_units = if act == ActionKind::Fold {
-                    0
-                } else {
-                    player.ev_net_units + hero_net_inv_before
-                };
-                let net_from_node_units = if act == ActionKind::Fold {
-                    0
-                } else {
-                    player.net_units + hero_net_inv_before
-                };
-
-                // HU opponent position if 2 live players at start of street
-                let hu_opp_pos = if self.n_street_start[st_i] == 2 {
-                    let mut op = 0u8;
-                    for j in 0..n_players {
-                        if j != s && !folded[j] {
-                            op = self.seat_positions[j];
-                            break;
-                        }
-                    }
-                    op
-                } else {
-                    0
-                };
-
-                let min_raise_inc = last_full_inc.max(hand.bb_units.max(1));
-                let min_raise_add = if cur_bet == 0 {
-                    hand.bb_units.max(1)
-                } else {
-                    to_call + min_raise_inc
-                };
-                let mut raise_avail = (ev.flags & ev_flags::RAISE_AVAIL) != 0;
-                let mut nai_raise_avail = (ev.flags & ev_flags::RAISE_NONALLIN_AVAIL) != 0;
-                if !raise_avail
-                    && n_short >= 2
-                    && seat_acted_bet[s] >= 0
-                    && (cur_bet - seat_acted_bet[s]) >= min_raise_inc
-                    && ev.eff_stack_at_decision > to_call
-                {
-                    raise_avail = true;
-                    if ev.eff_stack_at_decision > min_raise_add {
-                        nai_raise_avail = true;
+            let hu_opp_pos = if scratch.n_street_start[st_i] == 2 {
+                let mut op = 0u8;
+                for j in 0..n_players {
+                    if j != s && !folded[j] {
+                        op = scratch.seat_positions[j];
+                        break;
                     }
                 }
-                let full_raise_avail = raise_avail && ev.own_stack_before >= min_raise_add;
+                op
+            } else {
+                0
+            };
 
-                self.decisions.push(DecisionCtx {
-                    event_idx: ev_idx.min(u16::MAX as usize) as u16,
-                    street: st,
-                    action: act,
-                    ev_flags: ev.flags,
-                    nth: seat_nth[s],
-                    n_bets,
-                    n_callers,
-                    n_checked,
-                    n_short,
-                    n_limpers: self.n_limpers_total,
-                    n_street: self.n_street_start[st_i],
-                    n_street_active: self.n_active_start[st_i],
-                    n_active_with_chips: ev.active_players_with_chips,
-                    n_left: ev.players_in_pot,
-                    hero_pf_raise_level: seat_raise_level[s],
-                    aggr_pos: if aggr_seat < 16 {
-                        self.seat_positions[aggr_seat as usize]
-                    } else {
-                        0
-                    },
-                    hu_opp_pos,
-                    aggr_allin: aggr_seat < 16 && allin[aggr_seat as usize],
-                    aggr_is_pfa: full_aggr_seat != 0xFF && full_aggr_seat == self.pfa_seat,
-                    pfa_in: self.pfa_seat < 16 && !folded[self.pfa_seat as usize],
-                    pfa_before: self.pfa_seat < 16 && seat_acted_street[self.pfa_seat as usize],
-                    pfa_allin: self.pfa_seat < 16 && allin[self.pfa_seat as usize],
-                    unopened: first_in_pre,
-                    had_raise_on_street,
-                    is_last_for_hero_on_street: false,
-                    is_last_nonfold_on_street: false,
-                    is_ip_all: dec_is_ip_all,
-                    is_oop_all: dec_is_oop_all,
-                    is_ip_vpiped: dec_is_ip_vpiped,
-                    is_oop_vpiped: dec_is_oop_vpiped,
-                    strict_allin: is_strict_ai,
-                    h2n_allin: is_h2n_ai,
-                    eff_allin: is_eff_ai,
-                    full_raise: is_full_raise,
-                    incomplete_allin: is_incomplete_ai,
-                    raise_avail,
-                    nai_raise_avail,
-                    full_raise_avail,
-                    call_is_allin: call_is_strict_eff_allin,
-                    call_is_h2n_allin,
-                    facing_allin: to_call > 0
-                        && ((ev.flags & ev_flags::FACING_ALLIN) != 0
-                            || (aggr_seat < 16 && allin[aggr_seat as usize])
-                            || aggr_eff_allin
-                            || call_is_strict_eff_allin),
-                    facing_h2n_allin: to_call > 0
-                        && ((ev.flags & ev_flags::FACING_ALLIN) != 0
-                            || (aggr_seat < 16 && allin[aggr_seat as usize])
-                            || aggr_eff_allin
-                            || aggr_h2n_allin
-                            || call_is_h2n_allin),
-                    facing_short_allin: to_call > 0 && short_last,
-                    hero_prev_flags: seat_prev_flags[s],
-                    street_nonfold_tok_end: street_nonfold_cnt[st_i],
-                    street_tok_end: self.street_tokens[st_i].len(),
-                    all_tok_end: self.all_tokens.len(),
-                    time_ms: ev.time_ms,
-                    own_stack_before: ev.own_stack_before,
-                    eff_stack_at_decision: ev.eff_stack_at_decision,
-                    eff_stack_vpiped: ev.eff_stack_vpiped,
-                    pairwise_eff_stack,
-                    own_total_street,
-                    eff_total_street,
-                    eff_total_street_vpiped,
-                    remaining_after,
-                    pot_before: ev.pot_before,
-                    street_initial_pot: ev.street_initial_pot,
-                    to_call,
-                    amount: ev.amount,
-                    effective_amount: ev.effective_amount,
-                    total_street_bet: ev.total_street_bet,
-                    effective_total_street_bet,
-                    facing_bet_before: cur_bet,
-                    prev_bet_increment: ev.prev_bet_increment,
-                    aggr_bet_eff,
-                    aggr_pot_before,
-                    facing_aggr_bet_eff,
-                    facing_aggr_pot_before,
-                    facing_aggr_prev_bet,
-                    facing_aggr_total_bet,
-                    facing_aggr_to_call,
-                    facing_aggr_eff_new_bet,
-                    facing_aggr_is_raise,
-                    actor_net_invested_before: hero_net_inv_before,
-                    ev_from_node_units,
-                    net_from_node_units,
-                });
-
-                // Record Hero action on street
-                let hl = self.hero_street_len[st_i] as usize;
-                if hl < 8 {
-                    self.hero_street_actions[st_i][hl] = act as u8;
-                    self.hero_street_len[st_i] = (hl + 1) as u8;
+            let min_raise_inc = last_full_inc.max(hand.bb_units.max(1));
+            let min_raise_add = if cur_bet == 0 {
+                hand.bb_units.max(1)
+            } else {
+                to_call + min_raise_inc
+            };
+            let mut raise_avail = (ev.flags & ev_flags::RAISE_AVAIL) != 0;
+            let mut nai_raise_avail = (ev.flags & ev_flags::RAISE_NONALLIN_AVAIL) != 0;
+            if !raise_avail
+                && n_short >= 2
+                && seat_acted_bet[s] >= 0
+                && (cur_bet - seat_acted_bet[s]) >= min_raise_inc
+                && ev.eff_stack_at_decision > to_call
+            {
+                raise_avail = true;
+                if ev.eff_stack_at_decision > min_raise_add {
+                    nai_raise_avail = true;
                 }
-                hero_invested_so_far = ev.actor_invested_before + ev.amount;
             }
+            let full_raise_avail = raise_avail && ev.own_stack_before >= min_raise_add;
 
-            // Build line token BEFORE mutating `n_bets` / `seat_nth` (only when batch uses LineMatch!)
-            let want_st_tok = (opts.line_mask & (1u8 << st_i)) != 0;
-            let want_all_tok = (opts.line_mask & (1u8 << 4)) != 0;
-            let want_fold_tok = (opts.line_mask & (1u8 << 6)) != 0;
-            if (act != ActionKind::Fold || want_fold_tok) && (want_st_tok || want_all_tok) {
-                let mut tflags = 0u16;
-                if act == ActionKind::Fold {
-                    tflags |= TOK_IS_FOLD;
-                }
-                if seat_nth[s] == 0 {
-                    tflags |= TOK_FIRST_FOR_ACTOR;
-                }
-                if !street_has_nonfold {
-                    tflags |= TOK_FIRST_ON_STREET;
-                }
-                if had_raise_on_street {
-                    tflags |= TOK_PRIOR_RAISE;
-                }
-                if is_strict_ai {
-                    tflags |= TOK_STRICT_ALLIN;
-                }
-                if is_h2n_ai {
-                    tflags |= TOK_H2N_ALLIN;
-                }
-                if is_eff_ai {
-                    tflags |= TOK_EFF_ALLIN;
-                }
-                if is_full_raise {
-                    tflags |= TOK_FULL_RAISE;
-                }
-                if dec_is_ip_all {
-                    tflags |= TOK_IS_IP_ALL;
-                }
-                if dec_is_oop_all {
-                    tflags |= TOK_IS_OOP_ALL;
-                }
-                if dec_is_ip_vpiped {
-                    tflags |= TOK_IS_IP_VPIPED;
-                }
-                if dec_is_oop_vpiped {
-                    tflags |= TOK_IS_OOP_VPIPED;
-                }
-                if (straddle_seats_mask & (1u16 << s)) != 0 {
-                    tflags |= TOK_POSTED_STRADDLE;
-                }
-                let (
-                    sz_bp,
-                    sz_init_bp,
-                    sz_prev_bp,
-                    amt_bb_x100,
-                    own_st_x100,
-                    eff_st_x100,
-                    bet_eff_bp,
-                ) = if (opts.line_mask & (1u8 << 5)) != 0 && act != ActionKind::Fold {
+            let dec = DecisionCtx {
+                event_idx: ev_idx.min(u16::MAX as usize) as u16,
+                street: st,
+                action: act,
+                ev_flags: ev.flags,
+                nth: seat_nth[s],
+                n_bets,
+                n_callers,
+                n_checked,
+                n_short,
+                n_limpers: scratch.n_limpers_total,
+                n_street: scratch.n_street_start[st_i],
+                n_street_active: scratch.n_active_start[st_i],
+                n_active_with_chips: ev.active_players_with_chips,
+                n_left: ev.players_in_pot,
+                hero_pf_raise_level: seat_raise_level[s],
+                aggr_pos: if aggr_seat < 16 {
+                    scratch.seat_positions[aggr_seat as usize]
+                } else {
+                    0
+                },
+                hu_opp_pos,
+                aggr_allin: aggr_seat < 16 && allin[aggr_seat as usize],
+                aggr_is_pfa: full_aggr_seat != 0xFF && full_aggr_seat == scratch.pfa_seat,
+                pfa_in: scratch.pfa_seat < 16 && !folded[scratch.pfa_seat as usize],
+                pfa_before: scratch.pfa_seat < 16 && seat_acted_street[scratch.pfa_seat as usize],
+                pfa_allin: scratch.pfa_seat < 16 && allin[scratch.pfa_seat as usize],
+                unopened: first_in_pre,
+                had_raise_on_street,
+                is_last_for_hero_on_street: false,
+                is_last_nonfold_on_street: false,
+                is_ip_all: dec_is_ip_all,
+                is_oop_all: dec_is_oop_all,
+                is_ip_vpiped: dec_is_ip_vpiped,
+                is_oop_vpiped: dec_is_oop_vpiped,
+                strict_allin: is_strict_ai,
+                h2n_allin: is_h2n_ai,
+                eff_allin: is_eff_ai,
+                full_raise: is_full_raise,
+                incomplete_allin: is_incomplete_ai,
+                raise_avail,
+                nai_raise_avail,
+                full_raise_avail,
+                call_is_allin: call_is_strict_eff_allin,
+                call_is_h2n_allin,
+                facing_allin: to_call > 0
+                    && ((ev.flags & ev_flags::FACING_ALLIN) != 0
+                        || (aggr_seat < 16 && allin[aggr_seat as usize])
+                        || aggr_eff_allin
+                        || call_is_strict_eff_allin),
+                facing_h2n_allin: to_call > 0
+                    && ((ev.flags & ev_flags::FACING_ALLIN) != 0
+                        || (aggr_seat < 16 && allin[aggr_seat as usize])
+                        || aggr_eff_allin
+                        || aggr_h2n_allin
+                        || call_is_h2n_allin),
+                facing_short_allin: to_call > 0 && short_last,
+                hero_prev_flags: seat_prev_flags[s],
+                street_nonfold_tok_end: street_nonfold_cnt[st_i],
+                street_tok_end: scratch.street_tokens[st_i].len(),
+                all_tok_end: scratch.all_tokens.len(),
+                time_ms: ev.time_ms,
+                own_stack_before: ev.own_stack_before,
+                eff_stack_at_decision: ev.eff_stack_at_decision,
+                eff_stack_vpiped: ev.eff_stack_vpiped,
+                pairwise_eff_stack,
+                own_total_street,
+                eff_total_street,
+                eff_total_street_vpiped,
+                remaining_after,
+                pot_before: ev.pot_before,
+                street_initial_pot: ev.street_initial_pot,
+                to_call,
+                amount: ev.amount,
+                effective_amount: ev.effective_amount,
+                total_street_bet: ev.total_street_bet,
+                effective_total_street_bet,
+                facing_bet_before: cur_bet,
+                prev_bet_increment: ev.prev_bet_increment,
+                aggr_bet_eff,
+                aggr_pot_before,
+                facing_aggr_bet_eff,
+                facing_aggr_pot_before,
+                facing_aggr_prev_bet,
+                facing_aggr_total_bet,
+                facing_aggr_to_call,
+                facing_aggr_eff_new_bet,
+                facing_aggr_is_raise,
+                actor_net_invested_before: hero_net_inv_before,
+                ev_from_node_units,
+                net_from_node_units,
+            };
+            sink.push_decision(
+                scratch,
+                seat,
+                st_u8,
+                act,
+                is_strict_ai,
+                ev.own_stack_before,
+                ev.eff_stack_at_decision,
+                ev.eff_stack_vpiped,
+                pairwise_eff_stack,
+                dec,
+                ev.actor_invested_before + ev.amount,
+            );
+        }
+
+        let want_st_tok = (opts.line_mask & (1u8 << st_i)) != 0;
+        let want_all_tok = (opts.line_mask & (1u8 << 4)) != 0;
+        let want_fold_tok = (opts.line_mask & (1u8 << 6)) != 0;
+        if (act != ActionKind::Fold || want_fold_tok) && (want_st_tok || want_all_tok) {
+            let mut tflags = 0u16;
+            if act == ActionKind::Fold {
+                tflags |= TOK_IS_FOLD;
+            }
+            if seat_nth[s] == 0 {
+                tflags |= TOK_FIRST_FOR_ACTOR;
+            }
+            if !street_has_nonfold {
+                tflags |= TOK_FIRST_ON_STREET;
+            }
+            if had_raise_on_street {
+                tflags |= TOK_PRIOR_RAISE;
+            }
+            if is_strict_ai {
+                tflags |= TOK_STRICT_ALLIN;
+            }
+            if is_h2n_ai {
+                tflags |= TOK_H2N_ALLIN;
+            }
+            if is_eff_ai {
+                tflags |= TOK_EFF_ALLIN;
+            }
+            if is_full_raise {
+                tflags |= TOK_FULL_RAISE;
+            }
+            if dec_is_ip_all {
+                tflags |= TOK_IS_IP_ALL;
+            }
+            if dec_is_oop_all {
+                tflags |= TOK_IS_OOP_ALL;
+            }
+            if dec_is_ip_vpiped {
+                tflags |= TOK_IS_IP_VPIPED;
+            }
+            if dec_is_oop_vpiped {
+                tflags |= TOK_IS_OOP_VPIPED;
+            }
+            if (straddle_seats_mask & (1u16 << s)) != 0 {
+                tflags |= TOK_POSTED_STRADDLE;
+            }
+            let (sz_bp, sz_init_bp, sz_prev_bp, amt_bb_x100, own_st_x100, eff_st_x100, bet_eff_bp) =
+                if (opts.line_mask & (1u8 << 5)) != 0 && act != ActionKind::Fold {
                     let bb_u = hand.bb_units.max(1) as i128;
                     let eff_amt = eff_amt_for_ev;
                     let sz_pot = if is_aggr_act {
@@ -6311,11 +7397,13 @@ impl HandScratch {
                             };
                             ratio_bp(ev.total_street_bet, denom)
                                 .unwrap_or(0)
-                                .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+                                .clamp(i32::MIN as i64, i32::MAX as i64)
+                                as i32
                         } else if st_u8 == 0 {
                             ratio_bp(ev.total_street_bet, hand.bb_units.max(1))
                                 .unwrap_or(0)
-                                .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+                                .clamp(i32::MIN as i64, i32::MAX as i64)
+                                as i32
                         } else {
                             0
                         }
@@ -6351,270 +7439,220 @@ impl HandScratch {
                 } else {
                     (0, 0.0f32, 0, 0, 0, 0, 0)
                 };
-                let tok = LineToken {
-                    actor_seat: seat,
-                    street: st_u8,
-                    action: act as u8,
-                    seat_nth: seat_nth[s],
-                    flags: tflags,
-                    size_to_pot_bp: sz_bp,
-                    size_to_init_pot_f32: sz_init_bp,
-                    size_to_prev_bp: sz_prev_bp,
-                    amount_bb_x100: amt_bb_x100,
-                    own_stack_bb_x100: own_st_x100,
-                    eff_stack_bb_x100: eff_st_x100,
-                    bet_to_eff_bp: bet_eff_bp,
-                };
-                if want_st_tok {
-                    self.street_tokens[st_i].push(tok);
-                    if (tflags & TOK_IS_FOLD) == 0 {
-                        street_nonfold_cnt[st_i] = street_nonfold_cnt[st_i].saturating_add(1);
-                    }
-                }
-                if want_all_tok {
-                    self.all_tokens.push(tok);
+            let tok = LineToken {
+                actor_seat: seat,
+                street: st_u8,
+                action: act as u8,
+                seat_nth: seat_nth[s],
+                flags: tflags,
+                size_to_pot_bp: sz_bp,
+                size_to_init_pot_f32: sz_init_bp,
+                size_to_prev_bp: sz_prev_bp,
+                amount_bb_x100: amt_bb_x100,
+                own_stack_bb_x100: own_st_x100,
+                eff_stack_bb_x100: eff_st_x100,
+                bet_to_eff_bp: bet_eff_bp,
+            };
+            if want_st_tok {
+                scratch.street_tokens[st_i].push(tok);
+                if (tflags & TOK_IS_FOLD) == 0 {
+                    street_nonfold_cnt[st_i] = street_nonfold_cnt[st_i].saturating_add(1);
                 }
             }
-            if act != ActionKind::Fold {
-                street_has_nonfold = true;
-                last_nonfold_ev_idx = ev_idx.min(u16::MAX as usize) as u16;
+            if want_all_tok {
+                scratch.all_tokens.push(tok);
             }
-
-            // Mutate running hand state
-            seat_stack[s] = (ev.own_stack_before - ev.amount).max(0);
-            seat_street_bet[s] = ev.total_street_bet;
-            if is_strict_ai || seat_stack[s] == 0 {
-                allin[s] = true;
-            }
-
-            match act {
-                ActionKind::Fold => {
-                    folded[s] = true;
-                    if seat == hero_seat {
-                        hero_folded_on_street = st_u8;
-                        if !opts.need_after_hero_fold {
-                            stopped_early = true;
-                            seat_nth[s] = seat_nth[s].saturating_add(1);
-                            break;
-                        }
-                    }
-                }
-                ActionKind::Check => {
-                    n_checked = n_checked.saturating_add(1);
-                    if seat_nth[s] == 0 {
-                        seat_prev_flags[s] |= PREV_HAS_CHECK | PREV_ONLY_CHECK;
-                    } else {
-                        seat_prev_flags[s] |= PREV_HAS_CHECK;
-                        seat_prev_flags[s] &= !PREV_ONLY_CHECK;
-                    }
-                }
-                ActionKind::Call => {
-                    running_pot = ev.pot_before + ev.amount;
-                    n_callers = n_callers.saturating_add(1);
-                    if st_u8 == 0 {
-                        vpiped[s] = true;
-                        if self.pf_raises == 0 {
-                            self.n_limpers_total = self.n_limpers_total.saturating_add(1);
-                        }
-                        if seat == hero_seat {
-                            self.vpip = true;
-                        }
-                    }
-                    seat_prev_flags[s] |= PREV_HAS_CALL;
-                    seat_prev_flags[s] &= !PREV_ONLY_CHECK;
-                }
-                ActionKind::Bet | ActionKind::Raise => {
-                    running_pot = ev.pot_before + ev.amount;
-                    self.aggr_count_street[st_i] = self.aggr_count_street[st_i].saturating_add(1);
-                    if st_u8 == 0 {
-                        vpiped[s] = true;
-                    }
-                    if act == ActionKind::Raise || st_u8 == 0 {
-                        had_raise_on_street = true;
-                    }
-                    let this_aggr_eff = if ev.effective_amount > 0 {
-                        ev.effective_amount
-                    } else {
-                        ev.amount
-                    };
-                    // Record facing aggressor sizing on full bets/raises (or when no full bet exists yet);
-                    // never let an incomplete short all-in overwrite a prior full open/bet's sizing!
-                    if (!is_incomplete_ai || facing_aggr_bet_eff == 0)
-                        && (ev.total_street_bet > cur_bet || act == ActionKind::Bet)
-                    {
-                        let aggr_street_before = (ev.total_street_bet - ev.amount).max(0);
-                        facing_aggr_prev_bet = cur_bet;
-                        facing_aggr_total_bet = ev.total_street_bet;
-                        facing_aggr_bet_eff = this_aggr_eff;
-                        facing_aggr_pot_before = ev.pot_before;
-                        facing_aggr_to_call = to_call;
-                        facing_aggr_eff_new_bet = aggr_street_before + this_aggr_eff;
-                        facing_aggr_is_raise = act == ActionKind::Raise;
-                    }
-                    if is_incomplete_ai {
-                        if ev.total_street_bet > cur_bet {
-                            cur_bet = ev.total_street_bet;
-                            aggr_seat = seat;
-                            aggr_eff_allin = aggr_eff_allin || is_eff_ai;
-                            aggr_h2n_allin = aggr_h2n_allin || is_h2n_ai;
-                        }
-                        n_callers = n_callers.saturating_add(1);
-                        n_short = n_short.saturating_add(1);
-                        short_last = true;
-                        if cur_bet - full_level >= last_full_inc {
-                            full_level = cur_bet;
-                        }
-                        if st_u8 == 0 {
-                            if self.pf_raises == 0 {
-                                self.n_limpers_total = self.n_limpers_total.saturating_add(1);
-                            }
-                            if seat == hero_seat {
-                                self.vpip = true;
-                                self.pfr = true;
-                            }
-                        }
-                    } else {
-                        if raise_inc > last_full_inc {
-                            last_full_inc = raise_inc;
-                        }
-                        if ev.total_street_bet > cur_bet {
-                            cur_bet = ev.total_street_bet;
-                        }
-                        full_level = cur_bet;
-                        n_bets = n_bets.saturating_add(1);
-                        n_callers = 0;
-                        aggr_seat = seat;
-                        full_aggr_seat = seat;
-                        aggr_eff_allin = is_eff_ai;
-                        aggr_h2n_allin = is_h2n_ai;
-                        if act == ActionKind::Bet {
-                            aggr_bet_eff = if ev.effective_amount > 0 {
-                                ev.effective_amount
-                            } else {
-                                ev.amount
-                            };
-                            aggr_pot_before = ev.pot_before;
-                        } else {
-                            aggr_bet_eff = 0;
-                            aggr_pot_before = 0;
-                        }
-                        short_last = false;
-                        if self.first_bettor[st_i] == 0xFF {
-                            self.first_bettor[st_i] = seat;
-                        }
-                        if st_u8 == 0 {
-                            self.pf_raises = self.pf_raises.saturating_add(1);
-                            seat_raise_level[s] = self.pf_raises;
-                            self.pfa_seat = seat;
-                            if self.opener_seat == 0xFF {
-                                self.opener_seat = seat;
-                                self.open_to_units = ev.total_street_bet;
-                                self.open_first_in =
-                                    Some(self.n_limpers_total == 0 && n_checked == 0);
-                            }
-                            if seat == hero_seat {
-                                self.vpip = true;
-                                self.pfr = true;
-                            }
-                        }
-                    }
-                    seat_prev_flags[s] |= if act == ActionKind::Bet {
-                        PREV_HAS_BET
-                    } else {
-                        PREV_HAS_RAISE
-                    };
-                    seat_prev_flags[s] &= !PREV_ONLY_CHECK;
-                }
-                _ => {}
-            }
-
-            seat_nth[s] = seat_nth[s].saturating_add(1);
-            seat_acted_street[s] = true;
-            seat_acted_bet[s] = cur_bet;
         }
-        self.nb_street[cur_street as usize] = n_bets;
-        if !street_finalized && cur_street < 4 {
-            if (hero_seat as usize) < 16 {
-                finalize_street_decisions(
-                    &mut self.decisions,
-                    dec_street_start,
-                    seat_nth[hero_seat as usize],
-                    last_nonfold_ev_idx,
-                );
-            }
-            if opts.line_mask != 0 {
-                finalize_street_tokens(
-                    &mut self.street_tokens[cur_street as usize],
-                    &mut self.all_tokens,
-                    all_tok_street_start,
+        if act != ActionKind::Fold {
+            street_has_nonfold = true;
+            last_nonfold_ev_idx = ev_idx.min(u16::MAX as usize) as u16;
+        }
+
+        seat_stack[s] = (ev.own_stack_before - ev.amount).max(0);
+        seat_street_bet[s] = ev.total_street_bet;
+        if is_strict_ai || seat_stack[s] == 0 {
+            allin[s] = true;
+        }
+
+        match act {
+            ActionKind::Fold => {
+                folded[s] = true;
+                if sink.on_fold_action(
+                    scratch,
+                    seat,
+                    st_u8,
+                    opts.need_after_hero_fold,
                     &seat_nth,
-                );
+                    last_nonfold_ev_idx,
+                    &seat_initial_known,
+                    &seat_initial_stack,
+                    n_players,
+                ) {
+                    stopped_early = true;
+                    seat_nth[s] = seat_nth[s].saturating_add(1);
+                    break;
+                }
             }
-        }
-
-        // Include preflop/flop/turn all-in runouts where board cards were dealt with zero street events,
-        // without fabricating turn/river flags when replay stopped early before those streets!
-        if hand.board_lens[0] >= 3 && hero_folded_on_street != 0 {
-            self.saw_flop = true;
-        }
-        if (!stopped_early || opts.max_street >= 1)
-            && hand.board_lens[0] >= 4
-            && hero_folded_on_street > 1
-        {
-            self.saw_turn = true;
-        }
-        if (!stopped_early || opts.max_street >= 2)
-            && hand.board_lens[0] >= 5
-            && hero_folded_on_street > 2
-        {
-            self.saw_river = true;
-        }
-        if !stopped_early {
-            let mut live_cnt = 0u8;
-            let mut act_cnt = 0u8;
-            for s in 0..n_players {
-                if !folded[s] {
-                    live_cnt += 1;
-                    if !allin[s] {
-                        act_cnt += 1;
+            ActionKind::Check => {
+                n_checked = n_checked.saturating_add(1);
+                if seat_nth[s] == 0 {
+                    seat_prev_flags[s] |= PREV_HAS_CHECK | PREV_ONLY_CHECK;
+                } else {
+                    seat_prev_flags[s] |= PREV_HAS_CHECK;
+                    seat_prev_flags[s] &= !PREV_ONLY_CHECK;
+                }
+            }
+            ActionKind::Call => {
+                running_pot = ev.pot_before + ev.amount;
+                n_callers = n_callers.saturating_add(1);
+                if st_u8 == 0 {
+                    vpiped[s] = true;
+                    if scratch.pf_raises == 0 {
+                        scratch.n_limpers_total = scratch.n_limpers_total.saturating_add(1);
+                    }
+                    sink.on_vpip_call(scratch, seat);
+                }
+                seat_prev_flags[s] |= PREV_HAS_CALL;
+                seat_prev_flags[s] &= !PREV_ONLY_CHECK;
+            }
+            ActionKind::Bet | ActionKind::Raise => {
+                running_pot = ev.pot_before + ev.amount;
+                scratch.aggr_count_street[st_i] = scratch.aggr_count_street[st_i].saturating_add(1);
+                if st_u8 == 0 {
+                    vpiped[s] = true;
+                }
+                if act == ActionKind::Raise || st_u8 == 0 {
+                    had_raise_on_street = true;
+                }
+                let this_aggr_eff = if ev.effective_amount > 0 {
+                    ev.effective_amount
+                } else {
+                    ev.amount
+                };
+                if (!is_incomplete_ai || facing_aggr_bet_eff == 0)
+                    && (ev.total_street_bet > cur_bet || act == ActionKind::Bet)
+                {
+                    let aggr_street_before = (ev.total_street_bet - ev.amount).max(0);
+                    facing_aggr_prev_bet = cur_bet;
+                    facing_aggr_total_bet = ev.total_street_bet;
+                    facing_aggr_bet_eff = this_aggr_eff;
+                    facing_aggr_pot_before = ev.pot_before;
+                    facing_aggr_to_call = to_call;
+                    facing_aggr_eff_new_bet = aggr_street_before + this_aggr_eff;
+                    facing_aggr_is_raise = act == ActionKind::Raise;
+                }
+                if is_incomplete_ai {
+                    if ev.total_street_bet > cur_bet {
+                        cur_bet = ev.total_street_bet;
+                        aggr_seat = seat;
+                        aggr_eff_allin = aggr_eff_allin || is_eff_ai;
+                        aggr_h2n_allin = aggr_h2n_allin || is_h2n_ai;
+                    }
+                    n_callers = n_callers.saturating_add(1);
+                    n_short = n_short.saturating_add(1);
+                    short_last = true;
+                    if cur_bet - full_level >= last_full_inc {
+                        full_level = cur_bet;
+                    }
+                    if st_u8 == 0 {
+                        if scratch.pf_raises == 0 {
+                            scratch.n_limpers_total = scratch.n_limpers_total.saturating_add(1);
+                        }
+                        sink.on_vpip_pfr_aggr(scratch, seat);
+                    }
+                } else {
+                    if raise_inc > last_full_inc {
+                        last_full_inc = raise_inc;
+                    }
+                    if ev.total_street_bet > cur_bet {
+                        cur_bet = ev.total_street_bet;
+                    }
+                    full_level = cur_bet;
+                    n_bets = n_bets.saturating_add(1);
+                    n_callers = 0;
+                    aggr_seat = seat;
+                    full_aggr_seat = seat;
+                    aggr_eff_allin = is_eff_ai;
+                    aggr_h2n_allin = is_h2n_ai;
+                    if act == ActionKind::Bet {
+                        aggr_bet_eff = this_aggr_eff;
+                        aggr_pot_before = ev.pot_before;
+                    } else {
+                        aggr_bet_eff = 0;
+                        aggr_pot_before = 0;
+                    }
+                    short_last = false;
+                    if scratch.first_bettor[st_i] == 0xFF {
+                        scratch.first_bettor[st_i] = seat;
+                    }
+                    if st_u8 == 0 {
+                        scratch.pf_raises = scratch.pf_raises.saturating_add(1);
+                        seat_raise_level[s] = scratch.pf_raises;
+                        scratch.pfa_seat = seat;
+                        if scratch.opener_seat == 0xFF {
+                            scratch.opener_seat = seat;
+                            scratch.open_to_units = ev.total_street_bet;
+                            scratch.open_first_in =
+                                Some(scratch.n_limpers_total == 0 && n_checked == 0);
+                        }
+                        sink.on_vpip_pfr_aggr(scratch, seat);
                     }
                 }
+                seat_prev_flags[s] |= if act == ActionKind::Bet {
+                    PREV_HAS_BET
+                } else {
+                    PREV_HAS_RAISE
+                };
+                seat_prev_flags[s] &= !PREV_ONLY_CHECK;
             }
-            for st_i in 1..=3usize {
-                if hand.board_lens[0] >= (st_i as u8) + 2 && !street_started[st_i] {
-                    self.n_street_start[st_i] = live_cnt;
-                    self.n_active_start[st_i] = act_cnt;
-                    self.street_initial_pot[st_i] = running_pot;
-                    self.hero_net_invested_at_street[st_i] =
-                        hero_invested_so_far - hero_returned_so_far;
-                }
-            }
+            _ => {}
         }
 
-        // Starting effective stack approximation if hero had no decision (e.g. walk / all-in on post)
-        if !first_dec_recorded {
-            self.first_dec_own_stack = player.starting_stack;
-            self.first_dec_eff_stack = player.starting_stack;
-            self.first_dec_eff_vpip = player.starting_stack;
-            self.first_dec_pairwise = player.starting_stack;
+        seat_nth[s] = seat_nth[s].saturating_add(1);
+        seat_acted_street[s] = true;
+        seat_acted_bet[s] = cur_bet;
+    }
+    scratch.nb_street[cur_street as usize] = n_bets;
+    if !street_finalized && cur_street < 4 {
+        sink.finalize_street(scratch, &seat_nth, last_nonfold_ev_idx);
+        if opts.line_mask != 0 {
+            finalize_street_tokens(
+                &mut scratch.street_tokens[cur_street as usize],
+                &mut scratch.all_tokens,
+                all_tok_street_start,
+                &seat_nth,
+            );
         }
-        // True starting effective stack = min(hero starting stack, max other seat's starting stack).
-        let mut max_other_initial: Units = 0;
-        let mut any_other_initial = false;
-        for j in 0..n_players.min(16) {
-            if j != hero_seat as usize && seat_initial_known[j] {
-                if !any_other_initial || seat_initial_stack[j] > max_other_initial {
-                    max_other_initial = seat_initial_stack[j];
-                    any_other_initial = true;
+    }
+    if !stopped_early {
+        let mut live_cnt = 0u8;
+        let mut act_cnt = 0u8;
+        for s in 0..n_players {
+            if !folded[s] {
+                live_cnt += 1;
+                if !allin[s] {
+                    act_cnt += 1;
                 }
             }
         }
-        self.starting_eff_stack = if any_other_initial {
-            player.starting_stack.min(max_other_initial)
-        } else {
-            player.starting_stack.min(self.first_dec_eff_stack)
-        };
+        for st_i in 1..=3usize {
+            if hand.board_lens[0] >= (st_i as u8) + 2 && !street_started[st_i] {
+                scratch.n_street_start[st_i] = live_cnt;
+                scratch.n_active_start[st_i] = act_cnt;
+                scratch.street_initial_pot[st_i] = running_pot;
+            }
+        }
     }
+    sink.finish(
+        scratch,
+        hand,
+        opts,
+        stopped_early,
+        &street_started,
+        &seat_initial_known,
+        &seat_initial_stack,
+        n_players,
+    );
 }
 
 /// Infer seat positions for non-hero seats from `sb_seat` / `bb_seat` / `hero_pos` and `n_players`.
@@ -8926,18 +9964,44 @@ impl CompiledBatch {
         if !need_replay && self.hand_hot.is_empty() {
             return;
         }
-        let bb = hand.bb_units.max(1) as f64;
-        let inv_bb = 1.0 / bb;
         if need_replay {
             let opts = self.replay_opts_for_filter(global_filter);
             scratch.replay_with_opts(hand, player, events, opts);
         } else {
             scratch.reset_for_no_replay(player);
         }
+        self.eval_replayed_hand_into(
+            hand,
+            player,
+            global_filter,
+            scratch,
+            fired,
+            line_cache,
+            fired_epoch,
+            accs,
+        );
+    }
 
+    /// Evaluate an already-replayed (or `reset_for_no_replay`) `HandScratch` into `accs`.
+    /// Caller MUST have already verified `global_filter.matches_hand(hand, player)`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn eval_replayed_hand_into(
+        &self,
+        hand: &HandRec,
+        player: &PlayerHandRec,
+        global_filter: &CompiledFilter,
+        scratch: &HandScratch,
+        fired: &mut [u32],
+        line_cache: &mut [u32],
+        fired_epoch: u32,
+        accs: &mut [StatAccumulator],
+    ) {
         if self.hand_hot.is_empty() && scratch.decisions.is_empty() {
             return;
         }
+        let bb = hand.bb_units.max(1) as f64;
+        let inv_bb = 1.0 / bb;
 
         let net_bb = (player.net_units as f64) * inv_bb;
         let ev_net_bb = (player.ev_net_units as f64) * inv_bb;
@@ -9337,6 +10401,1138 @@ fn expr_min_street_needed(
             .max(expr_min_street_needed(then_branch, registry, visited))
             .max(expr_min_street_needed(else_branch, registry, visited)),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_pool_segments<F>(
+    db: &Database,
+    batch: &CompiledBatch,
+    global_filter: &CompiledFilter,
+    has_tombstones: bool,
+    tombstoned: &HashSet<u32>,
+    apply_overlays: bool,
+    needs_dec_stack: bool,
+    pre_pf: u64,
+    pre_board: u8,
+    cancel_flag: &AtomicBool,
+    is_cancelled: &F,
+) -> Result<Vec<StatAccumulator>>
+where
+    F: Fn() -> bool + Sync,
+{
+    let n_stats = batch.stats.len();
+    let n_lines = batch.cached_lines.len();
+    let overlays = db.card_overlay_view();
+    let mut live_segs: Vec<&SegmentReader> = Vec::new();
+    for seg in db.segments() {
+        let hdr = seg.header();
+        if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+            continue;
+        }
+        if !global_filter.segment_may_match(hdr) {
+            continue;
+        }
+        live_segs.push(seg);
+    }
+    if live_segs.is_empty() {
+        return Ok(vec![StatAccumulator::default(); n_stats]);
+    }
+
+    let replay_opts = batch.replay_opts_for_filter(global_filter);
+    let pre_pos_mask: u16 =
+        if batch.hand_hot.is_empty() && !needs_dec_stack && batch.replay_pos_mask != u16::MAX {
+            batch.replay_pos_mask
+        } else {
+            0
+        };
+    let is_selective = pre_pf != 0
+        || pre_board != 0
+        || (pre_pos_mask != 0 && pre_pos_mask.count_ones() <= 2);
+
+    // Path 1: Zero-replay queries (e.g. HANDS / BB_PER_100 / EV_BB_PER_100) using 64-block bulk reader.
+    if !batch.needs_replay && !needs_dec_stack && live_segs.len() >= 2 {
+        return stats_pool().install(|| {
+            live_segs
+                .par_iter()
+                .try_fold(
+                    || {
+                        (
+                            vec![StatAccumulator::default(); n_stats],
+                            HandScratch::new(),
+                            vec![0u32; n_stats],
+                            vec![0u32; n_lines],
+                            0u32,
+                            Vec::<PlayerHandRec>::new(),
+                            Vec::<u8>::new(),
+                        )
+                    },
+                    |(
+                        mut accs,
+                        mut scratch,
+                        mut fired,
+                        mut line_cache,
+                        mut epoch,
+                        mut blk_buf,
+                        mut raw_chunk,
+                    ),
+                     &seg|
+                     -> Result<_> {
+                        if poll_cancel(cancel_flag, is_cancelled) {
+                            return Err(StatsError::Cancelled);
+                        }
+                        let hands = seg.hands();
+                        let mut cancelled = false;
+                        seg.for_each_player_block_bulk_cancellable(
+                            Some(cancel_flag),
+                            &mut blk_buf,
+                            &mut raw_chunk,
+                            |blk| {
+                                if cancelled || poll_cancel(cancel_flag, is_cancelled) {
+                                    cancelled = true;
+                                    return;
+                                }
+                                for (idx_b, &raw_rec) in blk.iter().enumerate() {
+                                    if (idx_b & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+                                        cancelled = true;
+                                        return;
+                                    }
+                                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                        continue;
+                                    }
+                                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                        continue;
+                                    };
+                                    if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                                        continue;
+                                    }
+                                    if apply_overlays {
+                                        if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                                            continue;
+                                        }
+                                    } else if !global_filter.matches_hand(hand, &raw_rec) {
+                                        continue;
+                                    }
+                                    let mut rec = raw_rec;
+                                    if apply_overlays {
+                                        overlays.apply(&mut rec);
+                                        if global_filter.only_with_hole_cards && rec.hole_len == 0 {
+                                            continue;
+                                        }
+                                    }
+                                    let ep = next_fired_epoch(&mut epoch, &mut fired, &mut line_cache);
+                                    batch.eval_hand_into_cached(
+                                        hand,
+                                        &rec,
+                                        &[],
+                                        global_filter,
+                                        &mut scratch,
+                                        &mut fired,
+                                        &mut line_cache,
+                                        ep,
+                                        &mut accs,
+                                    );
+                                }
+                            },
+                        )?;
+                        if cancelled {
+                            return Err(StatsError::Cancelled);
+                        }
+                        Ok((accs, scratch, fired, line_cache, epoch, blk_buf, raw_chunk))
+                    },
+                )
+                .map(|res| res.map(|(accs, _, _, _, _, _, _)| accs))
+                .try_reduce(
+                    || vec![StatAccumulator::default(); n_stats],
+                    |mut a, b| {
+                        for (dst, src) in a.iter_mut().zip(b.iter()) {
+                            dst.merge(src);
+                        }
+                        Ok(a)
+                    },
+                )
+        });
+    }
+
+    // Path 2: Selective pool query (`pre_pf`, `pre_board`, or tight `<= 2` positions) — parallel bulk scan + hand-grouped MultiSeat replay.
+    if is_selective && live_segs.len() >= 2 {
+        return stats_pool().install(|| {
+            live_segs
+                .par_iter()
+                .try_fold(
+                    || {
+                        (
+                            vec![StatAccumulator::default(); n_stats],
+                            MultiSeatScratch::new(),
+                            vec![0u32; n_stats],
+                            vec![0u32; n_lines],
+                            0u32,
+                            Vec::<PlayerHandRec>::new(),
+                            Vec::<u8>::new(),
+                            Vec::<PlayerHandRec>::new(),
+                            Vec::<PlayerHandRec>::with_capacity(16),
+                        )
+                    },
+                    |(
+                        mut accs,
+                        mut multi,
+                        mut fired,
+                        mut line_cache,
+                        mut epoch,
+                        mut blk_buf,
+                        mut raw_chunk,
+                        mut matched_recs,
+                        mut replay_targets,
+                    ),
+                     &seg|
+                     -> Result<_> {
+                        if poll_cancel(cancel_flag, is_cancelled) {
+                            return Err(StatsError::Cancelled);
+                        }
+                        let hands = seg.hands();
+                        matched_recs.clear();
+                        let mut cancelled = false;
+                        seg.for_each_player_block_bulk_cancellable(
+                            Some(cancel_flag),
+                            &mut blk_buf,
+                            &mut raw_chunk,
+                            |blk| {
+                                if cancelled || poll_cancel(cancel_flag, is_cancelled) {
+                                    cancelled = true;
+                                    return;
+                                }
+                                for (idx_b, &raw_rec) in blk.iter().enumerate() {
+                                    if (idx_b & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+                                        cancelled = true;
+                                        return;
+                                    }
+                                    if pre_pf != 0 && (raw_rec.preflop_flags & pre_pf) != pre_pf {
+                                        continue;
+                                    }
+                                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                        continue;
+                                    }
+                                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                        continue;
+                                    };
+                                    if pre_board > 0 && hand.board_lens[0] < pre_board {
+                                        continue;
+                                    }
+                                    if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                                        continue;
+                                    }
+                                    if pre_pos_mask != 0
+                                        && (pre_pos_mask
+                                            & (1u16 << (canonical_hero_position(hand, &raw_rec) & 15)))
+                                            == 0
+                                    {
+                                        continue;
+                                    }
+                                    if apply_overlays {
+                                        if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                                            continue;
+                                        }
+                                    } else if !global_filter.matches_hand(hand, &raw_rec) {
+                                        continue;
+                                    }
+                                    let mut rec = raw_rec;
+                                    if apply_overlays {
+                                        overlays.apply(&mut rec);
+                                        if global_filter.only_with_hole_cards && rec.hole_len == 0 {
+                                            continue;
+                                        }
+                                    }
+                                    matched_recs.push(rec);
+                                }
+                            },
+                        )?;
+                        if cancelled {
+                            return Err(StatsError::Cancelled);
+                        }
+                        if matched_recs.is_empty() {
+                            return Ok((
+                                accs,
+                                multi,
+                                fired,
+                                line_cache,
+                                epoch,
+                                blk_buf,
+                                raw_chunk,
+                                matched_recs,
+                                replay_targets,
+                            ));
+                        }
+                        matched_recs.sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
+                        let last_b_idx =
+                            seg.event_block_for_hand_idx(matched_recs.last().unwrap().hand_local_idx);
+                        let mut ev_cursor = EventSuperchunkCursor::new(seg);
+                        let mut i = 0usize;
+                        let mut hand_groups = 0usize;
+                        while i < matched_recs.len() {
+                            if (hand_groups & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+                                return Err(StatsError::Cancelled);
+                            }
+                            hand_groups += 1;
+                            let h_local = matched_recs[i].hand_local_idx;
+                            let mut j = i + 1;
+                            while j < matched_recs.len() && matched_recs[j].hand_local_idx == h_local {
+                                j += 1;
+                            }
+                            let hand = &hands[h_local as usize];
+                            replay_targets.clear();
+                            for rec in &matched_recs[i..j] {
+                                if !batch.hand_needs_replay_for_hand(hand, rec, global_filter) {
+                                    if !batch.hand_hot.is_empty() {
+                                        let ep = next_fired_epoch(
+                                            &mut epoch,
+                                            &mut fired,
+                                            &mut line_cache,
+                                        );
+                                        batch.eval_hand_into_cached(
+                                            hand,
+                                            rec,
+                                            &[],
+                                            global_filter,
+                                            &mut multi.scratch,
+                                            &mut fired,
+                                            &mut line_cache,
+                                            ep,
+                                            &mut accs,
+                                        );
+                                    }
+                                    continue;
+                                }
+                                replay_targets.push(*rec);
+                            }
+                            if !replay_targets.is_empty() {
+                                let ev_slice = ev_cursor.read_for_hand(
+                                    hand,
+                                    h_local,
+                                    matched_recs.len() - i,
+                                    last_b_idx,
+                                    || poll_cancel(cancel_flag, is_cancelled),
+                                )?;
+                                eval_hand_targets_into(
+                                    batch,
+                                    hand,
+                                    &replay_targets,
+                                    ev_slice,
+                                    global_filter,
+                                    replay_opts,
+                                    &mut multi,
+                                    &mut fired,
+                                    &mut line_cache,
+                                    &mut epoch,
+                                    &mut accs,
+                                );
+                            }
+                            i = j;
+                        }
+                        Ok((
+                            accs,
+                            multi,
+                            fired,
+                            line_cache,
+                            epoch,
+                            blk_buf,
+                            raw_chunk,
+                            matched_recs,
+                            replay_targets,
+                        ))
+                    },
+                )
+                .map(|res| res.map(|(accs, _, _, _, _, _, _, _, _)| accs))
+                .try_reduce(
+                    || vec![StatAccumulator::default(); n_stats],
+                    |mut a, b| {
+                        for (dst, src) in a.iter_mut().zip(b.iter()) {
+                            dst.merge(src);
+                        }
+                        Ok(a)
+                    },
+                )
+        });
+    }
+
+    // Path 3: Full / broad pool query — partition into normal indexed segments vs huge/single/legacy segments.
+    let mut normal_segs: Vec<&SegmentReader> = Vec::new();
+    let mut fallback_segs: Vec<&SegmentReader> = Vec::new();
+    for seg in live_segs {
+        if seg.hand_players_index().is_some()
+            && seg.header().n_player_hands <= POOL_NORMAL_SEG_MAX_PH
+        {
+            normal_segs.push(seg);
+        } else {
+            fallback_segs.push(seg);
+        }
+    }
+    if normal_segs.len() == 1 {
+        fallback_segs.push(normal_segs.pop().unwrap());
+    }
+
+    let mut totals = vec![StatAccumulator::default(); n_stats];
+
+    // Path 3A: Outer-parallel across normal indexed segments using hand-order scatter + 64-block event superchunks + MultiSeat replay.
+    if !normal_segs.is_empty() {
+        let part_accs = stats_pool().install(|| {
+            normal_segs
+                .par_iter()
+                .try_fold(
+                    || {
+                        (
+                            vec![StatAccumulator::default(); n_stats],
+                            MultiSeatScratch::new(),
+                            vec![0u32; n_stats],
+                            vec![0u32; n_lines],
+                            0u32,
+                            Vec::<PlayerHandRec>::new(),
+                            Vec::<u8>::new(),
+                            Vec::<PlayerHandRec>::new(),
+                            Vec::<u8>::new(),
+                            Vec::<PlayerHandRec>::new(),
+                            Vec::<u8>::new(),
+                            Vec::<EventV2Rec>::new(),
+                        )
+                    },
+                    |(
+                        mut accs,
+                        mut multi,
+                        mut fired,
+                        mut line_cache,
+                        mut epoch,
+                        mut blk_buf,
+                        mut raw_chunk,
+                        mut hand_order_players,
+                        mut hand_counts,
+                        mut overflow_recs,
+                        mut ev_raw_buf,
+                        mut ev_buf,
+                    ),
+                     &seg|
+                     -> Result<_> {
+                        if poll_cancel(cancel_flag, is_cancelled) {
+                            return Err(StatsError::Cancelled);
+                        }
+                        let hands = seg.hands();
+                        let n_blocks = seg.event_block_count();
+                        let Some((hp_offsets, _)) = seg.hand_players_index() else {
+                            return Ok((
+                                accs,
+                                multi,
+                                fired,
+                                line_cache,
+                                epoch,
+                                blk_buf,
+                                raw_chunk,
+                                hand_order_players,
+                                hand_counts,
+                                overflow_recs,
+                                ev_raw_buf,
+                                ev_buf,
+                            ));
+                        };
+                        let n_hands = hands.len();
+                        if n_blocks == 0 || n_hands == 0 || hp_offsets.len() <= n_hands {
+                            return Ok((
+                                accs,
+                                multi,
+                                fired,
+                                line_cache,
+                                epoch,
+                                blk_buf,
+                                raw_chunk,
+                                hand_order_players,
+                                hand_counts,
+                                overflow_recs,
+                                ev_raw_buf,
+                                ev_buf,
+                            ));
+                        }
+                        let total_slots = hp_offsets[n_hands] as usize;
+                        hand_order_players.resize(total_slots, ZERO_PLAYER_HAND_REC);
+                        hand_counts.clear();
+                        hand_counts.resize(n_hands, 0);
+                        overflow_recs.clear();
+
+                        let mut cancelled = false;
+                        seg.for_each_player_block_bulk_cancellable(
+                            Some(cancel_flag),
+                            &mut blk_buf,
+                            &mut raw_chunk,
+                            |blk| {
+                                if cancelled || poll_cancel(cancel_flag, is_cancelled) {
+                                    cancelled = true;
+                                    return;
+                                }
+                                for (idx_b, &raw_rec) in blk.iter().enumerate() {
+                                    if (idx_b & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+                                        cancelled = true;
+                                        return;
+                                    }
+                                    if pre_pf != 0 && (raw_rec.preflop_flags & pre_pf) != pre_pf {
+                                        continue;
+                                    }
+                                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                        continue;
+                                    }
+                                    let h_local = raw_rec.hand_local_idx as usize;
+                                    let Some(hand) = hands.get(h_local) else {
+                                        continue;
+                                    };
+                                    if pre_board > 0 && hand.board_lens[0] < pre_board {
+                                        continue;
+                                    }
+                                    if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                                        continue;
+                                    }
+                                    if pre_pos_mask != 0
+                                        && (pre_pos_mask
+                                            & (1u16 << (canonical_hero_position(hand, &raw_rec) & 15)))
+                                            == 0
+                                    {
+                                        continue;
+                                    }
+                                    if apply_overlays {
+                                        if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                                            continue;
+                                        }
+                                    } else if !global_filter.matches_hand(hand, &raw_rec) {
+                                        continue;
+                                    }
+                                    let mut rec = raw_rec;
+                                    if apply_overlays {
+                                        overlays.apply(&mut rec);
+                                        if global_filter.only_with_hole_cards && rec.hole_len == 0 {
+                                            continue;
+                                        }
+                                    }
+                                    if !batch.hand_needs_replay_for_hand(hand, &rec, global_filter) {
+                                        if !batch.hand_hot.is_empty() {
+                                            let ep = next_fired_epoch(
+                                                &mut epoch,
+                                                &mut fired,
+                                                &mut line_cache,
+                                            );
+                                            batch.eval_hand_into_cached(
+                                                hand,
+                                                &rec,
+                                                &[],
+                                                global_filter,
+                                                &mut multi.scratch,
+                                                &mut fired,
+                                                &mut line_cache,
+                                                ep,
+                                                &mut accs,
+                                            );
+                                        }
+                                        continue;
+                                    }
+                                    let base = hp_offsets[h_local] as usize;
+                                    let cap = (hp_offsets[h_local + 1] as usize).saturating_sub(base);
+                                    let cur = hand_counts[h_local] as usize;
+                                    if cur < cap && cur < 255 {
+                                        if let Some(slot) = hand_order_players.get_mut(base + cur) {
+                                            *slot = rec;
+                                            hand_counts[h_local] = (cur + 1) as u8;
+                                            continue;
+                                        }
+                                    }
+                                    overflow_recs.push(rec);
+                                }
+                            },
+                        )?;
+                        if cancelled {
+                            return Err(StatsError::Cancelled);
+                        }
+
+                        let is_v2 = seg.is_v2();
+                        let mut super_start = 0usize;
+                        while super_start < n_blocks {
+                            if poll_cancel(cancel_flag, is_cancelled) {
+                                return Err(StatsError::Cancelled);
+                            }
+                            let nominal_end =
+                                (super_start + POOL_EVENT_SUPERCHUNK_BLOCKS).min(n_blocks);
+                            let mut any_need_replay = false;
+                            let mut any_events_needed = false;
+                            for b_idx in super_start..nominal_end {
+                                if let Some((hs, he)) = seg.event_block_hand_range(b_idx) {
+                                    for h_idx in hs..he {
+                                        if hand_counts[h_idx] > 0 {
+                                            any_need_replay = true;
+                                            if hands[h_idx].event_count > 0 {
+                                                any_events_needed = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if any_events_needed {
+                                        break;
+                                    }
+                                }
+                            }
+                            if !any_need_replay {
+                                super_start = nominal_end;
+                                continue;
+                            }
+
+                            let super_res = if is_v2 && any_events_needed {
+                                seg.read_event_superchunk_raw(
+                                    super_start,
+                                    nominal_end - super_start,
+                                    &mut ev_raw_buf,
+                                )?
+                            } else {
+                                None
+                            };
+                            let (chunk_end, super_base_off, super_raw_len, use_super) =
+                                match super_res {
+                                    Some((actual_end, base_off, raw_len))
+                                        if actual_end > super_start =>
+                                    {
+                                        (actual_end.min(nominal_end), base_off, raw_len, true)
+                                    }
+                                    _ => (
+                                        if is_v2 && any_events_needed {
+                                            super_start + 1
+                                        } else {
+                                            nominal_end
+                                        },
+                                        0,
+                                        0,
+                                        false,
+                                    ),
+                                };
+
+                            for blk_idx in super_start..chunk_end {
+                                if poll_cancel(cancel_flag, is_cancelled) {
+                                    return Err(StatsError::Cancelled);
+                                }
+                                let Some((h_start, h_end)) = seg.event_block_hand_range(blk_idx)
+                                else {
+                                    continue;
+                                };
+                                let mut blk_loaded = false;
+                                let mut base_ev_off = 0u64;
+                                let mut ev_len = 0usize;
+                                for h_idx in h_start..h_end {
+                                    if ((h_idx - h_start) & 63) == 0
+                                        && poll_cancel(cancel_flag, is_cancelled)
+                                    {
+                                        return Err(StatsError::Cancelled);
+                                    }
+                                    let cnt = hand_counts[h_idx] as usize;
+                                    if cnt == 0 {
+                                        continue;
+                                    }
+                                    let hand = &hands[h_idx];
+                                    let base = hp_offsets[h_idx] as usize;
+                                    let targets = &hand_order_players[base..base + cnt];
+                                    let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
+                                        &[]
+                                    } else if !is_v2 {
+                                        seg.hand_events(hand)
+                                    } else {
+                                        if !blk_loaded {
+                                            if poll_cancel(cancel_flag, is_cancelled) {
+                                                return Err(StatsError::Cancelled);
+                                            }
+                                            let loaded = if use_super {
+                                                seg.decompress_event_block_from_superchunk(
+                                                    blk_idx,
+                                                    super_base_off,
+                                                    &ev_raw_buf[..super_raw_len],
+                                                    &mut ev_buf,
+                                                )?
+                                            } else {
+                                                seg.read_event_block_into(blk_idx, &mut ev_buf)?
+                                            };
+                                            if let Some((_, _, boff, len)) = loaded {
+                                                base_ev_off = boff;
+                                                ev_len = len;
+                                            }
+                                            blk_loaded = true;
+                                        }
+                                        let rs =
+                                            hand.event_offset.saturating_sub(base_ev_off) as usize;
+                                        let re = rs.saturating_add(hand.event_count as usize);
+                                        ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
+                                    };
+                                    eval_hand_targets_into(
+                                        batch,
+                                        hand,
+                                        targets,
+                                        ev_slice,
+                                        global_filter,
+                                        replay_opts,
+                                        &mut multi,
+                                        &mut fired,
+                                        &mut line_cache,
+                                        &mut epoch,
+                                        &mut accs,
+                                    );
+                                }
+                            }
+                            super_start = chunk_end;
+                        }
+
+                        if !overflow_recs.is_empty() {
+                            overflow_recs
+                                .sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
+                            let mut ov_cursor = EventCursor::new(seg, &mut ev_buf, None);
+                            for (idx_o, rec) in overflow_recs.iter().enumerate() {
+                                if (idx_o & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+                                    return Err(StatsError::Cancelled);
+                                }
+                                let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                    continue;
+                                };
+                                let ev_slice = ov_cursor.read(rec.hand_local_idx, || {
+                                    poll_cancel(cancel_flag, is_cancelled)
+                                })?;
+                                let ep =
+                                    next_fired_epoch(&mut epoch, &mut fired, &mut line_cache);
+                                batch.eval_hand_into_cached(
+                                    hand,
+                                    rec,
+                                    ev_slice,
+                                    global_filter,
+                                    &mut multi.scratch,
+                                    &mut fired,
+                                    &mut line_cache,
+                                    ep,
+                                    &mut accs,
+                                );
+                            }
+                        }
+
+                        Ok((
+                            accs,
+                            multi,
+                            fired,
+                            line_cache,
+                            epoch,
+                            blk_buf,
+                            raw_chunk,
+                            hand_order_players,
+                            hand_counts,
+                            overflow_recs,
+                            ev_raw_buf,
+                            ev_buf,
+                        ))
+                    },
+                )
+                .map(|res| res.map(|(accs, _, _, _, _, _, _, _, _, _, _, _)| accs))
+                .try_reduce(
+                    || vec![StatAccumulator::default(); n_stats],
+                    |mut a, b| {
+                        for (dst, src) in a.iter_mut().zip(b.iter()) {
+                            dst.merge(src);
+                        }
+                        Ok(a)
+                    },
+                )
+        })?;
+        for (dst, src) in totals.iter_mut().zip(part_accs.iter()) {
+            dst.merge(src);
+        }
+    }
+
+    // Path 3B: Sequential over huge (>450K ph), single, or legacy segments (reusing one `players_buf_reuse`).
+    let mut players_buf_reuse: Vec<PlayerHandRec> = Vec::new();
+    for seg in fallback_segs {
+        if poll_cancel(cancel_flag, is_cancelled) {
+            return Err(StatsError::Cancelled);
+        }
+
+        if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
+            let hands = seg.hands();
+            let players_len = seg.read_all_player_hands_into_cancellable(
+                Some(cancel_flag),
+                &mut players_buf_reuse,
+            )?;
+            let players_buf = &players_buf_reuse[..players_len];
+            let n_blocks = seg.event_block_count();
+            if n_blocks == 0 || players_buf.is_empty() {
+                continue;
+            }
+
+            let seg_accs = if !batch.needs_replay && !needs_dec_stack {
+                stats_pool().install(|| {
+                    players_buf
+                        .par_chunks(8_192)
+                        .try_fold(
+                            || {
+                                (
+                                    vec![StatAccumulator::default(); n_stats],
+                                    HandScratch::new(),
+                                    vec![0u32; n_stats],
+                                    vec![0u32; n_lines],
+                                    0u32,
+                                )
+                            },
+                            |(mut accs, mut scratch, mut fired, mut line_cache, mut epoch),
+                             chunk|
+                             -> Result<_> {
+                                if poll_cancel(cancel_flag, is_cancelled) {
+                                    return Err(StatsError::Cancelled);
+                                }
+                                for (idx_c, &raw_rec) in chunk.iter().enumerate() {
+                                    if (idx_c & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+                                        return Err(StatsError::Cancelled);
+                                    }
+                                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                        continue;
+                                    }
+                                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                        continue;
+                                    };
+                                    if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                                        continue;
+                                    }
+                                    if apply_overlays {
+                                        if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                                            continue;
+                                        }
+                                    } else if !global_filter.matches_hand(hand, &raw_rec) {
+                                        continue;
+                                    }
+                                    let mut rec = raw_rec;
+                                    if apply_overlays {
+                                        overlays.apply(&mut rec);
+                                        if global_filter.only_with_hole_cards && rec.hole_len == 0 {
+                                            continue;
+                                        }
+                                    }
+                                    let ep =
+                                        next_fired_epoch(&mut epoch, &mut fired, &mut line_cache);
+                                    batch.eval_hand_into_cached(
+                                        hand,
+                                        &rec,
+                                        &[],
+                                        global_filter,
+                                        &mut scratch,
+                                        &mut fired,
+                                        &mut line_cache,
+                                        ep,
+                                        &mut accs,
+                                    );
+                                }
+                                Ok((accs, scratch, fired, line_cache, epoch))
+                            },
+                        )
+                        .map(|res| res.map(|(accs, _, _, _, _)| accs))
+                        .try_reduce(
+                            || vec![StatAccumulator::default(); n_stats],
+                            |mut a, b| {
+                                for (dst, src) in a.iter_mut().zip(b.iter()) {
+                                    dst.merge(src);
+                                }
+                                Ok(a)
+                            },
+                        )
+                })?
+            } else {
+                let is_v2 = seg.is_v2();
+                let target_tasks = (stats_pool().current_num_threads() * 2).max(1);
+                let chunk_sz = if n_blocks <= 32 {
+                    1
+                } else {
+                    (n_blocks / target_tasks).clamp(1, POOL_EVENT_SUPERCHUNK_BLOCKS)
+                };
+                let chunk_ranges: Vec<(usize, usize)> = (0..n_blocks)
+                    .step_by(chunk_sz)
+                    .map(|s| (s, (s + chunk_sz).min(n_blocks)))
+                    .collect();
+
+                let eval_block_range = |(
+                    accs,
+                    multi,
+                    fired,
+                    line_cache,
+                    epoch,
+                    ev_raw_buf,
+                    ev_buf,
+                    targets_buf,
+                ): &mut (
+                    Vec<StatAccumulator>,
+                    MultiSeatScratch,
+                    Vec<u32>,
+                    Vec<u32>,
+                    u32,
+                    Vec<u8>,
+                    Vec<EventV2Rec>,
+                    Vec<PlayerHandRec>,
+                ),
+                                        w_start: usize,
+                                        w_end: usize|
+                 -> Result<()> {
+                    let mut super_info: Option<(usize, u64, usize)> = None;
+                    for blk_idx in w_start..w_end {
+                        if poll_cancel(cancel_flag, is_cancelled) {
+                            return Err(StatsError::Cancelled);
+                        }
+                        let Some((h_start, h_end)) = seg.event_block_hand_range(blk_idx) else {
+                            continue;
+                        };
+                        let mut blk_loaded = false;
+                        let mut base_ev_off = 0u64;
+                        let mut ev_len = 0usize;
+                        for h_idx in h_start..h_end {
+                            if ((h_idx - h_start) & 63) == 0
+                                && poll_cancel(cancel_flag, is_cancelled)
+                            {
+                                return Err(StatsError::Cancelled);
+                            }
+                            let hand = &hands[h_idx];
+                            if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                                continue;
+                            }
+                            if pre_board > 0 && hand.board_lens[0] < pre_board {
+                                continue;
+                            }
+                            let p_start = hp_offsets[h_idx] as usize;
+                            let p_end = hp_offsets[h_idx + 1] as usize;
+                            targets_buf.clear();
+                            for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
+                                let Some(&raw_rec) = players_buf.get(pos as usize) else {
+                                    continue;
+                                };
+                                if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                    continue;
+                                }
+                                if pre_pf != 0 && (raw_rec.preflop_flags & pre_pf) != pre_pf {
+                                    continue;
+                                }
+                                if pre_pos_mask != 0
+                                    && (pre_pos_mask
+                                        & (1u16
+                                            << (canonical_hero_position(hand, &raw_rec) & 15)))
+                                        == 0
+                                {
+                                    continue;
+                                }
+                                if apply_overlays {
+                                    if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                                        continue;
+                                    }
+                                } else if !global_filter.matches_hand(hand, &raw_rec) {
+                                    continue;
+                                }
+                                let mut rec = raw_rec;
+                                if apply_overlays {
+                                    overlays.apply(&mut rec);
+                                    if global_filter.only_with_hole_cards && rec.hole_len == 0 {
+                                        continue;
+                                    }
+                                }
+                                if !batch.hand_needs_replay_for_hand(hand, &rec, global_filter) {
+                                    if !batch.hand_hot.is_empty() {
+                                        let ep = next_fired_epoch(epoch, fired, line_cache);
+                                        batch.eval_hand_into_cached(
+                                            hand,
+                                            &rec,
+                                            &[],
+                                            global_filter,
+                                            &mut multi.scratch,
+                                            fired,
+                                            line_cache,
+                                            ep,
+                                            accs,
+                                        );
+                                    }
+                                    continue;
+                                }
+                                targets_buf.push(rec);
+                            }
+                            if targets_buf.is_empty() {
+                                continue;
+                            }
+                            let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
+                                &[]
+                            } else if !is_v2 {
+                                seg.hand_events(hand)
+                            } else {
+                                if !blk_loaded {
+                                    if poll_cancel(cancel_flag, is_cancelled) {
+                                        return Err(StatsError::Cancelled);
+                                    }
+                                    let in_super = super_info.is_some_and(|(e, _, _)| blk_idx < e);
+                                    let loaded = if in_super {
+                                        let (_, base_off, raw_len) = super_info.unwrap();
+                                        seg.decompress_event_block_from_superchunk(
+                                            blk_idx,
+                                            base_off,
+                                            &ev_raw_buf[..raw_len],
+                                            ev_buf,
+                                        )?
+                                    } else if w_end - blk_idx >= 2 {
+                                        if let Some((actual_end, base_off, raw_len)) = seg
+                                            .read_event_superchunk_raw(
+                                                blk_idx,
+                                                w_end - blk_idx,
+                                                ev_raw_buf,
+                                            )?
+                                        {
+                                            if blk_idx < actual_end {
+                                                super_info = Some((actual_end, base_off, raw_len));
+                                                seg.decompress_event_block_from_superchunk(
+                                                    blk_idx,
+                                                    base_off,
+                                                    &ev_raw_buf[..raw_len],
+                                                    ev_buf,
+                                                )?
+                                            } else {
+                                                super_info = None;
+                                                seg.read_event_block_into(blk_idx, ev_buf)?
+                                            }
+                                        } else {
+                                            super_info = None;
+                                            seg.read_event_block_into(blk_idx, ev_buf)?
+                                        }
+                                    } else {
+                                        super_info = None;
+                                        seg.read_event_block_into(blk_idx, ev_buf)?
+                                    };
+                                    if let Some((_, _, boff, len)) = loaded {
+                                        base_ev_off = boff;
+                                        ev_len = len;
+                                    }
+                                    blk_loaded = true;
+                                }
+                                let rs = hand.event_offset.saturating_sub(base_ev_off) as usize;
+                                let re = rs.saturating_add(hand.event_count as usize);
+                                ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
+                            };
+                            eval_hand_targets_into(
+                                batch,
+                                hand,
+                                targets_buf,
+                                ev_slice,
+                                global_filter,
+                                replay_opts,
+                                multi,
+                                fired,
+                                line_cache,
+                                epoch,
+                                accs,
+                            );
+                        }
+                    }
+                    Ok(())
+                };
+
+                if chunk_ranges.len() > 1 {
+                    stats_pool().install(|| {
+                        chunk_ranges
+                            .into_par_iter()
+                            .try_fold(
+                                || {
+                                    (
+                                        vec![StatAccumulator::default(); n_stats],
+                                        MultiSeatScratch::new(),
+                                        vec![0u32; n_stats],
+                                        vec![0u32; n_lines],
+                                        0u32,
+                                        Vec::<u8>::new(),
+                                        Vec::<EventV2Rec>::new(),
+                                        Vec::<PlayerHandRec>::with_capacity(16),
+                                    )
+                                },
+                                |mut state, (w_start, w_end)| -> Result<_> {
+                                    eval_block_range(&mut state, w_start, w_end)?;
+                                    Ok(state)
+                                },
+                            )
+                            .map(|res| res.map(|(accs, _, _, _, _, _, _, _)| accs))
+                            .try_reduce(
+                                || vec![StatAccumulator::default(); n_stats],
+                                |mut a, b| {
+                                    for (dst, src) in a.iter_mut().zip(b.iter()) {
+                                        dst.merge(src);
+                                    }
+                                    Ok(a)
+                                },
+                            )
+                    })?
+                } else {
+                    let mut state = (
+                        vec![StatAccumulator::default(); n_stats],
+                        MultiSeatScratch::new(),
+                        vec![0u32; n_stats],
+                        vec![0u32; n_lines],
+                        0u32,
+                        Vec::<u8>::new(),
+                        Vec::<EventV2Rec>::new(),
+                        Vec::<PlayerHandRec>::with_capacity(16),
+                    );
+                    eval_block_range(&mut state, 0, n_blocks)?;
+                    state.0
+                }
+            };
+            for (dst, src) in totals.iter_mut().zip(seg_accs.iter()) {
+                dst.merge(src);
+            }
+        } else {
+            // Legacy segment without `hand_players.idx`: bounded-RAM sequential fallback.
+            let mut scratch = HandScratch::new();
+            let mut fired = vec![0u32; n_stats];
+            let mut line_cache = vec![0u32; n_lines];
+            let mut epoch = 0u32;
+            let hands = seg.hands();
+            let mut legacy_cancelled = false;
+            seg.for_each_all_player_hands(|raw_rec| {
+                if legacy_cancelled {
+                    return;
+                }
+                if (epoch & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+                    legacy_cancelled = true;
+                    return;
+                }
+                if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                    return;
+                }
+                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                    return;
+                };
+                if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                    return;
+                }
+                if apply_overlays {
+                    if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                        return;
+                    }
+                } else if !global_filter.matches_hand(hand, &raw_rec) {
+                    return;
+                }
+                let mut rec = raw_rec;
+                if apply_overlays {
+                    overlays.apply(&mut rec);
+                    if global_filter.only_with_hole_cards && rec.hole_len == 0 {
+                        return;
+                    }
+                }
+                let ep = next_fired_epoch(&mut epoch, &mut fired, &mut line_cache);
+                seg.with_hand_events(hand, |events| {
+                    batch.eval_hand_into_cached(
+                        hand,
+                        &rec,
+                        events,
+                        global_filter,
+                        &mut scratch,
+                        &mut fired,
+                        &mut line_cache,
+                        ep,
+                        &mut totals,
+                    );
+                });
+            });
+            if legacy_cancelled {
+                return Err(StatsError::Cancelled);
+            }
+        }
+    }
+
+    Ok(totals)
 }
 
 /// High-speed Bytecode Stat VM executing plain & expression stats over `pd_storage::Database`.
@@ -9886,728 +12082,19 @@ impl StatEngine {
                     }
                 }
             }
-            None => {
-                // Bounded-RAM 100M–500M-hand streaming full-DB scan:
-                // - Zero-replay (`HANDS` / `BB_PER_100`) & selective postflop queries stream 4,096-rec
-                //   player blocks directly in parallel across segments (~400 KB/thread, zero 44 MB allocs,
-                //   zero `hp_positions` random L3 cache misses, zero per-segment thread-pool barriers!).
-                // - Full-replay multi-stat popups reuse ONE `players_buf` across all segments (eliminates
-                //   60+ repeated VirtualAlloc/VirtualFree + Windows demand-zero page-fault storms!).
-                let overlays = db.card_overlay_view();
-                let mut live_segs: Vec<&SegmentReader> = Vec::new();
-                for seg in db.segments() {
-                    let hdr = seg.header();
-                    if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
-                        continue;
-                    }
-                    if !global_filter.segment_may_match(hdr) {
-                        continue;
-                    }
-                    live_segs.push(seg);
-                }
-
-                let mut totals = vec![StatAccumulator::default(); n_stats];
-                if !batch.needs_replay && !needs_dec_stack && live_segs.len() >= 4 {
-                    // Ultra-fast zero-replay segment-parallel streaming path (400 KB RAM/thread!)
-                    totals = stats_pool().install(|| {
-                        live_segs
-                            .par_iter()
-                            .try_fold(
-                                || {
-                                    (
-                                        vec![StatAccumulator::default(); n_stats],
-                                        HandScratch::new(),
-                                        vec![0u32; n_stats],
-                                        vec![0u32; n_lines],
-                                        0u32,
-                                        Vec::<PlayerHandRec>::new(),
-                                    )
-                                },
-                                |(mut accs, mut scratch, mut fired, mut line_cache, mut epoch, mut blk_buf),
-                                 &seg|
-                                 -> Result<_> {
-                                    if poll_cancel(&cancel_flag, is_cancelled) {
-                                        return Err(StatsError::Cancelled);
-                                    }
-                                    let hands = seg.hands();
-                                    let mut cancelled = false;
-                                    seg.for_each_player_block_into_cancellable(
-                                        Some(&cancel_flag),
-                                        &mut blk_buf,
-                                        |blk| {
-                                            if cancelled || poll_cancel(&cancel_flag, is_cancelled) {
-                                                cancelled = true;
-                                                return;
-                                            }
-                                            for (idx_b, &raw_rec) in blk.iter().enumerate() {
-                                                if (idx_b & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
-                                                    cancelled = true;
-                                                    return;
-                                                }
-                                                if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                                                    continue;
-                                                }
-                                                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                                                    continue;
-                                                };
-                                                if has_tombstones && tombstoned.contains(&hand.upload_id) {
-                                                    continue;
-                                                }
-                                                if apply_overlays {
-                                                    if !global_filter.matches_hand_non_card(hand, &raw_rec) {
-                                                        continue;
-                                                    }
-                                                } else if !global_filter.matches_hand(hand, &raw_rec) {
-                                                    continue;
-                                                }
-                                                let mut rec = raw_rec;
-                                                if apply_overlays {
-                                                    overlays.apply(&mut rec);
-                                                    if global_filter.only_with_hole_cards && rec.hole_len == 0 {
-                                                        continue;
-                                                    }
-                                                }
-                                                epoch = epoch.wrapping_add(1);
-                                                if epoch >= 0x3FFF_FFFF {
-                                                    fired.fill(0);
-                                                    line_cache.fill(0);
-                                                    epoch = 1;
-                                                }
-                                                batch.eval_hand_into_cached(
-                                                    hand,
-                                                    &rec,
-                                                    &[],
-                                                    &global_filter,
-                                                    &mut scratch,
-                                                    &mut fired,
-                                                    &mut line_cache,
-                                                    epoch,
-                                                    &mut accs,
-                                                );
-                                            }
-                                        },
-                                    )?;
-                                    if cancelled {
-                                        return Err(StatsError::Cancelled);
-                                    }
-                                    Ok((accs, scratch, fired, line_cache, epoch, blk_buf))
-                                },
-                            )
-                            .map(|res| res.map(|(accs, _, _, _, _, _)| accs))
-                            .try_reduce(
-                                || vec![StatAccumulator::default(); n_stats],
-                                |mut a, b| {
-                                    for (dst, src) in a.iter_mut().zip(b.iter()) {
-                                        dst.merge(src);
-                                    }
-                                    Ok(a)
-                                },
-                            )
-                    })?;
-                    live_segs.clear();
-                } else if (pre_pf != 0 || pre_board != 0) && live_segs.len() >= 4 {
-                    // Selective postflop/flag pool query: stream ALL live segments in parallel
-                    // (no `250k` cliff!) with bounded player-block streaming & zero-alloc event buffers.
-                    let part_accs = stats_pool().install(|| {
-                        live_segs
-                            .par_iter()
-                            .try_fold(
-                                || {
-                                    (
-                                        vec![StatAccumulator::default(); n_stats],
-                                        HandScratch::new(),
-                                        vec![0u32; n_stats],
-                                        vec![0u32; n_lines],
-                                        0u32,
-                                        Vec::<PlayerHandRec>::new(),
-                                        Vec::<PlayerHandRec>::new(),
-                                        Vec::<EventV2Rec>::new(),
-                                    )
-                                },
-                                |(
-                                    mut accs,
-                                    mut scratch,
-                                    mut fired,
-                                    mut line_cache,
-                                    mut epoch,
-                                    mut blk_buf,
-                                    mut matched_recs,
-                                    mut ev_buf,
-                                ),
-                                 &seg|
-                                 -> Result<_> {
-                                    if poll_cancel(&cancel_flag, is_cancelled) {
-                                        return Err(StatsError::Cancelled);
-                                    }
-                                    let hands = seg.hands();
-                                    let is_v2 = seg.is_v2();
-                                    matched_recs.clear();
-                                    let mut cancelled = false;
-                                    seg.for_each_player_block_into_cancellable(
-                                        Some(&cancel_flag),
-                                        &mut blk_buf,
-                                        |blk| {
-                                            if cancelled || poll_cancel(&cancel_flag, is_cancelled) {
-                                                cancelled = true;
-                                                return;
-                                            }
-                                            for (idx_b, &raw_rec) in blk.iter().enumerate() {
-                                                if (idx_b & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
-                                                    cancelled = true;
-                                                    return;
-                                                }
-                                                if pre_pf != 0
-                                                    && (raw_rec.preflop_flags & pre_pf) != pre_pf
-                                                {
-                                                    continue;
-                                                }
-                                                if has_tombstones
-                                                    && tombstoned.contains(&raw_rec.upload_id)
-                                                {
-                                                    continue;
-                                                }
-                                                let Some(hand) =
-                                                    hands.get(raw_rec.hand_local_idx as usize)
-                                                else {
-                                                    continue;
-                                                };
-                                                if pre_board > 0 && hand.board_lens[0] < pre_board {
-                                                    continue;
-                                                }
-                                                if has_tombstones
-                                                    && tombstoned.contains(&hand.upload_id)
-                                                {
-                                                    continue;
-                                                }
-                                                if apply_overlays {
-                                                    if !global_filter.matches_hand_non_card(hand, &raw_rec) {
-                                                        continue;
-                                                    }
-                                                } else if !global_filter.matches_hand(hand, &raw_rec) {
-                                                    continue;
-                                                }
-                                                matched_recs.push(raw_rec);
-                                            }
-                                        },
-                                    )?;
-                                    if cancelled {
-                                        return Err(StatsError::Cancelled);
-                                    }
-                                    if matched_recs.is_empty() {
-                                        return Ok((
-                                            accs,
-                                            scratch,
-                                            fired,
-                                            line_cache,
-                                            epoch,
-                                            blk_buf,
-                                            matched_recs,
-                                            ev_buf,
-                                        ));
-                                    }
-                                    matched_recs.sort_unstable_by_key(|r| {
-                                        (r.hand_local_idx, r.seat_idx)
-                                    });
-                                    let mut cur_blk: Option<(usize, u64, usize)> = None;
-                                    for (idx_r, &raw_rec) in matched_recs.iter().enumerate() {
-                                        if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
-                                            return Err(StatsError::Cancelled);
-                                        }
-                                        let hand = &hands[raw_rec.hand_local_idx as usize];
-                                        let mut rec = raw_rec;
-                                        if apply_overlays {
-                                            overlays.apply(&mut rec);
-                                            if global_filter.only_with_hole_cards && rec.hole_len == 0 {
-                                                continue;
-                                            }
-                                        }
-                                        let need_replay = batch.hand_needs_replay_for_hand(
-                                            hand,
-                                            &rec,
-                                            &global_filter,
-                                        );
-                                        if !need_replay && batch.hand_hot.is_empty() {
-                                            continue;
-                                        }
-                                        let ev_slice: &[EventV2Rec] =
-                                            if !need_replay || hand.event_count == 0 {
-                                                &[]
-                                            } else if !is_v2 {
-                                                seg.hand_events(hand)
-                                            } else {
-                                                let b_idx = seg
-                                                    .event_block_for_hand_idx(raw_rec.hand_local_idx);
-                                                if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
-                                                    if poll_cancel(&cancel_flag, is_cancelled) {
-                                                        return Err(StatsError::Cancelled);
-                                                    }
-                                                    cur_blk = seg
-                                                        .read_event_block_into(b_idx, &mut ev_buf)?
-                                                        .map(|(_, _, boff, len)| (b_idx, boff, len));
-                                                }
-                                                if let Some((_, boff, elen)) = cur_blk {
-                                                    let rs = hand
-                                                        .event_offset
-                                                        .saturating_sub(boff)
-                                                        as usize;
-                                                    let re = rs
-                                                        .saturating_add(hand.event_count as usize);
-                                                    ev_buf[..elen].get(rs..re).unwrap_or(&[])
-                                                } else {
-                                                    &[]
-                                                }
-                                            };
-                                        epoch = epoch.wrapping_add(1);
-                                        if epoch >= 0x3FFF_FFFF {
-                                            fired.fill(0);
-                                            line_cache.fill(0);
-                                            epoch = 1;
-                                        }
-                                        batch.eval_hand_into_cached(
-                                            hand,
-                                            &rec,
-                                            ev_slice,
-                                            &global_filter,
-                                            &mut scratch,
-                                            &mut fired,
-                                            &mut line_cache,
-                                            epoch,
-                                            &mut accs,
-                                        );
-                                    }
-                                    Ok((
-                                        accs,
-                                        scratch,
-                                        fired,
-                                        line_cache,
-                                        epoch,
-                                        blk_buf,
-                                        matched_recs,
-                                        ev_buf,
-                                    ))
-                                },
-                            )
-                            .map(|res| res.map(|(accs, _, _, _, _, _, _, _)| accs))
-                            .try_reduce(
-                                || vec![StatAccumulator::default(); n_stats],
-                                |mut a, b| {
-                                    for (dst, src) in a.iter_mut().zip(b.iter()) {
-                                        dst.merge(src);
-                                    }
-                                    Ok(a)
-                                },
-                            )
-                    })?;
-                    for (dst, src) in totals.iter_mut().zip(part_accs.iter()) {
-                        dst.merge(src);
-                    }
-                    live_segs.clear();
-                }
-
-                let mut players_buf_reuse: Vec<PlayerHandRec> = Vec::new();
-                for seg in live_segs {
-                    if poll_cancel(&cancel_flag, is_cancelled) {
-                        return Err(StatsError::Cancelled);
-                    }
-
-                    if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
-                        let hands = seg.hands();
-                        let players_len = seg.read_all_player_hands_into_cancellable(
-                            Some(&cancel_flag),
-                            &mut players_buf_reuse,
-                        )?;
-                        let players_buf = &players_buf_reuse[..players_len];
-                        let n_blocks = seg.event_block_count();
-                        if n_blocks == 0 || players_buf.is_empty() {
-                            continue;
-                        }
-
-                        let seg_accs = if !batch.needs_replay && !needs_dec_stack {
-                            // Zero-event-decompression fast path for pure hand-level pool queries (e.g. HANDS/BB_PER_100)!
-                            let overlays = db.card_overlay_view();
-                            stats_pool().install(|| {
-                                players_buf
-                                    .par_chunks(8_192)
-                                    .try_fold(
-                                        || {
-                                            (
-                                                vec![StatAccumulator::default(); n_stats],
-                                                HandScratch::new(),
-                                                vec![0u32; n_stats],
-                                                vec![0u32; n_lines],
-                                                0u32,
-                                            )
-                                        },
-                                        |(mut accs, mut scratch, mut fired, mut line_cache, mut epoch), chunk| -> Result<_> {
-                                            if poll_cancel(&cancel_flag, is_cancelled) {
-                                                return Err(StatsError::Cancelled);
-                                            }
-                                            for (idx_c, &raw_rec) in chunk.iter().enumerate() {
-                                                if (idx_c & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
-                                                    return Err(StatsError::Cancelled);
-                                                }
-                                                if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                                                    continue;
-                                                }
-                                                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                                                    continue;
-                                                };
-                                                if has_tombstones && tombstoned.contains(&hand.upload_id) {
-                                                    continue;
-                                                }
-                                                if apply_overlays {
-                                                    if !global_filter.matches_hand_non_card(hand, &raw_rec) {
-                                                        continue;
-                                                    }
-                                                } else if !global_filter.matches_hand(hand, &raw_rec) {
-                                                    continue;
-                                                }
-                                                let mut rec = raw_rec;
-                                                if apply_overlays {
-                                                    overlays.apply(&mut rec);
-                                                    if global_filter.only_with_hole_cards && rec.hole_len == 0 {
-                                                        continue;
-                                                    }
-                                                }
-                                                epoch = epoch.wrapping_add(1);
-                                                if epoch >= 0x3FFF_FFFF {
-                                                    fired.fill(0);
-                                                    line_cache.fill(0);
-                                                    epoch = 1;
-                                                }
-                                                batch.eval_hand_into_cached(
-                                                    hand,
-                                                    &rec,
-                                                    &[],
-                                                    &global_filter,
-                                                    &mut scratch,
-                                                    &mut fired,
-                                                    &mut line_cache,
-                                                    epoch,
-                                                    &mut accs,
-                                                );
-                                            }
-                                            Ok((accs, scratch, fired, line_cache, epoch))
-                                        },
-                                    )
-                                    .map(|res| res.map(|(accs, _, _, _, _)| accs))
-                                    .try_reduce(
-                                        || vec![StatAccumulator::default(); n_stats],
-                                        |mut a, b| {
-                                            for (dst, src) in a.iter_mut().zip(b.iter()) {
-                                                dst.merge(src);
-                                            }
-                                            Ok(a)
-                                        },
-                                    )
-                            })?
-                        } else if n_blocks > 1 {
-                            let overlays = db.card_overlay_view();
-                            let is_v2 = seg.is_v2();
-                            stats_pool().install(|| {
-                                (0..n_blocks)
-                                    .into_par_iter()
-                                    .try_fold(
-                                        || {
-                                            (
-                                                vec![StatAccumulator::default(); n_stats],
-                                                HandScratch::new(),
-                                                vec![0u32; n_stats],
-                                                vec![0u32; n_lines],
-                                                0u32,
-                                                Vec::<EventV2Rec>::new(),
-                                            )
-                                        },
-                                        |(
-                                            mut accs,
-                                            mut scratch,
-                                            mut fired,
-                                            mut line_cache,
-                                            mut epoch,
-                                            mut ev_buf,
-                                        ),
-                                         blk_idx|
-                                         -> Result<_> {
-                                            if poll_cancel(&cancel_flag, is_cancelled) {
-                                                return Err(StatsError::Cancelled);
-                                            }
-                                            let Some((h_start, h_end)) = seg.event_block_hand_range(blk_idx) else {
-                                                return Ok((accs, scratch, fired, line_cache, epoch, ev_buf));
-                                            };
-                                            let mut blk_loaded = false;
-                                            let mut base_ev_off = 0u64;
-                                            let mut ev_len = 0usize;
-                                            for h_idx in h_start..h_end {
-                                                if ((h_idx - h_start) & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
-                                                    return Err(StatsError::Cancelled);
-                                                }
-                                                let hand = &hands[h_idx];
-                                                if has_tombstones && tombstoned.contains(&hand.upload_id) {
-                                                    continue;
-                                                }
-                                                if pre_board > 0 && hand.board_lens[0] < pre_board {
-                                                    continue;
-                                                }
-                                                let p_start = hp_offsets[h_idx] as usize;
-                                                let p_end = hp_offsets[h_idx + 1] as usize;
-                                                for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
-                                                    let Some(&raw_rec) = players_buf.get(pos as usize) else {
-                                                        continue;
-                                                    };
-                                                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                                                        continue;
-                                                    }
-                                                    if pre_pf != 0 && (raw_rec.preflop_flags & pre_pf) != pre_pf {
-                                                        continue;
-                                                    }
-                                                    if apply_overlays {
-                                                        if !global_filter.matches_hand_non_card(hand, &raw_rec) {
-                                                            continue;
-                                                        }
-                                                    } else if !global_filter.matches_hand(hand, &raw_rec) {
-                                                        continue;
-                                                    }
-                                                    let mut rec = raw_rec;
-                                                    if apply_overlays {
-                                                        overlays.apply(&mut rec);
-                                                        if global_filter.only_with_hole_cards && rec.hole_len == 0 {
-                                                            continue;
-                                                        }
-                                                    }
-                                                    let need_replay = batch.hand_needs_replay_for_hand(
-                                                        hand,
-                                                        &rec,
-                                                        &global_filter,
-                                                    );
-                                                    if !need_replay && batch.hand_hot.is_empty() {
-                                                        continue;
-                                                    }
-                                                    let ev_slice: &[EventV2Rec] = if !need_replay || hand.event_count == 0 {
-                                                        &[]
-                                                    } else if !is_v2 {
-                                                        seg.hand_events(hand)
-                                                    } else {
-                                                        if !blk_loaded {
-                                                            if poll_cancel(&cancel_flag, is_cancelled) {
-                                                                return Err(StatsError::Cancelled);
-                                                            }
-                                                            if let Some((_, _, boff, len)) =
-                                                                seg.read_event_block_into(blk_idx, &mut ev_buf)?
-                                                            {
-                                                                base_ev_off = boff;
-                                                                ev_len = len;
-                                                            }
-                                                            blk_loaded = true;
-                                                        }
-                                                        let rs = hand.event_offset.saturating_sub(base_ev_off) as usize;
-                                                        let re = rs.saturating_add(hand.event_count as usize);
-                                                        ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
-                                                    };
-                                                    epoch = epoch.wrapping_add(1);
-                                                    if epoch >= 0x3FFF_FFFF {
-                                                        fired.fill(0);
-                                                        line_cache.fill(0);
-                                                        epoch = 1;
-                                                    }
-                                                    batch.eval_hand_into_cached(
-                                                        hand,
-                                                        &rec,
-                                                        ev_slice,
-                                                        &global_filter,
-                                                        &mut scratch,
-                                                        &mut fired,
-                                                        &mut line_cache,
-                                                        epoch,
-                                                        &mut accs,
-                                                    );
-                                                }
-                                            }
-                                            Ok((accs, scratch, fired, line_cache, epoch, ev_buf))
-                                        },
-                                    )
-                                    .map(|res| res.map(|(accs, _, _, _, _, _)| accs))
-                                    .try_reduce(
-                                        || vec![StatAccumulator::default(); n_stats],
-                                        |mut a, b| {
-                                            for (dst, src) in a.iter_mut().zip(b.iter()) {
-                                                dst.merge(src);
-                                            }
-                                            Ok(a)
-                                        },
-                                    )
-                            })?
-                        } else {
-                            let mut accs = vec![StatAccumulator::default(); n_stats];
-                            let mut scratch = HandScratch::new();
-                            let mut fired = vec![0u32; n_stats];
-                            let mut line_cache = vec![0u32; n_lines];
-                            let mut epoch = 0u32;
-                            let mut ev_buf: Vec<EventV2Rec> = Vec::new();
-                            let is_v2 = seg.is_v2();
-                            for blk_idx in 0..n_blocks {
-                                if poll_cancel(&cancel_flag, is_cancelled) {
-                                    return Err(StatsError::Cancelled);
-                                }
-                                let Some((h_start, h_end)) = seg.event_block_hand_range(blk_idx) else {
-                                    continue;
-                                };
-                                let mut blk_loaded = false;
-                                let mut base_ev_off = 0u64;
-                                let mut ev_len = 0usize;
-                                for h_idx in h_start..h_end {
-                                    if ((h_idx - h_start) & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
-                                        return Err(StatsError::Cancelled);
-                                    }
-                                    let hand = &hands[h_idx];
-                                    if has_tombstones && tombstoned.contains(&hand.upload_id) {
-                                        continue;
-                                    }
-                                    if pre_board > 0 && hand.board_lens[0] < pre_board {
-                                        continue;
-                                    }
-                                    let p_start = hp_offsets[h_idx] as usize;
-                                    let p_end = hp_offsets[h_idx + 1] as usize;
-                                    for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
-                                        let Some(&raw_rec) = players_buf.get(pos as usize) else {
-                                            continue;
-                                        };
-                                        if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                                            continue;
-                                        }
-                                        if pre_pf != 0 && (raw_rec.preflop_flags & pre_pf) != pre_pf {
-                                            continue;
-                                        }
-                                        if apply_overlays {
-                                            if !global_filter.matches_hand_non_card(hand, &raw_rec) {
-                                                continue;
-                                            }
-                                        } else if !global_filter.matches_hand(hand, &raw_rec) {
-                                            continue;
-                                        }
-                                        let mut rec = raw_rec;
-                                        if apply_overlays {
-                                            db.apply_card_overlay(&mut rec);
-                                            if global_filter.only_with_hole_cards && rec.hole_len == 0 {
-                                                continue;
-                                            }
-                                        }
-                                        let need_replay = batch.hand_needs_replay_for_hand(
-                                            hand,
-                                            &rec,
-                                            &global_filter,
-                                        );
-                                        if !need_replay && batch.hand_hot.is_empty() {
-                                            continue;
-                                        }
-                                        let ev_slice: &[EventV2Rec] = if !need_replay || hand.event_count == 0 {
-                                            &[]
-                                        } else if !is_v2 {
-                                            seg.hand_events(hand)
-                                        } else {
-                                            if !blk_loaded {
-                                                if poll_cancel(&cancel_flag, is_cancelled) {
-                                                    return Err(StatsError::Cancelled);
-                                                }
-                                                if let Some((_, _, boff, len)) =
-                                                    seg.read_event_block_into(blk_idx, &mut ev_buf)?
-                                                {
-                                                    base_ev_off = boff;
-                                                    ev_len = len;
-                                                }
-                                                blk_loaded = true;
-                                            }
-                                            let rs = hand.event_offset.saturating_sub(base_ev_off) as usize;
-                                            let re = rs.saturating_add(hand.event_count as usize);
-                                            ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
-                                        };
-                                        epoch = epoch.wrapping_add(1);
-                                        if epoch >= 0x3FFF_FFFF {
-                                            fired.fill(0);
-                                            line_cache.fill(0);
-                                            epoch = 1;
-                                        }
-                                        batch.eval_hand_into_cached(
-                                            hand,
-                                            &rec,
-                                            ev_slice,
-                                            &global_filter,
-                                            &mut scratch,
-                                            &mut fired,
-                                            &mut line_cache,
-                                            epoch,
-                                            &mut accs,
-                                        );
-                                    }
-                                }
-                            }
-                            accs
-                        };
-                        for (dst, src) in totals.iter_mut().zip(seg_accs.iter()) {
-                            dst.merge(src);
-                        }
-                    } else {
-                        // Legacy segment without `hand_players.idx`: bounded-RAM sequential fallback
-                        let mut scratch = HandScratch::new();
-                        let mut fired = vec![0u32; n_stats];
-                        let mut line_cache = vec![0u32; n_lines];
-                        let mut epoch = 0u32;
-                        let hands = seg.hands();
-                        let mut legacy_cancelled = false;
-                        seg.for_each_all_player_hands(|raw_rec| {
-                            if legacy_cancelled {
-                                return;
-                            }
-                            if (epoch & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
-                                legacy_cancelled = true;
-                                return;
-                            }
-                            if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                                return;
-                            }
-                            let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                                return;
-                            };
-                            if apply_overlays {
-                                if !global_filter.matches_hand_non_card(hand, &raw_rec) {
-                                    return;
-                                }
-                            } else if !global_filter.matches_hand(hand, &raw_rec) {
-                                return;
-                            }
-                            let mut rec = raw_rec;
-                            if apply_overlays {
-                                db.apply_card_overlay(&mut rec);
-                                if global_filter.only_with_hole_cards && rec.hole_len == 0 {
-                                    return;
-                                }
-                            }
-                            epoch = epoch.wrapping_add(1);
-                            if epoch >= 0x3FFF_FFFF {
-                                fired.fill(0);
-                                line_cache.fill(0);
-                                epoch = 1;
-                            }
-                            seg.with_hand_events(hand, |events| {
-                                batch.eval_hand_into_cached(
-                                    hand,
-                                    &rec,
-                                    events,
-                                    &global_filter,
-                                    &mut scratch,
-                                    &mut fired,
-                                    &mut line_cache,
-                                    epoch,
-                                    &mut totals,
-                                );
-                            });
-                        });
-                        if legacy_cancelled {
-                            return Err(StatsError::Cancelled);
-                        }
-                    }
-                }
-                totals
-            }
+            None => scan_pool_segments(
+                db,
+                &batch,
+                &global_filter,
+                has_tombstones,
+                &tombstoned,
+                apply_overlays,
+                needs_dec_stack,
+                pre_pf,
+                pre_board,
+                &cancel_flag,
+                is_cancelled,
+            )?,
         };
 
         Ok(totals

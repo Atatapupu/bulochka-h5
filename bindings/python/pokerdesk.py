@@ -485,6 +485,20 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         ]
         lib.pd_iter_hands_filtered.restype = c_i64
 
+    if hasattr(lib, "pd_iter_hands_sharded"):
+        lib.pd_iter_hands_sharded.argtypes = [
+            c_p,
+            c_u64,
+            c_i32,
+            c_u32,
+            c_u32,
+            c_u32,
+            c_u32,
+            HAND_BATCH_V2_CB_TYPE,
+            c_p,
+        ]
+        lib.pd_iter_hands_sharded.restype = c_i64
+
     lib.pd_eval_stats_json.argtypes = [c_p, c_cp]
     lib.pd_eval_stats_json.restype = c_p
 
@@ -861,6 +875,8 @@ class PokerDesk:
         min_players: int = 0,
         batch_size: int = 256,
         player_id: int = 0,
+        shard_index: int = 0,
+        shard_count: int = 1,
     ) -> int:
         """Zero-copy bounded-RAM whole-hand scan (`hand` + all seated `players` + `events`).
 
@@ -869,12 +885,29 @@ class PokerDesk:
         - `player_id`: `0` = all hands, non-zero = CSR fast-path touching ONLY segments & blocks for that player.
         - `game_type`: `-1` = all, `0` = NLH, `1` = PLO4, `2` = PLO5, `3` = PLO6, `4` = ShortDeck.
         - `min_players`: `0` = all hands, `3` = strictly 3-max+ (excludes HU).
+        - `shard_index`, `shard_count`: optional parallel worker sharding (`0 <= shard_index < shard_count`, `shard_count >= 1`).
+          N workers running `shard_index=0..N-1` visit every matching hand once across segments.
         - `on_batch(items_ptr, count)` receives `PdHandBatchItemV2[count]` (or `PdHandBatchItem[count]` on legacy DLL).
           Return truthy to stop early.
         """
+        if isinstance(shard_index, bool) or isinstance(shard_count, bool):
+            raise ValueError("shard_index and shard_count must be integers, not bool")
+        s_idx = int(shard_index)
+        s_cnt = int(shard_count)
+        if s_cnt < 1 or s_cnt > 0xFFFF_FFFF:
+            raise ValueError(f"shard_count must be in 1..4294967295, got {shard_count!r}")
+        if s_idx < 0 or s_idx >= s_cnt:
+            raise ValueError(
+                f"shard_index ({s_idx}) must satisfy 0 <= shard_index < shard_count ({s_cnt})"
+            )
+
         h = self._require_open()
         pid = int(player_id)
         use_v2 = hasattr(self._lib, "pd_iter_hands_filtered")
+        if s_cnt > 1 and not hasattr(self._lib, "pd_iter_hands_sharded"):
+            raise PokerDeskError(
+                "Loaded pokerdesk.dll does not export pd_iter_hands_sharded for sharded scans (rebuild pd-ffi)"
+            )
         if pid != 0 and not use_v2:
             raise PokerDeskError(
                 "Loaded pokerdesk.dll does not export pd_iter_hands_filtered for player_id filtering (rebuild pd-ffi)"
@@ -894,7 +927,21 @@ class PokerDesk:
                 exc_box.append(exc)
                 return 1
 
-        if use_v2:
+        if s_cnt > 1:
+            visited = int(
+                self._lib.pd_iter_hands_sharded(
+                    h,
+                    pid,
+                    int(game_type),
+                    int(min_players),
+                    int(batch_size),
+                    s_idx,
+                    s_cnt,
+                    _trampoline,
+                    None,
+                )
+            )
+        elif use_v2:
             visited = int(
                 self._lib.pd_iter_hands_filtered(
                     h,
