@@ -686,21 +686,66 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
     }
     let pid_set: HashSet<u64> = unique_pids.iter().copied().collect();
 
-    // Pass 1: ONE batched `StatEngine::compute_per_player_cancellable` across ALL target players!
+    // Pass 1: Choose sparse parallel per-player CSR vs dense batched full-DB `compute_per_player`
+    // based on exact CSR hand counts (avoids scanning 100% of DB when 20 players have <6% of seats!).
     let reg = default_registry();
     let mut stat_keys: Vec<&str> = Vec::with_capacity(PRE_STAT_KEYS.len() + POST_STAT_KEYS.len());
     stat_keys.extend_from_slice(&PRE_STAT_KEYS);
     stat_keys.extend_from_slice(&POST_STAT_KEYS);
 
-    let batch_stats = StatEngine::compute_per_player_cancellable(
-        db,
-        &reg,
-        query,
-        &stat_keys,
-        0,
-        Some(&pid_set),
-        is_cancelled,
-    )?;
+    let mut total_db_player_hands = 0u64;
+    let mut total_est_hands = 0u64;
+    let check_sparse = unique_pids.len() <= 64;
+    for seg in db.segments() {
+        let hdr = seg.header();
+        if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
+            continue;
+        }
+        total_db_player_hands = total_db_player_hands.saturating_add(hdr.n_player_hands);
+        if check_sparse {
+            for &pid in &unique_pids {
+                if let Some(entry) = seg.player_csr_entry(pid) {
+                    total_est_hands = total_est_hands.saturating_add(entry.count as u64);
+                }
+            }
+        }
+    }
+    let use_sparse_csr_stats =
+        check_sparse && total_est_hands.saturating_mul(16) < total_db_player_hands;
+
+    let batch_stats: HashMap<u64, HashMap<String, pd_stats::StatResult>> = if use_sparse_csr_stats {
+        let per_pid: Vec<(u64, HashMap<String, pd_stats::StatResult>)> =
+            antifraud_pool().install(|| {
+                unique_pids
+                    .par_iter()
+                    .map(|&pid| -> Result<(u64, HashMap<String, pd_stats::StatResult>)> {
+                        if is_cancelled() {
+                            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                        }
+                        let res = StatEngine::compute_cancellable(
+                            db,
+                            &reg,
+                            &Subject::player(pid),
+                            query,
+                            &stat_keys,
+                            is_cancelled,
+                        )?;
+                        Ok((pid, res))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+        per_pid.into_iter().collect()
+    } else {
+        StatEngine::compute_per_player_cancellable(
+            db,
+            &reg,
+            query,
+            &stat_keys,
+            0,
+            Some(&pid_set),
+            is_cancelled,
+        )?
+    };
 
     // Pass 2: ONE parallel superchunk event pass extracting behavioral/sizing/ranges for ALL target players!
     let compiled = query.compile(&Subject::AllPlayers);
@@ -1816,6 +1861,33 @@ mod ws4_parity_tests {
         let batched_hu = extract_fingerprints_batch(&db, &[id_a, id_g], &hu_filter).unwrap();
         for (got, &pid) in batched_hu.iter().zip([id_a, id_g].iter()) {
             let single = extract_player_fingerprint(&db, pid, &hu_filter).unwrap();
+            assert_eq!(got.hands, single.hands);
+            assert_eq!(got.pre_stats, single.pre_stats);
+            assert_eq!(got.post_stats, single.post_stats);
+            assert_eq!(got.pre_ranges, single.pre_ranges);
+            assert_eq!(got.open_sizes, single.open_sizes);
+            assert_eq!(got.post_sizes, single.post_sizes);
+            assert_eq!(got.post_by_hand, single.post_by_hand);
+        }
+
+        // Also test sparse batch path (`total_est_hands * 16 < total_db_player_hands`)
+        // by ingesting background hands for unrelated players and comparing against single extraction.
+        let mut bg = Vec::new();
+        for i in 0..80 {
+            bg.push(mk_sim_hand(
+                &format!("bg_{i}"),
+                1_750_300_000 + i * 60,
+                &format!("BgA_{}", i % 5),
+                &format!("BgB_{}", i % 5),
+                Some(&format!("BgC_{}", i % 5)),
+                3,
+            ));
+        }
+        db.ingest_hands("sim_bg.txt", bg, vec![]).unwrap();
+        let batched_sparse =
+            extract_fingerprints_batch(&db, &[id_g, id_a], &QueryFilter::new()).unwrap();
+        for (got, &pid) in batched_sparse.iter().zip([id_g, id_a].iter()) {
+            let single = extract_player_fingerprint(&db, pid, &QueryFilter::new()).unwrap();
             assert_eq!(got.hands, single.hands);
             assert_eq!(got.pre_stats, single.pre_stats);
             assert_eq!(got.post_stats, single.post_stats);
