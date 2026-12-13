@@ -3183,7 +3183,7 @@ pub async fn evaluate_popup(
             HashMap::new()
         } else {
             let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
-            StatEngine::compute_cancellable_with_cache(
+            StatEngine::compute_popup_cancellable_with_cache(
                 &db,
                 &cached.registry,
                 &subject,

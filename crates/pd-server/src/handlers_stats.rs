@@ -2437,6 +2437,79 @@ pub async fn stats_by_player(
         }
 
         let id_refs: Vec<&str> = resolved_ids.iter().map(|(_, rid)| rid.as_str()).collect();
+        if let Some(mut compact) = StatEngine::compute_per_player_compact_cancellable(
+            &db,
+            &reg,
+            &query_filter,
+            &id_refs,
+            min_hands,
+            only_pids.as_ref(),
+            &is_aborted,
+        )? {
+            let mut rows = Vec::with_capacity(compact.len());
+            let mut push_compact = |pid, hands, label, cells: &[pd_stats::CompactStatCell]| {
+                let (room, name) = player_label(&db, pid, label);
+                let mut stats_out = std::collections::BTreeMap::new();
+                for ((raw_key, _), c) in resolved_ids.iter().zip(cells.iter()) {
+                    stats_out.insert(
+                        raw_key.clone(),
+                        PlayerStatCellDto {
+                            value: c.value,
+                            pct: c.pct,
+                            actions: c.actions,
+                            opps: c.opps,
+                            ev_from_node_bb_total: c.ev_from_node_bb_total,
+                            net_bb_total: c.net_bb_total,
+                        },
+                    );
+                }
+                rows.push(PlayerStatsRowDto {
+                    player_id: pid,
+                    room,
+                    name,
+                    hands,
+                    stats: stats_out,
+                });
+            };
+            let mut cell_buf = Vec::with_capacity(resolved_ids.len());
+            if compact.len() <= 2_000 {
+                let ids = compact.player_ids();
+                let summaries = selected_summaries(&db, &ids);
+                let mut names = db.player_names_batch(&ids);
+                for pid in ids {
+                    if compact.take_player_cells(pid, &mut cell_buf) {
+                        let hands = summaries.get(&pid).map_or(0, |s| s.hands);
+                        push_compact(pid, hands, names.remove(&pid), &cell_buf);
+                    }
+                }
+            } else {
+                let sum_page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
+                    room_id: None,
+                    name_contains: None,
+                    min_hands: if min_hands > 0 { Some(min_hands) } else { None },
+                    sort_by: "hands",
+                    limit: 5_000_000,
+                    offset: 0,
+                })?;
+                for r in sum_page.rows {
+                    if compact.take_player_cells(r.player_id, &mut cell_buf) {
+                        let label = (pd_model::Room::from_u8(r.room_id), r.name);
+                        push_compact(r.player_id, r.summary.hands, Some(label), &cell_buf);
+                    }
+                }
+                compact.for_each_remaining(|pid, cells| {
+                    push_compact(pid, 0, None, cells);
+                });
+            }
+            rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
+            let total_players = rows.len();
+            return Ok(StatsByPlayerResponse {
+                eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                total_players,
+                players: rows,
+            });
+        }
+
         let mut by_player = StatEngine::compute_per_player_cancellable(
             &db,
             &reg,
