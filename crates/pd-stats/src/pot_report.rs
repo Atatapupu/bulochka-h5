@@ -8,7 +8,7 @@ use crate::vm::{
     POOL_EVENT_SUPERCHUNK_BLOCKS,
 };
 use pd_model::{
-    ev_flags, pf_flags, ActionKind, Card, Currency, EventV2Rec, GameFormat, HandRec,
+    ev_flags, hand_flags, pf_flags, ActionKind, Card, Currency, EventV2Rec, GameFormat, HandRec,
     PlayerHandRec, Position, Room, Units,
 };
 use pd_storage::{Database, SegmentReader};
@@ -636,10 +636,66 @@ struct BucketAcc {
     wwsf_won_count: u64,
     min_net_bb: f64,
     max_net_bb: f64,
+    /// Fast scalar floor (`f64::NEG_INFINITY` until `sample_floor` is `Some`) for 1-cycle reject.
+    sample_floor_score: f64,
     /// Deterministic bounded sample prioritized by `|net_bb|` (score, hand_uid).
     samples: Vec<(f64, u64)>,
     /// Worst retained rank after a trim with a full set of distinct hands.
     sample_floor: Option<(f64, u64)>,
+}
+
+/// Precomputed branchless per-seat delta shared across all buckets receiving the same seat.
+#[derive(Clone, Copy)]
+struct BucketSeatDelta {
+    hand_uid: u64,
+    net_bb: f64,
+    net_bb_sq: f64,
+    ev_bb: f64,
+    sd_bb: f64,
+    nsd_bb: f64,
+    pot_bb: f64,
+    invested_bb: f64,
+    sample_score: f64,
+    net_units: i128,
+    won: u64,
+    lost: u64,
+    vpip: u64,
+    pfr: u64,
+    saw_flop_any: u64,
+    saw_flop: u64,
+    wtsd: u64,
+    wwsf_won: u64,
+    is_cash: bool,
+    currency: u8,
+}
+
+impl BucketSeatDelta {
+    #[inline(always)]
+    fn from_analyzed(h: &AnalyzedHand) -> Self {
+        let postflop_saw_flop = h.saw_flop && !h.allin_preflop;
+        Self {
+            hand_uid: h.hand_uid,
+            net_bb: h.net_bb,
+            net_bb_sq: h.net_bb * h.net_bb,
+            ev_bb: h.ev_bb,
+            sd_bb: if h.went_to_sd { h.net_bb } else { 0.0 },
+            nsd_bb: if h.went_to_sd { 0.0 } else { h.net_bb },
+            pot_bb: h.pot_bb,
+            invested_bb: h.invested_bb,
+            sample_score: h.net_bb.abs() + h.pot_bb * 0.01,
+            net_units: h.net_units as i128,
+            won: u64::from(h.net_bb > 1e-9),
+            lost: u64::from(h.net_bb < -1e-9),
+            vpip: u64::from(h.vpip),
+            pfr: u64::from(h.pfr),
+            saw_flop_any: u64::from(h.saw_flop),
+            saw_flop: u64::from(postflop_saw_flop),
+            wtsd: u64::from(postflop_saw_flop && h.went_to_sd),
+            wwsf_won: u64::from(postflop_saw_flop && h.wwsf_won),
+            is_cash: h.is_cash,
+            currency: h.currency,
+        }
+    }
 }
 
 impl BucketAcc {
@@ -668,87 +724,78 @@ impl BucketAcc {
             wwsf_won_count: 0,
             min_net_bb: f64::INFINITY,
             max_net_bb: f64::NEG_INFINITY,
+            sample_floor_score: f64::NEG_INFINITY,
             samples: Vec::new(),
             sample_floor: None,
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn add(&mut self, h: &AnalyzedHand, sample_cap: usize) {
+        let delta = BucketSeatDelta::from_analyzed(h);
+        self.add_delta(&delta, sample_cap);
+    }
+
+    #[inline(always)]
+    fn add_delta(&mut self, d: &BucketSeatDelta, sample_cap: usize) {
         self.hands += 1;
-        self.net_bb_sum += h.net_bb;
-        self.net_bb_sq_sum += h.net_bb * h.net_bb;
-        self.ev_bb_sum += h.ev_bb;
-        if h.went_to_sd {
-            self.sd_bb_sum += h.net_bb;
-        } else {
-            self.nsd_bb_sum += h.net_bb;
-        }
-        if h.is_cash {
+        self.net_bb_sum += d.net_bb;
+        self.net_bb_sq_sum += d.net_bb_sq;
+        self.ev_bb_sum += d.ev_bb;
+        self.sd_bb_sum += d.sd_bb;
+        self.nsd_bb_sum += d.nsd_bb;
+        if d.is_cash {
             self.cash_hands += 1;
-            self.cash_net_units_sum += h.net_units as i128;
+            self.cash_net_units_sum += d.net_units;
             if !self.cash_mixed_currency {
                 match self.cash_currency {
-                    None => self.cash_currency = Some(h.currency),
-                    Some(c) if c == h.currency => {}
+                    None => self.cash_currency = Some(d.currency),
+                    Some(c) if c == d.currency => {}
                     Some(_) => self.cash_mixed_currency = true,
                 }
             }
         }
-        self.pot_bb_sum += h.pot_bb;
-        if h.pot_bb > self.max_pot_bb {
-            self.max_pot_bb = h.pot_bb;
-        }
-        self.invested_bb_sum += h.invested_bb;
-        if h.net_bb > 1e-9 {
-            self.won_hands += 1;
-        } else if h.net_bb < -1e-9 {
-            self.lost_hands += 1;
-        }
-        if h.vpip {
-            self.vpip_count += 1;
-        }
-        if h.pfr {
-            self.pfr_count += 1;
-        }
-        if h.saw_flop {
-            self.saw_flop_any_count += 1;
-        }
-        if h.saw_flop && !h.allin_preflop {
-            self.saw_flop_count += 1;
-            if h.went_to_sd {
-                self.wtsd_count += 1;
-            }
-            if h.wwsf_won {
-                self.wwsf_won_count += 1;
-            }
-        }
-        if h.net_bb < self.min_net_bb {
-            self.min_net_bb = h.net_bb;
-        }
-        if h.net_bb > self.max_net_bb {
-            self.max_net_bb = h.net_bb;
-        }
-        if sample_cap > 0 {
-            let score = h.net_bb.abs() + h.pot_bb * 0.01;
-            self.push_sample((score, h.hand_uid), sample_cap);
+        self.pot_bb_sum += d.pot_bb;
+        self.max_pot_bb = self.max_pot_bb.max(d.pot_bb);
+        self.invested_bb_sum += d.invested_bb;
+        self.won_hands += d.won;
+        self.lost_hands += d.lost;
+        self.vpip_count += d.vpip;
+        self.pfr_count += d.pfr;
+        self.saw_flop_any_count += d.saw_flop_any;
+        self.saw_flop_count += d.saw_flop;
+        self.wtsd_count += d.wtsd;
+        self.wwsf_won_count += d.wwsf_won;
+        self.min_net_bb = self.min_net_bb.min(d.net_bb);
+        self.max_net_bb = self.max_net_bb.max(d.net_bb);
+        if sample_cap > 0 && !(d.sample_score < self.sample_floor_score) {
+            self.push_sample_cold((d.sample_score, d.hand_uid), sample_cap);
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn push_sample(&mut self, item: (f64, u64), cap: usize) {
-        // Once cap distinct hands outrank an item, later inserts and merges cannot
-        // make it competitive. Never take the floor from an untrimmed buffer.
-        if self.samples.len() >= cap * 2 {
-            trim_top_samples(&mut self.samples, cap);
-            self.sample_floor = self.samples.get(cap - 1).copied();
+        if cap > 0 && !(item.0 < self.sample_floor_score) {
+            self.push_sample_cold(item, cap);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_sample_cold(&mut self, item: (f64, u64), cap: usize) {
         if let Some(floor) = &self.sample_floor {
             if cmp_sample_desc(&item, floor) != Ordering::Less {
                 return;
             }
         }
         self.samples.push(item);
+        if self.samples.len() >= cap * 2 {
+            trim_top_samples(&mut self.samples, cap);
+            self.sample_floor = self.samples.get(cap - 1).copied();
+            self.sample_floor_score = self.sample_floor.map_or(f64::NEG_INFINITY, |(s, _)| s);
+        }
     }
 
     fn merge(&mut self, other: Self, sample_cap: usize) {
@@ -797,6 +844,57 @@ impl BucketAcc {
             self.samples.extend(other.samples);
             trim_top_samples(&mut self.samples, sample_cap);
             self.sample_floor = self.samples.get(sample_cap - 1).copied();
+            self.sample_floor_score = self.sample_floor.map_or(f64::NEG_INFINITY, |(s, _)| s);
+        }
+    }
+
+    fn merge_ref(&mut self, other: &Self, sample_cap: usize) {
+        if other.hands == 0 {
+            return;
+        }
+        self.hands += other.hands;
+        self.net_bb_sum += other.net_bb_sum;
+        self.net_bb_sq_sum += other.net_bb_sq_sum;
+        self.ev_bb_sum += other.ev_bb_sum;
+        self.sd_bb_sum += other.sd_bb_sum;
+        self.nsd_bb_sum += other.nsd_bb_sum;
+        if other.cash_hands > 0 {
+            self.cash_hands += other.cash_hands;
+            self.cash_net_units_sum += other.cash_net_units_sum;
+            if other.cash_mixed_currency {
+                self.cash_mixed_currency = true;
+            } else if !self.cash_mixed_currency {
+                match (self.cash_currency, other.cash_currency) {
+                    (None, c) => self.cash_currency = c,
+                    (Some(a), Some(b)) if a != b => self.cash_mixed_currency = true,
+                    _ => {}
+                }
+            }
+        }
+        self.pot_bb_sum += other.pot_bb_sum;
+        if other.max_pot_bb > self.max_pot_bb {
+            self.max_pot_bb = other.max_pot_bb;
+        }
+        self.invested_bb_sum += other.invested_bb_sum;
+        self.won_hands += other.won_hands;
+        self.lost_hands += other.lost_hands;
+        self.vpip_count += other.vpip_count;
+        self.pfr_count += other.pfr_count;
+        self.saw_flop_any_count += other.saw_flop_any_count;
+        self.saw_flop_count += other.saw_flop_count;
+        self.wtsd_count += other.wtsd_count;
+        self.wwsf_won_count += other.wwsf_won_count;
+        if other.min_net_bb < self.min_net_bb {
+            self.min_net_bb = other.min_net_bb;
+        }
+        if other.max_net_bb > self.max_net_bb {
+            self.max_net_bb = other.max_net_bb;
+        }
+        if sample_cap > 0 && !other.samples.is_empty() {
+            self.samples.extend_from_slice(&other.samples);
+            trim_top_samples(&mut self.samples, sample_cap);
+            self.sample_floor = self.samples.get(sample_cap - 1).copied();
+            self.sample_floor_score = self.sample_floor.map_or(f64::NEG_INFINITY, |(s, _)| s);
         }
     }
 
@@ -2152,22 +2250,27 @@ pub struct CachedPotHandIndex {
     pub hands: Vec<CachedPotHand>,
 }
 
+const MAX_EDGE_BUCKETS: usize = 13;
+
 struct ReportState {
     scanned: u64,
     matched: u64,
     collect_index: bool,
     index_overflowed: bool,
+    summary_from_by_pos: bool,
+    n_stack_buckets: usize,
+    n_pot_buckets: usize,
     local_cache_quota: usize,
     cached_hands: Vec<CachedPotHand>,
     mtt_stubs: Vec<MttHandStub>,
     summary: BucketAcc,
-    by_pos: Vec<BucketAcc>,      // len 12, indexed by Position as u8 (0..=11)
-    by_stack: Vec<BucketAcc>,
-    by_pot: Vec<BucketAcc>,
-    by_pot_type: Vec<BucketAcc>, // len 9
-    by_stas: Vec<BucketAcc>,     // len 6
-    by_hand_strength: Vec<BucketAcc>, // len H2N_STRENGTH_SLOTS
-    by_br_stage: Vec<BucketAcc>, // len 11 (rush, mystery_ft, flipout, mystery_ft_9..mystery_ft_2)
+    by_pos: Box<[BucketAcc; 12]>, // len 12, indexed by Position as u8 (0..=11)
+    by_stack: Box<[BucketAcc; MAX_EDGE_BUCKETS]>,
+    by_pot: Box<[BucketAcc; MAX_EDGE_BUCKETS]>,
+    by_pot_type: Box<[BucketAcc; 9]>, // len 9
+    by_stas: Box<[BucketAcc; 6]>,     // len 6
+    by_hand_strength: Box<[BucketAcc; crate::distributions::H2N_STRENGTH_SLOTS]>,
+    by_br_stage: Box<[BucketAcc; 11]>, // len 11 (rush, mystery_ft, flipout, mystery_ft_9..mystery_ft_2)
     hand_strength_unknown: BucketAcc,
     top_won: TopHandBuf,
     top_lost: TopHandBuf,
@@ -2177,51 +2280,34 @@ struct ReportState {
 
 impl ReportState {
     fn new_boxed(n_stack_buckets: usize, n_pot_buckets: usize, collect_index: bool) -> Box<Self> {
-        let mut by_pos = Vec::with_capacity(12);
-        for _ in 0..12 {
-            by_pos.push(BucketAcc::new());
-        }
-        let mut by_stack = Vec::with_capacity(n_stack_buckets);
-        for _ in 0..n_stack_buckets {
-            by_stack.push(BucketAcc::new());
-        }
-        let mut by_pot = Vec::with_capacity(n_pot_buckets);
-        for _ in 0..n_pot_buckets {
-            by_pot.push(BucketAcc::new());
-        }
-        let mut by_pot_type = Vec::with_capacity(9);
-        for _ in 0..9 {
-            by_pot_type.push(BucketAcc::new());
-        }
-        let mut by_stas = Vec::with_capacity(6);
-        for _ in 0..6 {
-            by_stas.push(BucketAcc::new());
-        }
-        let mut by_hand_strength =
-            Vec::with_capacity(crate::distributions::H2N_STRENGTH_SLOTS);
-        for _ in 0..crate::distributions::H2N_STRENGTH_SLOTS {
-            by_hand_strength.push(BucketAcc::new());
-        }
-        let mut by_br_stage = Vec::with_capacity(11);
-        for _ in 0..11 {
-            by_br_stage.push(BucketAcc::new());
-        }
+        Self::new_boxed_with_summary(n_stack_buckets, n_pot_buckets, collect_index, false)
+    }
+
+    fn new_boxed_with_summary(
+        n_stack_buckets: usize,
+        n_pot_buckets: usize,
+        collect_index: bool,
+        summary_from_by_pos: bool,
+    ) -> Box<Self> {
         Box::new(Self {
             scanned: 0,
             matched: 0,
             collect_index,
             index_overflowed: false,
+            summary_from_by_pos,
+            n_stack_buckets: n_stack_buckets.min(MAX_EDGE_BUCKETS),
+            n_pot_buckets: n_pot_buckets.min(MAX_EDGE_BUCKETS),
             local_cache_quota: 0,
             cached_hands: Vec::new(),
             mtt_stubs: Vec::new(),
             summary: BucketAcc::new(),
-            by_pos,
-            by_stack,
-            by_pot,
-            by_pot_type,
-            by_stas,
-            by_hand_strength,
-            by_br_stage,
+            by_pos: Box::new(std::array::from_fn(|_| BucketAcc::new())),
+            by_stack: Box::new(std::array::from_fn(|_| BucketAcc::new())),
+            by_pot: Box::new(std::array::from_fn(|_| BucketAcc::new())),
+            by_pot_type: Box::new(std::array::from_fn(|_| BucketAcc::new())),
+            by_stas: Box::new(std::array::from_fn(|_| BucketAcc::new())),
+            by_hand_strength: Box::new(std::array::from_fn(|_| BucketAcc::new())),
+            by_br_stage: Box::new(std::array::from_fn(|_| BucketAcc::new())),
             hand_strength_unknown: BucketAcc::new(),
             top_won: TopHandBuf::new(),
             top_lost: TopHandBuf::new(),
@@ -2254,26 +2340,38 @@ impl ReportState {
         if other.matched == 0 {
             return;
         }
-        self.summary.merge(other.summary, sample_cap);
-        for (a, b) in self.by_pos.iter_mut().zip(other.by_pos) {
+        if !self.summary_from_by_pos {
+            self.summary.merge(other.summary, sample_cap);
+        }
+        for (a, b) in self.by_pos.iter_mut().zip(other.by_pos.into_iter()) {
             a.merge(b, sample_cap);
         }
-        for (a, b) in self.by_stack.iter_mut().zip(other.by_stack) {
+        for (a, b) in self.by_stack[..self.n_stack_buckets]
+            .iter_mut()
+            .zip(other.by_stack.into_iter().take(self.n_stack_buckets))
+        {
             a.merge(b, sample_cap);
         }
-        for (a, b) in self.by_pot.iter_mut().zip(other.by_pot) {
+        for (a, b) in self.by_pot[..self.n_pot_buckets]
+            .iter_mut()
+            .zip(other.by_pot.into_iter().take(self.n_pot_buckets))
+        {
             a.merge(b, sample_cap);
         }
-        for (a, b) in self.by_pot_type.iter_mut().zip(other.by_pot_type) {
+        for (a, b) in self.by_pot_type.iter_mut().zip(other.by_pot_type.into_iter()) {
             a.merge(b, sample_cap);
         }
-        for (a, b) in self.by_stas.iter_mut().zip(other.by_stas) {
+        for (a, b) in self.by_stas.iter_mut().zip(other.by_stas.into_iter()) {
             a.merge(b, sample_cap);
         }
-        for (a, b) in self.by_hand_strength.iter_mut().zip(other.by_hand_strength) {
+        for (a, b) in self
+            .by_hand_strength
+            .iter_mut()
+            .zip(other.by_hand_strength.into_iter())
+        {
             a.merge(b, sample_cap);
         }
-        for (a, b) in self.by_br_stage.iter_mut().zip(other.by_br_stage) {
+        for (a, b) in self.by_br_stage.iter_mut().zip(other.by_br_stage.into_iter()) {
             a.merge(b, sample_cap);
         }
         self.hand_strength_unknown
@@ -2312,14 +2410,13 @@ fn sanitize_edges(raw: &[f64], fallback: &[f64]) -> Vec<f64> {
     edges
 }
 
-#[inline]
+#[inline(always)]
 fn find_edge_bucket(val: f64, edges: &[f64]) -> usize {
-    for (i, &e) in edges.iter().enumerate() {
-        if val < e {
-            return i;
-        }
+    let mut idx = 0usize;
+    for &e in edges {
+        idx += usize::from(val >= e);
     }
-    edges.len()
+    idx
 }
 
 fn fmt_edge_num(v: f64) -> String {
@@ -2720,7 +2817,10 @@ fn record_matched_hand(
             });
         }
     }
-    st.summary.add(a, sample_cap);
+    let delta = BucketSeatDelta::from_analyzed(a);
+    if !st.summary_from_by_pos {
+        st.summary.add_delta(&delta, sample_cap);
+    }
 
     if spec.sections.by_position {
         let p_idx = if (a.hero_pos_u8 as usize) < st.by_pos.len() {
@@ -2728,53 +2828,54 @@ fn record_matched_hand(
         } else {
             0
         };
-        st.by_pos[p_idx].add(a, sample_cap);
+        st.by_pos[p_idx].add_delta(&delta, sample_cap);
     }
     if spec.sections.by_stack {
         let s_idx = find_edge_bucket(a.stack_bb, stack_edges);
-        if let Some(b) = st.by_stack.get_mut(s_idx) {
-            b.add(a, sample_cap);
+        if s_idx < st.n_stack_buckets {
+            st.by_stack[s_idx].add_delta(&delta, sample_cap);
         }
     }
     if spec.sections.by_pot_size {
         let p_idx = find_edge_bucket(a.pot_bb, pot_edges);
-        if let Some(b) = st.by_pot.get_mut(p_idx) {
-            b.add(a, sample_cap);
+        if p_idx < st.n_pot_buckets {
+            st.by_pot[p_idx].add_delta(&delta, sample_cap);
         }
     }
     if spec.sections.by_pot_type {
         if !a.saw_flop {
-            st.by_pot_type[8].add(a, sample_cap);
+            st.by_pot_type[8].add_delta(&delta, sample_cap);
         } else {
             let is_mw = a.players_on_flop >= 3;
             match a.pot_type {
                 PotTypeFilter::Srp => {
-                    st.by_pot_type[if is_mw { 1 } else { 0 }].add(a, sample_cap);
+                    st.by_pot_type[if is_mw { 1 } else { 0 }].add_delta(&delta, sample_cap);
                 }
                 PotTypeFilter::ThreeBet => {
-                    st.by_pot_type[if is_mw { 3 } else { 2 }].add(a, sample_cap);
+                    st.by_pot_type[if is_mw { 3 } else { 2 }].add_delta(&delta, sample_cap);
                 }
                 PotTypeFilter::FourBetPlus => {
-                    st.by_pot_type[4].add(a, sample_cap);
+                    st.by_pot_type[4].add_delta(&delta, sample_cap);
                 }
                 PotTypeFilter::Limped | PotTypeFilter::Unopened => {
-                    st.by_pot_type[6].add(a, sample_cap);
+                    st.by_pot_type[6].add_delta(&delta, sample_cap);
                 }
                 PotTypeFilter::Bvb => {}
             }
             if is_mw {
-                st.by_pot_type[7].add(a, sample_cap);
+                st.by_pot_type[7].add_delta(&delta, sample_cap);
             }
         }
         if a.is_bvb {
-            st.by_pot_type[5].add(a, sample_cap);
+            st.by_pot_type[5].add_delta(&delta, sample_cap);
         }
     }
     if spec.sections.by_stas_filters && a.stas_mask != 0 {
-        for (i, tag) in StasFilterTag::ALL.iter().enumerate() {
-            if (a.stas_mask & tag.bit()) != 0 {
-                st.by_stas[i].add(a, sample_cap);
-            }
+        let mut m = a.stas_mask & 0x3F;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            st.by_stas[i].add_delta(&delta, sample_cap);
+            m &= m - 1;
         }
     }
     if spec.sections.by_hand_strength {
@@ -2782,20 +2883,20 @@ fn record_matched_hand(
             .strength_slot
             .filter(|&s| (s as usize) < st.by_hand_strength.len())
         {
-            st.by_hand_strength[slot as usize].add(a, sample_cap);
+            st.by_hand_strength[slot as usize].add_delta(&delta, sample_cap);
         } else {
-            st.hand_strength_unknown.add(a, sample_cap);
+            st.hand_strength_unknown.add_delta(&delta, sample_cap);
         }
     }
     if spec.sections.by_br_stage && a.br_stage_u8 != 0 {
         match a.br_stage_u8 {
-            1 => st.by_br_stage[0].add(a, sample_cap),
-            2 => st.by_br_stage[2].add(a, sample_cap),
+            1 => st.by_br_stage[0].add_delta(&delta, sample_cap),
+            2 => st.by_br_stage[2].add_delta(&delta, sample_cap),
             3 => {
-                st.by_br_stage[1].add(a, sample_cap);
+                st.by_br_stage[1].add_delta(&delta, sample_cap);
                 if (2..=9).contains(&a.n_players) {
                     let idx = 3 + (9 - a.n_players) as usize;
-                    st.by_br_stage[idx].add(a, sample_cap);
+                    st.by_br_stage[idx].add_delta(&delta, sample_cap);
                 }
             }
             _ => {}
@@ -2986,6 +3087,841 @@ pub fn compute_pot_report_with_index_cancellable<F: Fn() -> bool + Sync>(
     )
 }
 
+#[inline(always)]
+fn canonical_hero_position_raw(
+    n_players: u8,
+    hand_dead_sb: bool,
+    raw_pos: u8,
+    pf_flags_val: u64,
+) -> u8 {
+    if n_players == 2 && raw_pos == Position::Btn as u8 {
+        return Position::Sb as u8;
+    }
+    if n_players <= 2 {
+        return raw_pos;
+    }
+    let has_dead_sb = hand_dead_sb || (pf_flags_val & pf_flags::DEAD_SB_HAND) != 0;
+    let m = if has_dead_sb {
+        n_players.saturating_sub(2)
+    } else {
+        n_players.saturating_sub(3)
+    };
+    match (m, raw_pos) {
+        (4, p) if p == Position::Utg as u8 => Position::Utg2 as u8,
+        (5, p) if p == Position::Utg as u8 => Position::Utg1 as u8,
+        (5, p) if p == Position::Utg1 as u8 => Position::Utg2 as u8,
+        _ => raw_pos,
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn make_top_hand_from_hot(
+    hand: &HandRec,
+    player_id: u64,
+    seat_idx: u8,
+    hero_pos_u8: u8,
+    pot_bb: f64,
+    net_bb: f64,
+    ev_bb: f64,
+    postflop_net_bb: f64,
+    invested_bb: f64,
+    stack_bb: f64,
+    pot_type: PotTypeFilter,
+    is_bvb: bool,
+    players_on_flop: u8,
+    allin_preflop: bool,
+    went_to_sd: bool,
+    busted: bool,
+    net_units: i64,
+    pot_units: i64,
+    is_tourney: bool,
+) -> PotTopHand {
+    let board_len = (hand.board_lens[0] as usize).min(5);
+    let bi_known = is_tourney && hand.buyin_is_known();
+    PotTopHand {
+        hand_uid: hand.hand_uid,
+        player_id,
+        seat_idx,
+        timestamp_utc: hand.timestamp_utc,
+        position: Position::from_u8(hero_pos_u8).as_str().to_string(),
+        hole_cards: Vec::new(),
+        board: format_card_bytes(&hand.boards[..board_len]),
+        pot_bb: round2(pot_bb),
+        net_bb: round2(net_bb),
+        ev_bb: round2(ev_bb),
+        postflop_net_bb: round2(postflop_net_bb),
+        invested_bb: round2(invested_bb),
+        stack_bb: round2(stack_bb),
+        pot_type: if is_bvb && pot_type == PotTypeFilter::Srp {
+            "BvB SRP".to_string()
+        } else {
+            pot_type.label().to_string()
+        },
+        players_on_flop,
+        allin_preflop,
+        went_to_sd,
+        busted,
+        bb_units: hand.bb_units,
+        sb_units: hand.sb_units,
+        ante_units: hand.ante_units,
+        net_units,
+        pot_units,
+        currency: if is_tourney {
+            "chips".to_string()
+        } else {
+            currency_code_str(hand.currency).to_string()
+        },
+        buyin_cents: if bi_known { hand.buyin_cents } else { 0 },
+        buyin_usd_cents: if bi_known { hand.buyin_usd_cents() } else { 0 },
+        buyin_currency: if bi_known {
+            currency_code_str(hand.buyin_currency).to_string()
+        } else {
+            String::new()
+        },
+        buyin_known: bi_known,
+        room_id: hand.room_id,
+        game_format: hand.format,
+    }
+}
+
+/// Fused hand-outer / seat-inner direct accumulator for Pool Path A (`pot_meta.bin` +
+/// `hand_seats_hot.bin`, `!collect_index && strength_street_opt.is_none() && !has_overlays`).
+/// Computes all hand-level derived fields, bucket indices, and `pot_meta` decoding ONCE per hand
+/// (6x less work), eliminates `PlayerHandRec` + `AnalyzedHand` construction and unused divisions,
+/// and accumulates directly into branchless `ReportState` buckets with 0-diff parity.
+#[allow(clippy::too_many_arguments)]
+fn eval_hot_pot_meta_hand_range(
+    seg_idx: u32,
+    seg: &SegmentReader,
+    hands: &[HandRec],
+    hot: &pd_storage::HandSeatsHotView<'_>,
+    meta: &pot_meta_sidecar::PotMetaSegment,
+    h_start: usize,
+    h_end: usize,
+    spec: &PotReportSpec,
+    compiled_filter: &crate::query::CompiledFilter,
+    large_matcher: Option<&ExplicitMemberMatcher>,
+    stage_base: Option<&StageBaseStacks>,
+    has_tombstones: bool,
+    tombstoned: &HashSet<u32>,
+    req_pf_flags: u64,
+    required_stas_mask: u8,
+    allin_mode: AllInMode,
+    stack_edges: &[f64],
+    pot_edges: &[f64],
+    sample_cap: usize,
+    top_cap: usize,
+    total_cached_hands: &AtomicUsize,
+    cancel_flag: &AtomicBool,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    st: &mut ReportState,
+) -> Result<()> {
+    let upload_ids_col = hot.upload_ids_col();
+    let player_ids = hot.player_ids();
+    let preflop_flags = hot.preflop_flags();
+    let packed = hot.packed();
+    let fin = hot.fin();
+
+    let has_pos_filter = compiled_filter.pos_mask != 0;
+    let exclude_walks = compiled_filter.exclude_walks;
+    let only_with_hole_cards = compiled_filter.only_with_hole_cards;
+    let has_hand_stack_filters = !compiled_filter.hand_stack_filters.is_empty();
+    let need_stage_x = stage_base.is_some();
+
+    let has_any_spec_filter = spec.vpip_only
+        || spec.went_to_sd != TriFilter::Any
+        || spec.saw_flop != TriFilter::Any
+        || spec.allin_preflop != TriFilter::Any
+        || spec.busted_only
+        || spec.flop_players != FlopPlayersFilter::Any
+        || !spec.pot_types.is_empty()
+        || required_stas_mask != 0
+        || spec.min_stack_bb.is_some()
+        || spec.max_stack_bb.is_some()
+        || spec.min_pot_bb.is_some()
+        || spec.max_pot_bb.is_some()
+        || spec.min_invested_bb.is_some()
+        || spec.max_invested_bb.is_some()
+        || spec.min_won_bb.is_some()
+        || spec.min_lost_bb.is_some()
+        || spec.min_abs_net_bb.is_some()
+        || spec.min_stage_x.is_some()
+        || spec.max_stage_x.is_some();
+
+    let pot_types_has_bvb = spec.pot_types.contains(&PotTypeFilter::Bvb);
+    let sec_pos = spec.sections.by_position;
+    let sec_stack = spec.sections.by_stack;
+    let sec_pot = spec.sections.by_pot_size;
+    let sec_pot_type = spec.sections.by_pot_type;
+    let sec_stas = spec.sections.by_stas_filters;
+    let sec_br = spec.sections.by_br_stage;
+    let sec_top = spec.sections.top_hands && top_cap > 0;
+    let need_stas = sec_stas || required_stas_mask != 0;
+    let need_stack_bb = sec_stack || spec.min_stack_bb.is_some() || spec.max_stack_bb.is_some();
+    let stack_is_effective = spec.stack_basis == PotReportStackBasis::Effective;
+    let summary_from_by_pos = st.summary_from_by_pos;
+    let n_stack_buckets = st.n_stack_buckets;
+    let n_pot_buckets = st.n_pot_buckets;
+    let mut ev_cursor: Option<EventSuperchunkCursor<'_>> = None;
+
+    for h_idx in h_start..h_end {
+        if ((h_idx - h_start) & 255) == 0 && pot_poll_cancel(cancel_flag, cancel) {
+            return Err(crate::error::StatsError::Cancelled);
+        }
+        let hand = &hands[h_idx];
+        if has_tombstones && tombstoned.contains(&hand.upload_id) {
+            continue;
+        }
+        if !compiled_filter.matches_hand_header(hand) {
+            continue;
+        }
+        let is_tourney = GameFormat::from_u8(hand.format).is_tournament();
+        if (spec.busted_only || need_stage_x) && !is_tourney {
+            continue;
+        }
+        let seat_range = hot.hand_seat_range(h_idx);
+        if seat_range.is_empty() {
+            continue;
+        }
+
+        // Decode hand-level `pot_meta` ONCE per hand; fall back cleanly on rare fallback hands.
+        let hm_opt = meta.hand(h_idx).filter(|hm| !hm.needs_fallback());
+        let Some(hm) = hm_opt else {
+            let cursor = ev_cursor.get_or_insert_with(|| EventSuperchunkCursor::new(seg));
+            for slot in seat_range {
+                let pid = player_ids[slot];
+                if let Some(m) = large_matcher {
+                    if !m.matches(pid, hand.timestamp_utc) {
+                        continue;
+                    }
+                }
+                if req_pf_flags != 0 && (preflop_flags[slot] & req_pf_flags) != req_pf_flags {
+                    continue;
+                }
+                if has_tombstones && upload_ids_col.is_some_and(|c| tombstoned.contains(&c[slot])) {
+                    continue;
+                }
+                let rec = hot.reconstruct_player_hand_rec(h_idx as u32, slot, hand);
+                if !compiled_filter.matches_hand(hand, &rec) {
+                    continue;
+                }
+                if !passes_cheap_prefilter(hand, &rec, spec) {
+                    continue;
+                }
+                let events = cursor.read_for_hand(
+                    hand,
+                    rec.hand_local_idx,
+                    0,
+                    0,
+                    || pot_poll_cancel(cancel_flag, cancel),
+                )?;
+                let a = analyze_hand(hand, &rec, events, spec.stack_basis, allin_mode, None);
+                st.scanned += 1;
+                if passes_full_spec(&a, spec, required_stas_mask)
+                    && passes_stage_x_filter(stage_base, seg, hand, &rec, &a, spec)
+                {
+                    record_matched_hand(
+                        st,
+                        total_cached_hands,
+                        seg_idx,
+                        hand,
+                        &rec,
+                        &a,
+                        spec,
+                        stack_edges,
+                        pot_edges,
+                        sample_cap,
+                        top_cap,
+                    );
+                }
+            }
+            continue;
+        };
+
+        // Hand-level constants computed ONCE per hand instead of 6x!
+        let bb_u = hand.bb_units.max(1);
+        let bb = bb_u as f64;
+        let pot_bb = hm.final_pot_units.max(0) as f64 / bb;
+        let pot_bb_001 = pot_bb * 0.01;
+        let pot_bucket_idx = if sec_pot {
+            find_edge_bucket(pot_bb, pot_edges)
+        } else {
+            0
+        };
+        let is_cash = !is_tourney;
+        let currency = hand.currency;
+        let hand_uid = hand.hand_uid;
+        let n_players = hand.n_players;
+        let hand_dead_sb = (hand.flags & hand_flags::HAS_DEAD_SB) != 0;
+        let hand_has_flop = hand.board_lens[0] >= 3;
+        let hand_has_river = hand.board_lens[0] >= 5;
+        let has_postflop_dec = hm.has_postflop_decision();
+
+        let pot_type = if hm.pf_raises == 0 {
+            if hm.pf_limps > 0 {
+                PotTypeFilter::Limped
+            } else {
+                PotTypeFilter::Unopened
+            }
+        } else if hm.pf_raises == 1 {
+            PotTypeFilter::Srp
+        } else if hm.pf_raises == 2 {
+            PotTypeFilter::ThreeBet
+        } else {
+            PotTypeFilter::FourBetPlus
+        };
+
+        let blinds_mask = (if hm.sb_seat < 16 { 1u16 << hm.sb_seat } else { 0 })
+            | (if hm.bb_seat < 16 { 1u16 << hm.bb_seat } else { 0 });
+        let bvb_hand_ok = blinds_mask.count_ones() == 2
+            && (hm.pf_nonfold_seats_mask & !blinds_mask) == 0
+            && (hm.pf_nonfold_seats_mask & blinds_mask) != 0;
+
+        let nonfolded_pf_count = n_players.saturating_sub(hm.pf_folded_mask.count_ones() as u8);
+        let base_pf_allin_nonfolded = (hm.pf_allin_mask & !hm.pf_folded_mask).count_ones() as u8;
+        let base_players_on_flop = if hm.flop_players_from_ev >= 2 {
+            hm.flop_players_from_ev
+        } else {
+            nonfolded_pf_count.max(2)
+        };
+        let hand_is_mw = base_players_on_flop >= 3;
+        let hand_flop_pt_idx: usize = match pot_type {
+            PotTypeFilter::Srp => if hand_is_mw { 1 } else { 0 },
+            PotTypeFilter::ThreeBet => if hand_is_mw { 3 } else { 2 },
+            PotTypeFilter::FourBetPlus => 4,
+            PotTypeFilter::Limped | PotTypeFilter::Unopened => 6,
+            PotTypeFilter::Bvb => 8,
+        };
+
+        let br_stage_u8 = if sec_br {
+            hand.battle_royale_stage().map_or(0, |s| s as u8)
+        } else {
+            0
+        };
+        let bb_u128 = bb_u as i128;
+        let bb_2 = 2 * bb_u128;
+        let bb_13 = 13 * bb_u128;
+        let bb_30 = 30 * bb_u128;
+
+        // Hand-level pot_bb / pot_types filter outcome (checked ONCE per hand).
+        let hand_pot_bb_ok = spec.min_pot_bb.is_none_or(|lo| pot_bb >= lo)
+            && spec.max_pot_bb.is_none_or(|hi| pot_bb <= hi);
+        let hand_pot_type_direct_match = !spec.pot_types.is_empty()
+            && spec
+                .pot_types
+                .iter()
+                .any(|&pt| pt != PotTypeFilter::Bvb && pt == pot_type);
+        let hand_pot_types_impossible =
+            !spec.pot_types.is_empty() && !hand_pot_type_direct_match && !(pot_types_has_bvb && bvb_hand_ok);
+
+        let mut pot_may_be_top =
+            sec_top && pot_bb > 0.01 && st.largest_pots.would_accept(pot_bb);
+
+        for slot in seat_range {
+            let pid = player_ids[slot];
+            if let Some(m) = large_matcher {
+                if !m.matches(pid, hand.timestamp_utc) {
+                    continue;
+                }
+            }
+            let flags = preflop_flags[slot];
+            if req_pf_flags != 0 && (flags & req_pf_flags) != req_pf_flags {
+                continue;
+            }
+            if has_tombstones && upload_ids_col.is_some_and(|c| tombstoned.contains(&c[slot])) {
+                continue;
+            }
+            if exclude_walks && (flags & pf_flags::BB_WALK) != 0 {
+                continue;
+            }
+            let pk = packed[slot];
+            if only_with_hole_cards && pk.hole_len() == 0 {
+                continue;
+            }
+            let hero_pos_u8 =
+                canonical_hero_position_raw(n_players, hand_dead_sb, pk.position(), flags);
+            if has_pos_filter && (compiled_filter.pos_mask & (1u16 << (hero_pos_u8 & 15))) == 0 {
+                continue;
+            }
+            let f = fin[slot];
+            if has_hand_stack_filters && hand.bb_units > 0 {
+                let start_bb = f.starting_stack as f64 / hand.bb_units as f64;
+                if !compiled_filter
+                    .hand_stack_filters
+                    .iter()
+                    .all(|sf| sf.matches_bb(start_bb))
+                {
+                    continue;
+                }
+            }
+
+            let seat_idx = pk.seat_idx();
+            let Some(sv) = meta.seat_vals(&hm, seat_idx) else {
+                // Rare seat_idx >= 16 or out-of-bounds vals: exact event fallback.
+                let rec = hot.reconstruct_player_hand_rec(h_idx as u32, slot, hand);
+                if !passes_cheap_prefilter(hand, &rec, spec) {
+                    continue;
+                }
+                let cursor = ev_cursor.get_or_insert_with(|| EventSuperchunkCursor::new(seg));
+                let events = cursor.read_for_hand(
+                    hand,
+                    rec.hand_local_idx,
+                    0,
+                    0,
+                    || pot_poll_cancel(cancel_flag, cancel),
+                )?;
+                let a = analyze_hand(hand, &rec, events, spec.stack_basis, allin_mode, None);
+                st.scanned += 1;
+                if passes_full_spec(&a, spec, required_stas_mask)
+                    && passes_stage_x_filter(stage_base, seg, hand, &rec, &a, spec)
+                {
+                    record_matched_hand(
+                        st,
+                        total_cached_hands,
+                        seg_idx,
+                        hand,
+                        &rec,
+                        &a,
+                        spec,
+                        stack_edges,
+                        pot_edges,
+                        sample_cap,
+                        top_cap,
+                    );
+                }
+                continue;
+            };
+
+            let net_bb = f.net_units as f64 / bb;
+
+            // Cheap pre-filter checks (exact match to `passes_cheap_prefilter`, BEFORE `st.scanned += 1`).
+            if has_any_spec_filter {
+                if spec.vpip_only && (flags & pf_flags::VPIP) == 0 {
+                    continue;
+                }
+                if !spec.went_to_sd.matches((flags & pf_flags::WENT_TO_SD) != 0) {
+                    continue;
+                }
+                if spec.saw_flop == TriFilter::Exclude && (flags & pf_flags::SAW_FLOP) != 0 {
+                    continue;
+                }
+                if (spec.saw_flop == TriFilter::Only || spec.flop_players != FlopPlayersFilter::Any)
+                    && (flags & pf_flags::SAW_FLOP) == 0
+                    && !hand_has_flop
+                {
+                    continue;
+                }
+                if spec.busted_only && (f.starting_stack + f.net_units) > 100 {
+                    continue;
+                }
+                if spec.stas_tags.len() == 1 {
+                    let abs_net_u = (f.net_units as i128).abs();
+                    let no_flop = (flags & pf_flags::SAW_FLOP) == 0 && !hand_has_flop;
+                    let ok = match spec.stas_tags[0] {
+                        StasFilterTag::Bust => is_tourney && (f.starting_stack + f.net_units) <= 100,
+                        StasFilterTag::NetGt30 => abs_net_u > bb_30,
+                        StasFilterTag::Net2To13 => !no_flop && abs_net_u >= bb_2 && abs_net_u <= bb_13,
+                        StasFilterTag::Net13To30 => {
+                            !no_flop && abs_net_u >= bb_13 && abs_net_u <= bb_30
+                        }
+                        StasFilterTag::Way3Flop => !no_flop && n_players >= 3,
+                        StasFilterTag::AllinPf => !no_flop,
+                    };
+                    if !ok {
+                        continue;
+                    }
+                }
+                if spec.net_scope == NetThresholdScope::WholeHand {
+                    if let Some(min_w) = spec.min_won_bb {
+                        if net_bb < min_w {
+                            continue;
+                        }
+                    }
+                    if let Some(min_l) = spec.min_lost_bb {
+                        if net_bb > -min_l.abs() {
+                            continue;
+                        }
+                    }
+                    if let Some(min_abs) = spec.min_abs_net_bb {
+                        if net_bb.abs() < min_abs.abs() {
+                            continue;
+                        }
+                    }
+                }
+                if !stack_is_effective
+                    && (spec.min_stack_bb.is_some() || spec.max_stack_bb.is_some())
+                {
+                    let own_bb = f.starting_stack as f64 / bb;
+                    if let Some(lo) = spec.min_stack_bb {
+                        if own_bb < lo {
+                            continue;
+                        }
+                    }
+                    if let Some(hi) = spec.max_stack_bb {
+                        if own_bb > hi {
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            st.scanned += 1;
+
+            if has_any_spec_filter && (!hand_pot_bb_ok || hand_pot_types_impossible) {
+                continue;
+            }
+
+            let hero_bit = 1u16 << seat_idx;
+            let hero_folded_pf = (hm.pf_folded_mask & hero_bit) != 0;
+            let saw_flop = (flags & pf_flags::SAW_FLOP) != 0 || (hand_has_flop && !hero_folded_pf);
+            let allin_pf = if saw_flop {
+                let already_ai = (hm.pf_allin_mask & hero_bit) != 0;
+                let hero_strict_allin_pf = already_ai
+                    || (!hero_folded_pf
+                        && f.starting_stack > 0
+                        && (f.starting_stack - sv.inv_preflop) <= 0);
+                let extra_ai = u8::from(hero_strict_allin_pf && !already_ai && !hero_folded_pf);
+                let pf_allin_nonfolded = base_pf_allin_nonfolded + extra_ai;
+                let active_at_flop = nonfolded_pf_count.saturating_sub(pf_allin_nonfolded);
+                let any_pf_strict_allin = pf_allin_nonfolded > 0 || hero_strict_allin_pf;
+                (any_pf_strict_allin || (!has_postflop_dec && hand_has_river))
+                    && (hero_strict_allin_pf || active_at_flop <= 1)
+            } else {
+                false
+            };
+            let went_to_sd = (flags & pf_flags::WENT_TO_SD) != 0;
+            let vpip = (flags & pf_flags::VPIP) != 0;
+            let pfr = (flags & pf_flags::PFR) != 0;
+            let busted = is_tourney && (f.starting_stack + f.net_units) <= 100;
+            let is_bvb = bvb_hand_ok
+                && (hero_pos_u8 == Position::Sb as u8 || hero_pos_u8 == Position::Bb as u8);
+            let players_on_flop = if saw_flop { base_players_on_flop } else { 0 };
+            let invested_bb = if sv.inv_excl_ante > 0 {
+                sv.inv_excl_ante as f64 / bb
+            } else {
+                0.0
+            };
+            let stack_bb = if need_stack_bb || sec_top {
+                let stack_units = if stack_is_effective {
+                    if sv.first_eff_stack > 0 {
+                        sv.first_eff_stack
+                    } else {
+                        let max_other = if hm.top1_pf_seat == seat_idx {
+                            hm.top2_pf_stack
+                        } else {
+                            hm.top1_pf_stack
+                        };
+                        if max_other > 0 {
+                            f.starting_stack.min(max_other)
+                        } else {
+                            f.starting_stack
+                        }
+                    }
+                } else {
+                    f.starting_stack
+                };
+                if stack_units > 0 {
+                    stack_units as f64 / bb
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+
+            let stas_mask = if need_stas {
+                let abs_net_u = (f.net_units as i128).abs();
+                let mut m = 0u8;
+                if !allin_pf {
+                    if saw_flop {
+                        if abs_net_u >= bb_2 && abs_net_u <= bb_13 {
+                            m |= StasFilterTag::Net2To13.bit();
+                        }
+                        if abs_net_u >= bb_13 && abs_net_u <= bb_30 {
+                            m |= StasFilterTag::Net13To30.bit();
+                        }
+                        if players_on_flop == 3 {
+                            m |= StasFilterTag::Way3Flop.bit();
+                        }
+                    }
+                    if abs_net_u > bb_30 {
+                        m |= StasFilterTag::NetGt30.bit();
+                    }
+                } else {
+                    m |= StasFilterTag::AllinPf.bit();
+                }
+                if busted {
+                    m |= StasFilterTag::Bust.bit();
+                }
+                m
+            } else {
+                0
+            };
+
+            // Full spec & stage-X filter (only entered when filters exist; completely skipped for unfiltered E04!).
+            if has_any_spec_filter {
+                if !spec.saw_flop.matches(saw_flop)
+                    || !spec.allin_preflop.matches(allin_pf)
+                    || !spec.went_to_sd.matches(went_to_sd)
+                    || (spec.vpip_only && !vpip)
+                    || (spec.busted_only && !busted)
+                {
+                    continue;
+                }
+                match spec.flop_players {
+                    FlopPlayersFilter::Any => {}
+                    FlopPlayersFilter::Hu if !saw_flop || players_on_flop != 2 => continue,
+                    FlopPlayersFilter::ThreeWay if !saw_flop || players_on_flop != 3 => continue,
+                    FlopPlayersFilter::Multiway if !saw_flop || players_on_flop < 3 => continue,
+                    _ => {}
+                }
+                if !spec.pot_types.is_empty()
+                    && !(hand_pot_type_direct_match || (pot_types_has_bvb && is_bvb))
+                {
+                    continue;
+                }
+                if required_stas_mask != 0 && (stas_mask & required_stas_mask) == 0 {
+                    continue;
+                }
+                if let Some(lo) = spec.min_stack_bb {
+                    if stack_bb < lo {
+                        continue;
+                    }
+                }
+                if let Some(hi) = spec.max_stack_bb {
+                    if stack_bb > hi {
+                        continue;
+                    }
+                }
+                if let Some(lo) = spec.min_invested_bb {
+                    if invested_bb < lo {
+                        continue;
+                    }
+                }
+                if let Some(hi) = spec.max_invested_bb {
+                    if invested_bb > hi {
+                        continue;
+                    }
+                }
+                let metric_net = match spec.net_scope {
+                    NetThresholdScope::WholeHand => net_bb,
+                    NetThresholdScope::Postflop => {
+                        if (!saw_flop || allin_pf)
+                            && (spec.min_won_bb.is_some()
+                                || spec.min_lost_bb.is_some()
+                                || spec.min_abs_net_bb.is_some())
+                        {
+                            continue;
+                        }
+                        if saw_flop && !allin_pf {
+                            (f.net_units + sv.inv_preflop) as f64 / bb
+                        } else {
+                            0.0
+                        }
+                    }
+                };
+                if let Some(min_w) = spec.min_won_bb {
+                    if metric_net < min_w {
+                        continue;
+                    }
+                }
+                if let Some(min_l) = spec.min_lost_bb {
+                    if metric_net > -min_l.abs() {
+                        continue;
+                    }
+                }
+                if let Some(min_abs) = spec.min_abs_net_bb {
+                    if metric_net.abs() < min_abs.abs() {
+                        continue;
+                    }
+                }
+                if let Some(base) = stage_base {
+                    if !seg.has_tournament_hashes() {
+                        continue;
+                    }
+                    let th = seg.tournament_hash(h_idx as u32);
+                    let Some(s0) = base.get(pid, hand.room_id, th) else {
+                        continue;
+                    };
+                    if s0 <= 0 {
+                        continue;
+                    }
+                    let mut t_sum = hm.table_stack_sum as i128;
+                    let mut t_cnt = hm.table_stack_cnt;
+                    if f.starting_stack > 0 && (hm.seen_stack_mask & hero_bit) == 0 {
+                        t_sum += f.starting_stack as i128;
+                        t_cnt += 1;
+                    }
+                    let avg_table_stack_units = if t_cnt > 0 {
+                        t_sum as f64 / t_cnt as f64
+                    } else {
+                        f.starting_stack.max(0) as f64
+                    };
+                    let stage_x = avg_table_stack_units / (s0 as f64);
+                    if let Some(lo) = spec.min_stage_x {
+                        if stage_x < lo {
+                            continue;
+                        }
+                    }
+                    if let Some(hi) = spec.max_stage_x {
+                        if stage_x > hi {
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let ev_bb = f.ev_net_units as f64 / bb;
+            let postflop_saw_flop = saw_flop && !allin_pf;
+            let wwsf_won = postflop_saw_flop
+                && ((flags & (pf_flags::WWSF_WON | pf_flags::WON_ANY_POT)) != 0);
+
+            st.matched += 1;
+            let delta = BucketSeatDelta {
+                hand_uid,
+                net_bb,
+                net_bb_sq: net_bb * net_bb,
+                ev_bb,
+                sd_bb: if went_to_sd { net_bb } else { 0.0 },
+                nsd_bb: if went_to_sd { 0.0 } else { net_bb },
+                pot_bb,
+                invested_bb,
+                sample_score: net_bb.abs() + pot_bb_001,
+                net_units: f.net_units as i128,
+                won: u64::from(net_bb > 1e-9),
+                lost: u64::from(net_bb < -1e-9),
+                vpip: u64::from(vpip),
+                pfr: u64::from(pfr),
+                saw_flop_any: u64::from(saw_flop),
+                saw_flop: u64::from(postflop_saw_flop),
+                wtsd: u64::from(postflop_saw_flop && went_to_sd),
+                wwsf_won: u64::from(wwsf_won),
+                is_cash,
+                currency,
+            };
+
+            if !summary_from_by_pos {
+                st.summary.add_delta(&delta, sample_cap);
+            }
+            if sec_pos {
+                let p_idx = if (hero_pos_u8 as usize) < 12 {
+                    hero_pos_u8 as usize
+                } else {
+                    0
+                };
+                st.by_pos[p_idx].add_delta(&delta, sample_cap);
+            }
+            if sec_stack {
+                let s_idx = find_edge_bucket(stack_bb, stack_edges);
+                if s_idx < n_stack_buckets {
+                    st.by_stack[s_idx].add_delta(&delta, sample_cap);
+                }
+            }
+            if sec_pot && pot_bucket_idx < n_pot_buckets {
+                st.by_pot[pot_bucket_idx].add_delta(&delta, sample_cap);
+            }
+            if sec_pot_type {
+                if !saw_flop {
+                    st.by_pot_type[8].add_delta(&delta, sample_cap);
+                } else {
+                    if hand_flop_pt_idx < 8 {
+                        st.by_pot_type[hand_flop_pt_idx].add_delta(&delta, sample_cap);
+                    }
+                    if hand_is_mw {
+                        st.by_pot_type[7].add_delta(&delta, sample_cap);
+                    }
+                }
+                if is_bvb {
+                    st.by_pot_type[5].add_delta(&delta, sample_cap);
+                }
+            }
+            if sec_stas && stas_mask != 0 {
+                let mut m = stas_mask & 0x3F;
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    st.by_stas[i].add_delta(&delta, sample_cap);
+                    m &= m - 1;
+                }
+            }
+            if sec_br && br_stage_u8 != 0 {
+                match br_stage_u8 {
+                    1 => st.by_br_stage[0].add_delta(&delta, sample_cap),
+                    2 => st.by_br_stage[2].add_delta(&delta, sample_cap),
+                    3 => {
+                        st.by_br_stage[1].add_delta(&delta, sample_cap);
+                        if (2..=9).contains(&n_players) {
+                            let idx = 3 + (9 - n_players) as usize;
+                            st.by_br_stage[idx].add_delta(&delta, sample_cap);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if sec_top {
+                let won_hit = net_bb > 0.01 && st.top_won.would_accept(net_bb);
+                let lost_hit = !won_hit && net_bb < -0.01 && st.top_lost.would_accept(-net_bb);
+                let ev_diff = (net_bb - ev_bb).abs();
+                let ev_hit = ev_diff >= 0.5 && st.biggest_ev_diff.would_accept(ev_diff);
+                if won_hit || lost_hit || pot_may_be_top || ev_hit {
+                    let postflop_net_bb = if postflop_saw_flop {
+                        (f.net_units + sv.inv_preflop) as f64 / bb
+                    } else {
+                        0.0
+                    };
+                    let top_hand = make_top_hand_from_hot(
+                        hand,
+                        pid,
+                        seat_idx,
+                        hero_pos_u8,
+                        pot_bb,
+                        net_bb,
+                        ev_bb,
+                        postflop_net_bb,
+                        invested_bb,
+                        stack_bb,
+                        pot_type,
+                        is_bvb,
+                        players_on_flop,
+                        allin_pf,
+                        went_to_sd,
+                        busted,
+                        f.net_units,
+                        hm.final_pot_units,
+                        is_tourney,
+                    );
+                    if won_hit {
+                        st.top_won
+                            .push(top_hand.clone(), top_cap, cmp_won, |h| h.net_bb);
+                    } else if lost_hit {
+                        st.top_lost
+                            .push(top_hand.clone(), top_cap, cmp_lost, |h| -h.net_bb);
+                    }
+                    if pot_may_be_top {
+                        st.largest_pots.push(
+                            top_hand.clone(),
+                            top_cap,
+                            cmp_largest_pot,
+                            |h| h.pot_bb,
+                        );
+                        pot_may_be_top = pot_bb > 0.01 && st.largest_pots.would_accept(pot_bb);
+                    }
+                    if ev_hit {
+                        st.biggest_ev_diff.push(
+                            top_hand,
+                            top_cap,
+                            cmp_ev_diff,
+                            |h| (h.net_bb - h.ev_bb).abs(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_pot_report_inner(
     db: &Database,
@@ -3146,10 +4082,14 @@ fn compute_pot_report_inner(
         .filter(|ms| ms.len() > LARGE_EXPLICIT_MEMBER_THRESHOLD)
         .map(|ms| ExplicitMemberMatcher::from_members(ms));
 
+    let summary_from_by_pos = spec.sections.by_position;
     let mut final_state: Box<ReportState> = match explicit_list {
-        Some(ref members) if members.is_empty() => {
-            ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index)
-        }
+        Some(ref members) if members.is_empty() => ReportState::new_boxed_with_summary(
+            n_stack_buckets,
+            n_pot_buckets,
+            collect_index,
+            summary_from_by_pos,
+        ),
         Some(members) if members.len() <= LARGE_EXPLICIT_MEMBER_THRESHOLD => {
             let mut seg_groups = Vec::new();
             for (seg_idx, seg) in db.segments().iter().enumerate() {
@@ -3423,7 +4363,12 @@ fn compute_pot_report_inner(
                 Ok(())
             };
 
-            let mut total = ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index);
+            let mut total = ReportState::new_boxed_with_summary(
+                n_stack_buckets,
+                n_pot_buckets,
+                collect_index,
+                summary_from_by_pos,
+            );
             if seg_groups.len() <= 8 {
                 for (seg_idx, seg, seg_members) in seg_groups {
                     if pot_poll_cancel(&cancel_flag, cancel) {
@@ -3547,10 +4492,11 @@ fn compute_pot_report_inner(
                                 .try_fold(
                                     || {
                                         (
-                                            ReportState::new_boxed(
+                                            ReportState::new_boxed_with_summary(
                                                 n_stack_buckets,
                                                 n_pot_buckets,
                                                 collect_index,
+                                                summary_from_by_pos,
                                             ),
                                             None::<crate::vm::HandScratch>,
                                         )
@@ -3571,10 +4517,11 @@ fn compute_pot_report_inner(
                                 .map(|res| res.map(|(st, _)| st))
                                 .try_reduce(
                                     || {
-                                        ReportState::new_boxed(
+                                        ReportState::new_boxed_with_summary(
                                             n_stack_buckets,
                                             n_pot_buckets,
                                             collect_index,
+                                            summary_from_by_pos,
                                         )
                                     },
                                     |mut a, b| {
@@ -3604,10 +4551,11 @@ fn compute_pot_report_inner(
                         .try_fold(
                             || {
                                 (
-                                    ReportState::new_boxed(
+                                    ReportState::new_boxed_with_summary(
                                         n_stack_buckets,
                                         n_pot_buckets,
                                         collect_index,
+                                        summary_from_by_pos,
                                     ),
                                     None::<crate::vm::HandScratch>,
                                 )
@@ -3730,10 +4678,11 @@ fn compute_pot_report_inner(
                         .map(|res| res.map(|(st, _)| st))
                         .try_reduce(
                             || {
-                                ReportState::new_boxed(
+                                ReportState::new_boxed_with_summary(
                                     n_stack_buckets,
                                     n_pot_buckets,
                                     collect_index,
+                                    summary_from_by_pos,
                                 )
                             },
                             |mut a, b| {
@@ -3844,16 +4793,20 @@ fn compute_pot_report_inner(
                 total_cached_hands.store(MAX_CACHED_POT_HANDS, AtomicOrdering::Relaxed);
             }
 
+            let n_matching_segs = matching_segs.len();
+            let sub_split_hot =
+                n_matching_segs < stats_pool().current_num_threads().saturating_mul(2);
             stats_pool().install(|| {
                 matching_segs
                     .into_par_iter()
                     .try_fold(
                         || {
                             (
-                                ReportState::new_boxed(
+                                ReportState::new_boxed_with_summary(
                                     n_stack_buckets,
                                     n_pot_buckets,
                                     pool_collect_index,
+                                    summary_from_by_pos,
                                 ),
                                 Vec::<PlayerHandRec>::with_capacity(4096),
                                 Vec::<u8>::new(),
@@ -3893,7 +4846,6 @@ fn compute_pot_report_inner(
                                     return Err(crate::error::StatsError::Cancelled);
                                 }
                                 if let Some(meta) = meta_opt {
-                                    let mut ev_cursor = EventSuperchunkCursor::new(seg);
                                     let can_use_hot_seats = !has_overlays
                                         && strength_street_opt.is_none()
                                         && (!pool_collect_index
@@ -3906,112 +4858,96 @@ fn compute_pot_report_inner(
                                                 st.index_overflowed = true;
                                                 st.cached_hands.clear();
                                             }
-                                            let upload_ids_col = hot.upload_ids_col();
-                                            let player_ids = hot.player_ids();
-                                            let preflop_flags = hot.preflop_flags();
-                                            for (h_idx, hand) in hands.iter().enumerate() {
-                                                if (h_idx & 255) == 0
-                                                    && pot_poll_cancel(&cancel_flag, cancel)
-                                                {
-                                                    return Err(crate::error::StatsError::Cancelled);
-                                                }
-                                                if has_tombstones
-                                                    && tombstoned.contains(&hand.upload_id)
-                                                {
-                                                    continue;
-                                                }
-                                                if !compiled_filter.matches_hand_header(hand) {
-                                                    continue;
-                                                }
-                                                for slot in hot.hand_seat_range(h_idx) {
-                                                    let pid = player_ids[slot];
-                                                    if let Some(ref m) = large_matcher {
-                                                        if !m.matches(pid, hand.timestamp_utc) {
-                                                            continue;
-                                                        }
-                                                    }
-                                                    if req_pf_flags != 0
-                                                        && (preflop_flags[slot] & req_pf_flags)
-                                                            != req_pf_flags
-                                                    {
-                                                        continue;
-                                                    }
-                                                    if has_tombstones
-                                                        && upload_ids_col.is_some_and(|c| {
-                                                            tombstoned.contains(&c[slot])
-                                                        })
-                                                    {
-                                                        continue;
-                                                    }
-                                                    let rec = hot.reconstruct_player_hand_rec(
-                                                        h_idx as u32,
-                                                        slot,
-                                                        hand,
-                                                    );
-                                                    if !compiled_filter
-                                                        .matches_hand(hand, &rec)
-                                                    {
-                                                        continue;
-                                                    }
-                                                    if !passes_cheap_prefilter(hand, &rec, spec) {
-                                                        continue;
-                                                    }
-                                                    let a = if let Some(a_fast) =
-                                                        analyze_seat_from_pot_meta(
-                                                            hand,
-                                                            &rec,
-                                                            &meta,
-                                                            h_idx,
-                                                            spec.stack_basis,
-                                                            None,
-                                                        )
-                                                    {
-                                                        a_fast
-                                                    } else {
-                                                        let events = ev_cursor.read_for_hand(
-                                                            hand,
-                                                            rec.hand_local_idx,
-                                                            0,
-                                                            0,
-                                                            || pot_poll_cancel(&cancel_flag, cancel),
-                                                        )?;
-                                                        analyze_hand(
-                                                            hand,
-                                                            &rec,
-                                                            events,
-                                                            spec.stack_basis,
-                                                            allin_mode,
-                                                            None,
-                                                        )
-                                                    };
-                                                    st.scanned += 1;
-                                                    if passes_full_spec(
-                                                        &a,
-                                                        spec,
-                                                        required_stas_mask,
-                                                    ) && passes_stage_x_filter(
-                                                        stage_base.as_ref(),
-                                                        seg,
-                                                        hand,
-                                                        &rec,
-                                                        &a,
-                                                        spec,
-                                                    ) {
-                                                        record_matched_hand(
-                                                            &mut st,
-                                                            &total_cached_hands,
-                                                            seg_idx,
-                                                            hand,
-                                                            &rec,
-                                                            &a,
-                                                            spec,
-                                                            &stack_edges,
-                                                            &pot_edges,
-                                                            sample_cap,
-                                                            top_cap,
-                                                        );
-                                                    }
-                                                }
+                                            if sub_split_hot && hands.len() >= 32_768 {
+                                                let chunk_sz =
+                                                    (hands.len() / 4).clamp(8_192, 32_768);
+                                                let ranges: Vec<(usize, usize)> = (0..hands.len())
+                                                    .step_by(chunk_sz)
+                                                    .map(|s| (s, (s + chunk_sz).min(hands.len())))
+                                                    .collect();
+                                                let seg_st = ranges
+                                                    .into_par_iter()
+                                                    .try_fold(
+                                                        || {
+                                                            ReportState::new_boxed_with_summary(
+                                                                n_stack_buckets,
+                                                                n_pot_buckets,
+                                                                false,
+                                                                summary_from_by_pos,
+                                                            )
+                                                        },
+                                                        |mut sub_st, (hs, he)| -> Result<_> {
+                                                            eval_hot_pot_meta_hand_range(
+                                                                seg_idx,
+                                                                seg,
+                                                                hands,
+                                                                &hot,
+                                                                &meta,
+                                                                hs,
+                                                                he,
+                                                                spec,
+                                                                &compiled_filter,
+                                                                large_matcher.as_ref(),
+                                                                stage_base.as_ref(),
+                                                                has_tombstones,
+                                                                &tombstoned,
+                                                                req_pf_flags,
+                                                                required_stas_mask,
+                                                                allin_mode,
+                                                                &stack_edges,
+                                                                &pot_edges,
+                                                                sample_cap,
+                                                                top_cap,
+                                                                &total_cached_hands,
+                                                                &cancel_flag,
+                                                                cancel,
+                                                                &mut sub_st,
+                                                            )?;
+                                                            Ok(sub_st)
+                                                        },
+                                                    )
+                                                    .try_reduce(
+                                                        || {
+                                                            ReportState::new_boxed_with_summary(
+                                                                n_stack_buckets,
+                                                                n_pot_buckets,
+                                                                false,
+                                                                summary_from_by_pos,
+                                                            )
+                                                        },
+                                                        |mut a, b| {
+                                                            a.merge(b, sample_cap, top_cap);
+                                                            Ok(a)
+                                                        },
+                                                    )?;
+                                                st.merge(seg_st, sample_cap, top_cap);
+                                            } else {
+                                                eval_hot_pot_meta_hand_range(
+                                                    seg_idx,
+                                                    seg,
+                                                    hands,
+                                                    &hot,
+                                                    &meta,
+                                                    0,
+                                                    hands.len(),
+                                                    spec,
+                                                    &compiled_filter,
+                                                    large_matcher.as_ref(),
+                                                    stage_base.as_ref(),
+                                                    has_tombstones,
+                                                    &tombstoned,
+                                                    req_pf_flags,
+                                                    required_stas_mask,
+                                                    allin_mode,
+                                                    &stack_edges,
+                                                    &pot_edges,
+                                                    sample_cap,
+                                                    top_cap,
+                                                    &total_cached_hands,
+                                                    &cancel_flag,
+                                                    cancel,
+                                                    &mut st,
+                                                )?;
                                             }
                                             return Ok((
                                                 st,
@@ -4024,6 +4960,7 @@ fn compute_pot_report_inner(
                                             ));
                                         }
                                     }
+                                    let mut ev_cursor = EventSuperchunkCursor::new(seg);
                                     let mut stream_err: Option<crate::error::StatsError> = None;
                                     seg.for_each_player_block_bulk_cancellable(
                                         Some(&cancel_flag),
@@ -4703,7 +5640,14 @@ fn compute_pot_report_inner(
                     )
                     .map(|res| res.map(|(st, _, _, _, _, _, _)| st))
                     .try_reduce(
-                        || ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index),
+                        || {
+                            ReportState::new_boxed_with_summary(
+                                n_stack_buckets,
+                                n_pot_buckets,
+                                pool_collect_index,
+                                summary_from_by_pos,
+                            )
+                        },
                         |mut a, b| {
                             a.merge(b, sample_cap, top_cap);
                             Ok(a)
@@ -6129,12 +7073,19 @@ fn finalize_report(
     hand_strength_street: HandStrengthStreet,
     mtt_entries: Option<MttEntriesSummary>,
 ) -> PotReportResult {
-    let summary = st
-        .summary
-        .into_row("total".to_string(), "Итого".to_string(), sample_cap);
+    let summary_acc = if st.summary_from_by_pos {
+        let mut s = BucketAcc::new();
+        for acc in st.by_pos.iter() {
+            s.merge_ref(acc, sample_cap);
+        }
+        s
+    } else {
+        st.summary
+    };
+    let summary = summary_acc.into_row("total".to_string(), "Итого".to_string(), sample_cap);
 
     let by_position = if sections.by_position {
-        let mut pos_accs: Vec<Option<BucketAcc>> = st.by_pos.into_iter().map(Some).collect();
+        let mut pos_accs: [Option<BucketAcc>; 12] = (*st.by_pos).map(Some);
         let mut rows = Vec::with_capacity(POS_ORDER.len() + 1);
         for pos in POS_ORDER {
             let acc = pos_accs[pos as usize].take().unwrap();
@@ -6164,6 +7115,7 @@ fn finalize_report(
         let labels = edge_bucket_labels(&stack_edges, "bb");
         st.by_stack
             .into_iter()
+            .take(st.n_stack_buckets)
             .zip(labels)
             .map(|(acc, (k, lbl))| acc.into_row(k, lbl, sample_cap))
             .collect()
@@ -6175,6 +7127,7 @@ fn finalize_report(
         let labels = edge_bucket_labels(&pot_edges, "bb");
         st.by_pot
             .into_iter()
+            .take(st.n_pot_buckets)
             .zip(labels)
             .map(|(acc, (k, lbl))| acc.into_row(k, lbl, sample_cap))
             .collect()
@@ -12323,6 +13276,320 @@ mod tests {
             serde_json::to_value(&page_pot_hot.items).unwrap(),
             serde_json::to_value(&page_pot_ref.items).unwrap()
         );
+
+        drop(ro_db);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn w25_fused_hot_pot_meta_matches_zstd_reference_bit_exact() {
+        use pd_model::{
+            canonicalize_and_verify, ActionKind, BoardSet, Card, Currency, GameFormat, GameType,
+            HoleCards, RawEvent, RawParsedHand, RawSeat, Room, Street,
+        };
+        use pd_storage::Database;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd_pot_w25_fused_parity_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000i64;
+
+        // Build diverse hands: HU BvB SRP, 3-way flop, 3-bet pot, preflop all-in runout,
+        // preflop fold-only, tournament bust, cash mixed currencies, and tied top-K hands.
+        let mut hands_to_ingest = Vec::new();
+        for i in 0..24u64 {
+            let is_tourn = i % 3 == 0;
+            let saw_flop_hand = i % 4 != 3;
+            let mut bs = BoardSet::EMPTY;
+
+            let (seats, events) = if i % 5 == 0 {
+                // HU BvB SRP
+                let seats = vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "HuHero".into(),
+                        starting_stack: 400_000 + (i as i64) * 20_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("As Ks"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "HuVillain".into(),
+                        starting_stack: 350_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Qd Jd"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                ];
+                let mut evs = vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Raise, 20_000),
+                ];
+                if saw_flop_hand {
+                    evs.push(RawEvent::simple(2, Street::Preflop, ActionKind::Call, 15_000));
+                    bs.num_boards = 1;
+                    bs.lens[0] = 5;
+                    bs.boards[0][0] = Card::parse("Ah").unwrap();
+                    bs.boards[0][1] = Card::parse("Th").unwrap();
+                    bs.boards[0][2] = Card::parse("7s").unwrap();
+                    bs.boards[0][3] = Card::parse("2c").unwrap();
+                    bs.boards[0][4] = Card::parse("9h").unwrap();
+                    evs.push(RawEvent::simple(2, Street::Flop, ActionKind::Check, 0));
+                    evs.push(RawEvent::simple(1, Street::Flop, ActionKind::Bet, 125_000));
+                    evs.push(RawEvent::simple(2, Street::Flop, ActionKind::Call, 125_000));
+                    evs.push(RawEvent::simple(2, Street::Turn, ActionKind::Check, 0));
+                    evs.push(RawEvent::simple(1, Street::Turn, ActionKind::Check, 0));
+                    evs.push(RawEvent::simple(2, Street::River, ActionKind::Check, 0));
+                    evs.push(RawEvent::simple(1, Street::River, ActionKind::Check, 0));
+                    evs.push(RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 300_000));
+                } else {
+                    evs.push(RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0));
+                    evs.push(RawEvent::simple(
+                        1,
+                        Street::Preflop,
+                        ActionKind::UncalledReturn,
+                        15_000,
+                    ));
+                    evs.push(RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 20_000));
+                }
+                (seats, evs)
+            } else {
+                // 4-handed with varied pot types (SRP, 3-bet, preflop all-in + bust, 3-way flop)
+                let allin_pf_hand = i % 6 == 1;
+                let three_bet_hand = i % 6 == 2;
+                let three_way_hand = i % 6 == 4;
+                let names = ["P0", "P1", "P2", "P3"];
+                let cards = ["Ac Ad", "Kc Kd", "Qc Qd", "Jc Jd"];
+                let seats: Vec<RawSeat> = (0..4usize)
+                    .map(|s| RawSeat {
+                        seat_no: (s + 1) as u8,
+                        player_name: names[s].into(),
+                        starting_stack: if s == 3 && allin_pf_hand {
+                            100_000
+                        } else {
+                            500_000 + (s as i64) * 100_000
+                        },
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens(cards[s]),
+                        is_hero: s == 0,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    })
+                    .collect();
+                // button_seat = 2 => seat 3 = SB, seat 4 = BB, seat 1 = CO, seat 2 = BTN
+                let mut evs = vec![
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(4, Street::Preflop, ActionKind::PostBb, bb),
+                ];
+                if allin_pf_hand {
+                    bs.num_boards = 1;
+                    bs.lens[0] = 5;
+                    bs.boards[0][0] = Card::parse("Ah").unwrap();
+                    bs.boards[0][1] = Card::parse("Th").unwrap();
+                    bs.boards[0][2] = Card::parse("7s").unwrap();
+                    bs.boards[0][3] = Card::parse("2c").unwrap();
+                    bs.boards[0][4] = Card::parse("9h").unwrap();
+                    evs.push(RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0));
+                    evs.push(RawEvent::simple(2, Street::Preflop, ActionKind::Raise, 100_000));
+                    evs.push(RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0));
+                    evs.push(RawEvent::simple(4, Street::Preflop, ActionKind::AllIn, 90_000));
+                    evs.push(RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 205_000));
+                } else if three_bet_hand {
+                    evs.push(RawEvent::simple(1, Street::Preflop, ActionKind::Raise, 25_000));
+                    evs.push(RawEvent::simple(2, Street::Preflop, ActionKind::Raise, 80_000));
+                    evs.push(RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0));
+                    evs.push(RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0));
+                    if saw_flop_hand {
+                        evs.push(RawEvent::simple(1, Street::Preflop, ActionKind::Call, 55_000));
+                        bs.num_boards = 1;
+                        bs.lens[0] = 3;
+                        bs.boards[0][0] = Card::parse("Ah").unwrap();
+                        bs.boards[0][1] = Card::parse("Th").unwrap();
+                        bs.boards[0][2] = Card::parse("7s").unwrap();
+                        evs.push(RawEvent::simple(1, Street::Flop, ActionKind::Check, 0));
+                        evs.push(RawEvent::simple(2, Street::Flop, ActionKind::Bet, 90_000));
+                        evs.push(RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0));
+                        evs.push(RawEvent::simple(
+                            2,
+                            Street::Flop,
+                            ActionKind::UncalledReturn,
+                            90_000,
+                        ));
+                        evs.push(RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 175_000));
+                    } else {
+                        evs.push(RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0));
+                        evs.push(RawEvent::simple(
+                            2,
+                            Street::Preflop,
+                            ActionKind::UncalledReturn,
+                            55_000,
+                        ));
+                        evs.push(RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 65_000));
+                    }
+                } else if three_way_hand && saw_flop_hand {
+                    bs.num_boards = 1;
+                    bs.lens[0] = 5;
+                    bs.boards[0][0] = Card::parse("Ah").unwrap();
+                    bs.boards[0][1] = Card::parse("Th").unwrap();
+                    bs.boards[0][2] = Card::parse("7s").unwrap();
+                    bs.boards[0][3] = Card::parse("2c").unwrap();
+                    bs.boards[0][4] = Card::parse("9h").unwrap();
+                    evs.push(RawEvent::simple(1, Street::Preflop, ActionKind::Raise, 25_000));
+                    evs.push(RawEvent::simple(2, Street::Preflop, ActionKind::Call, 25_000));
+                    evs.push(RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0));
+                    evs.push(RawEvent::simple(4, Street::Preflop, ActionKind::Call, 15_000));
+                    evs.push(RawEvent::simple(4, Street::Flop, ActionKind::Check, 0));
+                    evs.push(RawEvent::simple(1, Street::Flop, ActionKind::Bet, 40_000));
+                    evs.push(RawEvent::simple(2, Street::Flop, ActionKind::Fold, 0));
+                    evs.push(RawEvent::simple(4, Street::Flop, ActionKind::Call, 40_000));
+                    evs.push(RawEvent::simple(4, Street::Turn, ActionKind::Check, 0));
+                    evs.push(RawEvent::simple(1, Street::Turn, ActionKind::Check, 0));
+                    evs.push(RawEvent::simple(4, Street::River, ActionKind::Check, 0));
+                    evs.push(RawEvent::simple(1, Street::River, ActionKind::Check, 0));
+                    evs.push(RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 160_000));
+                } else {
+                    evs.push(RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0));
+                    evs.push(RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0));
+                    evs.push(RawEvent::simple(3, Street::Preflop, ActionKind::Raise, 25_000));
+                    evs.push(RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0));
+                    evs.push(RawEvent::simple(
+                        3,
+                        Street::Preflop,
+                        ActionKind::UncalledReturn,
+                        20_000,
+                    ));
+                    evs.push(RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 20_000));
+                }
+                (seats, evs)
+            };
+
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: format!("w25_pot_{i}"),
+                tournament_id: is_tourn.then(|| format!("T{}", i / 6)),
+                table_name: "T".into(),
+                game_type: GameType::Nlh,
+                format: if is_tourn {
+                    GameFormat::Mtt
+                } else {
+                    GameFormat::Cash
+                },
+                currency: if is_tourn {
+                    Currency::Chips
+                } else if i % 4 == 0 {
+                    Currency::Eur
+                } else {
+                    Currency::Usd
+                },
+                table_max: 6,
+                button_seat: if i % 5 == 0 { 1 } else { 2 },
+                timestamp_utc: 1_760_100_000 + i as i64,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: if is_tourn { 1000 } else { 0 },
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: is_tourn,
+                tournament_level: if is_tourn { 1 } else { 0 },
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats,
+                events,
+                boards: bs,
+                raw_text: format!("Hand #{i}"),
+            };
+            hands_to_ingest.push(canonicalize_and_verify(raw, 1, i as u32).unwrap());
+        }
+
+        db.ingest_hands("w25_batch", hands_to_ingest, vec![]).unwrap();
+        assert_eq!(ensure_pot_meta_sidecars(&db), 1);
+        assert!(db.segments()[0].has_hand_seats_hot());
+
+        // Test multiple spec variants: unfiltered default, no-by-pos, filtered pot_types/stas/Postflop/Own
+        let mut specs: Vec<PotReportSpec> = Vec::new();
+        {
+            let mut s = PotReportSpec::default();
+            s.sections.by_hand_strength = false;
+            specs.push(s);
+        }
+        {
+            let mut s = PotReportSpec::default();
+            s.sections.by_hand_strength = false;
+            s.sections.by_position = false;
+            specs.push(s);
+        }
+        {
+            let mut s = PotReportSpec::default();
+            s.sections.by_hand_strength = false;
+            s.pot_types = vec![PotTypeFilter::Srp, PotTypeFilter::Bvb];
+            s.min_pot_bb = Some(5.0);
+            s.max_pot_bb = Some(40.0);
+            s.stack_basis = PotReportStackBasis::Own;
+            s.min_stack_bb = Some(20.0);
+            s.net_scope = NetThresholdScope::Postflop;
+            s.min_abs_net_bb = Some(2.0);
+            specs.push(s);
+        }
+        {
+            let mut s = PotReportSpec::default();
+            s.sections.by_hand_strength = false;
+            s.stas_tags = vec![StasFilterTag::Way3Flop, StasFilterTag::AllinPf];
+            s.filter.allin_mode = AllInMode::H2n15Bb;
+            specs.push(s);
+        }
+
+        let hot_results: Vec<PotReportResult> = specs
+            .iter()
+            .map(|spec| compute_pot_report(&db, &Subject::AllPlayers, "Pool", spec).unwrap())
+            .collect();
+
+        // Remove BOTH `hand_seats_hot.bin` and `pot_meta.bin` and compare vs pure Zstd event replay!
+        let _ = std::fs::remove_file(
+            db.segments()[0].sidecar_path(pd_storage::HAND_SEATS_HOT_FILENAME),
+        );
+        let _ = std::fs::remove_file(
+            db.segments()[0].sidecar_path(pot_meta_sidecar::POT_META_FILENAME),
+        );
+        let ro_db = Database::open_read_only(&dir).unwrap();
+        assert!(!ro_db.segments()[0].has_hand_seats_hot());
+
+        for (idx, (spec, mut hot)) in specs.iter().zip(hot_results).enumerate() {
+            let mut zstd = compute_pot_report(&ro_db, &Subject::AllPlayers, "Pool", spec).unwrap();
+            hot.eval_ms = 0.0;
+            zstd.eval_ms = 0.0;
+            assert_eq!(
+                serde_json::to_value(&hot).unwrap(),
+                serde_json::to_value(&zstd).unwrap(),
+                "spec #{idx} mismatch between fused hot+pot_meta and Zstd reference"
+            );
+        }
 
         drop(ro_db);
         drop(db);
