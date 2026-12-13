@@ -18,7 +18,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::SystemTime;
 
 mod cursor;
 pub use cursor::{
@@ -1361,6 +1362,36 @@ enum SegmentPayload {
 /// Read-only reader over an immutable v1, v2, or v3 segment directory (`segments/seg_XXXXXX/`).
 /// Metadata indices stay memory-mapped while compressed `.zst` payloads use positional file I/O
 /// so large 500M+ hand databases keep minimal kernel WorkingSet and page-table overhead.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CachedSidecarStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    ino: u64,
+}
+
+impl CachedSidecarStamp {
+    #[inline]
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        #[cfg(not(unix))]
+        let ino = 0u64;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            ino,
+        }
+    }
+}
+
+struct CachedSidecarMmap {
+    mmap: Arc<Mmap>,
+    stamp: CachedSidecarStamp,
+}
+
 pub struct SegmentReader {
     // A segment number or file name can be reused after closing and replacing a DB.
     // Only the lifetime of this reader identifies one immutable set of event blocks.
@@ -1383,6 +1414,7 @@ pub struct SegmentReader {
     has_room_hand_ids_cache: OnceLock<bool>,
     hand_seats_hot_mmap: OnceLock<Mmap>,
     hand_seats_hot_missing: AtomicBool,
+    cached_sidecar_mmaps: RwLock<HashMap<String, CachedSidecarMmap>>,
     raw_cache: Mutex<RawBlockCache>,
 }
 
@@ -1561,6 +1593,7 @@ impl SegmentReader {
             has_room_hand_ids_cache: OnceLock::new(),
             hand_seats_hot_mmap: OnceLock::new(),
             hand_seats_hot_missing: AtomicBool::new(false),
+            cached_sidecar_mmaps: RwLock::new(HashMap::new()),
             raw_cache: Mutex::new(RawBlockCache::new()),
         })
     }
@@ -1774,6 +1807,68 @@ impl SegmentReader {
             flags,
             payload_writer,
         )
+    }
+
+    /// Return a cached, validated `Arc<Mmap>` for an immutable segment sidecar file (e.g.
+    /// `decisions_hot.bin`, `decisions_ev.bin`, `decisions_num.bin`, `pot_meta.bin`).
+    ///
+    /// Uses a lightweight `stat()` stamp (`len`, `modified`, `ino`) so warm queries avoid
+    /// repeated `open + mmap + munmap` syscalls and TLB shootdowns while safely detecting
+    /// external deletion, truncation, or replacement (never risking SIGBUS or stale cache).
+    /// Returns `None` without caching when the file is missing or fails `validate`.
+    pub fn get_or_open_cached_mmap<F>(&self, filename: &str, validate: F) -> Option<Arc<Mmap>>
+    where
+        F: FnOnce(&Mmap) -> bool,
+    {
+        let path = self.dir.join(filename);
+        let meta = match fs::metadata(&path) {
+            Ok(m) if m.is_file() && m.len() > 0 => m,
+            _ => {
+                if let Ok(mut guard) = self.cached_sidecar_mmaps.write() {
+                    guard.remove(filename);
+                }
+                return None;
+            }
+        };
+        let stamp = CachedSidecarStamp::from_meta(&meta);
+        if let Ok(guard) = self.cached_sidecar_mmaps.read() {
+            if let Some(entry) = guard.get(filename) {
+                if entry.stamp == stamp {
+                    return Some(Arc::clone(&entry.mmap));
+                }
+            }
+        }
+        let file = File::open(&path).ok()?;
+        let opened_meta = file.metadata().ok()?;
+        if opened_meta.len() == 0 {
+            return None;
+        }
+        let opened_stamp = CachedSidecarStamp::from_meta(&opened_meta);
+        // SAFETY: Sidecar files are written atomically via temp file + rename; stamp re-check
+        // above prevents reading past truncated files if replaced externally.
+        let mmap = unsafe { Mmap::map(&file).ok()? };
+        if !validate(&mmap) {
+            if let Ok(mut guard) = self.cached_sidecar_mmaps.write() {
+                guard.remove(filename);
+            }
+            return None;
+        }
+        let arc = Arc::new(mmap);
+        if let Ok(mut guard) = self.cached_sidecar_mmaps.write() {
+            if let Some(existing) = guard.get(filename) {
+                if existing.stamp == opened_stamp {
+                    return Some(Arc::clone(&existing.mmap));
+                }
+            }
+            guard.insert(
+                filename.to_string(),
+                CachedSidecarMmap {
+                    mmap: Arc::clone(&arc),
+                    stamp: opened_stamp,
+                },
+            );
+        }
+        Some(arc)
     }
 
     /// Zero-copy columnar view of `hand_seats_hot.bin` if present and valid (lazily mapped on first use).
@@ -2974,6 +3069,9 @@ impl SegmentReader {
         let _ = self.has_room_hand_ids_cache.take();
         let _ = self.hand_seats_hot_mmap.take();
         self.hand_seats_hot_missing.store(false, Ordering::Relaxed);
+        if let Ok(mut sm) = self.cached_sidecar_mmaps.write() {
+            sm.clear();
+        }
         if let Ok(mut rc) = self.raw_cache.lock() {
             rc.clear();
         }

@@ -11,7 +11,7 @@ use crate::error::{AntiFraudError, Result};
 use crate::stats_math::{antifraud_pool, HonestSummary};
 use pd_stats::{
     collect_stat_sample_uids_batch_cancellable, query_stat_hands, DrilldownFilter, HandSet,
-    QueryFilter, StatDef, StatEngine, StatRegistry, StatResult, Subject,
+    MultiSubjectQuery, QueryFilter, StatDef, StatEngine, StatRegistry, StatResult, Subject,
 };
 use pd_storage::{Database, ResearchRunRecord};
 use rayon::prelude::*;
@@ -495,9 +495,10 @@ pub fn build_subjects_compare(
     build_subjects_compare_cancellable(db, registry, spec, &|| false)
 }
 
-/// Compute stats for all `(subject, effective_query)` specs in parallel.
-/// Stage B drop-in point: once `StatEngine::compute_multi_subject` lands from WS2,
-/// subjects sharing the same effective `QueryFilter` fuse into a single DB scan here.
+/// Compute stats for all `(subject, effective_query)` specs using single-pass
+/// `StatEngine::compute_multi_subject_cancellable` whenever any subject is Pool/Room or the
+/// combined explicit subjects are dense, while keeping fast parallel CSR for tiny 2–3 player
+/// head-to-head comparisons.
 fn compute_compare_subjects_stats<F>(
     db: &Database,
     registry: &StatRegistry,
@@ -517,6 +518,54 @@ where
             StatEngine::compute_cancellable(db, registry, subj, q, stat_ids, is_cancelled)?;
         return Ok(vec![computed]);
     }
+    if is_cancelled() {
+        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+    }
+
+    let any_pool = prepared
+        .iter()
+        .any(|(subj, _)| subj.explicit_members().is_none());
+    let use_multi_subject = if any_pool || prepared.len() >= 4 {
+        true
+    } else {
+        let mut total_db_seats = 0u64;
+        let mut unique_pids = std::collections::HashSet::new();
+        for (subj, _) in prepared {
+            if let Some(members) = subj.explicit_members() {
+                for m in members {
+                    unique_pids.insert(m.player_id);
+                }
+            }
+        }
+        let mut est_seats = 0u64;
+        for seg in db.segments() {
+            total_db_seats = total_db_seats.saturating_add(seg.header().n_player_hands);
+            for &pid in &unique_pids {
+                if let Some(e) = seg.player_csr_entry(pid) {
+                    est_seats = est_seats.saturating_add(e.count as u64);
+                }
+            }
+        }
+        total_db_seats == 0 || est_seats.saturating_mul(8) >= total_db_seats
+    };
+
+    if use_multi_subject {
+        let queries: Vec<MultiSubjectQuery<'_>> = prepared
+            .iter()
+            .map(|(subj, q)| MultiSubjectQuery {
+                subject: subj,
+                filter: q,
+            })
+            .collect();
+        return Ok(StatEngine::compute_multi_subject_cancellable(
+            db,
+            registry,
+            &queries,
+            stat_ids,
+            is_cancelled,
+        )?);
+    }
+
     let mut all_out = Vec::with_capacity(prepared.len());
     for chunk in prepared.chunks(MAX_RESEARCH_CONCURRENCY) {
         if is_cancelled() {

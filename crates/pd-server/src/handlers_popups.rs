@@ -4191,20 +4191,34 @@ pub async fn evaluate_popup(
             {
                 stat_ids.push("HANDS".to_string());
             }
+            let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
+            let compiled_batch = if stat_refs.is_empty() {
+                None
+            } else {
+                StatEngine::prepare_popup_batch(&cached.registry, &stat_refs)
+                    .ok()
+                    .map(Arc::new)
+            };
             CachedPopupBatch {
                 stat_ids: Arc::from(stat_ids.into_boxed_slice()),
-                // STAGE-B HOOK (WS2): precompile `Arc<pd_stats::CompiledBatch>` here once WS2
-                // exports `CompiledBatch` so player/filter switches skip batch compilation.
-                compiled_batch: None,
+                compiled_batch,
             }
         });
 
         let results = if prepared.stat_ids.is_empty() {
             HashMap::new()
+        } else if let Some(ref compiled) = prepared.compiled_batch {
+            StatEngine::compute_prepared_popup_cancellable_with_cache(
+                &db,
+                &cached.registry,
+                &subject,
+                &qf,
+                compiled,
+                &is_aborted,
+                Some(&state_cl.popup_events),
+            )?
         } else {
             let stat_refs: Vec<&str> = prepared.stat_ids.iter().map(String::as_str).collect();
-            // STAGE-B HOOK (WS2): swap to `StatEngine::compute_popup_cancellable_with_cache`
-            // (passing `prepared.compiled_batch` + 56B `CoreStatAcc` fast path) once WS2 merges.
             StatEngine::compute_cancellable_with_cache(
                 &db,
                 &cached.registry,
@@ -4315,16 +4329,33 @@ async fn do_export_popup_xlsx(
         let batch_key = popup_batch_key(&cached, Vec::new(), false, &qf);
         let prepared = cached.get_or_prepare_batch(batch_key, || {
             let stat_ids = collect_popup_stat_ids(&cached, None);
+            let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
+            let compiled_batch = if stat_refs.is_empty() {
+                None
+            } else {
+                StatEngine::prepare_popup_batch(&cached.registry, &stat_refs)
+                    .ok()
+                    .map(Arc::new)
+            };
             CachedPopupBatch {
                 stat_ids: Arc::from(stat_ids.into_boxed_slice()),
-                compiled_batch: None,
+                compiled_batch,
             }
         });
-        let stat_refs: Vec<&str> = prepared.stat_ids.iter().map(String::as_str).collect();
-        let results = if stat_refs.is_empty() {
+        let results = if prepared.stat_ids.is_empty() {
             HashMap::new()
+        } else if let Some(ref compiled) = prepared.compiled_batch {
+            StatEngine::compute_prepared_popup_cancellable_with_cache(
+                &db,
+                &cached.registry,
+                &subject,
+                &qf,
+                compiled,
+                &|| client_cancelled.load(Ordering::Relaxed),
+                Some(&state_cl.popup_events),
+            )?
         } else {
-            // STAGE-B HOOK (WS2): swap to `StatEngine::compute_popup_cancellable_with_cache` once WS2 merges.
+            let stat_refs: Vec<&str> = prepared.stat_ids.iter().map(String::as_str).collect();
             StatEngine::compute_cancellable_with_cache(
                 &db,
                 &cached.registry,

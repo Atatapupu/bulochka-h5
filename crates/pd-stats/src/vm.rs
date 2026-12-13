@@ -13466,6 +13466,70 @@ where
                             return Ok((accs, scratch, state, blk_buf, raw_chunk));
                         }
                         let hands = seg.hands();
+                        if !apply_overlays && !batch.needs_hole_cards {
+                            if let Some(hot) = seg.hand_seats_hot() {
+                                let hot_pids = hot.player_ids();
+                                let hot_pf = hot.preflop_flags();
+                                let hot_packed = hot.packed();
+                                let hot_fin = hot.fin();
+                                let hot_rake = hot.rake_units_col();
+                                let hot_splash = hot.splash_units_col();
+                                let hot_bounty = hot.bounty_units_col();
+                                let hot_u = hot.upload_ids_col();
+                                for (h_idx, hand) in hands.iter().enumerate() {
+                                    if (h_idx & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+                                        return Err(StatsError::Cancelled);
+                                    }
+                                    if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                                        continue;
+                                    }
+                                    let range = hot.hand_seat_range(h_idx);
+                                    for s in range {
+                                        let uid_up = hot_u.map_or(hand.upload_id, |u| u[s]);
+                                        if has_tombstones && tombstoned.contains(&uid_up) {
+                                            continue;
+                                        }
+                                        let p = hot_packed[s];
+                                        let f = hot_fin[s];
+                                        let rec = PlayerHandRec {
+                                            player_id: hot_pids[s],
+                                            hand_uid: hand.hand_uid,
+                                            hand_local_idx: h_idx as u32,
+                                            upload_id: uid_up,
+                                            starting_stack: f.starting_stack,
+                                            bounty_units: hot_bounty.map_or(0, |b| b[s]),
+                                            net_units: f.net_units,
+                                            ev_net_units: f.ev_net_units,
+                                            rake_units: hot_rake.map_or(0, |r| r[s]),
+                                            splash_units: hot_splash.map_or(0, |sp| sp[s]),
+                                            preflop_flags: hot_pf[s],
+                                            seat_idx: p.seat_idx(),
+                                            seat_no: 0,
+                                            position: p.position(),
+                                            hole_len: p.hole_len(),
+                                            hole_cards: [0; 6],
+                                            flop_hand_class: 0,
+                                            turn_hand_class: 0,
+                                            river_hand_class: 0,
+                                            _pad: [0; 3],
+                                        };
+                                        if !global_filter.matches_hand(hand, &rec) {
+                                            continue;
+                                        }
+                                        batch.eval_hand_into_fast(
+                                            hand,
+                                            &rec,
+                                            &[],
+                                            global_filter,
+                                            &mut scratch,
+                                            &mut state,
+                                            &mut accs,
+                                        );
+                                    }
+                                }
+                                return Ok((accs, scratch, state, blk_buf, raw_chunk));
+                            }
+                        }
                         let mut cancelled = false;
                         seg.for_each_player_block_bulk_cancellable(
                             Some(cancel_flag),
@@ -16005,6 +16069,89 @@ impl StatEngine {
                         let hands = seg.hands();
                         let n_hands = hands.len();
                         if !batch.needs_replay && !needs_dec_stack {
+                            if !apply_overlays && !batch.needs_hole_cards {
+                                if let Some(hot) = seg.hand_seats_hot() {
+                                    let hot_pids = hot.player_ids();
+                                    let hot_pf = hot.preflop_flags();
+                                    let hot_packed = hot.packed();
+                                    let hot_fin = hot.fin();
+                                    let hot_rake = hot.rake_units_col();
+                                    let hot_splash = hot.splash_units_col();
+                                    let hot_bounty = hot.bounty_units_col();
+                                    let hot_u = hot.upload_ids_col();
+                                    for (h_idx, hand) in hands.iter().enumerate() {
+                                        if (h_idx & 63) == 0
+                                            && poll_cancel(&cancel_flag, is_cancelled)
+                                        {
+                                            return Err(StatsError::Cancelled);
+                                        }
+                                        if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                                            continue;
+                                        }
+                                        let range = hot.hand_seat_range(h_idx);
+                                        for s in range {
+                                            let pid = hot_pids[s];
+                                            if !eligible.contains(pid) {
+                                                continue;
+                                            }
+                                            let uid_up = hot_u.map_or(hand.upload_id, |u| u[s]);
+                                            if has_tombstones && tombstoned.contains(&uid_up) {
+                                                continue;
+                                            }
+                                            let p = hot_packed[s];
+                                            let f = hot_fin[s];
+                                            let rec = PlayerHandRec {
+                                                player_id: pid,
+                                                hand_uid: hand.hand_uid,
+                                                hand_local_idx: h_idx as u32,
+                                                upload_id: uid_up,
+                                                starting_stack: f.starting_stack,
+                                                bounty_units: hot_bounty.map_or(0, |b| b[s]),
+                                                net_units: f.net_units,
+                                                ev_net_units: f.ev_net_units,
+                                                rake_units: hot_rake.map_or(0, |r| r[s]),
+                                                splash_units: hot_splash.map_or(0, |sp| sp[s]),
+                                                preflop_flags: hot_pf[s],
+                                                seat_idx: p.seat_idx(),
+                                                seat_no: 0,
+                                                position: p.position(),
+                                                hole_len: p.hole_len(),
+                                                hole_cards: [0; 6],
+                                                flop_hand_class: 0,
+                                                turn_hand_class: 0,
+                                                river_hand_class: 0,
+                                                _pad: [0; 3],
+                                            };
+                                            if !global_filter.matches_hand(hand, &rec) {
+                                                continue;
+                                            }
+                                            let accs = sink.get_or_insert_mut(pid);
+                                            multi.scratch.reset_for_no_replay(&rec);
+                                            batch.eval_replayed_hand_into_fast(
+                                                hand,
+                                                &rec,
+                                                &global_filter,
+                                                &multi.scratch,
+                                                &mut state,
+                                                accs,
+                                                false,
+                                            );
+                                        }
+                                    }
+                                    return Ok((
+                                        sink,
+                                        multi,
+                                        state,
+                                        blk_buf,
+                                        raw_chunk,
+                                        hand_order_players,
+                                        hand_counts,
+                                        overflow_recs,
+                                        ev_raw_buf,
+                                        ev_buf,
+                                    ));
+                                }
+                            }
                             let mut cancelled = false;
                             seg.for_each_player_block_bulk_cancellable(
                                 Some(&cancel_flag),

@@ -2485,10 +2485,10 @@ pub async fn stats_by_player(
         }
 
         let id_refs: Vec<&str> = resolved_ids.iter().map(|(_, rid)| rid.as_str()).collect();
-        // STAGE-B HOOK (WS2): wire `StatEngine::compute_per_player_compact_cancellable` here
-        // once WS2 merges (zero-hash dense slab + 32B `CompactFreqAcc` preserving exact
-        // `net_bb_total` & `ev_from_node_bb_total` for Frequency/Count batches).
-        let mut by_player = StatEngine::compute_per_player_cancellable(
+        let mut rows: Vec<PlayerStatsRowDto>;
+        let mut needs_sort = true;
+
+        if let Some(mut compact) = StatEngine::compute_per_player_compact_cancellable(
             &db,
             &reg,
             &query_filter,
@@ -2496,68 +2496,138 @@ pub async fn stats_by_player(
             min_hands,
             only_pids.as_ref(),
             &is_aborted,
-        )?;
-
-        let mut rows = Vec::with_capacity(by_player.len());
-        let mut push_row = |pid, hands, label, smap: HashMap<String, pd_stats::StatResult>| {
-            let (room, name) = player_label(&db, pid, label);
-            let mut stats_out = std::collections::BTreeMap::new();
-            for (raw_key, rid) in &resolved_ids {
-                if let Some(r) = smap.get(rid) {
+        )? {
+            rows = Vec::with_capacity(compact.len());
+            let mut cells_buf: Vec<pd_stats::CompactStatCell> =
+                Vec::with_capacity(resolved_ids.len());
+            let mut push_compact_row = |pid, hands, label, cells: &[pd_stats::CompactStatCell]| {
+                let (room, name) = player_label(&db, pid, label);
+                let mut stats_out = std::collections::BTreeMap::new();
+                for ((raw_key, _), c) in resolved_ids.iter().zip(cells.iter()) {
                     stats_out.insert(
                         raw_key.clone(),
                         PlayerStatCellDto {
-                            value: r.value,
-                            pct: r.pct,
-                            actions: r.actions,
-                            opps: r.opps,
-                            ev_from_node_bb_total: r.ev_from_node_bb_total,
-                            net_bb_total: r.net_bb_total,
+                            value: c.value,
+                            pct: c.pct,
+                            actions: c.actions,
+                            opps: c.opps,
+                            ev_from_node_bb_total: c.ev_from_node_bb_total,
+                            net_bb_total: c.net_bb_total,
                         },
                     );
                 }
-            }
-            rows.push(PlayerStatsRowDto {
-                player_id: pid,
-                room,
-                name,
-                hands,
-                stats: stats_out,
-            });
-        };
+                rows.push(PlayerStatsRowDto {
+                    player_id: pid,
+                    room,
+                    name,
+                    hands,
+                    stats: stats_out,
+                });
+            };
 
-        let mut needs_sort = true;
-        if by_player.len() <= 2_000 {
-            let ids: Vec<_> = by_player.keys().copied().collect();
-            let summaries = selected_summaries(&db, &ids);
-            let mut names = db.player_names_batch(&ids);
-            for (pid, smap) in by_player {
-                let hands = summaries.get(&pid).map_or(0, |s| s.hands);
-                push_row(pid, hands, names.remove(&pid), smap);
+            if compact.len() <= 2_000 {
+                let ids = compact.player_ids();
+                let summaries = selected_summaries(&db, &ids);
+                let mut names = db.player_names_batch(&ids);
+                for pid in ids {
+                    if compact.take_player_cells(pid, &mut cells_buf) {
+                        let hands = summaries.get(&pid).map_or(0, |s| s.hands);
+                        push_compact_row(pid, hands, names.remove(&pid), &cells_buf);
+                    }
+                }
+            } else {
+                let sum_page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
+                    room_id: None,
+                    name_contains: None,
+                    min_hands: if min_hands > 0 { Some(min_hands) } else { None },
+                    sort_by: "hands",
+                    limit: 5_000_000,
+                    offset: 0,
+                })?;
+                for r in sum_page.rows {
+                    if compact.take_player_cells(r.player_id, &mut cells_buf) {
+                        let label = (pd_model::Room::from_u8(r.room_id), r.name);
+                        push_compact_row(r.player_id, r.summary.hands, Some(label), &cells_buf);
+                    }
+                }
+                let mut had_extra = false;
+                compact.for_each_remaining(|pid, cells| {
+                    had_extra = true;
+                    push_compact_row(pid, 0, None, cells);
+                });
+                needs_sort = had_extra;
             }
         } else {
-            let sum_page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
-                room_id: None,
-                name_contains: None,
-                min_hands: if min_hands > 0 { Some(min_hands) } else { None },
-                sort_by: "hands",
-                limit: 5_000_000,
-                offset: 0,
-            })?;
-            // Consume the joined rows directly in `hands DESC, player_id ASC` order instead of
-            // building a second map and fetching all names again.
-            for r in sum_page.rows {
-                if let Some(smap) = by_player.remove(&r.player_id) {
-                    let label = (pd_model::Room::from_u8(r.room_id), r.name);
-                    push_row(r.player_id, r.summary.hands, Some(label), smap);
+            let mut by_player = StatEngine::compute_per_player_cancellable(
+                &db,
+                &reg,
+                &query_filter,
+                &id_refs,
+                min_hands,
+                only_pids.as_ref(),
+                &is_aborted,
+            )?;
+
+            rows = Vec::with_capacity(by_player.len());
+            let mut push_row = |pid, hands, label, smap: HashMap<String, pd_stats::StatResult>| {
+                let (room, name) = player_label(&db, pid, label);
+                let mut stats_out = std::collections::BTreeMap::new();
+                for (raw_key, rid) in &resolved_ids {
+                    if let Some(r) = smap.get(rid) {
+                        stats_out.insert(
+                            raw_key.clone(),
+                            PlayerStatCellDto {
+                                value: r.value,
+                                pct: r.pct,
+                                actions: r.actions,
+                                opps: r.opps,
+                                ev_from_node_bb_total: r.ev_from_node_bb_total,
+                                net_bb_total: r.net_bb_total,
+                            },
+                        );
+                    }
                 }
-            }
-            // If every player was matched in `sum_page.rows`, `rows` is already strictly sorted
-            // by `(hands DESC, player_id ASC)` from SQLite's `ORDER BY ps.hands DESC, ps.player_id ASC`.
-            needs_sort = !by_player.is_empty();
-            // A legacy or incomplete summary can omit players found by the scan.
-            for (pid, smap) in by_player {
-                push_row(pid, 0, None, smap);
+                rows.push(PlayerStatsRowDto {
+                    player_id: pid,
+                    room,
+                    name,
+                    hands,
+                    stats: stats_out,
+                });
+            };
+
+            if by_player.len() <= 2_000 {
+                let ids: Vec<_> = by_player.keys().copied().collect();
+                let summaries = selected_summaries(&db, &ids);
+                let mut names = db.player_names_batch(&ids);
+                for (pid, smap) in by_player {
+                    let hands = summaries.get(&pid).map_or(0, |s| s.hands);
+                    push_row(pid, hands, names.remove(&pid), smap);
+                }
+            } else {
+                let sum_page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
+                    room_id: None,
+                    name_contains: None,
+                    min_hands: if min_hands > 0 { Some(min_hands) } else { None },
+                    sort_by: "hands",
+                    limit: 5_000_000,
+                    offset: 0,
+                })?;
+                // Consume the joined rows directly in `hands DESC, player_id ASC` order instead of
+                // building a second map and fetching all names again.
+                for r in sum_page.rows {
+                    if let Some(smap) = by_player.remove(&r.player_id) {
+                        let label = (pd_model::Room::from_u8(r.room_id), r.name);
+                        push_row(r.player_id, r.summary.hands, Some(label), smap);
+                    }
+                }
+                // If every player was matched in `sum_page.rows`, `rows` is already strictly sorted
+                // by `(hands DESC, player_id ASC)` from SQLite's `ORDER BY ps.hands DESC, ps.player_id ASC`.
+                needs_sort = !by_player.is_empty();
+                // A legacy or incomplete summary can omit players found by the scan.
+                for (pid, smap) in by_player {
+                    push_row(pid, 0, None, smap);
+                }
             }
         }
         if needs_sort {

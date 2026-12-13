@@ -17,7 +17,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
-use memmap2::Mmap;
 use pd_model::{pf_flags, ratio_bp, ActionKind, EventV2Rec, HandRec, PlayerHandRec, Street, UNIT_SCALE};
 use pd_storage::{Database, SegmentReader};
 use rayon::prelude::*;
@@ -439,129 +438,162 @@ pub(crate) fn has_sidecar_files_for_mode<A: StatAccSink>(
     }
 }
 
-/// Zero-copy mmap view of a segment's `decisions_hot.bin` (+ optional `decisions_ev.bin` / `decisions_num.bin`).
+/// Zero-copy cached mmap view of a segment's `decisions_hot.bin` (+ optional `decisions_ev.bin` / `decisions_num.bin`).
 pub(crate) struct SegmentDecisionsSidecar {
-    hot_mmap: Mmap,
-    ev_mmap: Option<Mmap>,
-    num_mmap: Option<Mmap>,
+    hot_mmap: std::sync::Arc<pd_storage::Mmap>,
+    ev_mmap: Option<std::sync::Arc<pd_storage::Mmap>>,
+    num_mmap: Option<std::sync::Arc<pd_storage::Mmap>>,
     pub header: DecHotHeader,
 }
 
 impl SegmentDecisionsSidecar {
     pub(crate) fn open(seg: &SegmentReader, need_ev: bool, need_num: bool) -> Option<Self> {
-        let hot_path = seg.dir().join(DECISIONS_HOT_FILENAME);
-        let file = File::open(&hot_path).ok()?;
-        let mmap = unsafe { Mmap::map(&file).ok()? };
-        if mmap.len() < std::mem::size_of::<DecHotHeader>() {
-            return None;
-        }
-        let hdr: DecHotHeader =
-            *bytemuck::from_bytes(&mmap[..std::mem::size_of::<DecHotHeader>()]);
         let seg_hdr = seg.header();
-        if hdr.magic != DEC_HOT_MAGIC
-            || hdr.version != DEC_SIDECAR_VERSION
-            || hdr.segment_id != seg_hdr.segment_id
-            || hdr.n_hands != seg_hdr.n_hands
-            || hdr.n_events != seg_hdr.n_events
-            || hdr.n_seats != seg_hdr.n_player_hands
-        {
-            return None;
-        }
-        // Validate 8-byte alignment for every Pod slice offset (prevents panic on corrupt header)
-        if (hdr.seats_hot_offset & 7) != 0
-            || (hdr.seats_fin_offset & 7) != 0
-            || (hdr.decs_hot_offset & 7) != 0
-        {
-            return None;
-        }
-        let n_hands = usize::try_from(hdr.n_hands).ok()?;
+        let hot_mmap = seg.get_or_open_cached_mmap(DECISIONS_HOT_FILENAME, |mmap| {
+            if mmap.len() < std::mem::size_of::<DecHotHeader>() {
+                return false;
+            }
+            let hdr: DecHotHeader =
+                *bytemuck::from_bytes(&mmap[..std::mem::size_of::<DecHotHeader>()]);
+            if hdr.magic != DEC_HOT_MAGIC
+                || hdr.version != DEC_SIDECAR_VERSION
+                || hdr.segment_id != seg_hdr.segment_id
+                || hdr.n_hands != seg_hdr.n_hands
+                || hdr.n_events != seg_hdr.n_events
+                || hdr.n_seats != seg_hdr.n_player_hands
+            {
+                return false;
+            }
+            // Validate 8-byte alignment for every Pod slice offset (prevents panic on corrupt header)
+            if (hdr.seats_hot_offset & 7) != 0
+                || (hdr.seats_fin_offset & 7) != 0
+                || (hdr.decs_hot_offset & 7) != 0
+            {
+                return false;
+            }
+            let (Ok(n_hands), Ok(n_seats), Ok(n_decs)) = (
+                usize::try_from(hdr.n_hands),
+                usize::try_from(hdr.n_seats),
+                usize::try_from(hdr.n_decisions),
+            ) else {
+                return false;
+            };
+            let (Ok(seats_hot_off), Ok(seats_fin_off), Ok(decs_hot_off)) = (
+                usize::try_from(hdr.seats_hot_offset),
+                usize::try_from(hdr.seats_fin_offset),
+                usize::try_from(hdr.decs_hot_offset),
+            ) else {
+                return false;
+            };
+            let Some(offsets_bytes) = n_hands
+                .checked_add(1)
+                .and_then(|v| v.checked_mul(std::mem::size_of::<u32>()))
+            else {
+                return false;
+            };
+            let Some(offsets_end) = std::mem::size_of::<DecHotHeader>().checked_add(offsets_bytes)
+            else {
+                return false;
+            };
+            let Some(seats_hot_end) = n_seats
+                .checked_mul(std::mem::size_of::<SeatHotRec>())
+                .and_then(|b| seats_hot_off.checked_add(b))
+            else {
+                return false;
+            };
+            let Some(seats_fin_end) = n_seats
+                .checked_mul(std::mem::size_of::<SeatFinRec>())
+                .and_then(|b| seats_fin_off.checked_add(b))
+            else {
+                return false;
+            };
+            let Some(decs_hot_end) = n_decs
+                .checked_mul(std::mem::size_of::<HotDecRec>())
+                .and_then(|b| decs_hot_off.checked_add(b))
+            else {
+                return false;
+            };
+            if offsets_end > seats_hot_off
+                || seats_hot_end > seats_fin_off
+                || seats_fin_end > decs_hot_off
+                || decs_hot_end > mmap.len()
+            {
+                return false;
+            }
+            // Validate CSR hand_seat_offsets boundaries (O(1)) so callers cannot panic on OOB slice indexing
+            let Ok(offsets) = bytemuck::try_cast_slice::<u8, u32>(
+                &mmap[std::mem::size_of::<DecHotHeader>()..offsets_end],
+            ) else {
+                return false;
+            };
+            offsets.first().copied() == Some(0)
+                && offsets.last().copied().map(u64::from) == Some(hdr.n_seats)
+        })?;
+        let hdr: DecHotHeader =
+            *bytemuck::from_bytes(&hot_mmap[..std::mem::size_of::<DecHotHeader>()]);
         let n_seats = usize::try_from(hdr.n_seats).ok()?;
         let n_decs = usize::try_from(hdr.n_decisions).ok()?;
-        let seats_hot_off = usize::try_from(hdr.seats_hot_offset).ok()?;
-        let seats_fin_off = usize::try_from(hdr.seats_fin_offset).ok()?;
-        let decs_hot_off = usize::try_from(hdr.decs_hot_offset).ok()?;
 
-        let offsets_bytes = n_hands.checked_add(1)?.checked_mul(std::mem::size_of::<u32>())?;
-        let offsets_end = std::mem::size_of::<DecHotHeader>().checked_add(offsets_bytes)?;
-        let seats_hot_end =
-            seats_hot_off.checked_add(n_seats.checked_mul(std::mem::size_of::<SeatHotRec>())?)?;
-        let seats_fin_end =
-            seats_fin_off.checked_add(n_seats.checked_mul(std::mem::size_of::<SeatFinRec>())?)?;
-        let decs_hot_end =
-            decs_hot_off.checked_add(n_decs.checked_mul(std::mem::size_of::<HotDecRec>())?)?;
-        if offsets_end > seats_hot_off
-            || seats_hot_end > seats_fin_off
-            || seats_fin_end > decs_hot_off
-            || decs_hot_end > mmap.len()
-        {
-            return None;
-        }
-        // Validate CSR hand_seat_offsets boundaries (O(1)) so callers cannot panic on OOB slice indexing
-        let offsets: &[u32] = bytemuck::try_cast_slice(
-            &mmap[std::mem::size_of::<DecHotHeader>()..offsets_end],
-        )
-        .ok()?;
-        if offsets.first().copied() != Some(0)
-            || offsets.last().copied().map(u64::from) != Some(hdr.n_seats)
-        {
-            return None;
-        }
-
-        let open_num = |seg: &SegmentReader| -> Option<Mmap> {
-            let num_path = seg.dir().join(DECISIONS_NUM_FILENAME);
-            let nf = File::open(&num_path).ok()?;
-            let nm = unsafe { Mmap::map(&nf).ok()? };
-            if nm.len() < std::mem::size_of::<DecNumHeader>() {
-                return None;
-            }
-            let nh: DecNumHeader =
-                *bytemuck::from_bytes(&nm[..std::mem::size_of::<DecNumHeader>()]);
-            if nh.magic != DEC_NUM_MAGIC
-                || nh.version != DEC_SIDECAR_VERSION
-                || nh.segment_id != seg_hdr.segment_id
-                || nh.n_hands != seg_hdr.n_hands
-                || nh.n_events != seg_hdr.n_events
-                || nh.n_seats != seg_hdr.n_player_hands
-                || nh.n_decisions != hdr.n_decisions
-            {
-                return None;
-            }
-            let seats_num_bytes = n_seats.checked_mul(std::mem::size_of::<SeatNumRec>())?;
-            let decs_num_bytes = n_decs.checked_mul(std::mem::size_of::<HotDecNumRec>())?;
-            let expected = std::mem::size_of::<DecNumHeader>()
-                .checked_add(seats_num_bytes)?
-                .checked_add(decs_num_bytes)?;
-            if nm.len() < expected {
-                return None;
-            }
-            Some(nm)
+        let open_num = |seg: &SegmentReader| -> Option<std::sync::Arc<pd_storage::Mmap>> {
+            seg.get_or_open_cached_mmap(DECISIONS_NUM_FILENAME, |nm| {
+                if nm.len() < std::mem::size_of::<DecNumHeader>() {
+                    return false;
+                }
+                let nh: DecNumHeader =
+                    *bytemuck::from_bytes(&nm[..std::mem::size_of::<DecNumHeader>()]);
+                if nh.magic != DEC_NUM_MAGIC
+                    || nh.version != DEC_SIDECAR_VERSION
+                    || nh.segment_id != seg_hdr.segment_id
+                    || nh.n_hands != seg_hdr.n_hands
+                    || nh.n_events != seg_hdr.n_events
+                    || nh.n_seats != seg_hdr.n_player_hands
+                    || nh.n_decisions != hdr.n_decisions
+                {
+                    return false;
+                }
+                let Some(seats_num_bytes) = n_seats.checked_mul(std::mem::size_of::<SeatNumRec>())
+                else {
+                    return false;
+                };
+                let Some(decs_num_bytes) = n_decs.checked_mul(std::mem::size_of::<HotDecNumRec>())
+                else {
+                    return false;
+                };
+                let Some(expected) = std::mem::size_of::<DecNumHeader>()
+                    .checked_add(seats_num_bytes)
+                    .and_then(|v| v.checked_add(decs_num_bytes))
+                else {
+                    return false;
+                };
+                nm.len() >= expected
+            })
         };
 
-        let open_ev = |seg: &SegmentReader| -> Option<Mmap> {
-            let ev_path = seg.dir().join(DECISIONS_EV_FILENAME);
-            let ef = File::open(&ev_path).ok()?;
-            let em = unsafe { Mmap::map(&ef).ok()? };
-            if em.len() < std::mem::size_of::<DecEvHeader>() {
-                return None;
-            }
-            let eh: DecEvHeader =
-                *bytemuck::from_bytes(&em[..std::mem::size_of::<DecEvHeader>()]);
-            if eh.magic != DEC_EV_MAGIC
-                || eh.version != DEC_SIDECAR_VERSION
-                || eh.segment_id != seg_hdr.segment_id
-                || eh.n_hands != seg_hdr.n_hands
-                || eh.n_events != seg_hdr.n_events
-                || eh.n_seats != seg_hdr.n_player_hands
-                || eh.n_decisions != hdr.n_decisions
-            {
-                return None;
-            }
-            let expected = std::mem::size_of::<DecEvHeader>()
-                .checked_add(n_decs.checked_mul(std::mem::size_of::<HotDecEvRec>())?)?;
-            if em.len() < expected {
-                return None;
-            }
-            Some(em)
+        let open_ev = |seg: &SegmentReader| -> Option<std::sync::Arc<pd_storage::Mmap>> {
+            seg.get_or_open_cached_mmap(DECISIONS_EV_FILENAME, |em| {
+                if em.len() < std::mem::size_of::<DecEvHeader>() {
+                    return false;
+                }
+                let eh: DecEvHeader =
+                    *bytemuck::from_bytes(&em[..std::mem::size_of::<DecEvHeader>()]);
+                if eh.magic != DEC_EV_MAGIC
+                    || eh.version != DEC_SIDECAR_VERSION
+                    || eh.segment_id != seg_hdr.segment_id
+                    || eh.n_hands != seg_hdr.n_hands
+                    || eh.n_events != seg_hdr.n_events
+                    || eh.n_seats != seg_hdr.n_player_hands
+                    || eh.n_decisions != hdr.n_decisions
+                {
+                    return false;
+                }
+                let Some(expected) = n_decs
+                    .checked_mul(std::mem::size_of::<HotDecEvRec>())
+                    .and_then(|v| std::mem::size_of::<DecEvHeader>().checked_add(v))
+                else {
+                    return false;
+                };
+                em.len() >= expected
+            })
         };
 
         let mut ev_mmap = None;
@@ -578,7 +610,7 @@ impl SegmentDecisionsSidecar {
         }
 
         Some(Self {
-            hot_mmap: mmap,
+            hot_mmap,
             ev_mmap,
             num_mmap,
             header: hdr,

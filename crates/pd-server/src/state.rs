@@ -167,9 +167,8 @@ pub struct PopupBatchKey {
 /// Cached prepared stat-evaluation batch for a `(CachedPopup, PopupBatchKey)` pair.
 pub struct CachedPopupBatch {
     pub stat_ids: Arc<[String]>,
-    /// Stage-B slot for `Arc<pd_stats::CompiledBatch>` once WS2 exports `CompiledBatch`
-    /// and `StatEngine::compute_popup_cancellable_with_cache` / `with_batch`.
-    pub compiled_batch: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Precompiled VM 2.0 popup batch (`PreparedPopupBatch`) reused across player/filter switches.
+    pub compiled_batch: Option<Arc<pd_stats::PreparedPopupBatch>>,
 }
 
 pub const POPUP_BATCH_CACHE_CAP: usize = 32;
@@ -3247,9 +3246,12 @@ mod ws5_popup_batch_cache_tests {
         };
         let b1 = cached.get_or_prepare_batch(key_a.clone(), || {
             builds.fetch_add(1, Ordering::Relaxed);
+            let compiled_batch = pd_stats::StatEngine::prepare_popup_batch(&cached.registry, &["VPIP"])
+                .ok()
+                .map(Arc::new);
             CachedPopupBatch {
                 stat_ids: Arc::from(vec!["VPIP".to_string()].into_boxed_slice()),
-                compiled_batch: Some(Arc::new(42u64)),
+                compiled_batch,
             }
         });
         let b2 = cached.get_or_prepare_batch(key_a.clone(), || {

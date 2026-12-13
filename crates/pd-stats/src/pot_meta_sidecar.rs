@@ -22,6 +22,7 @@ use pd_storage::{read_sidecar_header, Mmap, SegmentReader};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub(super) const POT_META_FILENAME: &str = "pot_meta.bin";
 const POT_META_MAGIC: [u8; 8] = *b"PDPOTM01";
@@ -67,9 +68,9 @@ pub(super) struct PotSeatVals {
 }
 
 pub(super) enum PotMetaSegment {
-    /// Zero-copy memory-mapped `seg_XXXXXX/pot_meta.bin` validated via WS1 `open_sidecar_mmap`.
+    /// Zero-copy memory-mapped `seg_XXXXXX/pot_meta.bin` cached on `SegmentReader`.
     Mmap {
-        mmap: Mmap,
+        mmap: Arc<Mmap>,
         n_hands: usize,
         n_vals: usize,
         vals_byte_offset: usize,
@@ -334,20 +335,39 @@ pub(super) fn pot_meta_path(seg: &SegmentReader) -> PathBuf {
     seg.sidecar_path(POT_META_FILENAME)
 }
 
-/// Zero-copy mmap open & validation of `seg_XXXXXX/pot_meta.bin` via WS1 `open_sidecar_mmap`.
+/// Zero-copy cached mmap open & validation of `seg_XXXXXX/pot_meta.bin`.
 /// Validates magic, version, `segment_id`, `n_hands`, `n_events`, `n_player_hands`, and exact size.
 pub(super) fn load_pot_meta(seg: &SegmentReader) -> Option<PotMetaSegment> {
-    let mmap = seg.open_sidecar_mmap(POT_META_FILENAME, POT_META_MAGIC, POT_META_VERSION)?;
+    let seg_hdr = seg.header();
+    let mmap = seg.get_or_open_cached_mmap(POT_META_FILENAME, |mm| {
+        let Some(hdr) = read_sidecar_header(mm) else {
+            return false;
+        };
+        if !hdr.matches_segment(seg_hdr, POT_META_MAGIC, POT_META_VERSION) {
+            return false;
+        }
+        let Ok(n_hands) = usize::try_from(hdr.n_hands) else {
+            return false;
+        };
+        let n_vals = hdr.flags as usize;
+        let Some(hands_bytes) = n_hands.checked_mul(HAND_META_BYTES) else {
+            return false;
+        };
+        let Some(vals_bytes) = n_vals.checked_mul(8) else {
+            return false;
+        };
+        let Some(vals_byte_offset) = HEADER_BYTES.checked_add(hands_bytes) else {
+            return false;
+        };
+        let Some(expected_len) = vals_byte_offset.checked_add(vals_bytes) else {
+            return false;
+        };
+        mm.len() == expected_len
+    })?;
     let hdr = read_sidecar_header(&mmap)?;
     let n_hands = usize::try_from(hdr.n_hands).ok()?;
     let n_vals = hdr.flags as usize;
-    let hands_bytes = n_hands.checked_mul(HAND_META_BYTES)?;
-    let vals_bytes = n_vals.checked_mul(8)?;
-    let vals_byte_offset = HEADER_BYTES.checked_add(hands_bytes)?;
-    let expected_len = vals_byte_offset.checked_add(vals_bytes)?;
-    if mmap.len() != expected_len {
-        return None;
-    }
+    let vals_byte_offset = HEADER_BYTES.checked_add(n_hands.checked_mul(HAND_META_BYTES)?)?;
     Some(PotMetaSegment::Mmap {
         mmap,
         n_hands,
