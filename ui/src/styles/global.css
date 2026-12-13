@@ -1156,7 +1156,7 @@ button:disabled {
 }
 
 .pd-toast {
-  pointer-events: auto;
+  pointer-events: none;
   background: var(--panel-2);
   border: 1px solid var(--line-2);
   border-left: 3px solid var(--accent);
@@ -1168,6 +1168,10 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.pd-toast button {
+  pointer-events: auto;
 }
 
 .pd-toast.good {

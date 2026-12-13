@@ -2947,10 +2947,11 @@
 }
 
 .pop-editor-statbuilder-wrap {
-  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
   min-height: 0;
-  overflow-y: auto;
-  max-height: calc(100dvh - 120px);
+  overflow: hidden;
 }
 
 @media (max-width: 900px) {
@@ -2986,6 +2987,9 @@
   .pop-editor-props {
     overflow-y: visible;
     max-height: none;
+  }
+  .pop-editor-statbuilder-wrap {
+    overflow-y: auto;
   }
 }
 
@@ -3371,5 +3375,207 @@
   }
   .pop-cat-free-note {
     display: none;
+  }
+}
+
+/* ============================================================================
+ * v5.0.97 Popup Editor UX: Range Clipboard, Tab Filter/Drag, Import Tabs Modal
+ * ========================================================================== */
+
+.pop-editor-tab-filter {
+  width: 150px;
+  min-width: 110px;
+}
+
+.pop-editor-tab-pill.is-drop-target {
+  outline: 2px dashed var(--accent, #e8b873);
+  outline-offset: 1px;
+}
+
+.pop-editor-inline-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pop-editor-clip-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 700;
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+.pop-editor-native-id-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: rgba(0, 0, 0, 0.24);
+  border: 1px solid var(--line);
+}
+
+.pop-editor-native-id-row code {
+  font-size: 11px;
+  color: var(--accent);
+  word-break: break-all;
+}
+
+.pop-editor-stat-main {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  gap: 2px;
+}
+
+.pop-editor-stat-main b {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.pop-editor-stat-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pop-editor-stat-tag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(232, 184, 115, 0.14);
+  color: var(--accent, #e8b873);
+}
+
+.pop-editor-stat-formula {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  color: var(--faint);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pop-import-tabs-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.pop-import-tabs-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.pop-import-tabs-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.pop-import-tabs-count {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.pop-import-tabs-list {
+  max-height: 320px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.pop-import-tabs-empty {
+  padding: 20px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--faint);
+}
+
+.pop-import-tab-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+
+.pop-import-tab-row:hover {
+  background: var(--panel-2);
+}
+
+.pop-import-tab-row.is-checked {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+}
+
+.pop-import-tab-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.pop-import-tab-info b {
+  font-size: 12.5px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pop-import-tab-info small {
+  font-size: 11px;
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pop-import-tab-meta {
+  flex: none;
+  font-size: 11px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.pop-import-tabs-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+@media (max-width: 760px) {
+  .pop-import-tabs-controls {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pop-editor-tab-filter {
+    width: 100%;
   }
 }

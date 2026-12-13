@@ -1023,20 +1023,38 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   }, [refreshCustomStats]);
 
   // Fetch active popup native H2N3 stats when building formulas
+  // Debounced H2N3 popup stats lookup inside Expression formula builder (active + cross-popup fallback)
+  const [globalFormulaStats, setGlobalFormulaStats] = useState<PopupStatItemDto[]>([]);
+
   useEffect(() => {
-    if (mode !== 'expression' || activePopupId == null) {
+    if (mode !== 'expression') {
       setPopupFormulaStats([]);
+      setGlobalFormulaStats([]);
       return;
     }
     const ctrl = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
-        const res = await api.listPopupStats(
-          activePopupId,
-          { q: exprSearch.trim() || undefined, limit: 40 },
-          ctrl.signal
-        );
-        setPopupFormulaStats(res.stats);
+        if (activePopupId != null) {
+          const res = await api.listPopupStats(
+            activePopupId,
+            { q: exprSearch.trim() || undefined, limit: 100 },
+            ctrl.signal
+          );
+          setPopupFormulaStats(res.stats);
+        } else {
+          setPopupFormulaStats([]);
+        }
+        const qTrim = exprSearch.trim();
+        if (qTrim.length >= 2) {
+          const gRes = await api.searchAllPopupStats(
+            { q: qTrim, exclude_popup_id: activePopupId ?? undefined, limit: 60 },
+            ctrl.signal
+          );
+          setGlobalFormulaStats(gRes.stats);
+        } else {
+          setGlobalFormulaStats([]);
+        }
       } catch {
         /* aborted or unavailable */
       }
@@ -1781,8 +1799,16 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   // Merge saved custom stats, popup H2N3 stats, and catalog for Formula mode autocomplete
   const formulaCatalog = useMemo(() => {
     const q = exprSearch.trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
     const seen = new Set<string>();
-    const combined: Array<{ id: string; group: string; description: string; isCustom?: boolean }> = [];
+    const combined: Array<{
+      id: string;
+      group: string;
+      description: string;
+      formula?: string | null;
+      isCustom?: boolean;
+      fromServerSearch?: boolean;
+    }> = [];
     for (const c of customStats) {
       if (c.stat_id === effectiveStatId || seen.has(c.stat_id)) continue;
       seen.add(c.stat_id);
@@ -1800,6 +1826,21 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
         id: ps.stat_id,
         group: ps.page_title || tr('Попап', 'Popup'),
         description: ps.label || ps.stat_id,
+        formula: ps.formula,
+        fromServerSearch: true,
+      });
+    }
+    for (const gs of globalFormulaStats) {
+      if (gs.stat_id === effectiveStatId || seen.has(gs.stat_id)) continue;
+      seen.add(gs.stat_id);
+      combined.push({
+        id: gs.stat_id,
+        group: gs.source_popup_name
+          ? `${gs.source_popup_name} · ${gs.page_title || tr('Попап', 'Popup')}`
+          : gs.page_title || tr('Другие попапы', 'Other Popups'),
+        description: gs.label || gs.stat_id,
+        formula: gs.formula,
+        fromServerSearch: true,
       });
     }
     for (const c of catalog) {
@@ -1807,20 +1848,19 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       seen.add(c.id);
       combined.push(c);
     }
-    const filtered = q
-      ? combined.filter(
-          (c) =>
-            c.id.toLowerCase().includes(q) ||
-            c.group.toLowerCase().includes(q) ||
-            c.description.toLowerCase().includes(q)
-        )
+    const filtered = tokens.length > 0
+      ? combined.filter((c) => {
+          if (c.fromServerSearch) return true;
+          const hay = `${c.id} ${c.group} ${c.description} ${c.formula ?? ''}`.toLowerCase();
+          return tokens.every((tok) => hay.includes(tok));
+        })
       : combined;
     return {
-      items: filtered.slice(0, 32),
+      items: filtered.slice(0, 60),
       filteredCount: filtered.length,
       totalCount: combined.length,
     };
-  }, [catalog, customStats, popupFormulaStats, effectiveStatId, exprSearch, tr]);
+  }, [catalog, customStats, popupFormulaStats, globalFormulaStats, effectiveStatId, exprSearch, tr]);
 
   // Reset collapsed state automatically if saved stats shrink back to <= 8
   useEffect(() => {

@@ -15,7 +15,7 @@ use pd_stats::{
     query_cached_pot_hand_uids, query_cached_pot_hands, query_pot_report_hand_uids_cancellable,
     query_pot_report_hands_cancellable, FlopPlayersFilter, HandStrengthStreet, NetThresholdScope,
     PotBucketDrill, PotHandsPageResult, PotHandsSort, PotReportResult, PotReportSections,
-    PotReportSpec, PotReportStackBasis, PotTypeFilter, StasFilterTag, StatDef, StatRegistry,
+    PotReportSpec, PotReportStackBasis, PotTypeFilter, StasFilterTag, StatRegistry,
     TriFilter,
 };
 use pd_storage::{normalize_folder_path, GlobalConfigStore, ResearchRunRecord, ScriptPresetRecord};
@@ -1086,26 +1086,7 @@ fn copy_stat_with_deps(
     stat_id: &str,
     visited: &mut HashSet<String>,
 ) {
-    let key = stat_id.to_ascii_lowercase();
-    if !visited.insert(key) {
-        return;
-    }
-    let Some(def) = src.get(stat_id) else {
-        return;
-    };
-    match def {
-        StatDef::Plain(p) => {
-            dst.register_plain(p.clone());
-        }
-        StatDef::Expression(e) => {
-            if let Ok(refs) = e.referenced_stat_ids() {
-                for r in refs {
-                    copy_stat_with_deps(src, dst, &r, visited);
-                }
-            }
-            dst.register_expression(e.clone());
-        }
-    }
+    crate::state::copy_stat_tree_into(src, dst, stat_id, visited);
 }
 
 #[derive(Serialize)]

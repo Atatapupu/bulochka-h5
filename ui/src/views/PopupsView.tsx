@@ -2744,6 +2744,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
               visible={visible}
               mode={editorState.mode}
               popupId={editorState.popupId ?? null}
+              popups={popups}
               initialRaw={editorState.raw ?? null}
               initialTemplate={editorState.template ?? 'blocks'}
               catalog={catalog}

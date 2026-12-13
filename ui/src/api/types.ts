@@ -834,6 +834,7 @@ export interface UpsertPopupRequest {
   name?: string | null;
   source?: string | null;
   theme?: Record<string, unknown> | null;
+  h2n_source_popup_ids?: number[];
 }
 
 export interface UpsertPopupResponse {
@@ -1588,6 +1589,9 @@ export interface PopupStatItemDto {
   page_id: string;
   page_title: string;
   cell_id: string;
+  formula?: string;
+  source_popup_id?: number;
+  source_popup_name?: string;
 }
 
 export interface PopupStatsSearchResponse {
@@ -1596,6 +1600,11 @@ export interface PopupStatsSearchResponse {
   total_stats: number;
   total_matching: number;
   pages: PopupStatPageDto[];
+  stats: PopupStatItemDto[];
+}
+
+export interface GlobalPopupStatsSearchResponse {
+  total_matching: number;
   stats: PopupStatItemDto[];
 }
 

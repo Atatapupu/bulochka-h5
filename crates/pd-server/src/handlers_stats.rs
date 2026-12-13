@@ -1794,6 +1794,7 @@ pub async fn preview_stat(
                 .unwrap_or("CUSTOM_EXPR_PREVIEW")
                 .to_string();
             let expr_def = ExpressionStatDef::parse(&id, &espec.formula)?;
+            state_cl.resolve_h2n_refs_for_formula(&mut reg, &espec.formula);
             reg.register_expression(expr_def);
             (id, "raw_number")
         } else {

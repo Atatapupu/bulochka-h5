@@ -549,6 +549,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handlers_popups::create_starter_spin_popup),
         )
         .route("/popups/add-stat", post(handlers_popups::add_stat_to_popup))
+        .route("/popups/stats/search", get(handlers_popups::search_all_popup_stats))
         .route(
             "/popups/{id}",
             get(handlers_popups::get_popup)

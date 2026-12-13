@@ -770,3 +770,318 @@ export function describeRawCellContent(
       return 'Notes';
   }
 }
+
+export const EDITOR_CLIPBOARD_KEY = 'h2n5_popup_editor_clipboard_v1';
+const MAX_EDITOR_GRID_DIM = 200;
+
+export interface EditorRangeClipboardItem {
+  dr: number;
+  dc: number;
+  cell: RawPopupCell;
+}
+
+export interface EditorRangeClipboard {
+  version: 1;
+  width: number;
+  height: number;
+  cells: EditorRangeClipboardItem[];
+  sourcePopupId?: number | null;
+  sourcePopupName?: string | null;
+}
+
+let inMemoryRangeClipboard: EditorRangeClipboard | null = null;
+
+function deepCloneCell(cell: RawPopupCell): RawPopupCell {
+  return JSON.parse(JSON.stringify(cell)) as RawPopupCell;
+}
+
+export function saveEditorClipboard(clip: EditorRangeClipboard): void {
+  inMemoryRangeClipboard = clip;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(EDITOR_CLIPBOARD_KEY, JSON.stringify(clip));
+    }
+  } catch {
+    // Ignore quota/storage unavailability; in-memory clipboard remains active.
+  }
+}
+
+export function loadEditorClipboard(): EditorRangeClipboard | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(EDITOR_CLIPBOARD_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<EditorRangeClipboard>;
+        if (
+          parsed &&
+          parsed.version === 1 &&
+          typeof parsed.width === 'number' &&
+          typeof parsed.height === 'number' &&
+          Array.isArray(parsed.cells)
+        ) {
+          inMemoryRangeClipboard = parsed as EditorRangeClipboard;
+          return inMemoryRangeClipboard;
+        }
+      }
+    }
+  } catch {
+    // Fallback to memory cache.
+  }
+  return inMemoryRangeClipboard;
+}
+
+export function expandRectToMergedBounds(
+  page: RawPopupPage,
+  panelIdx: number,
+  rect: GridRect
+): GridRect {
+  const out: GridRect = {
+    r0: rect.r0,
+    c0: rect.c0,
+    r1: rect.r1,
+    c1: rect.c1,
+  };
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const c of page.cells) {
+      if (cellPanelIdx(c) !== panelIdx) continue;
+      const cr = cellRect(c);
+      if (!rectsOverlap(cr, out)) continue;
+      if (cr.r0 < out.r0) {
+        out.r0 = cr.r0;
+        changed = true;
+      }
+      if (cr.c0 < out.c0) {
+        out.c0 = cr.c0;
+        changed = true;
+      }
+      if (cr.r1 > out.r1) {
+        out.r1 = cr.r1;
+        changed = true;
+      }
+      if (cr.c1 > out.c1) {
+        out.c1 = cr.c1;
+        changed = true;
+      }
+    }
+  }
+  return out;
+}
+
+export function extractRangeClipboard(
+  page: RawPopupPage,
+  panelIdx: number,
+  rect: GridRect,
+  sourcePopupId?: number | null,
+  sourcePopupName?: string | null
+): EditorRangeClipboard {
+  const bounds = expandRectToMergedBounds(page, panelIdx, rect);
+  const height = Math.max(1, bounds.r1 - bounds.r0 + 1);
+  const width = Math.max(1, bounds.c1 - bounds.c0 + 1);
+
+  const cells: EditorRangeClipboardItem[] = [];
+  for (const c of page.cells) {
+    if (cellPanelIdx(c) !== panelIdx) continue;
+    if (!rectsOverlap(cellRect(c), bounds)) continue;
+    const cloned = deepCloneCell(c);
+    cloned.row_span = Math.max(1, cloned.row_span || 1);
+    cloned.col_span = Math.max(1, cloned.col_span || 1);
+    cells.push({
+      dr: c.row - bounds.r0,
+      dc: c.col - bounds.c0,
+      cell: cloned,
+    });
+  }
+  return {
+    version: 1,
+    width,
+    height,
+    cells,
+    sourcePopupId: sourcePopupId ?? null,
+    sourcePopupName: sourcePopupName ?? null,
+  };
+}
+
+export function clearRectCells(page: RawPopupPage, panelIdx: number, rect: GridRect): RawPopupPage {
+  const bounds = expandRectToMergedBounds(page, panelIdx, rect);
+  const nextCells = page.cells.filter((c) => {
+    if (cellPanelIdx(c) !== panelIdx) return true;
+    return !rectsOverlap(cellRect(c), bounds);
+  });
+  return { ...page, cells: nextCells };
+}
+
+export function pasteRangeClipboard(
+  page: RawPopupPage,
+  panelIdx: number,
+  anchorRow: number,
+  anchorCol: number,
+  clip: EditorRangeClipboard,
+  opts?: { styleOnly?: boolean }
+): RawPopupPage {
+  if (anchorRow >= MAX_EDITOR_GRID_DIM || anchorCol >= MAX_EDITOR_GRID_DIM) {
+    return page;
+  }
+  const dims = getPanelDimensions(page, panelIdx);
+  const fitHeight = Math.max(1, Math.min(clip.height, MAX_EDITOR_GRID_DIM - anchorRow));
+  const fitWidth = Math.max(1, Math.min(clip.width, MAX_EDITOR_GRID_DIM - anchorCol));
+  const needRows = Math.min(MAX_EDITOR_GRID_DIM, Math.max(dims.rows, anchorRow + fitHeight));
+  const needCols = Math.min(MAX_EDITOR_GRID_DIM, Math.max(dims.cols, anchorCol + fitWidth));
+
+  if (opts?.styleOnly) {
+    let working = syncPagePanelBounds(page, panelIdx, needRows, needCols);
+    const clipStyleAt = new Map<string, PopupCellStyle>();
+    for (const item of clip.cells) {
+      if (item.dr < 0 || item.dc < 0 || item.dr >= fitHeight || item.dc >= fitWidth) continue;
+      const rs = Math.max(1, Math.min(item.cell.row_span || 1, fitHeight - item.dr));
+      const cs = Math.max(1, Math.min(item.cell.col_span || 1, fitWidth - item.dc));
+      const stCopy = JSON.parse(JSON.stringify(item.cell.style ?? {})) as PopupCellStyle;
+      for (let r = 0; r < rs; r += 1) {
+        for (let c = 0; c < cs; c += 1) {
+          clipStyleAt.set(`${anchorRow + item.dr + r}:${anchorCol + item.dc + c}`, stCopy);
+        }
+      }
+    }
+    const nextCells = working.cells.map((cell) => {
+      if (cellPanelIdx(cell) !== panelIdx) return cell;
+      let matchedStyle: PopupCellStyle | undefined = clipStyleAt.get(`${cell.row}:${cell.col}`);
+      if (!matchedStyle) {
+        const rs = Math.max(1, cell.row_span || 1);
+        const cs = Math.max(1, cell.col_span || 1);
+        outer: for (let dr = 0; dr < rs; dr += 1) {
+          for (let dc = 0; dc < cs; dc += 1) {
+            const st = clipStyleAt.get(`${cell.row + dr}:${cell.col + dc}`);
+            if (st) {
+              matchedStyle = st;
+              break outer;
+            }
+          }
+        }
+      }
+      if (!matchedStyle) return cell;
+      return {
+        ...cell,
+        style: { ...(cell.style ?? {}), ...JSON.parse(JSON.stringify(matchedStyle)) },
+      };
+    });
+    for (const [key, st] of clipStyleAt.entries()) {
+      if (isCellStyleDefaultEmpty(st)) continue;
+      const [rs, cs] = key.split(':').map(Number);
+      const covered = nextCells.some(
+        (c) =>
+          cellPanelIdx(c) === panelIdx &&
+          rs >= c.row &&
+          rs < c.row + Math.max(1, c.row_span || 1) &&
+          cs >= c.col &&
+          cs < c.col + Math.max(1, c.col_span || 1)
+      );
+      if (!covered) {
+        nextCells.push(
+          makeTextCell(rs, cs, '', {
+            panelIdx,
+            style: JSON.parse(JSON.stringify(st)) as PopupCellStyle,
+          })
+        );
+      }
+    }
+    return { ...working, cells: nextCells };
+  }
+
+  const targetRect: GridRect = {
+    r0: anchorRow,
+    c0: anchorCol,
+    r1: anchorRow + fitHeight - 1,
+    c1: anchorCol + fitWidth - 1,
+  };
+  const keptCells = page.cells.filter((c) => {
+    if (cellPanelIdx(c) !== panelIdx) return true;
+    return !rectsOverlap(cellRect(c), targetRect);
+  });
+  for (const item of clip.cells) {
+    if (item.dr < 0 || item.dc < 0 || item.dr >= fitHeight || item.dc >= fitWidth) continue;
+    const cloned = deepCloneCell(item.cell);
+    const destRow = anchorRow + item.dr;
+    const destCol = anchorCol + item.dc;
+    const rs = Math.max(1, Math.min(cloned.row_span || 1, fitHeight - item.dr));
+    const cs = Math.max(1, Math.min(cloned.col_span || 1, fitWidth - item.dc));
+    if (cloned.content.kind === 'empty' && isCellStyleDefaultEmpty(cloned.style)) continue;
+    keptCells.push({
+      ...cloned,
+      panel_idx: panelIdx,
+      row: destRow,
+      col: destCol,
+      row_span: rs,
+      col_span: cs,
+    });
+  }
+  return syncPagePanelBounds({ ...page, cells: keptCells }, panelIdx, needRows, needCols);
+}
+
+export function applyStyleToRect(
+  page: RawPopupPage,
+  panelIdx: number,
+  rect: GridRect,
+  patch: Partial<PopupCellStyle>
+): RawPopupPage {
+  const height = Math.max(1, rect.r1 - rect.r0 + 1);
+  const width = Math.max(1, rect.c1 - rect.c0 + 1);
+  if (height === 1 && width === 1) {
+    return upsertCellAt(page, panelIdx, rect.r0, rect.c0, (prev) => {
+      const base: RawPopupCell = prev
+        ? { ...prev }
+        : makeTextCell(rect.r0, rect.c0, '', {
+            panelIdx,
+            style: EDITOR_STYLE_PRESETS.label(),
+          });
+      return { ...base, style: { ...(base.style ?? {}), ...patch } };
+    });
+  }
+
+  const nextCells: RawPopupCell[] = page.cells.map((c) => {
+    if (cellPanelIdx(c) !== panelIdx) return c;
+    if (!rectsOverlap(cellRect(c), rect)) return c;
+    return { ...c, style: { ...(c.style ?? {}), ...patch } };
+  });
+
+  for (let r = rect.r0; r <= rect.r1; r += 1) {
+    for (let c = rect.c0; c <= rect.c1; c += 1) {
+      const covered = nextCells.some(
+        (existing) =>
+          cellPanelIdx(existing) === panelIdx &&
+          r >= existing.row &&
+          r < existing.row + Math.max(1, existing.row_span || 1) &&
+          c >= existing.col &&
+          c < existing.col + Math.max(1, existing.col_span || 1)
+      );
+      if (!covered) {
+        nextCells.push(
+          makeTextCell(r, c, '', {
+            panelIdx,
+            style: { ...EDITOR_STYLE_PRESETS.label(), ...patch },
+          })
+        );
+      }
+    }
+  }
+  return { ...page, cells: nextCells };
+}
+
+export function clonePageWithUniqueId(
+  page: RawPopupPage,
+  existingIds: Set<string>,
+  nextTabNum: number
+): RawPopupPage {
+  const copy = JSON.parse(JSON.stringify(page)) as RawPopupPage;
+  const baseRaw = (copy.id || `tab_${nextTabNum}`).replace(/[^A-Za-z0-9_-]+/g, '_');
+  let candidate = baseRaw;
+  let seq = 1;
+  while (existingIds.has(candidate)) {
+    candidate = `${baseRaw}_imp_${seq}`;
+    seq += 1;
+  }
+  existingIds.add(candidate);
+  copy.id = candidate;
+  copy.tab_id = nextTabNum;
+  return copy;
+}

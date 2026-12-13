@@ -74,6 +74,7 @@ import type {
   PopupDetailDto,
   PopupEvaluateResponse,
   PopupStatsSearchResponse,
+  GlobalPopupStatsSearchResponse,
   PopupSummaryDto,
   RawPopupLayout,
   RawPopupResponse,
@@ -599,6 +600,15 @@ export const api = {
   ) =>
     requestJson<PopupStatsSearchResponse>(
       `/api/popups/${popupId}/stats${buildQuery(opts ?? {})}`,
+      { signal }
+    ),
+
+  searchAllPopupStats: (
+    opts?: { q?: string; exclude_popup_id?: number; limit?: number; offset?: number },
+    signal?: AbortSignal
+  ) =>
+    requestJson<GlobalPopupStatsSearchResponse>(
+      `/api/popups/stats/search${buildQuery(opts ?? {})}`,
       { signal }
     ),
 

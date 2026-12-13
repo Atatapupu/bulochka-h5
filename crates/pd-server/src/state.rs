@@ -563,6 +563,11 @@ pub struct AppState {
     pub h2n_cache: Mutex<HashMap<PathBuf, Arc<H2nConfigCatalog>>>,
     pub popup_cache: Mutex<HashMap<(i64, i64), Arc<CachedPopup>>>,
     pub popup_meta_cache: Mutex<HashMap<(i64, i64), CachedPopupListMeta>>,
+    /// Cached H2N owner popup lookup (`lowercase h2n stat_id -> Some(popup_id)` or `None`), cleared in `invalidate_popup_caches()`.
+    pub h2n_stat_owner_cache: Mutex<HashMap<String, Option<i64>>>,
+    /// Lightweight per-popup search catalog `(updated_at, items)` so global search never thrashes `popup_cache`.
+    pub popup_search_stats_cache:
+        Mutex<HashMap<i64, (i64, Arc<Vec<crate::handlers_popups::CachedPopupSearchItem>>)>>,
     pub popup_eval_cache: Mutex<PopupEvalCache>,
     pub popup_events: pd_storage::segment::PlayerEventCache,
     pub inspect_stat_cache: Mutex<InspectStatCache>,
@@ -692,6 +697,8 @@ impl AppState {
             h2n_cache: Mutex::new(HashMap::new()),
             popup_cache: Mutex::new(HashMap::new()),
             popup_meta_cache: Mutex::new(HashMap::new()),
+            h2n_stat_owner_cache: Mutex::new(HashMap::new()),
+            popup_search_stats_cache: Mutex::new(HashMap::new()),
             popup_eval_cache: Mutex::new(PopupEvalCache::default()),
             popup_events: Default::default(),
             inspect_stat_cache: Mutex::new(InspectStatCache::default()),
@@ -2157,6 +2164,12 @@ impl AppState {
         if let Ok(mut m) = self.popup_meta_cache.lock() {
             m.clear();
         }
+        if let Ok(mut hc) = self.h2n_stat_owner_cache.lock() {
+            hc.clear();
+        }
+        if let Ok(mut sc) = self.popup_search_stats_cache.lock() {
+            sc.clear();
+        }
         if let Ok(mut e) = self.popup_eval_cache.lock() {
             e.clear();
         }
@@ -2237,10 +2250,20 @@ impl AppState {
     }
 
     pub fn build_registry_with_custom_stats(&self) -> StatRegistry {
+        self.build_registry_with_custom_stats_inner(true)
+    }
+
+    fn build_registry_with_custom_stats_inner(&self, resolve_h2n: bool) -> StatRegistry {
         self.sync_external_config_changes();
         let mut reg = (*self.default_registry).clone();
+        let mut has_custom_h2n_hint = false;
         if let Ok(cfg) = self.global_config.lock() {
             if let Ok(customs) = cfg.list_custom_stats(None) {
+                has_custom_h2n_hint = resolve_h2n
+                    && customs.iter().any(|rec| {
+                        let s = rec.spec_json.as_bytes();
+                        s.windows(3).any(|w| w.eq_ignore_ascii_case(b"h2n"))
+                    });
                 let triples: Vec<(&str, &str, &str)> = customs
                     .iter()
                     .map(|rec| (rec.stat_id.as_str(), rec.category.as_str(), rec.spec_json.as_str()))
@@ -2248,10 +2271,76 @@ impl AppState {
                 pd_stats::compile_custom_stats_two_pass_with_groups(&mut reg, &triples);
             }
         }
+        if has_custom_h2n_hint {
+            let mut missing_h2n: Vec<String> = Vec::new();
+            let mut seen_missing: HashSet<String> = HashSet::new();
+            for sid in reg.all_ids() {
+                if let Some(pd_stats::StatDef::Expression(ex)) = reg.get(sid) {
+                    if let Ok(deps) = ex.referenced_stat_ids() {
+                        for dep in deps {
+                            if reg.get(&dep).is_none() && looks_like_h2n_stat_id(&dep) {
+                                let k = dep.to_ascii_lowercase();
+                                if seen_missing.insert(k) {
+                                    missing_h2n.push(dep);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !missing_h2n.is_empty() {
+                self.resolve_h2n_refs_in_registry(&mut reg, missing_h2n);
+            }
+        }
         reg
     }
 
-    fn compile_cached_popup_record(&self, mut rec: PopupRecord) -> ApiResult<Arc<CachedPopup>> {
+    /// Resolves referenced `h2n_*` stat definitions into `reg` using targeted dependency copying.
+    pub fn resolve_h2n_refs_in_registry<I>(&self, reg: &mut StatRegistry, stat_ids: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut copied: HashSet<String> = HashSet::new();
+        for dep in stat_ids {
+            if !looks_like_h2n_stat_id(&dep) {
+                continue;
+            }
+            let needs_fill = match reg.get(&dep) {
+                None => true,
+                Some(pd_stats::StatDef::Plain(p)) => p.group == "h2n3_missing",
+                Some(pd_stats::StatDef::Expression(_)) => false,
+            };
+            if !needs_fill {
+                continue;
+            }
+            if let Ok(Some(cached)) = self.find_popup_for_stat(&dep) {
+                copy_stat_tree_into(&cached.registry, reg, &dep, &mut copied);
+            }
+        }
+    }
+
+    /// Resolves any `h2n_*` stat tokens referenced in an unsaved formula expression into `reg`.
+    pub fn resolve_h2n_refs_for_formula(&self, reg: &mut StatRegistry, formula: &str) {
+        if !formula.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"h2n")) {
+            return;
+        }
+        let Ok(def) = pd_stats::ExpressionStatDef::parse("_preview_tmp", formula) else {
+            return;
+        };
+        if let Ok(deps) = def.referenced_stat_ids() {
+            self.resolve_h2n_refs_in_registry(reg, deps);
+        }
+    }
+
+    fn compile_cached_popup_record(&self, rec: PopupRecord) -> ApiResult<Arc<CachedPopup>> {
+        self.compile_cached_popup_record_with_cache(rec, true)
+    }
+
+    fn compile_cached_popup_record_with_cache(
+        &self,
+        mut rec: PopupRecord,
+        insert_into_lru: bool,
+    ) -> ApiResult<Arc<CachedPopup>> {
         let start_epoch = self.cache_epoch.load(Ordering::Acquire);
         let key = (rec.popup_id, rec.updated_at);
         if let Ok(cache) = self.popup_cache.lock() {
@@ -2338,7 +2427,7 @@ impl AppState {
             None
         };
 
-        let mut registry = self.build_registry_with_custom_stats();
+        let mut registry = self.build_registry_with_custom_stats_inner(false);
         if let Some(ref bundle) = compiled_h2n {
             for sid in bundle.registry.all_ids() {
                 if let Some(def) = bundle.registry.get(sid) {
@@ -2369,7 +2458,7 @@ impl AppState {
             registry,
         });
 
-        if self.cache_epoch.load(Ordering::Acquire) == start_epoch {
+        if insert_into_lru && self.cache_epoch.load(Ordering::Acquire) == start_epoch {
             if let Ok(mut cache) = self.popup_cache.lock() {
                 cache.retain(|&(pid, _), _| pid != final_key.0);
                 while !cache.contains_key(&final_key) && cache.len() >= POPUP_CACHE_CAP {
@@ -2382,6 +2471,39 @@ impl AppState {
             }
         }
         Ok(cached)
+    }
+
+    /// Loads & compiles a popup without inserting/evicting slots in the bounded `popup_cache` LRU.
+    pub fn load_popup_without_eviction(&self, popup_id: i64) -> ApiResult<Arc<CachedPopup>> {
+        self.sync_external_config_changes();
+        let updated_at = {
+            let cfg = self
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            cfg.get_popup_updated_at(popup_id)?
+        };
+        let updated_at =
+            updated_at.ok_or_else(|| ApiError::not_found(format!("popup {popup_id} not found")))?;
+        if let Ok(cache) = self.popup_cache.lock() {
+            if let Some(hit) = cache.get(&(popup_id, updated_at)) {
+                return Ok(hit.clone());
+            }
+        }
+        let (rec, upgraded) = {
+            let mut cfg = self
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            let rec = cfg
+                .get_popup(popup_id)?
+                .ok_or_else(|| ApiError::not_found(format!("popup {popup_id} not found")))?;
+            crate::handlers_popups::maybe_upgrade_legacy_starter_popup_record(&mut cfg, rec)?
+        };
+        if upgraded {
+            self.invalidate_popup_caches();
+        }
+        self.compile_cached_popup_record_with_cache(rec, false)
     }
 
     /// Loads & compiles a popup from shared `GlobalConfigStore` (fast timestamp-only cache hit!).
@@ -2418,21 +2540,61 @@ impl AppState {
         self.compile_cached_popup_record(rec)
     }
 
-    /// Finds the popup owning an H2N3 stat ID when a caller invokes `/api/stats/inspect` without `popup_id`.
+    /// Finds the popup owning an H2N3 stat ID without evicting `popup_cache` slots and caches hits/misses per epoch.
     pub fn find_popup_for_stat(&self, raw_stat_id: &str) -> ApiResult<Option<Arc<CachedPopup>>> {
         self.sync_external_config_changes();
         if !looks_like_h2n_stat_id(raw_stat_id) {
             return Ok(None);
         }
-        // 1. Check already-compiled cache first (O(C) instant!)
-        if let Ok(cache) = self.popup_cache.lock() {
-            for cached in cache.values() {
-                if resolve_stat_id_in_registry(&cached.registry, raw_stat_id).is_some() {
-                    return Ok(Some(cached.clone()));
+        let start_epoch = self.cache_epoch.load(Ordering::Acquire);
+        let key_low = raw_stat_id.trim().to_ascii_lowercase();
+        let has_real_stat = |cached: &CachedPopup| -> bool {
+            let Some(rid) = resolve_stat_id_in_registry(&cached.registry, raw_stat_id) else {
+                return false;
+            };
+            !matches!(
+                cached.registry.get(&rid),
+                Some(pd_stats::StatDef::Plain(p)) if p.group == "h2n3_missing"
+            )
+        };
+
+        // 0. Check epoch-bound H2N owner lookup cache (handles negative hits in O(1)).
+        if let Ok(hc) = self.h2n_stat_owner_cache.lock() {
+            if let Some(cached_owner) = hc.get(&key_low).copied() {
+                drop(hc);
+                match cached_owner {
+                    None => return Ok(None),
+                    Some(owner_pid) => {
+                        if let Ok(cached) = self.load_popup_without_eviction(owner_pid) {
+                            if has_real_stat(&cached) {
+                                return Ok(Some(cached));
+                            }
+                        }
+                    }
                 }
             }
         }
-        // 2. Fall back to scanning stored popups in GlobalConfigStore
+
+        // 1. Check already-compiled hot cache first (O(C) without any DB/decompression work!)
+        let mut checked_pids: HashSet<i64> = HashSet::new();
+        let cached_snapshot: Vec<Arc<CachedPopup>> = if let Ok(cache) = self.popup_cache.lock() {
+            cache.values().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        for cached in cached_snapshot {
+            checked_pids.insert(cached.popup_id);
+            if has_real_stat(&cached) {
+                if self.cache_epoch.load(Ordering::Acquire) == start_epoch {
+                    if let Ok(mut hc) = self.h2n_stat_owner_cache.lock() {
+                        hc.insert(key_low, Some(cached.popup_id));
+                    }
+                }
+                return Ok(Some(cached));
+            }
+        }
+
+        // 2. Scan stored popups in GlobalConfigStore without evicting hot `popup_cache` entries.
         let summaries = {
             let cfg = self
                 .global_config
@@ -2441,12 +2603,76 @@ impl AppState {
             cfg.list_popup_summaries()?
         };
         for s in summaries {
-            let cached = self.load_cached_popup(s.popup_id)?;
-            if resolve_stat_id_in_registry(&cached.registry, raw_stat_id).is_some() {
+            if checked_pids.contains(&s.popup_id) {
+                continue;
+            }
+            let Ok(cached) = self.load_popup_without_eviction(s.popup_id) else {
+                continue;
+            };
+            if has_real_stat(&cached) {
+                if self.cache_epoch.load(Ordering::Acquire) == start_epoch {
+                    if let Ok(mut hc) = self.h2n_stat_owner_cache.lock() {
+                        hc.insert(key_low, Some(cached.popup_id));
+                    }
+                }
                 return Ok(Some(cached));
             }
         }
+        if self.cache_epoch.load(Ordering::Acquire) == start_epoch {
+            if let Ok(mut hc) = self.h2n_stat_owner_cache.lock() {
+                hc.insert(key_low, None);
+            }
+        }
         Ok(None)
+    }
+}
+
+/// Copies `stat_id` and its transitive dependencies from `src` into `dst`, skipping `h2n3_missing` stubs.
+pub fn copy_stat_tree_into(
+    src: &StatRegistry,
+    dst: &mut StatRegistry,
+    stat_id: &str,
+    visited: &mut HashSet<String>,
+) {
+    let Some(resolved_id) = crate::handlers_stats::resolve_stat_id_in_registry(src, stat_id) else {
+        return;
+    };
+    let key = resolved_id.to_ascii_lowercase();
+    if !visited.insert(key) {
+        return;
+    }
+    let Some(def) = src.get(&resolved_id) else {
+        return;
+    };
+    match def {
+        pd_stats::StatDef::Plain(p) => {
+            if p.group == "h2n3_missing" {
+                return;
+            }
+            let should_insert = match dst.get(&p.id) {
+                None => true,
+                Some(pd_stats::StatDef::Plain(existing)) => existing.group == "h2n3_missing",
+                Some(pd_stats::StatDef::Expression(_)) => false,
+            };
+            if should_insert {
+                dst.register_plain(p.clone());
+            }
+        }
+        pd_stats::StatDef::Expression(ex) => {
+            if let Ok(deps) = ex.referenced_stat_ids() {
+                for dep in deps {
+                    copy_stat_tree_into(src, dst, &dep, visited);
+                }
+            }
+            let should_insert = match dst.get(&ex.id) {
+                None => true,
+                Some(pd_stats::StatDef::Plain(existing)) => existing.group == "h2n3_missing",
+                Some(pd_stats::StatDef::Expression(_)) => false,
+            };
+            if should_insert {
+                dst.register_expression(ex.clone());
+            }
+        }
     }
 }
 

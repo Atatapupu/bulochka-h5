@@ -3,19 +3,23 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  Clipboard,
   Columns2,
   Copy,
   Eraser,
+  FolderInput,
   Layers,
   LayoutGrid,
   Merge,
   Minus,
+  Paintbrush,
   Palette,
   Pencil,
   Plus,
   Redo2,
   Rows2,
   Save,
+  Scissors,
   Search,
   ShieldCheck,
   Sparkles,
@@ -47,10 +51,13 @@ import { StatBuilderView } from '../../views/StatBuilderView';
 import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
 import {
+  applyStyleToRect,
   buildBlankPage,
   buildTemplatePopup,
   canMergeRect,
   cleanCellStyleForSave,
+  clearRectCells,
+  clonePageWithUniqueId,
   clonePopup,
   deleteGridCol,
   deleteGridRow,
@@ -58,6 +65,8 @@ import {
   EDITOR_COLOR_SWATCHES_BG,
   EDITOR_COLOR_SWATCHES_FG,
   EDITOR_STYLE_PRESETS,
+  expandRectToMergedBounds,
+  extractRangeClipboard,
   findCoveringCell,
   findFreeStatPairSlot,
   getPanelDimensions,
@@ -66,15 +75,19 @@ import {
   insertSectionHeaderRow,
   insertStatPairAt,
   isCellStyleDefaultEmpty,
+  loadEditorClipboard,
   makeTextCell,
   mergeRectCells,
   normalizeRect,
+  pasteRangeClipboard,
   presetTrafficColorRanges,
   presetWinrateColorRanges,
+  saveEditorClipboard,
   sectionInsertRow,
   splitCellAt,
   upsertCellAt,
   type CellCoord,
+  type EditorRangeClipboard,
   type PopupTemplateKind,
 } from './popupEditorGrid';
 
@@ -84,6 +97,7 @@ export interface PopupEditorProps {
   visible?: boolean;
   mode: 'create' | 'edit';
   popupId?: number | null;
+  popups?: PopupSummaryDto[];
   initialRaw?: RawPopupResponse | null;
   initialTemplate?: PopupTemplateKind;
   catalog: StatCatalogItem[];
@@ -180,6 +194,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   visible = true,
   mode,
   popupId = null,
+  popups = [],
   initialRaw = null,
   initialTemplate = 'blocks',
   catalog,
@@ -265,7 +280,28 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   const [activePanelIdx, setActivePanelIdx] = useState(0);
   const [selAnchor, setSelAnchor] = useState<CellCoord>({ row: 0, col: 0 });
   const [selFocus, setSelFocus] = useState<CellCoord>({ row: 0, col: 0 });
-  const [clipboardCell, setClipboardCell] = useState<RawPopupCell | null>(null);
+  const [rangeClipboard, setRangeClipboard] = useState<EditorRangeClipboard | null>(() =>
+    loadEditorClipboard()
+  );
+  const [h2nSourcePopupIds, setH2nSourcePopupIds] = useState<number[]>([]);
+  const draggingGridRef = useRef(false);
+
+  const [tabFilter, setTabFilter] = useState('');
+  const [dragTabIdx, setDragTabIdx] = useState<number | null>(null);
+  const [dragOverTabIdx, setDragOverTabIdx] = useState<number | null>(null);
+  const [confirmDeleteTabIdx, setConfirmDeleteTabIdx] = useState<number | null>(null);
+  const tabTitleInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importSourceId, setImportSourceId] = useState<number | null>(null);
+  const [importSourceRaw, setImportSourceRaw] = useState<RawPopupResponse | null>(null);
+  const [importLoading, setImportLoading] = useState(false);
+  const [importTabSearch, setImportTabSearch] = useState('');
+  const [importCheckedIndices, setImportCheckedIndices] = useState<Set<number>>(() => new Set());
+  const onNotifyRef = useRef(onNotify);
+  const trRef = useRef(tr);
+  onNotifyRef.current = onNotify;
+  trRef.current = tr;
 
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -275,6 +311,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   const [customStats, setCustomStats] = useState<CustomStatDto[]>([]);
   const [statSearch, setStatSearch] = useState('');
   const [popupStats, setPopupStats] = useState<PopupStatItemDto[]>([]);
+  const [globalPopupStats, setGlobalPopupStats] = useState<PopupStatItemDto[]>([]);
   const [loadingPopupStats, setLoadingPopupStats] = useState(false);
 
   // Embedded StatBuilder Modal state
@@ -284,6 +321,11 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   }>({ open: false, editStatId: null });
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const trackSourcePopupId = useCallback((pid: number | null | undefined) => {
+    if (pid == null || pid <= 0) return;
+    setH2nSourcePopupIds((prev) => (prev.includes(pid) ? prev : [...prev, pid]));
+  }, []);
 
   // Re-initialize when opening a different popup
   useEffect(() => {
@@ -301,7 +343,38 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
     setSelFocus({ row: 0, col: 0 });
     setConfirmDiscardOpen(false);
     setErrorMsg(null);
+    setH2nSourcePopupIds([]);
+    setTabFilter('');
+    setConfirmDeleteTabIdx(null);
+    setImportModalOpen(false);
   }, [initialLayout, mode, popupId, initialRaw?.popup_id]);
+
+  // Terminate grid drag selection reliably even if mouse releases outside canvas
+  useEffect(() => {
+    const stopDrag = () => {
+      draggingGridRef.current = false;
+    };
+    window.addEventListener('mouseup', stopDrag);
+    window.addEventListener('blur', stopDrag);
+    return () => {
+      window.removeEventListener('mouseup', stopDrag);
+      window.removeEventListener('blur', stopDrag);
+    };
+  }, []);
+
+  // Sync shared range clipboard across popups/tabs when window regains focus or storage updates
+  useEffect(() => {
+    const syncClip = () => {
+      const latest = loadEditorClipboard();
+      if (latest) setRangeClipboard(latest);
+    };
+    window.addEventListener('focus', syncClip);
+    window.addEventListener('storage', syncClip);
+    return () => {
+      window.removeEventListener('focus', syncClip);
+      window.removeEventListener('storage', syncClip);
+    };
+  }, []);
 
   const loadCustomStats = useCallback(async () => {
     try {
@@ -316,22 +389,41 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
     void loadCustomStats();
   }, [loadCustomStats]);
 
-  // Debounced lookup of native H2N3/popup stats when editing an existing popup
+  // Debounced lookup of native H2N3/popup stats (active popup + cross-popup search)
   useEffect(() => {
-    if (!savedPopupId) {
+    const qTrim = statSearch.trim();
+    if (!savedPopupId && qTrim.length < 2) {
       setPopupStats([]);
+      setGlobalPopupStats([]);
       return;
     }
     const ctrl = new AbortController();
     const timer = window.setTimeout(async () => {
       setLoadingPopupStats(true);
       try {
-        const res = await api.listPopupStats(
-          savedPopupId,
-          { q: statSearch.trim() || undefined, limit: 35 },
-          ctrl.signal
-        );
-        setPopupStats(res.stats);
+        const [localRes, globalRes] = await Promise.all([
+          savedPopupId != null
+            ? api.listPopupStats(
+                savedPopupId,
+                { q: qTrim || undefined, limit: 100 },
+                ctrl.signal
+              )
+            : Promise.resolve(null),
+          qTrim.length >= 2
+            ? api.searchAllPopupStats(
+                {
+                  q: qTrim,
+                  exclude_popup_id: savedPopupId ?? undefined,
+                  limit: 60,
+                },
+                ctrl.signal
+              )
+            : Promise.resolve(null),
+        ]);
+        if (localRes) setPopupStats(localRes.stats);
+        else setPopupStats([]);
+        if (globalRes) setGlobalPopupStats(globalRes.stats);
+        else setGlobalPopupStats([]);
       } catch {
         // Abort/transient errors ignored
       } finally {
@@ -343,6 +435,36 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
       ctrl.abort();
     };
   }, [savedPopupId, statSearch]);
+
+  // Load selected source popup pages inside "Import Tabs from Popup" modal
+  useEffect(() => {
+    if (!importModalOpen || importSourceId == null) {
+      setImportSourceRaw(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    setImportLoading(true);
+    setImportSourceRaw(null);
+    setImportCheckedIndices(new Set());
+    api
+      .getPopupRaw(importSourceId, true, ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        setImportSourceRaw(res);
+      })
+      .catch((err: unknown) => {
+        if (ctrl.signal.aborted) return;
+        const msg =
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось загрузить вкладки', 'Failed to load popup tabs');
+        onNotifyRef.current('bad', msg);
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setImportLoading(false);
+      });
+    return () => ctrl.abort();
+  }, [importModalOpen, importSourceId]);
 
   const lastCoalesceRef = useRef<{ key: string; ts: number } | null>(null);
 
@@ -525,8 +647,12 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
       statKey: string,
       displayLabel?: string,
       defaultMetric?: string | null,
-      autoLeftLabel = false
+      autoLeftLabel = false,
+      sourcePopupId?: number | null
     ) => {
+      if (sourcePopupId != null && sourcePopupId !== savedPopupId) {
+        trackSourcePopupId(sourcePopupId);
+      }
       const cleanLabel = (displayLabel || statKey).trim() || statKey;
       updateActivePage((page) => {
         const oldHit = findCoveringCell(page, effectivePanelIdx, activeCellRow, activeCellCol);
@@ -582,10 +708,17 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
             );
           }
         }
-        return next;
+      return next;
       });
     },
-    [updateActivePage, effectivePanelIdx, activeCellRow, activeCellCol]
+    [
+      updateActivePage,
+      effectivePanelIdx,
+      activeCellRow,
+      activeCellCol,
+      savedPopupId,
+      trackSourcePopupId,
+    ]
   );
 
   // Fill left cell automatically with text label
@@ -609,11 +742,107 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
     );
   };
 
-  // Keyboard shortcuts (ignored when hidden or while typing inside form fields or embedded StatBuilder)
+  const handleCopyRange = useCallback(() => {
+    if (!activePage) return;
+    const clip = extractRangeClipboard(
+      activePage,
+      effectivePanelIdx,
+      selRect,
+      savedPopupId,
+      draft.name
+    );
+    saveEditorClipboard(clip);
+    setRangeClipboard(clip);
+    onNotify(
+      'info',
+      clip.width === 1 && clip.height === 1
+        ? tr('Ячейка скопирована', 'Cell copied')
+        : tr(
+            `Скопирован диапазон ${clip.height}×${clip.width}`,
+            `Copied ${clip.height}×${clip.width} range`
+          )
+    );
+  }, [activePage, effectivePanelIdx, selRect, savedPopupId, draft.name, onNotify, tr]);
+
+  const handleCutRange = useCallback(() => {
+    if (!activePage) return;
+    const clip = extractRangeClipboard(
+      activePage,
+      effectivePanelIdx,
+      selRect,
+      savedPopupId,
+      draft.name
+    );
+    saveEditorClipboard(clip);
+    setRangeClipboard(clip);
+    updateActivePage((page) => clearRectCells(page, effectivePanelIdx, selRect));
+    onNotify(
+      'info',
+      clip.width === 1 && clip.height === 1
+        ? tr('Ячейка вырезана', 'Cell cut')
+        : tr(
+            `Вырезан диапазон ${clip.height}×${clip.width}`,
+            `Cut ${clip.height}×${clip.width} range`
+          )
+    );
+  }, [activePage, effectivePanelIdx, selRect, savedPopupId, draft.name, updateActivePage, onNotify, tr]);
+
+  const handlePasteRange = useCallback(
+    (styleOnly = false) => {
+      const clip = loadEditorClipboard() ?? rangeClipboard;
+      if (!clip) return;
+      if (clip.sourcePopupId != null && clip.sourcePopupId !== savedPopupId) {
+        trackSourcePopupId(clip.sourcePopupId);
+      }
+      const pasteBounds = activePage
+        ? expandRectToMergedBounds(activePage, effectivePanelIdx, selRect)
+        : selRect;
+      const pasteRow = pasteBounds.r0;
+      const pasteCol = pasteBounds.c0;
+      updateActivePage((page) =>
+        pasteRangeClipboard(page, effectivePanelIdx, pasteRow, pasteCol, clip, {
+          styleOnly,
+        })
+      );
+      setSelAnchor({ row: pasteRow, col: pasteCol });
+      setSelFocus({
+        row: Math.min(199, pasteRow + Math.max(0, clip.height - 1)),
+        col: Math.min(199, pasteCol + Math.max(0, clip.width - 1)),
+      });
+      onNotify(
+        'info',
+        styleOnly
+          ? tr('Стиль диапазона вставлен', 'Range style pasted')
+          : clip.width === 1 && clip.height === 1
+            ? tr('Ячейка вставлена', 'Cell pasted')
+            : tr(
+                `Вставлен диапазон ${clip.height}×${clip.width}`,
+                `Pasted ${clip.height}×${clip.width} range`
+              )
+      );
+    },
+    [
+      rangeClipboard,
+      savedPopupId,
+      trackSourcePopupId,
+      activePage,
+      effectivePanelIdx,
+      selRect,
+      updateActivePage,
+      onNotify,
+      tr,
+    ]
+  );
+
+  const handleClearRange = useCallback(() => {
+    updateActivePage((page) => clearRectCells(page, effectivePanelIdx, selRect));
+  }, [updateActivePage, effectivePanelIdx, selRect]);
+
+  // Keyboard shortcuts (e.code for RU + EN layout parity; ignored when typing in inputs/modals)
   useEffect(() => {
     if (!visible) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (statModal.open) return;
+      if (statModal.open || importModalOpen) return;
       if (document.querySelector('.pd-modal-backdrop')) return;
       const target = e.target as HTMLElement | null;
       if (target?.closest?.('[role="combobox"], [role="listbox"], .pd-select-menu')) return;
@@ -625,33 +854,29 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
         Boolean(target?.isContentEditable);
 
       if ((e.ctrlKey || e.metaKey) && !inInput) {
-        const k = e.key.toLowerCase();
-        if (k === 'z' && !e.shiftKey) {
+        if (e.code === 'KeyZ' && !e.shiftKey) {
           e.preventDefault();
           handleUndo();
           return;
         }
-        if (k === 'y' || (k === 'z' && e.shiftKey)) {
+        if (e.code === 'KeyY' || (e.code === 'KeyZ' && e.shiftKey)) {
           e.preventDefault();
           handleRedo();
           return;
         }
-        if (k === 'c' && selectedCell) {
+        if (e.code === 'KeyC') {
           e.preventDefault();
-          setClipboardCell(JSON.parse(JSON.stringify(selectedCell)) as RawPopupCell);
-          onNotify('info', tr('Ячейка скопирована', 'Cell copied'));
+          handleCopyRange();
           return;
         }
-        if (k === 'v' && clipboardCell) {
+        if (e.code === 'KeyX') {
           e.preventDefault();
-          updateSelectedCell((prev) => ({
-            ...JSON.parse(JSON.stringify(clipboardCell)),
-            panel_idx: effectivePanelIdx,
-            row: activeCellRow,
-            col: activeCellCol,
-            row_span: prev?.row_span ?? 1,
-            col_span: prev?.col_span ?? 1,
-          }));
+          handleCutRange();
+          return;
+        }
+        if (e.code === 'KeyV') {
+          e.preventDefault();
+          handlePasteRange(e.shiftKey);
           return;
         }
       }
@@ -660,7 +885,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
 
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
-        updateSelectedCell(() => null);
+        handleClearRange();
         return;
       }
 
@@ -694,19 +919,16 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   }, [
     visible,
     statModal.open,
+    importModalOpen,
     handleUndo,
     handleRedo,
-    selectedCell,
-    clipboardCell,
-    updateSelectedCell,
-    effectivePanelIdx,
-    activeCellRow,
-    activeCellCol,
+    handleCopyRange,
+    handleCutRange,
+    handlePasteRange,
+    handleClearRange,
     dims,
     selectedCoord,
     selFocus,
-    onNotify,
-    tr,
   ]);
 
   // Tab CRUD
@@ -726,7 +948,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   const handleDuplicatePage = () => {
     if (!activePage) return;
     const copy = JSON.parse(JSON.stringify(activePage)) as RawPopupPage;
-    copy.id = `page_${Date.now().toString(36)}`;
+    copy.id = `page_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     copy.title = `${activePage.title} (${tr('копия', 'copy')})`;
     copy.path = copy.title;
     copy.tab_id = draft.pages.length + 1;
@@ -741,22 +963,86 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   const handleMovePage = (dir: -1 | 1) => {
     const target = safePageIdx + dir;
     if (target < 0 || target >= draft.pages.length) return;
+    handleReorderPage(safePageIdx, target);
+  };
+
+  const handleReorderPage = (fromIdx: number | null, toIdx: number) => {
+    if (fromIdx == null || fromIdx === toIdx) return;
+    if (fromIdx < 0 || fromIdx >= draft.pages.length || toIdx < 0 || toIdx >= draft.pages.length) return;
     commitDraft((prev) => {
       const nextPages = [...prev.pages];
-      const [moved] = nextPages.splice(safePageIdx, 1);
-      nextPages.splice(target, 0, moved);
+      const [moved] = nextPages.splice(fromIdx, 1);
+      nextPages.splice(toIdx, 0, moved);
       return { ...prev, pages: nextPages };
     });
-    setActivePageIdx(target);
+    if (safePageIdx === fromIdx) {
+      setActivePageIdx(toIdx);
+    } else if (fromIdx < safePageIdx && toIdx >= safePageIdx) {
+      setActivePageIdx(Math.max(0, safePageIdx - 1));
+    } else if (fromIdx > safePageIdx && toIdx <= safePageIdx) {
+      setActivePageIdx(safePageIdx + 1);
+    }
+    setConfirmDeleteTabIdx(null);
   };
 
   const handleDeletePage = () => {
     if (draft.pages.length <= 1) return;
+    const curCells = activePage?.cells?.length ?? 0;
+    if (curCells > 0 && confirmDeleteTabIdx !== safePageIdx) {
+      setConfirmDeleteTabIdx(safePageIdx);
+      return;
+    }
+    setConfirmDeleteTabIdx(null);
     commitDraft((prev) => ({
       ...prev,
       pages: prev.pages.filter((_, i) => i !== safePageIdx),
     }));
     setActivePageIdx((idx) => Math.max(0, Math.min(idx, draft.pages.length - 2)));
+  };
+
+  const openImportTabsModal = () => {
+    const preferred =
+      popups.find((p) => p.popup_id !== savedPopupId) ?? popups[0] ?? null;
+    setImportSourceId(preferred ? preferred.popup_id : null);
+    setImportTabSearch('');
+    setImportCheckedIndices(new Set());
+    setImportModalOpen(true);
+  };
+
+  const handleConfirmImportTabs = () => {
+    if (!importSourceRaw || importCheckedIndices.size === 0) return;
+    const selectedPages = importSourceRaw.popup.pages.filter((_, idx) =>
+      importCheckedIndices.has(idx)
+    );
+    if (selectedPages.length === 0) return;
+    const existingIds = new Set(draft.pages.map((p) => p.id));
+    let nextTabNum = draft.pages.length + 1;
+    const clonedPages = selectedPages.map((pg) => {
+      const cp = clonePageWithUniqueId(pg, existingIds, nextTabNum);
+      nextTabNum += 1;
+      return cp;
+    });
+    const firstNewIdx = draft.pages.length;
+    commitDraft((prev) => ({
+      ...prev,
+      pages: [...prev.pages, ...clonedPages],
+    }));
+    if (importSourceRaw.popup_id !== savedPopupId) {
+      trackSourcePopupId(importSourceRaw.popup_id);
+    }
+    setActivePageIdx(firstNewIdx);
+    setActivePanelIdx(clonedPages[0]?.panels?.[0]?.panel_idx ?? 0);
+    setSelAnchor({ row: 0, col: 0 });
+    setSelFocus({ row: 0, col: 0 });
+    setConfirmDeleteTabIdx(null);
+    setImportModalOpen(false);
+    onNotify(
+      'good',
+      tr(
+        `Импортировано вкладок: ${clonedPages.length}`,
+        `Imported ${clonedPages.length} tab(s)`
+      )
+    );
   };
 
   // Searchable grouped stat picker
@@ -791,8 +1077,14 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
     const nativeMatches = popupStats.filter(
       (s) => s.stat_id.toLowerCase().startsWith('h2n_')
     );
-    return { customMatches, builtinMatches, nativeMatches };
-  }, [customStats, customStatIdSet, catalog, statSearch, popupStats]);
+    const nativeIdSet = new Set(nativeMatches.map((s) => s.stat_id.toLowerCase()));
+    const globalMatches = globalPopupStats.filter(
+      (s) =>
+        s.stat_id.toLowerCase().startsWith('h2n_') &&
+        !nativeIdSet.has(s.stat_id.toLowerCase())
+    );
+    return { customMatches, builtinMatches, nativeMatches, globalMatches };
+  }, [customStats, customStatIdSet, catalog, statSearch, popupStats, globalPopupStats]);
 
   // Save handler
   const handleSave = async (saveAndOpen: boolean) => {
@@ -805,7 +1097,11 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
     setSaving(true);
     setErrorMsg(null);
     try {
-      const payload = { popup: cleaned, name: cleaned.name };
+      const payload = {
+        popup: cleaned,
+        name: cleaned.name,
+        ...(h2nSourcePopupIds.length > 0 ? { h2n_source_popup_ids: h2nSourcePopupIds } : {}),
+      };
       const res =
         savedPopupId != null
           ? await api.updatePopup(savedPopupId, payload)
@@ -853,18 +1149,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   };
 
   const applyCellStyle = (patch: Partial<PopupCellStyle>) => {
-    updateSelectedCell((prev) => {
-      const base: RawPopupCell = prev
-        ? { ...prev }
-        : makeTextCell(activeCellRow, activeCellCol, '', {
-            panelIdx: effectivePanelIdx,
-            style: EDITOR_STYLE_PRESETS.label(),
-          });
-      return {
-        ...base,
-        style: { ...(base.style ?? {}), ...patch },
-      };
-    });
+    updateActivePage((page) => applyStyleToRect(page, effectivePanelIdx, selRect, patch));
   };
 
   // Color ranges helpers
@@ -1047,21 +1332,68 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
       {/* Tabs / Pages Manager Bar */}
       <div className="pop-editor-tabs-bar">
         <div className="pop-editor-tabs-list">
-          {draft.pages.map((p, idx) => (
-            <button
-              key={`${p.id}_${idx}`}
-              type="button"
-              className={`pop-editor-tab-pill ${idx === safePageIdx ? 'is-active' : ''}`}
-              onClick={() => {
-                setActivePageIdx(idx);
-                setActivePanelIdx(p.panels?.[0]?.panel_idx ?? 0);
-                setSelAnchor({ row: 0, col: 0 });
-                setSelFocus({ row: 0, col: 0 });
-              }}
-            >
-              {p.title || `${tr('Вкладка', 'Tab')} ${idx + 1}`}
-            </button>
-          ))}
+          {draft.pages.length >= 10 && (
+            <input
+              type="text"
+              className="pd-input xs pop-editor-tab-filter"
+              value={tabFilter}
+              onChange={(e) => setTabFilter(e.target.value)}
+              placeholder={tr('Поиск вкладок...', 'Filter tabs...')}
+              aria-label={tr('Фильтр вкладок', 'Filter tabs')}
+            />
+          )}
+          {draft.pages.map((p, idx) => {
+            const tabQ = tabFilter.trim().toLowerCase();
+            if (
+              tabQ &&
+              idx !== safePageIdx &&
+              !(p.title || '').toLowerCase().includes(tabQ) &&
+              !(p.path || '').toLowerCase().includes(tabQ)
+            ) {
+              return null;
+            }
+            return (
+              <button
+                key={`${p.id}_${idx}`}
+                type="button"
+                draggable
+                className={`pop-editor-tab-pill ${idx === safePageIdx ? 'is-active' : ''} ${dragOverTabIdx === idx && dragTabIdx !== idx ? 'is-drop-target' : ''}`}
+                title={tr('Клик — открыть · Двойной клик — переименовать · Перетащите для порядка', 'Click to switch · Double-click to rename · Drag to reorder')}
+                onClick={() => {
+                  setActivePageIdx(idx);
+                  setActivePanelIdx(p.panels?.[0]?.panel_idx ?? 0);
+                  setSelAnchor({ row: 0, col: 0 });
+                  setSelFocus({ row: 0, col: 0 });
+                  setConfirmDeleteTabIdx(null);
+                }}
+                onDoubleClick={() => {
+                  setActivePageIdx(idx);
+                  window.setTimeout(() => {
+                    tabTitleInputRef.current?.focus();
+                    tabTitleInputRef.current?.select();
+                  }, 20);
+                }}
+                onDragStart={() => setDragTabIdx(idx)}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (dragTabIdx !== null && dragOverTabIdx !== idx) setDragOverTabIdx(idx);
+                }}
+                onDragLeave={() => setDragOverTabIdx((cur) => (cur === idx ? null : cur))}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  handleReorderPage(dragTabIdx, idx);
+                  setDragTabIdx(null);
+                  setDragOverTabIdx(null);
+                }}
+                onDragEnd={() => {
+                  setDragTabIdx(null);
+                  setDragOverTabIdx(null);
+                }}
+              >
+                {p.title || `${tr('Вкладка', 'Tab')} ${idx + 1}`}
+              </button>
+            );
+          })}
           <button
             type="button"
             className="pd-btn xs gold"
@@ -1070,6 +1402,17 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
           >
             <Plus size={12} />
             <span>{tr('Вкладка', 'Tab')}</span>
+          </button>
+          <button
+            type="button"
+            className="pd-btn xs"
+            data-testid="popup-editor-import-tabs-btn"
+            onClick={openImportTabsModal}
+            disabled={popups.length === 0}
+            title={tr('Импортировать вкладки из другого попапа (сборная солянка)', 'Import tabs from another popup')}
+          >
+            <FolderInput size={12} />
+            <span>{tr('Из попапа', 'From Popup')}</span>
           </button>
           <button
             type="button"
@@ -1097,15 +1440,34 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
           >
             <ArrowRight size={12} />
           </button>
-          <button
-            type="button"
-            className="pd-btn xs ghost-danger"
-            onClick={handleDeletePage}
-            disabled={draft.pages.length <= 1}
-            title={tr('Удалить текущую вкладку', 'Delete current tab')}
-          >
-            <Trash2 size={12} />
-          </button>
+          {confirmDeleteTabIdx === safePageIdx ? (
+            <div className="pop-editor-inline-confirm">
+              <button
+                type="button"
+                className="pd-btn xs danger"
+                onClick={handleDeletePage}
+              >
+                {tr(`Удалить (${activePage?.cells?.length ?? 0} яч.)`, `Delete (${activePage?.cells?.length ?? 0})`)}
+              </button>
+              <button
+                type="button"
+                className="pd-btn xs ghost"
+                onClick={() => setConfirmDeleteTabIdx(null)}
+              >
+                {tr('Отмена', 'Cancel')}
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="pd-btn xs ghost-danger"
+              onClick={handleDeletePage}
+              disabled={draft.pages.length <= 1}
+              title={tr('Удалить текущую вкладку', 'Delete current tab')}
+            >
+              <Trash2 size={12} />
+            </button>
+          )}
         </div>
 
         {activePage && (
@@ -1113,6 +1475,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
             <label className="pop-editor-inline-field">
               <span>{tr('Заголовок:', 'Title:')}</span>
               <input
+                ref={tabTitleInputRef}
                 type="text"
                 className="pd-input xs"
                 value={activePage.title}
@@ -1278,9 +1641,55 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
             </button>
             <button
               type="button"
+              className="pd-btn xs"
+              data-testid="popup-editor-copy-btn"
+              onClick={handleCopyRange}
+              title={tr('Копировать выделенный диапазон (Ctrl+C)', 'Copy selected range (Ctrl+C)')}
+            >
+              <Copy size={12} />
+              <span>{tr('Копировать', 'Copy')}</span>
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs"
+              data-testid="popup-editor-cut-btn"
+              onClick={handleCutRange}
+              title={tr('Вырезать выделенный диапазон (Ctrl+X)', 'Cut selected range (Ctrl+X)')}
+            >
+              <Scissors size={12} />
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs"
+              data-testid="popup-editor-paste-btn"
+              disabled={!rangeClipboard}
+              onClick={() => handlePasteRange(false)}
+              title={tr('Вставить диапазон (Ctrl+V)', 'Paste range (Ctrl+V)')}
+            >
+              <Clipboard size={12} />
+              <span>{tr('Вставить', 'Paste')}</span>
+              {rangeClipboard && (
+                <span className="pop-editor-clip-badge">
+                  {rangeClipboard.height}×{rangeClipboard.width}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs"
+              data-testid="popup-editor-paste-style-btn"
+              disabled={!rangeClipboard}
+              onClick={() => handlePasteRange(true)}
+              title={tr('Вставить только стиль (Ctrl+Shift+V)', 'Paste style only (Ctrl+Shift+V)')}
+            >
+              <Paintbrush size={12} />
+              <span>{tr('Стиль', 'Style')}</span>
+            </button>
+            <button
+              type="button"
               className="pd-btn xs ghost-danger"
-              onClick={() => updateSelectedCell(() => null)}
-              title={tr('Очистить ячейку (Delete)', 'Clear cell (Delete)')}
+              onClick={handleClearRange}
+              title={tr('Очистить диапазон (Delete)', 'Clear range (Delete)')}
             >
               <Eraser size={12} />
               <span>{tr('Очистить', 'Clear')}</span>
@@ -1290,8 +1699,8 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
           <div className="pop-editor-canvas-hint">
             <span>
               {tr(
-                'Shift+клик — диапазон · Ctrl+C/V — копировать · Del — очистить',
-                'Shift+click — range · Ctrl+C/V — copy · Del — clear'
+                'Протяжка мышью или Shift+клик — диапазон · Ctrl+C/X/V — буфер · Ctrl+Shift+V — стиль · Del — очистить',
+                'Drag or Shift+click — range · Ctrl+C/X/V — copy/cut/paste · Ctrl+Shift+V — style · Del — clear'
               )}
             </span>
             <span className="pop-editor-dims-tag">
@@ -1338,12 +1747,28 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                             : 'center',
                       fontSize: st?.font_size ? `${st.font_size}px` : undefined,
                     }}
-                    onClick={(e) => {
+                    onMouseDown={(e) => {
+                      if (e.button !== 0) return;
                       if (e.shiftKey) {
                         setSelFocus({ row: row + rowSpan - 1, col: col + colSpan - 1 });
                       } else {
+                        draggingGridRef.current = true;
                         setSelAnchor({ row, col });
-                        setSelFocus({ row, col });
+                        setSelFocus({ row: row + rowSpan - 1, col: col + colSpan - 1 });
+                      }
+                    }}
+                    onMouseEnter={() => {
+                      if (!draggingGridRef.current) return;
+                      setSelFocus({ row: row + rowSpan - 1, col: col + colSpan - 1 });
+                    }}
+                    onClick={(e) => {
+                      if (e.detail === 0) {
+                        if (e.shiftKey) {
+                          setSelFocus({ row: row + rowSpan - 1, col: col + colSpan - 1 });
+                        } else {
+                          setSelAnchor({ row, col });
+                          setSelFocus({ row, col });
+                        }
                       }
                     }}
                   >
@@ -1420,26 +1845,110 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
             </button>
           </div>
 
-          {/* Native H2N3 cell preservation notice */}
+          {/* Native H2N3 cell preservation notice + metadata editing */}
           {selectedCell &&
             selectedCell.content.kind !== 'empty' &&
             selectedCell.content.kind !== 'text' &&
-            selectedCell.content.kind !== 'bound_stat' && (
-              <div className="pop-editor-prop-section pop-editor-native-card">
-                <div className="pop-editor-native-title">
-                  {tr('Встроенная ячейка H2N3:', 'Preserved H2N3 cell:')}
-                </div>
-                <div className="pop-editor-native-desc">
-                  {describeRawCellContent(selectedCell.content, lang)}
-                </div>
-                <p className="pop-editor-native-note">
-                  {tr(
-                    'Логика H2N3 сохранится. Можно заменить на Текст или Стат выше.',
-                    'H2N3 logic is preserved. Replace with Text or Stat above if needed.'
+            selectedCell.content.kind !== 'bound_stat' && (() => {
+              const c = selectedCell.content;
+              const nativeStatId =
+                c.kind === 'filter_stat'
+                  ? `h2n_f_${c.filter_id}`
+                  : c.kind === 'expression_stat'
+                    ? `h2n_e_${c.expression_id}`
+                    : c.kind === 'hands_counter'
+                      ? (c.filter_id === 0 ? 'HANDS' : `h2n_f_${c.filter_id}`)
+                      : c.kind === 'postflop_diagram' || c.kind === 'preflop_diagram'
+                        ? (c.filter_id === 0 ? null : `h2n_f_${c.filter_id}`)
+                        : null;
+              return (
+                <div className="pop-editor-prop-section pop-editor-native-card">
+                  <div className="pop-editor-native-title">
+                    {tr('Встроенная ячейка H2N3:', 'Preserved H2N3 cell:')}
+                  </div>
+                  <div className="pop-editor-native-desc">
+                    {describeRawCellContent(c, lang)}
+                  </div>
+                  {nativeStatId && (
+                    <div className="pop-editor-native-id-row">
+                      <code>{nativeStatId}</code>
+                      <button
+                        type="button"
+                        className="pd-btn xs ghost"
+                        title={tr('Скопировать ID стата', 'Copy stat ID')}
+                        onClick={() => {
+                          if (!navigator.clipboard?.writeText) {
+                            onNotify('bad', tr('Буфер обмена недоступен', 'Clipboard unavailable'));
+                            return;
+                          }
+                          navigator.clipboard
+                            .writeText(nativeStatId)
+                            .then(() => {
+                              onNotify('info', `${tr('Скопирован ID', 'Copied ID')}: ${nativeStatId}`);
+                            })
+                            .catch(() => {
+                              onNotify('bad', tr('Не удалось скопировать ID', 'Failed to copy ID'));
+                            });
+                        }}
+                      >
+                        <Copy size={11} />
+                        <span>ID</span>
+                      </button>
+                    </div>
                   )}
-                </p>
-              </div>
-            )}
+                  <label className="pop-editor-field">
+                    <span>{tr('Подпись ячейки', 'Cell label')}</span>
+                    <input
+                      type="text"
+                      className="pd-input xs"
+                      value={selectedCell.label ?? ''}
+                      onChange={(e) => {
+                        const lbl = e.target.value;
+                        updateSelectedCell((prev) => (prev ? { ...prev, label: lbl } : prev));
+                      }}
+                    />
+                  </label>
+                  <div className="pop-editor-two-cols">
+                    <label className="pop-editor-field">
+                      <span>{tr('Знаков', 'Decimals')}</span>
+                      <PdSelect
+                        size="xs"
+                        fullWidth
+                        value={
+                          selectedCell.style?.decimals == null ? '' : String(selectedCell.style.decimals)
+                        }
+                        onChange={(d) =>
+                          applyCellStyle({ decimals: d === '' ? null : Number(d) })
+                        }
+                        options={decimalsOptions}
+                      />
+                    </label>
+                    <label className="pop-editor-field">
+                      <span>{tr('Мин. выборка (n)', 'Min sample')}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        className="pd-input xs"
+                        value={selectedCell.style?.min_sample ?? ''}
+                        placeholder="0"
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          applyCellStyle({
+                            min_sample: raw === '' ? null : Math.max(0, Number(raw) || 0),
+                          });
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <p className="pop-editor-native-note">
+                    {tr(
+                      'Логика H2N3 сохранится. Можно заменить на Текст или Стат выше.',
+                      'H2N3 logic is preserved. Replace with Text or Stat above if needed.'
+                    )}
+                  </p>
+                </div>
+              );
+            })()}
 
           {/* TEXT properties */}
           {selectedCell?.content.kind === 'text' && (
@@ -1571,10 +2080,67 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                           key={`ps_${ps.stat_id}`}
                           type="button"
                           className={`pop-editor-stat-opt ${currentStatKey.toUpperCase() === ps.stat_id.toUpperCase() ? 'is-cur' : ''}`}
-                          onClick={() => bindStatToSelectedCell(ps.stat_id, ps.label, null, false)}
+                          title={ps.formula ? `${ps.stat_id} = ${ps.formula}` : ps.stat_id}
+                          onClick={() =>
+                            bindStatToSelectedCell(
+                              ps.stat_id,
+                              ps.label,
+                              ps.kind === 'expression' ? 'raw_number' : null,
+                              false,
+                              savedPopupId
+                            )
+                          }
                         >
-                          <b>{ps.label}</b>
+                          <div className="pop-editor-stat-main">
+                            <b>
+                              <span className="pop-editor-stat-title">{ps.label}</span>
+                              {ps.page_id === '__h2n_defs__' && (
+                                <span className="pop-editor-stat-tag">{tr('формула/фильтр', 'def')}</span>
+                              )}
+                            </b>
+                            {ps.formula && (
+                              <span className="pop-editor-stat-formula">{ps.formula}</span>
+                            )}
+                          </div>
                           <small>{ps.stat_id}</small>
+                        </button>
+                      ))}
+                    </>
+                  )}
+                  {filteredStatGroups.globalMatches.length > 0 && (
+                    <>
+                      <div className="pop-editor-group-lbl">
+                        {tr('Из других попапов H2N3', 'From Other H2N3 Popups')}
+                        {loadingPopupStats ? '…' : ''}
+                      </div>
+                      {filteredStatGroups.globalMatches.map((gs) => (
+                        <button
+                          key={`gs_${gs.source_popup_id ?? 0}_${gs.stat_id}`}
+                          type="button"
+                          className={`pop-editor-stat-opt ${currentStatKey.toUpperCase() === gs.stat_id.toUpperCase() ? 'is-cur' : ''}`}
+                          title={gs.formula ? `${gs.stat_id} = ${gs.formula}` : gs.stat_id}
+                          onClick={() =>
+                            bindStatToSelectedCell(
+                              gs.stat_id,
+                              gs.label,
+                              gs.kind === 'expression' ? 'raw_number' : null,
+                              false,
+                              gs.source_popup_id ?? null
+                            )
+                          }
+                        >
+                          <div className="pop-editor-stat-main">
+                            <b>
+                              <span className="pop-editor-stat-title">{gs.label}</span>
+                              {gs.source_popup_name && (
+                                <span className="pop-editor-stat-tag">{gs.source_popup_name}</span>
+                              )}
+                            </b>
+                            {gs.formula && (
+                              <span className="pop-editor-stat-formula">{gs.formula}</span>
+                            )}
+                          </div>
+                          <small>{gs.stat_id}</small>
                         </button>
                       ))}
                     </>
@@ -1821,7 +2387,11 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
           )}
 
           {/* Color Ranges Editor */}
-          {selectedCell?.content.kind === 'bound_stat' && (
+          {selectedCell &&
+            (selectedCell.content.kind === 'bound_stat' ||
+              selectedCell.content.kind === 'filter_stat' ||
+              selectedCell.content.kind === 'expression_stat' ||
+              selectedCell.content.kind === 'hands_counter') && (
             <div className="pop-editor-prop-section">
               <div className="pop-editor-sec-head">
                 <span>{tr('Цветовые пороги значения', 'Color Ranges')}</span>
@@ -1942,6 +2512,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
             filter={filter}
             catalog={catalog}
             numericFields={numericFields}
+            popups={popups}
             activePopupId={savedPopupId}
             initialEditStatId={statModal.editStatId}
             onPickSavedStat={(saved) => {
@@ -1962,6 +2533,150 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
             onOpenHand={onOpenHand}
             onNotify={onNotify}
           />
+        </div>
+      </Modal>
+
+      {/* Import Tabs from Another Popup Modal */}
+      <Modal
+        open={importModalOpen}
+        onClose={() => setImportModalOpen(false)}
+        title={tr('Импортировать вкладки из попапа', 'Import Tabs from Popup')}
+        size="wide"
+      >
+        <div className="pop-import-tabs-modal">
+          <div className="pop-import-tabs-controls">
+            <label className="pop-editor-field">
+              <span>{tr('Источник попапа', 'Source popup')}</span>
+              <PdSelect
+                size="sm"
+                fullWidth
+                value={importSourceId != null ? String(importSourceId) : ''}
+                onChange={(v) => setImportSourceId(v ? Number(v) : null)}
+                options={popups.map((p) => ({
+                  value: String(p.popup_id),
+                  label: `${p.name} (${p.page_count} ${tr('вкл.', 'tabs')})`,
+                }))}
+              />
+            </label>
+            <label className="pop-editor-field">
+              <span>{tr('Поиск вкладки', 'Search tab')}</span>
+              <input
+                type="text"
+                className="pd-input sm"
+                value={importTabSearch}
+                onChange={(e) => setImportTabSearch(e.target.value)}
+                placeholder={tr('Например: Cbet, 3Bet, vs Open...', 'e.g. Cbet, 3Bet, vs Open...')}
+              />
+            </label>
+          </div>
+
+          {(() => {
+            const indexedPages = (importSourceRaw?.popup.pages ?? []).map((pg, origIdx) => ({
+              pg,
+              origIdx,
+            }));
+            const q = importTabSearch.trim().toLowerCase();
+            const visiblePages = q
+              ? indexedPages.filter(
+                  ({ pg }) =>
+                    pg.title.toLowerCase().includes(q) || pg.path.toLowerCase().includes(q)
+                )
+              : indexedPages;
+            return (
+              <>
+                <div className="pop-import-tabs-actions">
+                  <button
+                    type="button"
+                    className="pd-btn xs ghost"
+                    disabled={importLoading || visiblePages.length === 0}
+                    onClick={() => {
+                      const next = new Set(importCheckedIndices);
+                      for (const { origIdx } of visiblePages) next.add(origIdx);
+                      setImportCheckedIndices(next);
+                    }}
+                  >
+                    {tr('Выбрать все', 'Select all')}
+                  </button>
+                  <button
+                    type="button"
+                    className="pd-btn xs ghost"
+                    disabled={importCheckedIndices.size === 0}
+                    onClick={() => setImportCheckedIndices(new Set())}
+                  >
+                    {tr('Сбросить', 'Clear')}
+                  </button>
+                  <span className="pop-import-tabs-count">
+                    {tr('Выбрано:', 'Selected:')} {importCheckedIndices.size}
+                  </span>
+                </div>
+
+                <div className="pop-import-tabs-list">
+                  {importLoading ? (
+                    <div className="pop-import-tabs-empty">
+                      {tr('Загрузка вкладок...', 'Loading tabs...')}
+                    </div>
+                  ) : visiblePages.length === 0 ? (
+                    <div className="pop-import-tabs-empty">
+                      {tr('Вкладки не найдены', 'No matching tabs')}
+                    </div>
+                  ) : (
+                    visiblePages.map(({ pg, origIdx }) => {
+                      const checked = importCheckedIndices.has(origIdx);
+                      return (
+                        <label
+                          key={`${pg.id || 'page'}::${origIdx}`}
+                          className={`pop-import-tab-row ${checked ? 'is-checked' : ''}`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const next = new Set(importCheckedIndices);
+                              if (e.target.checked) next.add(origIdx);
+                              else next.delete(origIdx);
+                              setImportCheckedIndices(next);
+                            }}
+                          />
+                          <div className="pop-import-tab-info">
+                            <b>{pg.title || `${tr('Вкладка', 'Tab')} ${origIdx + 1}`}</b>
+                            {pg.path && pg.path !== pg.title && <small>{pg.path}</small>}
+                          </div>
+                          <span className="pop-import-tab-meta">
+                            {pg.rows}×{pg.cols} · {pg.cells.length} {tr('яч.', 'cells')}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            );
+          })()}
+
+          <div className="pop-import-tabs-footer">
+            <button
+              type="button"
+              className="pd-btn ghost"
+              onClick={() => setImportModalOpen(false)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn gold"
+              data-testid="popup-import-tabs-confirm"
+              disabled={importCheckedIndices.size === 0}
+              onClick={handleConfirmImportTabs}
+            >
+              <FolderInput size={14} />
+              <span>
+                {tr(
+                  `Импортировать вкладки (${importCheckedIndices.size})`,
+                  `Import Tabs (${importCheckedIndices.size})`
+                )}
+              </span>
+            </button>
+          </div>
         </div>
       </Modal>
     </div>
