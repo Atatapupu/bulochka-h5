@@ -231,6 +231,10 @@ fn merge_filters(base: &QueryFilter, overlay: Option<&QueryFilter>) -> QueryFilt
     out
 }
 
+/// Maximum concurrent outer DB scans spawned by `build_spot_map` / `build_subjects_compare`.
+/// Bounds peak RAM/I/O on wide multi-filter SpotMaps while keeping 2–4 subject compares fully parallel.
+const MAX_RESEARCH_CONCURRENCY: usize = 4;
+
 /// Evaluate a 2D `spot_map` research matrix directly against `.pddb`.
 pub fn build_spot_map(
     db: &Database,
@@ -283,7 +287,8 @@ pub fn build_spot_map(
         }
     }
 
-    // Compute all filter groups (each group batches all stats sharing that filter in ONE VM scan).
+    // Compute all filter groups (each group batches all stats sharing that filter in ONE VM scan;
+    // bounded to at most MAX_RESEARCH_CONCURRENCY concurrent outer DB scans).
     let group_maps: Vec<HashMap<String, StatResult>> = if groups.len() <= 1 {
         groups
             .iter()
@@ -293,21 +298,26 @@ pub fn build_spot_map(
             })
             .collect::<Result<Vec<_>>>()?
     } else {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = groups
-                .iter()
-                .map(|g| {
-                    scope.spawn(move || -> Result<HashMap<String, StatResult>> {
-                        let ids: Vec<&str> = g.stat_ids.iter().map(String::as_str).collect();
-                        Ok(StatEngine::compute(db, registry, &spec.subject, &g.query, &ids)?)
+        let mut all_maps = Vec::with_capacity(groups.len());
+        for chunk in groups.chunks(MAX_RESEARCH_CONCURRENCY) {
+            let chunk_maps: Vec<HashMap<String, StatResult>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|g| {
+                        scope.spawn(move || -> Result<HashMap<String, StatResult>> {
+                            let ids: Vec<&str> = g.stat_ids.iter().map(String::as_str).collect();
+                            Ok(StatEngine::compute(db, registry, &spec.subject, &g.query, &ids)?)
+                        })
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("spot_map group worker panicked"))
-                .collect::<Result<Vec<_>>>()
-        })?
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("spot_map group worker panicked"))
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            all_maps.extend(chunk_maps);
+        }
+        all_maps
     };
 
     // Resolve sample UIDs in parallel ONLY for cells with non-zero opps (and non-zero actions for plain stats).
@@ -507,30 +517,38 @@ where
             StatEngine::compute_cancellable(db, registry, subj, q, stat_ids, is_cancelled)?;
         return Ok(vec![computed]);
     }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = prepared
-            .iter()
-            .map(|(subj, q)| {
-                scope.spawn(move || -> Result<HashMap<String, StatResult>> {
-                    if is_cancelled() {
-                        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
-                    }
-                    Ok(StatEngine::compute_cancellable(
-                        db,
-                        registry,
-                        subj,
-                        q,
-                        stat_ids,
-                        is_cancelled,
-                    )?)
+    let mut all_out = Vec::with_capacity(prepared.len());
+    for chunk in prepared.chunks(MAX_RESEARCH_CONCURRENCY) {
+        if is_cancelled() {
+            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+        }
+        let chunk_res: Vec<HashMap<String, StatResult>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(subj, q)| {
+                    scope.spawn(move || -> Result<HashMap<String, StatResult>> {
+                        if is_cancelled() {
+                            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                        }
+                        Ok(StatEngine::compute_cancellable(
+                            db,
+                            registry,
+                            subj,
+                            q,
+                            stat_ids,
+                            is_cancelled,
+                        )?)
+                    })
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("subjects_compare stats worker panicked"))
-            .collect::<Result<Vec<_>>>()
-    })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("subjects_compare stats worker panicked"))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        all_out.extend(chunk_res);
+    }
+    Ok(all_out)
 }
 
 /// Cooperatively cancellable variant of [`build_subjects_compare`].
@@ -602,59 +620,68 @@ where
         };
         vec![m]
     } else {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = prepared
-                .iter()
-                .zip(computed_vec.iter())
-                .map(|((subj, q), computed)| {
-                    let active_ids: Vec<&str> = stat_ids
-                        .iter()
-                        .copied()
-                        .filter(|&sid| {
-                            let Some(r) = computed.get(sid) else {
-                                return false;
-                            };
-                            if r.opps == 0 {
-                                return false;
+        let mut all_samples = Vec::with_capacity(prepared.len());
+        let paired: Vec<(&(&Subject, QueryFilter), &HashMap<String, StatResult>)> =
+            prepared.iter().zip(computed_vec.iter()).collect();
+        for chunk in paired.chunks(MAX_RESEARCH_CONCURRENCY) {
+            if is_cancelled() {
+                return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+            }
+            let chunk_maps: Vec<HashMap<String, Vec<u64>>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&((subj, q), computed)| {
+                        let active_ids: Vec<&str> = stat_ids
+                            .iter()
+                            .copied()
+                            .filter(|&sid| {
+                                let Some(r) = computed.get(sid) else {
+                                    return false;
+                                };
+                                if r.opps == 0 {
+                                    return false;
+                                }
+                                if matches!(registry.get(sid), Some(StatDef::Plain(_)))
+                                    && r.actions == 0
+                                {
+                                    return false;
+                                }
+                                true
+                            })
+                            .collect();
+                        scope.spawn(move || -> Result<HashMap<String, Vec<u64>>> {
+                            if is_cancelled() {
+                                return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                             }
-                            if matches!(registry.get(sid), Some(StatDef::Plain(_)))
-                                && r.actions == 0
-                            {
-                                return false;
+                            if active_ids.is_empty() {
+                                return Ok(HashMap::new());
                             }
-                            true
+                            match collect_stat_sample_uids_batch_cancellable(
+                                db,
+                                registry,
+                                subj,
+                                q,
+                                &active_ids,
+                                spec.max_sample_hands,
+                                is_cancelled,
+                            ) {
+                                Ok(m) => Ok(m),
+                                Err(pd_stats::StatsError::Cancelled) => {
+                                    Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled))
+                                }
+                                Err(_) => Ok(HashMap::new()),
+                            }
                         })
-                        .collect();
-                    scope.spawn(move || -> Result<HashMap<String, Vec<u64>>> {
-                        if is_cancelled() {
-                            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
-                        }
-                        if active_ids.is_empty() {
-                            return Ok(HashMap::new());
-                        }
-                        match collect_stat_sample_uids_batch_cancellable(
-                            db,
-                            registry,
-                            subj,
-                            q,
-                            &active_ids,
-                            spec.max_sample_hands,
-                            is_cancelled,
-                        ) {
-                            Ok(m) => Ok(m),
-                            Err(pd_stats::StatsError::Cancelled) => {
-                                Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled))
-                            }
-                            Err(_) => Ok(HashMap::new()),
-                        }
                     })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("subjects_compare sample worker panicked"))
-                .collect::<Result<Vec<_>>>()
-        })?
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("subjects_compare sample worker panicked"))
+                    .collect::<Result<Vec<_>>>()
+            })?;
+            all_samples.extend(chunk_maps);
+        }
+        all_samples
     };
 
     let mut per_subject: BTreeMap<

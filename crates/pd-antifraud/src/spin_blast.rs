@@ -460,6 +460,9 @@ fn reconstruct_spin_games(
             let old_th = ch.t_hash;
             ch.hands += 1;
             ch.last_ts = s.timestamp_utc;
+            if s.timestamp_utc != 0 && s.timestamp_utc < min_open_ts {
+                min_open_ts = s.timestamp_utc;
+            }
             if ch.first_hid == 0 && s.room_hand_id_num > 0 {
                 ch.first_hid = s.room_hand_id_num;
             }
@@ -1331,11 +1334,11 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                     Subject::Cohort { player_ids, .. } if player_ids.len() <= 32 => {
                         let members: Vec<(u64, Option<i64>, Option<i64>)> =
                             player_ids.iter().map(|&pid| (pid, None, None)).collect();
-                        let recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                        let recs = crate::behavioral::read_multi_player_hands_polled(
+                            seg,
                             &members,
                             0,
-                            false,
-                            None,
+                            is_cancelled,
                             |_, _, _| true,
                         )?;
                         for (idx, rec) in recs.into_iter().enumerate() {
@@ -1351,11 +1354,11 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                         if let Some(ref m) = alias_map {
                             let members: Vec<(u64, Option<i64>, Option<i64>)> =
                                 m.keys().map(|&pid| (pid, None, None)).collect();
-                            let recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                            let recs = crate::behavioral::read_multi_player_hands_polled(
+                                seg,
                                 &members,
                                 0,
-                                false,
-                                None,
+                                is_cancelled,
                                 |_, _, _| true,
                             )?;
                             for (idx, rec) in recs.into_iter().enumerate() {
@@ -2416,5 +2419,26 @@ mod tests_v5078 {
         assert_eq!(all_fmt.qualified_spots, 9);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws4_bughunt_reconstruct_spin_games_updates_min_open_ts_on_extend() {
+        // Repro from audit #40 item #1:
+        // Sample 0 has ts=0 (opens chain with min_open_ts still i64::MAX),
+        // Sample 1 has ts=1000 (extends chain; MUST update min_open_ts to 1000),
+        // Sample 2 has ts=1_000_000 (> 600s gap -> MUST close chain 1 and open chain 2).
+        let samples = vec![
+            mk_sample(0, 1001, 0, 500_000, 100_000),
+            mk_sample(1_000, 1002, 0, 600_000, 0),
+            mk_sample(1_000_000, 1003, 0, 600_000, 0),
+        ];
+        let (chains, _) = reconstruct_spin_games(samples, 600);
+        assert_eq!(
+            chains.len(),
+            2,
+            "extending a ts=0 chain to ts=1000 must still close it before ts=1_000_000"
+        );
+        assert_eq!(chains[0].hands, 2);
+        assert_eq!(chains[1].hands, 1);
     }
 }
