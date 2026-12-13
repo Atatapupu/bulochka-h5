@@ -5055,6 +5055,11 @@ impl Database {
         self.meta.count_player_summaries()
     }
 
+    /// Maximum `player_id` currently in `meta.sqlite::players` (O(1) PK index lookup).
+    pub fn max_player_id(&self) -> Result<u64> {
+        self.meta.max_player_id()
+    }
+
     pub fn list_uploads(&self) -> Result<Vec<UploadRecord>> {
         self.meta.list_uploads()
     }

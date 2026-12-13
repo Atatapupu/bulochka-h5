@@ -168,7 +168,7 @@ pub const ZSTD_COLUMN_LEVEL: i32 = 1;
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 /// Number of decompressed blocks cached in each v2 segment's LRU block cache.
-pub const BLOCK_LRU_SLOTS: usize = 4;
+pub const BLOCK_LRU_SLOTS: usize = 16;
 
 const HAND_PLAYERS_MAGIC: [u8; 8] = *b"PDDBHPI1";
 const RAW_BLOCK_CACHE_SLOTS: usize = 4;
@@ -1564,10 +1564,10 @@ impl SegmentReader {
             .get_or_init(|| self.dir.join("tournament_hashes.bin").is_file())
     }
 
-    /// O(1) lookup of the precomputed 64-bit `tournament_hash` for `local_idx` (`0` when cash/absent).
+    /// Returns the memory-mapped slice of precomputed 64-bit `tournament_hash` values (`n_hands` entries).
     /// Lazily maps `tournament_hashes.bin` on first access; transient I/O errors are never cached forever.
     #[inline]
-    pub fn tournament_hash(&self, local_idx: u32) -> u64 {
+    pub fn tournament_hashes_slice(&self) -> Option<&[u64]> {
         let mm_opt = if let Some(cached) = self.tournament_hashes_mmap.get() {
             cached.as_ref()
         } else {
@@ -1590,15 +1590,21 @@ impl SegmentReader {
                 }
                 Err(_) => {
                     // Transient I/O error: do NOT poison OnceLock forever.
-                    return 0;
+                    return None;
                 }
             }
         };
-        let Some(mm) = mm_opt else {
-            return 0;
-        };
-        let hashes: &[u64] = bytemuck::cast_slice(mm.as_bytes());
-        hashes.get(local_idx as usize).copied().unwrap_or(0)
+        let mm = mm_opt?;
+        Some(bytemuck::cast_slice(mm.as_bytes()))
+    }
+
+    /// O(1) lookup of the precomputed 64-bit `tournament_hash` for `local_idx` (`0` when cash/absent).
+    /// Lazily maps `tournament_hashes.bin` on first access; transient I/O errors are never cached forever.
+    #[inline]
+    pub fn tournament_hash(&self, local_idx: u32) -> u64 {
+        self.tournament_hashes_slice()
+            .and_then(|hashes| hashes.get(local_idx as usize).copied())
+            .unwrap_or(0)
     }
 
     /// Drop cached `tournament_hashes.bin` mmap and presence flag (e.g. after atomic backfill).
@@ -1936,6 +1942,169 @@ impl SegmentReader {
                     off += p.len();
                 }
                 Ok(exact_total)
+            }
+        }
+    }
+
+    /// Number of compressed player blocks in this segment (`1` on v1 if non-empty).
+    #[inline]
+    pub fn player_block_count(&self) -> usize {
+        match &self.payload {
+            SegmentPayload::V1 { .. } => usize::from(self.header.n_player_hands > 0),
+            SegmentPayload::V2 {
+                player_blocks_mmap, ..
+            } => {
+                let blocks: &[PlayerBlockEntry] =
+                    bytemuck::cast_slice(player_blocks_mmap.as_bytes());
+                blocks.len()
+            }
+        }
+    }
+
+    /// Serial (current-thread) variant of [`SegmentReader::read_all_player_hands_into_cancellable`]
+    /// for callers that already parallelize across segments without nested thread-pool barriers.
+    pub fn read_all_player_hands_serial_into_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+        buf: &mut Vec<PlayerHandRec>,
+    ) -> Result<usize> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(StorageError::Cancelled);
+        }
+        match &self.payload {
+            SegmentPayload::V1 {
+                player_hands_mmap, ..
+            } => {
+                let slice: &[PlayerHandRec] = bytemuck::cast_slice(player_hands_mmap.as_bytes());
+                if buf.len() < slice.len() {
+                    buf.resize(slice.len(), PlayerHandRec::zeroed());
+                }
+                buf[..slice.len()].copy_from_slice(slice);
+                Ok(slice.len())
+            }
+            SegmentPayload::V2 {
+                player_blocks_mmap,
+                all_player_hands_slot,
+                ..
+            } => {
+                if let Some(existing) = all_player_hands_slot.get() {
+                    if buf.len() < existing.len() {
+                        buf.resize(existing.len(), PlayerHandRec::zeroed());
+                    }
+                    buf[..existing.len()].copy_from_slice(existing);
+                    return Ok(existing.len());
+                }
+                let blocks: &[PlayerBlockEntry] =
+                    bytemuck::cast_slice(player_blocks_mmap.as_bytes());
+                let n_blocks = blocks.len();
+                if n_blocks == 0 {
+                    return Ok(0);
+                }
+                let total_len = self.header.n_player_hands as usize;
+                let uniform_blocks = blocks.iter().enumerate().all(|(b, e)| {
+                    let expected_off = (b * PLAYER_BLOCK_RECS) as u64;
+                    let expected_cnt =
+                        (total_len.saturating_sub(b * PLAYER_BLOCK_RECS)).min(PLAYER_BLOCK_RECS);
+                    e.first_rec_idx == expected_off && (e.rec_count as usize) == expected_cnt
+                });
+                if uniform_blocks && total_len > 0 {
+                    if buf.len() < total_len {
+                        buf.resize(total_len, PlayerHandRec::zeroed());
+                    }
+                    for (b, chunk) in buf[..total_len].chunks_mut(PLAYER_BLOCK_RECS).enumerate() {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return Err(StorageError::Cancelled);
+                        }
+                        self.decompress_player_block_into_slice(b, chunk)?;
+                    }
+                    return Ok(total_len);
+                }
+                let mut exact_total = 0usize;
+                for e in blocks {
+                    exact_total = exact_total.saturating_add(e.rec_count as usize);
+                }
+                if buf.len() < exact_total {
+                    buf.resize(exact_total, PlayerHandRec::zeroed());
+                }
+                let mut off = 0usize;
+                for (b, e) in blocks.iter().enumerate() {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(StorageError::Cancelled);
+                    }
+                    let cnt = e.rec_count as usize;
+                    if cnt == 0 {
+                        continue;
+                    }
+                    self.decompress_player_block_into_slice(b, &mut buf[off..off + cnt])?;
+                    off += cnt;
+                }
+                Ok(off)
+            }
+        }
+    }
+
+    /// Reads specific `PlayerHandRec` rows by their positions in `player_hands` (e.g. from `hand_players_index()`),
+    /// decompressing each referenced 4,096-record player block at most once into a single reusable buffer.
+    pub fn read_player_positions_ephemeral(&self, positions: &[u32]) -> Result<Vec<PlayerHandRec>> {
+        if positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        match &self.payload {
+            SegmentPayload::V1 {
+                player_hands_mmap, ..
+            } => {
+                let slice: &[PlayerHandRec] = bytemuck::cast_slice(player_hands_mmap.as_bytes());
+                let mut out = Vec::with_capacity(positions.len());
+                for &pos in positions {
+                    if let Some(&rec) = slice.get(pos as usize) {
+                        out.push(rec);
+                    }
+                }
+                Ok(out)
+            }
+            SegmentPayload::V2 {
+                player_slice_slots,
+                all_player_hands_slot,
+                ..
+            } => {
+                if let Some(existing) = all_player_hands_slot.get() {
+                    let mut out = Vec::with_capacity(positions.len());
+                    for &pos in positions {
+                        if let Some(&rec) = existing.get(pos as usize) {
+                            out.push(rec);
+                        }
+                    }
+                    return Ok(out);
+                }
+                let mut sorted: Vec<u32> = positions.to_vec();
+                sorted.sort_unstable();
+                sorted.dedup();
+                let mut out = Vec::with_capacity(sorted.len());
+                let mut blk_buf: Vec<PlayerHandRec> = Vec::new();
+                let mut i = 0usize;
+                while i < sorted.len() {
+                    let b = (sorted[i] as usize) / PLAYER_BLOCK_RECS;
+                    let base = b * PLAYER_BLOCK_RECS;
+                    let mut j = i + 1;
+                    while j < sorted.len() && ((sorted[j] as usize) / PLAYER_BLOCK_RECS) == b {
+                        j += 1;
+                    }
+                    let slice_ref: &[PlayerHandRec] =
+                        if let Some(cached) = player_slice_slots.get(b).and_then(|s| s.get()) {
+                            cached.as_ref()
+                        } else {
+                            let n = self.decompress_player_block_into(b, &mut blk_buf)?;
+                            &blk_buf[..n]
+                        };
+                    for &pos in &sorted[i..j] {
+                        let rel = (pos as usize) - base;
+                        if let Some(&rec) = slice_ref.get(rel) {
+                            out.push(rec);
+                        }
+                    }
+                    i = j;
+                }
+                Ok(out)
             }
         }
     }
