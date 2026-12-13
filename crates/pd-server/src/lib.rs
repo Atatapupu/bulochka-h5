@@ -781,7 +781,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         // Research & Scripts Hub (+ shared cross-DB templates, nested folders, native Pots/Spot report)
         .route("/research", get(handlers_research::list_research_runs))
-        .route("/research/import", post(handlers_research::import_research_run))
+        .route(
+            "/research/runs",
+            post(handlers_research::save_research_run)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/research/import",
+            post(handlers_research::import_research_run)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         .route(
             "/research/pots-report",
             post(handlers_research::compute_pots_report),

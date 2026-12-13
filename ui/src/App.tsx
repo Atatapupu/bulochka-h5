@@ -1711,7 +1711,7 @@ export const App: React.FC = () => {
         uid: handUid,
         list: handList.length ? handList : [handUid],
         previews,
-        targetPlayerId: overrideTargetPlayerId ?? null,
+        targetPlayerId: overrideTargetPlayerId,
         aliasId: overrideAliasId,
         pager: pager ?? null,
       });
@@ -3349,8 +3349,14 @@ export const App: React.FC = () => {
         open={exportModalPreset != null}
         onClose={() => setExportModalPreset(null)}
         preset={exportModalPreset}
-        subject={subjectInfo.spec}
-        subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
+        subject={exportModalPreset?.mode === 'spot' && exportModalPreset.subject ? exportModalPreset.subject : subjectInfo.spec}
+        subjectLabel={
+          exportModalPreset?.mode === 'spot' && exportModalPreset.subjectLabel
+            ? exportModalPreset.subjectLabel
+            : subjectInfo.spec.kind === 'all'
+              ? tr('Вся база', 'All Hands')
+              : subjectInfo.label
+        }
         initialDateRange={dateRange}
         initialRoomFilter={roomFilter}
         initialGameFilter={gameFilter}
@@ -3367,11 +3373,11 @@ export const App: React.FC = () => {
       <HandViewerModal
         handUid={viewerHand?.uid ?? null}
         activeDbPath={activeDbPath}
-        targetPlayerId={viewerHand?.targetPlayerId ?? targetPlayerId}
+        targetPlayerId={viewerHand?.targetPlayerId !== undefined ? viewerHand.targetPlayerId : targetPlayerId}
         aliasId={
           viewerHand?.aliasId !== undefined
             ? viewerHand.aliasId
-            : viewerHand?.targetPlayerId != null
+            : viewerHand?.targetPlayerId !== undefined
               ? null
               : subjectInfo.spec.kind === 'alias'
                 ? subjectInfo.spec.alias_id

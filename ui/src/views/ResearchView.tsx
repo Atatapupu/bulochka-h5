@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  ExternalLink,
   FolderInput,
   FolderOpen,
   FolderPlus,
@@ -116,11 +117,25 @@ function kindLabel(kind: string, lang: 'ru' | 'en'): string {
       return en ? 'Range 13×13' : 'Диапазон 13×13';
     case 'antifraud_run':
       return en ? 'Screening' : 'Скрининг';
+    case 'antifraud_similarity':
+      return en ? 'Clones & Links' : 'Клоны и связи';
+    case 'spin_report':
+      return en ? 'Spins cEV' : 'Спины cEV';
     case 'pots_report':
       return en ? 'Pots & Stacks' : 'Банки и стеки';
     default:
       return kind;
   }
+}
+
+function canOpenDetailInTab(kind: string): boolean {
+  return (
+    kind === 'subjects_compare' ||
+    kind === 'pots_report' ||
+    kind === 'spin_report' ||
+    kind === 'antifraud_run' ||
+    kind === 'antifraud_similarity'
+  );
 }
 
 export const ResearchView: React.FC<ResearchViewProps> = ({
@@ -174,7 +189,16 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     params: Record<string, unknown>;
   } | null>(null);
   const [antiFraudSubTab, setAntiFraudSubTab] = useState<AntiFraudSubTab>('screening');
+  const [antiFraudMounted, setAntiFraudMounted] = useState(false);
+  const [screeningMounted, setScreeningMounted] = useState(true);
+  const [similarityMounted, setSimilarityMounted] = useState(false);
   const [vychitkaMounted, setVychitkaMounted] = useState(false);
+
+  const [loadedCompareRun, setLoadedCompareRun] = useState<ResearchRunDetail | null>(null);
+  const [loadedPotsRun, setLoadedPotsRun] = useState<ResearchRunDetail | null>(null);
+  const [loadedSpinRun, setLoadedSpinRun] = useState<ResearchRunDetail | null>(null);
+  const [loadedScreeningRun, setLoadedScreeningRun] = useState<ResearchRunDetail | null>(null);
+  const [loadedSimilarityRun, setLoadedSimilarityRun] = useState<ResearchRunDetail | null>(null);
 
   useEffect(() => {
     if (innerTab === 'vychitka' && !vychitkaMounted) {
@@ -186,7 +210,20 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     if (innerTab === 'spins' && !spinsMounted) {
       setSpinsMounted(true);
     }
-  }, [innerTab, vychitkaMounted, potsMounted, spinsMounted]);
+    if (innerTab === 'antifraud' && !antiFraudMounted) {
+      setAntiFraudMounted(true);
+    }
+  }, [innerTab, vychitkaMounted, potsMounted, spinsMounted, antiFraudMounted]);
+
+  useEffect(() => {
+    if (!antiFraudMounted) return;
+    if (antiFraudSubTab === 'screening' && !screeningMounted) {
+      setScreeningMounted(true);
+    }
+    if (antiFraudSubTab === 'similarity' && !similarityMounted) {
+      setSimilarityMounted(true);
+    }
+  }, [antiFraudMounted, antiFraudSubTab, screeningMounted, similarityMounted]);
 
   useEffect(() => {
     if (!prevSpinScopeRef.current && isSpinScope && !pendingInnerTab) {
@@ -208,6 +245,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       if (pendingInnerTab === 'spins') {
         setSpinsMounted(true);
       }
+      if (pendingInnerTab === 'antifraud') {
+        setAntiFraudMounted(true);
+      }
       onConsumedPendingInnerTab?.();
     }
   }, [pendingInnerTab, onConsumedPendingInnerTab]);
@@ -226,6 +266,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   // Per-DB Saved Reports state (live inside active <db>.pddb/meta.sqlite) + nested folders
   const [runs, setRuns] = useState<ResearchRunSummary[]>([]);
   const [runFolders, setRunFolders] = useState<string[]>([]);
+  const [currentDbSig, setCurrentDbSig] = useState<string>('');
   const [runsDbKey, setRunsDbKey] = useState<string>('');
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
   const [detail, setDetail] = useState<ResearchRunDetail | null>(null);
@@ -337,6 +378,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       if (!dbActive) {
         setRuns([]);
         setRunFolders([]);
+        setCurrentDbSig('');
         setRunsDbKey(targetDbKey);
         setSelectedRunId(null);
         setDetail(null);
@@ -352,6 +394,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         if (loadRunsSeqRef.current !== seq) return;
         setRuns(res.runs);
         setRunFolders(res.folders ?? []);
+        setCurrentDbSig(res.current_db_snapshot_sig ?? '');
         setRunsDbKey(targetDbKey);
         if (selectId != null) {
           setSelectedRunId(selectId);
@@ -459,12 +502,59 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     setRunningLabel('');
     setKindFilter('');
     setRuns([]);
+    setCurrentDbSig('');
     setSelectedRunId(null);
     setDetail(null);
+    setLoadedCompareRun(null);
+    setLoadedPotsRun(null);
+    setLoadedSpinRun(null);
+    setLoadedScreeningRun(null);
+    setLoadedSimilarityRun(null);
     setSimSeedPlayerId(null);
     setSimSeedPlayerName(null);
     void loadRuns();
   }, [stableDb, loadRuns]);
+
+  const handleChildSavedRun = useCallback(
+    (runId?: number) => {
+      lastAutoRefreshRef.current = Date.now();
+      void loadRuns(runId);
+    },
+    [loadRuns]
+  );
+
+  const clearLoadedPotsRun = useCallback(() => setLoadedPotsRun(null), []);
+  const clearLoadedSpinRun = useCallback(() => setLoadedSpinRun(null), []);
+  const clearLoadedCompareRun = useCallback(() => setLoadedCompareRun(null), []);
+  const clearLoadedScreeningRun = useCallback(() => setLoadedScreeningRun(null), []);
+  const clearLoadedSimilarityRun = useCallback(() => setLoadedSimilarityRun(null), []);
+
+  const openDetailInTab = useCallback((d: ResearchRunDetail) => {
+    if (d.kind === 'subjects_compare') {
+      setLoadedCompareRun(d);
+      setInnerTab('compare');
+    } else if (d.kind === 'pots_report') {
+      setLoadedPotsRun(d);
+      setPotsMounted(true);
+      setInnerTab('pots');
+    } else if (d.kind === 'spin_report') {
+      setLoadedSpinRun(d);
+      setSpinsMounted(true);
+      setInnerTab('spins');
+    } else if (d.kind === 'antifraud_run') {
+      setLoadedScreeningRun(d);
+      setAntiFraudMounted(true);
+      setScreeningMounted(true);
+      setAntiFraudSubTab('screening');
+      setInnerTab('antifraud');
+    } else if (d.kind === 'antifraud_similarity') {
+      setLoadedSimilarityRun(d);
+      setAntiFraudMounted(true);
+      setSimilarityMounted(true);
+      setAntiFraudSubTab('similarity');
+      setInnerTab('antifraud');
+    }
+  }, []);
 
   // Soft-refresh run list on snapshot bump (auto-import) without killing active scripts or open report
   useEffect(() => {
@@ -1113,7 +1203,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             role="tab"
             aria-selected={innerTab === 'antifraud'}
             aria-pressed={innerTab === 'antifraud'}
-            onClick={() => setInnerTab('antifraud')}
+            onClick={() => {
+              setAntiFraudMounted(true);
+              setInnerTab('antifraud');
+            }}
           >
             {tr('Антифрод', 'Anti-Fraud')}
           </button>
@@ -1170,15 +1263,14 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             presetFolders={presetFolders}
             loadedPreset={loadedPotsPreset}
             onConsumedLoadedPreset={() => setLoadedPotsPreset(null)}
+            loadedRun={loadedPotsRun}
+            onConsumedLoadedRun={clearLoadedPotsRun}
             bulochkaStatus={bulochkaStatus}
             onSendHandsToVychitka={onSendHandsToVychitka}
             onOpenExport={onOpenExport}
             onOpenStudySet={onOpenStudySet}
             onOpenHand={onOpenHand}
-            onSavedRun={(runId) => {
-              lastAutoRefreshRef.current = Date.now();
-              void loadRuns(runId);
-            }}
+            onSavedRun={handleChildSavedRun}
             onSavedPreset={() => {
               void loadScriptPresets();
               onPresetsChanged?.();
@@ -1205,6 +1297,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             subject={subject}
             subjectLabel={subjectLabel}
             filter={filter}
+            runFolders={runFolders}
+            loadedRun={loadedSpinRun}
+            onConsumedLoadedRun={clearLoadedSpinRun}
+            onSavedRun={handleChildSavedRun}
             onOpenHand={onOpenHand}
             onOpenGraph={onOpenGraph}
             onOpenStarterSpinPopup={onOpenStarterSpinPopup}
@@ -1232,14 +1328,14 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           sizingRev={sizingRev}
           catalog={catalog}
           filter={filter}
+          runFolders={runFolders}
+          loadedRun={loadedCompareRun}
+          onConsumedLoadedRun={clearLoadedCompareRun}
           bulochkaStatus={bulochkaStatus}
           onSendHandsToVychitka={onSendHandsToVychitka}
           onOpenStudySet={onOpenStudySet}
           onOpenHand={onOpenHand}
-          onSavedRun={(runId) => {
-            lastAutoRefreshRef.current = Date.now();
-            void loadRuns(runId);
-          }}
+          onSavedRun={handleChildSavedRun}
           onPresetsChanged={onPresetsChanged}
           onSubjectsChanged={onSubjectsChanged}
           onNotify={onNotify}
@@ -1586,6 +1682,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                               options={[
                                 { value: '', label: tr('Все типы', 'All types') },
                                 { value: 'pots_report', label: tr('Банки и стеки', 'Pots & Stacks') },
+                                { value: 'spin_report', label: tr('Спины cEV', 'Spins cEV') },
                                 { value: 'dashboard', label: tr('Дашборды', 'Dashboards') },
                                 { value: 'spot_map', label: tr('Карта спотов', 'Spot Map') },
                                 { value: 'subjects_compare', label: tr('Сравнение субъектов', 'Subjects Compare') },
@@ -1593,6 +1690,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                                 { value: 'table', label: tr('Таблицы', 'Tables') },
                                 { value: 'range_13x13', label: tr('Диапазон 13×13', '13×13 Range') },
                                 { value: 'antifraud_run', label: tr('Скрининг / Антифрод', 'Screening / AntiFraud') },
+                                { value: 'antifraud_similarity', label: tr('Клоны и связи', 'Clones & Links') },
                               ]}
                               onChange={(val) => setKindFilter(val)}
                             />
@@ -1831,8 +1929,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
 
             {!detail ? (
               <>
-                <div className="pd-panel-head">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <div className="pd-panel-head" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 220px' }}>
                     <button
                       type="button"
                       className="pd-btn icon-only xs ghost"
@@ -1964,8 +2062,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
               </>
             ) : (
               <>
-                <div className="pd-panel-head">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                <div className="pd-panel-head" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 220px' }}>
                     <button
                       type="button"
                       className="pd-btn icon-only xs ghost"
@@ -1982,6 +2080,26 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                       <h2 className="pd-panel-title">
                         {detail.title}
                         <span className="pd-badge gold">{kindLabel(detail.kind, lang)}</span>
+                        {detail.is_stale ||
+                        (detail.db_snapshot_sig &&
+                          currentDbSig &&
+                          detail.db_snapshot_sig !== currentDbSig) ? (
+                          <span
+                            className="pd-badge"
+                            data-testid="report-stale-badge"
+                            style={{
+                              borderColor: 'rgba(245, 179, 66, 0.55)',
+                              color: '#f5b342',
+                              background: 'rgba(245, 179, 66, 0.12)',
+                            }}
+                            title={tr(
+                              'С момента расчёта этого снимка в базу добавились или изменились раздачи',
+                              'Hands were added or changed in the database since this snapshot was computed'
+                            )}
+                          >
+                            {tr('База обновилась', 'DB updated')}
+                          </span>
+                        ) : null}
                       </h2>
                       <div
                         className="dim"
@@ -2054,6 +2172,21 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                         />
                       ) : null;
                     })()}
+                    {canOpenDetailInTab(detail.kind) ? (
+                      <button
+                        type="button"
+                        className="pd-btn xs gold"
+                        data-testid="report-open-in-tab-btn"
+                        onClick={() => openDetailInTab(detail)}
+                        title={tr(
+                          'Открыть этот сохранённый снимок в интерактивной вкладке без пересчёта',
+                          'Open this saved snapshot in its interactive tab without recomputing'
+                        )}
+                      >
+                        <ExternalLink size={12} />
+                        {tr('Открыть во вкладке', 'Open in tab')}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="pd-btn xs"
@@ -2094,9 +2227,15 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         </div>
       ) : null}
 
-      {/* INNER TAB 3: Unified Anti-Fraud Security Workspace (Profile Screening + Clone/Collusion Finder) */}
-      {innerTab === 'antifraud' ? (
-        <div className="af-flex-pane" style={{ gap: 8 }}>
+      {/* INNER TAB 3: Unified Anti-Fraud Security Workspace (lazy-mounted once, kept alive across tab switches!) */}
+      {antiFraudMounted ? (
+        <div
+          className="af-flex-pane"
+          style={{
+            display: innerTab === 'antifraud' ? undefined : 'none',
+            gap: 8,
+          }}
+        >
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
             <div className="pd-seg" role="tablist" aria-label={tr('Режимы антифрода', 'Anti-Fraud modes')}>
               <button
@@ -2104,7 +2243,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                 role="tab"
                 aria-selected={antiFraudSubTab === 'screening'}
                 aria-pressed={antiFraudSubTab === 'screening'}
-                onClick={() => setAntiFraudSubTab('screening')}
+                onClick={() => {
+                  setScreeningMounted(true);
+                  setAntiFraudSubTab('screening');
+                }}
               >
                 <ShieldAlert size={12} style={{ marginRight: 5, verticalAlign: -1 }} />
                 {tr('Скрининг по профилю (JSON)', 'Profile Screening (JSON)')}
@@ -2114,7 +2256,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                 role="tab"
                 aria-selected={antiFraudSubTab === 'similarity'}
                 aria-pressed={antiFraudSubTab === 'similarity'}
-                onClick={() => setAntiFraudSubTab('similarity')}
+                onClick={() => {
+                  setSimilarityMounted(true);
+                  setAntiFraudSubTab('similarity');
+                }}
               >
                 <GitCompare size={12} style={{ marginRight: 5, verticalAlign: -1 }} />
                 {tr('Клоны и связи (6 осей)', 'Clones & Links (6 axes)')}
@@ -2133,43 +2278,56 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             </span>
           </div>
 
-          <div
-            className="af-flex-pane"
-            style={{
-              display: antiFraudSubTab === 'screening' ? undefined : 'none',
-            }}
-          >
-            <FieldScreeningPanel
-              visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'screening'}
-              dbKey={dbKey}
-              dbIdentity={stableDb}
-              filter={filter}
-              onOpenHand={onOpenHand}
-              onInspectSimilarity={(pid, pname) => {
-                setSimSeedPlayerId(pid);
-                setSimSeedPlayerName(pname || null);
-                setAntiFraudSubTab('similarity');
+          {screeningMounted ? (
+            <div
+              className="af-flex-pane"
+              style={{
+                display: antiFraudSubTab === 'screening' ? undefined : 'none',
               }}
-              onNotify={onNotify}
-            />
-          </div>
+            >
+              <FieldScreeningPanel
+                visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'screening'}
+                dbKey={dbKey}
+                dbIdentity={stableDb}
+                filter={filter}
+                runFolders={runFolders}
+                loadedRun={loadedScreeningRun}
+                onConsumedLoadedRun={clearLoadedScreeningRun}
+                onSavedRun={handleChildSavedRun}
+                onOpenHand={onOpenHand}
+                onInspectSimilarity={(pid, pname) => {
+                  setSimSeedPlayerId(pid);
+                  setSimSeedPlayerName(pname || null);
+                  setSimilarityMounted(true);
+                  setAntiFraudSubTab('similarity');
+                }}
+                onNotify={onNotify}
+              />
+            </div>
+          ) : null}
 
-          <div
-            className="af-flex-pane"
-            style={{
-              display: antiFraudSubTab === 'similarity' ? undefined : 'none',
-            }}
-          >
-            <PlayerSimilarityPanel
-              visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'similarity'}
-              dbKey={dbKey}
-              dbIdentity={stableDb}
-              filter={filter}
-              initialPlayerId={simSeedPlayerId}
-              initialPlayerName={simSeedPlayerName}
-              onNotify={onNotify}
-            />
-          </div>
+          {similarityMounted ? (
+            <div
+              className="af-flex-pane"
+              style={{
+                display: antiFraudSubTab === 'similarity' ? undefined : 'none',
+              }}
+            >
+              <PlayerSimilarityPanel
+                visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'similarity'}
+                dbKey={dbKey}
+                dbIdentity={stableDb}
+                filter={filter}
+                runFolders={runFolders}
+                loadedRun={loadedSimilarityRun}
+                onConsumedLoadedRun={clearLoadedSimilarityRun}
+                onSavedRun={handleChildSavedRun}
+                initialPlayerId={simSeedPlayerId}
+                initialPlayerName={simSeedPlayerName}
+                onNotify={onNotify}
+              />
+            </div>
+          ) : null}
         </div>
       ) : null}
 

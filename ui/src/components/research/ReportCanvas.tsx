@@ -10,9 +10,25 @@ import {
   Sparkles,
   TrendingUp,
 } from 'lucide-react';
-import type { RangeMatrixDto } from '../../api/types';
+import type {
+  AntiFraudRosterItem,
+  AntiFraudRunResponse,
+  AntiFraudSimilarityResponse,
+  RangeMatrixDto,
+  SimilarityPair,
+  SpinAnalyticsReport,
+  SpinPhaseSplit,
+} from '../../api/types';
 import { useI18n } from '../../i18n';
-import { fmtInt, fmtNum, fmtSigned, fmtSignedBb } from '../../utils/format';
+import {
+  fmtDateCompact,
+  fmtInt,
+  fmtNum,
+  fmtPct,
+  fmtSigned,
+  fmtSignedBb,
+  roomLabel,
+} from '../../utils/format';
 import { RangeMatrix13x13 } from '../RangeMatrix13x13';
 
 /* ============================================================================
@@ -350,6 +366,990 @@ export function isSubjectsComparePayload(
     typeof (p.rows[0] as Record<string, unknown>)?.by_subject === 'object'
   );
 }
+
+export function isSpinReportPayload(
+  p: Record<string, unknown>,
+  kind?: string
+): p is Record<string, unknown> & SpinAnalyticsReport {
+  return (
+    (kind === 'spin_report' || (typeof p.tournaments_count === 'number' && Array.isArray(p.by_multiplier))) &&
+    Array.isArray(p.by_multiplier) &&
+    Array.isArray(p.by_buyin) &&
+    Array.isArray(p.stack_brackets) &&
+    Array.isArray(p.games)
+  );
+}
+
+export function isAntiFraudRunPayload(
+  p: Record<string, unknown>,
+  kind?: string
+): p is Record<string, unknown> & AntiFraudRunResponse {
+  return (
+    (kind === 'antifraud_run' || (Array.isArray(p.roster) && typeof p.pool_summary === 'object')) &&
+    Array.isArray(p.roster) &&
+    typeof p.pool_summary === 'object' &&
+    p.pool_summary !== null
+  );
+}
+
+export function isAntiFraudSimilarityPayload(
+  p: Record<string, unknown>,
+  kind?: string
+): p is Record<string, unknown> & AntiFraudSimilarityResponse {
+  return (
+    (kind === 'antifraud_similarity' ||
+      (Array.isArray(p.pairs) && typeof p.players_compared === 'number')) &&
+    Array.isArray(p.pairs) &&
+    typeof p.players_compared === 'number'
+  );
+}
+
+function fmtSpinChipsSigned(v: number | null | undefined, digits = 1): string {
+  if (v == null || !Number.isFinite(v)) return '--';
+  const sign = v > 0 ? '+' : v < 0 ? '-' : '';
+  return `${sign}${Math.abs(v).toLocaleString('en-US', {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  })}`;
+}
+
+function fmtSpinPrizeCell(cents: number | null | undefined, sym: string): string {
+  if (cents == null || !Number.isFinite(cents)) return '--';
+  const val = cents / 100;
+  const formatted = val.toLocaleString('en-US', {
+    minimumFractionDigits: Number.isInteger(val) ? 0 : 2,
+    maximumFractionDigits: 2,
+  });
+  return sym ? `${sym}${formatted}` : formatted;
+}
+
+function fmtSpinUsdSigned(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return '--';
+  const sign = v > 0 ? '+' : v < 0 ? '-' : '';
+  return `${sign}$${Math.abs(v).toLocaleString('en-US', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+function spinMultLabel(key: string, fallback: string, lang: 'ru' | 'en'): string {
+  if (key === 'unknown') return lang === 'en' ? 'Unknown' : 'Неизвестн.';
+  if (key === 'other') return lang === 'en' ? 'Other' : 'Другие';
+  return fallback;
+}
+
+const SpinReportCanvasView: React.FC<{
+  data: SpinAnalyticsReport;
+  onOpenHands: (label: string, uids: number[]) => void;
+}> = ({ data, onOpenHands }) => {
+  const { lang, tr } = useI18n();
+  const [subView, setSubView] = useState<'multipliers' | 'buyins' | 'stacks' | 'games'>('multipliers');
+  const [stackFilter, setStackFilter] = useState<'all' | '5-6max' | '4max' | '3max' | 'hu'>('all');
+  const [gameSearch, setGameSearch] = useState('');
+
+  const kpiItems = useMemo<KpiItemShape[]>(() => {
+    const fin = data.financial;
+    return [
+      {
+        label: tr('Турниры', 'Tournaments'),
+        value: fmtInt(data.tournaments_count, lang),
+        sub: `${fmtInt(data.total_hands, lang)} ${tr('раздач', 'hands')}${
+          data.hands_per_game_mean != null
+            ? ` · ${fmtNum(data.hands_per_game_mean, 1)}/${tr('игру', 'g')}`
+            : ''
+        }`,
+      },
+      {
+        label: tr('cEV / турнир', 'cEV / game'),
+        value: fmtSpinChipsSigned(data.cev_per_game, 1),
+        tone: data.cev_per_game == null ? 'neutral' : data.cev_per_game >= 0 ? 'good' : 'bad',
+        sub: `${data.cev_std_dev != null ? `±${fmtInt(Math.round(data.cev_std_dev), lang)} σ` : '--'}${
+          data.cev_min != null && data.cev_max != null
+            ? ` · ${fmtSpinChipsSigned(data.cev_min, 0)}..${fmtSpinChipsSigned(data.cev_max, 0)}`
+            : ''
+        }`,
+      },
+      {
+        label: tr('Фишки / турнир', 'Chips / game'),
+        value: fmtSpinChipsSigned(data.net_chips_per_game, 1),
+        tone: data.net_chips_per_game == null ? 'neutral' : data.net_chips_per_game >= 0 ? 'good' : 'bad',
+        sub: `${tr('EV разн.:', 'EV diff:')} ${fmtSpinChipsSigned(data.ev_diff_per_game, 1)}`,
+      },
+      {
+        label: 'cEV / 100',
+        value: fmtSpinChipsSigned(data.ev_chips_per_100, 1),
+        tone: data.ev_chips_per_100 == null ? 'neutral' : data.ev_chips_per_100 >= 0 ? 'gold' : 'bad',
+        sub: `${tr('Факт:', 'Actual:')} ${fmtSpinChipsSigned(data.chips_per_100, 1)} / 100`,
+      },
+      {
+        label: '$ ROI / ITM',
+        value: fin?.roi_pct != null ? `${fmtSigned(fin.roi_pct, 1)}%` : '--',
+        tone: fin?.roi_pct == null ? 'neutral' : fin.roi_pct >= 0 ? 'good' : 'bad',
+        sub:
+          (fin?.full_results_matched ?? 0) > 0
+            ? `ITM ${fmtPct(fin.itm_pct, 1)} · ${tr('Поб.', 'Win')} ${fmtPct(fin.win_pct, 1)} (${fmtSpinUsdSigned(fin.net_profit_usd)})`
+            : tr('Нужны summaries с местом', 'Needs full finish summaries'),
+      },
+      {
+        label: tr('Итог фишек (Net / EV)', 'Total Chips (Net / EV)'),
+        value: data.is_pool_mode ? '--' : fmtSpinChipsSigned(data.total_net_chips, 0),
+        sub: `EV: ${data.is_pool_mode ? '--' : fmtSpinChipsSigned(data.total_ev_chips, 0)}`,
+      },
+    ];
+  }, [data, lang, tr]);
+
+  const phaseCards = useMemo(() => {
+    const out: Array<{ key: string; title: string; split: SpinPhaseSplit }> = [];
+    const fiveSix = data.five_six_way;
+    if (fiveSix && fiveSix.hands > 0) {
+      out.push({ key: '5-6max', title: '5-6max', split: fiveSix });
+    }
+    const fourWay = data.four_way;
+    if (fourWay && fourWay.hands > 0) {
+      out.push({ key: '4max', title: '4-max', split: fourWay });
+    }
+    out.push({ key: '3max', title: tr('3-max (все активны)', '3-max (3-handed)'), split: data.three_way });
+    out.push({ key: 'hu', title: tr('Хедз-ап (HU)', 'Heads-Up (HU)'), split: data.hu });
+    return out;
+  }, [data, tr]);
+
+  const hasFiveSix = (data.five_six_way?.hands ?? 0) > 0;
+  const hasFour = (data.four_way?.hands ?? 0) > 0;
+
+  const filteredBrackets = useMemo(() => {
+    if (stackFilter === 'all') return data.stack_brackets;
+    return data.stack_brackets.filter((b) => b.table_state === stackFilter);
+  }, [data.stack_brackets, stackFilter]);
+
+  const filteredGames = useMemo(() => {
+    const q = gameSearch.trim().toLowerCase();
+    if (!q) return data.games;
+    return data.games.filter((g) => {
+      const multStr =
+        g.multiplier_x100 != null
+          ? `${(g.multiplier_x100 / 100).toFixed(g.multiplier_x100 % 100 === 0 ? 0 : 1)}x`
+          : '';
+      const buyinStr = g.buyin_cents > 0 ? fmtSpinPrizeCell(g.buyin_cents, g.currency_symbol) : '';
+      return `#${g.tournament_id} ${roomLabel(g.room)} ${g.room} ${multStr} ${buyinStr}`.toLowerCase().includes(q);
+    });
+  }, [data.games, gameSearch]);
+
+  return (
+    <div className="rep-canvas">
+      <div className="rep-canvas-meta">
+        <span className="rep-meta-tag">
+          <b>{data.subject_label}</b>
+        </span>
+        <span className="rep-meta-tag">
+          {fmtInt(data.tournaments_count, lang)} {tr('турниров', 'games')} · {fmtInt(data.total_hands, lang)}{' '}
+          {tr('раздач', 'hands')}
+        </span>
+        <span className="rep-meta-tag">{Math.round(data.eval_ms)} {tr('мс', 'ms')}</span>
+      </div>
+
+      <KpiBlockView items={kpiItems} onOpenHands={onOpenHands} />
+
+      <div className="rep-kpi-grid">
+        {phaseCards.map((item) => (
+          <div key={item.key} className="rep-kpi-card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+              <span className="rep-kpi-label">{item.title}</span>
+              <span className="pd-badge">
+                {fmtInt(item.split.hands, lang)} {tr('раздач', 'hands')}
+              </span>
+            </div>
+            <div
+              className="rep-kpi-val"
+              style={{
+                color:
+                  item.split.cev_per_game == null
+                    ? 'var(--dim)'
+                    : item.split.cev_per_game >= 0
+                      ? 'var(--hero)'
+                      : 'var(--a-allin)',
+              }}
+            >
+              {fmtSpinChipsSigned(item.split.cev_per_game, 1)}
+            </div>
+            <div className="rep-kpi-sub">
+              cEV/100: {fmtSpinChipsSigned(item.split.ev_chips_per_100, 1)} · {tr('Факт:', 'Net:')}{' '}
+              {fmtSpinChipsSigned(item.split.chips_per_100, 1)} · EV bb/100:{' '}
+              {item.split.ev_bb_per_100 != null ? fmtSigned(item.split.ev_bb_per_100, 1) : '--'}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="rep-card">
+        <div className="rep-card-head" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div className="pd-seg" role="tablist" aria-label={tr('Разбивка Спинов', 'Spin breakdown')}>
+            <button type="button" aria-pressed={subView === 'multipliers'} onClick={() => setSubView('multipliers')}>
+              {tr('Множители', 'Multipliers')} ({data.by_multiplier.length})
+            </button>
+            <button type="button" aria-pressed={subView === 'buyins'} onClick={() => setSubView('buyins')}>
+              {tr('Бай-ины', 'Buy-ins')} ({data.by_buyin.length})
+            </button>
+            <button type="button" aria-pressed={subView === 'stacks'} onClick={() => setSubView('stacks')}>
+              {tr('Глубина стека', 'Stack Depth')} ({data.stack_brackets.length})
+            </button>
+            <button type="button" aria-pressed={subView === 'games'} onClick={() => setSubView('games')}>
+              {tr('Турниры', 'Tournaments')} ({fmtInt(data.tournaments_count, lang)})
+            </button>
+          </div>
+
+          {subView === 'stacks' ? (
+            <div className="pd-seg" style={{ marginLeft: 'auto' }}>
+              <button type="button" aria-pressed={stackFilter === 'all'} onClick={() => setStackFilter('all')}>
+                {tr('Все', 'All')}
+              </button>
+              {hasFiveSix ? (
+                <button type="button" aria-pressed={stackFilter === '5-6max'} onClick={() => setStackFilter('5-6max')}>
+                  5-6max
+                </button>
+              ) : null}
+              {hasFour ? (
+                <button type="button" aria-pressed={stackFilter === '4max'} onClick={() => setStackFilter('4max')}>
+                  4-max
+                </button>
+              ) : null}
+              <button type="button" aria-pressed={stackFilter === '3max'} onClick={() => setStackFilter('3max')}>
+                3-max
+              </button>
+              <button type="button" aria-pressed={stackFilter === 'hu'} onClick={() => setStackFilter('hu')}>
+                HU
+              </button>
+            </div>
+          ) : null}
+
+          {subView === 'games' && !data.is_pool_mode ? (
+            <input
+              className="pd-input xs"
+              style={{ marginLeft: 'auto', width: 210, height: 27 }}
+              value={gameSearch}
+              onChange={(e) => setGameSearch(e.target.value)}
+              placeholder={tr('Турнир #ID, рум, множ…', 'Tournament #ID, room, mult…')}
+            />
+          ) : null}
+        </div>
+
+        <div className="rep-table-wrap">
+          {subView === 'multipliers' ? (
+            <table className="rep-table compact">
+              <thead>
+                <tr>
+                  <th>{tr('Множитель', 'Multiplier')}</th>
+                  <th className="num">{tr('Турниры', 'Games')}</th>
+                  <th className="num">{tr('Доля %', 'Share %')}</th>
+                  <th className="num">{tr('Раздач', 'Hands')}</th>
+                  <th className="num">{tr('cEV / игру', 'cEV / game')}</th>
+                  <th className="num">{tr('Фишки / игру', 'Chips / game')}</th>
+                  <th className="num">{tr('Побед %', 'Win %')}</th>
+                  <th className="num">$ ROI</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.by_multiplier.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="pd-empty">
+                      {tr('Нет данных по множителям.', 'No multiplier data.')}
+                    </td>
+                  </tr>
+                ) : (
+                  data.by_multiplier.map((row) => (
+                    <tr key={row.key}>
+                      <td>
+                        <span className={row.key !== 'unknown' ? 'pd-badge gold' : 'pd-badge'}>
+                          {spinMultLabel(row.key, row.label, lang)}
+                        </span>
+                      </td>
+                      <td className="num">{fmtInt(row.tournaments, lang)}</td>
+                      <td className="num">{fmtPct(row.share_pct, 1)}</td>
+                      <td className="num">{fmtInt(row.hands, lang)}</td>
+                      <td
+                        className="num"
+                        style={{
+                          fontWeight: 700,
+                          color:
+                            row.cev_per_game == null
+                              ? 'var(--dim)'
+                              : row.cev_per_game >= 0
+                                ? 'var(--hero)'
+                                : 'var(--a-allin)',
+                        }}
+                      >
+                        {fmtSpinChipsSigned(row.cev_per_game, 1)}
+                      </td>
+                      <td className="num">{fmtSpinChipsSigned(row.net_chips_per_game, 1)}</td>
+                      <td className="num">{fmtPct(row.win_pct, 1)}</td>
+                      <td
+                        className="num"
+                        style={{
+                          color: row.roi_pct == null ? 'var(--dim)' : row.roi_pct >= 0 ? 'var(--hero)' : 'var(--a-allin)',
+                        }}
+                      >
+                        {row.roi_pct != null ? `${fmtSigned(row.roi_pct, 1)}%` : '--'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          ) : subView === 'buyins' ? (
+            <table className="rep-table compact">
+              <thead>
+                <tr>
+                  <th>{tr('Бай-ин', 'Buy-in')}</th>
+                  <th className="num">{tr('Турниры', 'Games')}</th>
+                  <th className="num">{tr('Раздач', 'Hands')}</th>
+                  <th className="num">{tr('cEV / игру', 'cEV / game')}</th>
+                  <th className="num">{tr('Фишки / игру', 'Chips / game')}</th>
+                  <th className="num">{tr('Итогов', 'Summaries')}</th>
+                  <th className="num">$ ROI</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.by_buyin.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="pd-empty">
+                      {tr('Нет данных по бай-инам.', 'No buy-in data.')}
+                    </td>
+                  </tr>
+                ) : (
+                  data.by_buyin.map((row, idx) => (
+                    <tr key={`${row.buyin_currency}_${row.buyin_cents}_${idx}`}>
+                      <td>
+                        <b>{row.buyin_cents <= 0 ? tr('Неизв.', 'Unknown') : row.label}</b>
+                      </td>
+                      <td className="num">{fmtInt(row.tournaments, lang)}</td>
+                      <td className="num">{fmtInt(row.hands, lang)}</td>
+                      <td
+                        className="num"
+                        style={{
+                          fontWeight: 700,
+                          color:
+                            row.cev_per_game == null
+                              ? 'var(--dim)'
+                              : row.cev_per_game >= 0
+                                ? 'var(--hero)'
+                                : 'var(--a-allin)',
+                        }}
+                      >
+                        {fmtSpinChipsSigned(row.cev_per_game, 1)}
+                      </td>
+                      <td className="num">{fmtSpinChipsSigned(row.net_chips_per_game, 1)}</td>
+                      <td className="num">{fmtInt(row.full_results_matched, lang)}</td>
+                      <td
+                        className="num"
+                        style={{
+                          color: row.roi_pct == null ? 'var(--dim)' : row.roi_pct >= 0 ? 'var(--hero)' : 'var(--a-allin)',
+                        }}
+                      >
+                        {row.roi_pct != null ? `${fmtSigned(row.roi_pct, 1)}%` : '--'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          ) : subView === 'stacks' ? (
+            <table className="rep-table compact">
+              <thead>
+                <tr>
+                  <th>{tr('Стол / Позиция', 'Table / Pos')}</th>
+                  <th>{tr('Эфф. стек', 'Eff Stack')}</th>
+                  <th className="num">{tr('Случаев', 'Opps')}</th>
+                  <th className="num">Fold %</th>
+                  <th className="num">Limp / Call %</th>
+                  <th className="num">Raise %</th>
+                  <th className="num">All-In / Jam %</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredBrackets.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="pd-empty">
+                      {tr('Нет данных по глубине стека.', 'No stack depth data.')}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredBrackets.map((row) => {
+                    const clickable = row.sample_hand_uids.length > 0;
+                    return (
+                      <tr
+                        key={`${row.table_state}_${row.position}_${row.bracket}`}
+                        className={clickable ? 'rep-cell clickable' : undefined}
+                        style={{ cursor: clickable ? 'pointer' : undefined }}
+                        onClick={() => {
+                          if (clickable) {
+                            onOpenHands(
+                              `${row.table_state.toUpperCase()} ${row.position} (${row.bracket} bb)`,
+                              row.sample_hand_uids
+                            );
+                          }
+                        }}
+                      >
+                        <td>
+                          <span className="pd-badge" style={{ marginRight: 6 }}>
+                            {row.table_state === '5-6max'
+                              ? '5-6max'
+                              : row.table_state === '4max'
+                                ? '4-max'
+                                : row.table_state === '3max'
+                                  ? '3-max'
+                                  : 'HU'}
+                          </span>
+                          <b>{row.position}</b>
+                        </td>
+                        <td>{row.bracket} bb</td>
+                        <td className="num">{fmtInt(row.opps, lang)}</td>
+                        <td className="num">{fmtPct(row.fold_pct, 1)}</td>
+                        <td className="num">{fmtPct(row.limp_pct, 1)}</td>
+                        <td className="num">{fmtPct(row.min_raise_pct, 1)}</td>
+                        <td className="num" style={{ color: 'var(--a-allin)', fontWeight: 650 }}>
+                          {fmtPct(row.jam_pct, 1)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          ) : (
+            <table className="rep-table compact">
+              <thead>
+                <tr>
+                  <th>{tr('Время / Турнир', 'Time / Tournament')}</th>
+                  <th>{tr('Рум', 'Room')}</th>
+                  <th className="num">{tr('Бай-ин', 'Buy-in')}</th>
+                  <th className="num">{tr('Множ.', 'Mult')}</th>
+                  <th className="num">{tr('Место', 'Place')}</th>
+                  <th className="num">{tr('Приз', 'Prize')}</th>
+                  <th className="num">{tr('Раздач', 'Hands')}</th>
+                  <th className="num">{tr('Фишки', 'Net')}</th>
+                  <th className="num">cEV</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredGames.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="pd-empty">
+                      {tr('Нет турниров для отображения.', 'No tournaments to show.')}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredGames.map((g) => {
+                    const clickable = g.sample_hand_uids.length > 0;
+                    return (
+                      <tr
+                        key={`${g.room}_${g.tournament_hash}_${g.first_timestamp_utc}`}
+                        style={{ cursor: clickable ? 'pointer' : undefined }}
+                        onClick={() => {
+                          if (clickable) {
+                            onOpenHands(`${roomLabel(g.room)} #${g.tournament_id}`, g.sample_hand_uids);
+                          }
+                        }}
+                      >
+                        <td>
+                          <b>#{g.tournament_id}</b>
+                          <div className="dim" style={{ fontSize: 11 }}>
+                            {g.first_timestamp_utc > 0 ? fmtDateCompact(g.first_timestamp_utc) : '--'}
+                          </div>
+                        </td>
+                        <td>{roomLabel(g.room)}</td>
+                        <td className="num">
+                          {g.buyin_cents > 0 ? fmtSpinPrizeCell(g.buyin_cents, g.currency_symbol) : '--'}
+                        </td>
+                        <td className="num">
+                          {g.multiplier_x100 != null
+                            ? `${(g.multiplier_x100 / 100).toFixed(g.multiplier_x100 % 100 === 0 ? 0 : 1)}x`
+                            : '--'}
+                        </td>
+                        <td className="num">
+                          {g.hero_place != null ? (
+                            <span className={g.hero_place === 1 ? 'pd-badge gold' : 'pd-badge'}>
+                              {g.hero_place}
+                            </span>
+                          ) : (
+                            '--'
+                          )}
+                        </td>
+                        <td className="num">
+                          {g.hero_prize_cents != null
+                            ? fmtSpinPrizeCell(g.hero_prize_cents, g.currency_symbol)
+                            : '--'}
+                        </td>
+                        <td className="num">{fmtInt(g.hands, lang)}</td>
+                        <td className="num" style={{ color: g.net_chips >= 0 ? 'var(--hero)' : 'var(--a-allin)' }}>
+                          {fmtSpinChipsSigned(g.net_chips, 0)}
+                        </td>
+                        <td
+                          className="num"
+                          style={{ fontWeight: 700, color: g.ev_chips >= 0 ? 'var(--accent)' : 'var(--a-allin)' }}
+                        >
+                          {fmtSpinChipsSigned(g.ev_chips, 1)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+function afVerdictMeta(verdict: AntiFraudRosterItem['verdict'], lang: 'ru' | 'en') {
+  const en = lang === 'en';
+  switch (verdict) {
+    case 'review':
+      return { cls: 'gold', label: en ? 'Review' : 'На разбор' };
+    case 'watch':
+      return { cls: 'blue', label: en ? 'Watch' : 'Наблюдение' };
+    case 'vetoed':
+      return { cls: '', label: en ? 'Vetoed' : 'Снят (вето)' };
+    default:
+      return { cls: 'green', label: en ? 'Clear' : 'Чисто' };
+  }
+}
+
+const AntiFraudRunCanvasView: React.FC<{
+  data: AntiFraudRunResponse;
+  onOpenHands: (label: string, uids: number[]) => void;
+}> = ({ data, onOpenHands }) => {
+  const { lang, tr } = useI18n();
+  const [verdictFilter, setVerdictFilter] = useState<'all' | 'review' | 'watch' | 'vetoed' | 'clear'>('all');
+  const [search, setSearch] = useState('');
+
+  const counts = useMemo(() => {
+    const out = { all: data.roster.length, review: 0, watch: 0, vetoed: 0, clear: 0 };
+    for (const r of data.roster) {
+      if (r.verdict === 'review') out.review += 1;
+      else if (r.verdict === 'watch') out.watch += 1;
+      else if (r.verdict === 'vetoed') out.vetoed += 1;
+      else out.clear += 1;
+    }
+    return out;
+  }, [data.roster]);
+
+  const kpiItems = useMemo<KpiItemShape[]>(() => {
+    const ps = data.pool_summary;
+    const truncated = Number(data.roster_truncated_clear || 0);
+    return [
+      {
+        label: tr('Профиль', 'Profile'),
+        value: data.profile_name || data.profile_id || '--',
+        sub: `${Math.round(data.run_ms ?? 0)} ${tr('мс', 'ms')}`,
+      },
+      {
+        label: tr('Проверено игроков', 'Evaluated Players'),
+        value: fmtInt(data.evaluated_players ?? ps?.n_players ?? data.roster.length, lang),
+        sub:
+          ps?.mean_hands != null
+            ? `${tr('Среднее:', 'Mean:')} ${fmtNum(ps.mean_hands, 0)} (σ=${fmtNum(ps.sigma_hands, 0)}, ${fmtInt(ps.min_hands)}..${fmtInt(ps.max_hands)})`
+            : '--',
+      },
+      {
+        label: tr('На разбор', 'Review'),
+        value: fmtInt(counts.review, lang),
+        tone: counts.review > 0 ? 'gold' : 'neutral',
+        sub: tr('Все слои без вето', 'All screening layers passed'),
+      },
+      {
+        label: tr('Наблюдение', 'Watch'),
+        value: fmtInt(counts.watch, lang),
+        tone: counts.watch > 0 ? 'info' : 'neutral',
+        sub: tr('Пограничные сигналы', 'Borderline signals'),
+      },
+      {
+        label: tr('Снят (вето)', 'Vetoed'),
+        value: fmtInt(counts.vetoed, lang),
+        sub: tr('Сработало правило вето', 'Cleared by veto rule'),
+      },
+      {
+        label: tr('Чисто', 'Clear'),
+        value: fmtInt(counts.clear + truncated, lang),
+        tone: 'good',
+        sub:
+          truncated > 0
+            ? tr(`В таблице: ${fmtInt(counts.clear, lang)} (+${fmtInt(truncated, lang)} сокр.)`, `Listed: ${fmtInt(counts.clear, lang)} (+${fmtInt(truncated, lang)} trimmed)`)
+            : tr('Без аномалий', 'No anomalies'),
+      },
+    ];
+  }, [counts, data, lang, tr]);
+
+  const filteredRoster = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return data.roster.filter((r) => {
+      if (verdictFilter !== 'all' && r.verdict !== verdictFilter) return false;
+      if (q && !r.player_name.toLowerCase().includes(q) && !r.room.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [data.roster, search, verdictFilter]);
+
+  const truncatedClear = Number(data.roster_truncated_clear || 0);
+  const displayRows = filteredRoster.slice(0, 500);
+
+  return (
+    <div className="rep-canvas">
+      <div className="rep-canvas-meta">
+        <span className="rep-meta-tag">
+          <b>{data.profile_name}</b>
+        </span>
+        <span className="rep-meta-tag">
+          {fmtInt(data.evaluated_players, lang)} {tr('игроков', 'players')}
+        </span>
+        <span className="rep-meta-tag">
+          {tr('Вердикт всегда выносит аналитик', 'Final verdict belongs to analyst')}
+        </span>
+      </div>
+
+      <KpiBlockView items={kpiItems} onOpenHands={onOpenHands} />
+
+      {truncatedClear > 0 ? (
+        <div className="rep-callout" style={{ borderLeftColor: 'var(--accent)' }}>
+          <div className="rep-callout-text">
+            {tr(
+              `Сохранены 100% игроков со статусами «На разбор», «Наблюдение», «Снят (вето)» и ручными пометками. Хвост из ${fmtInt(truncatedClear, lang)} «Чисто»-игроков усечён для компактного хранения (итоги и средние выше посчитаны по полному пулу).`,
+              `100% of Review, Watch, Vetoed, and analyst-marked rows are preserved. ${fmtInt(truncatedClear, lang)} Clear tail rows were trimmed for compact storage (summary counts above reflect the full pool).`
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      <div className="rep-card">
+        <div className="rep-card-head" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <input
+            className="pd-input xs"
+            style={{ width: 200, height: 27 }}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={tr('Поиск игрока или рума…', 'Search player or room…')}
+          />
+          <div className="pd-seg" style={{ marginLeft: 'auto' }}>
+            {(['all', 'review', 'watch', 'vetoed', 'clear'] as const).map((vf) => (
+              <button
+                key={vf}
+                type="button"
+                aria-pressed={verdictFilter === vf}
+                onClick={() => setVerdictFilter(vf)}
+              >
+                {vf === 'all'
+                  ? `${tr('Все', 'All')} (${counts.all})`
+                  : `${afVerdictMeta(vf, lang).label} (${counts[vf]})`}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="rep-table-wrap">
+          <table className="rep-table compact">
+            <thead>
+              <tr>
+                <th>{tr('Игрок / Рум', 'Player / Room')}</th>
+                <th className="num">{tr('Рук', 'Hands')}</th>
+                <th className="num">VPIP / PFR</th>
+                <th className="num">EV bb/100</th>
+                <th>{tr('Сигналы', 'Signals')}</th>
+                <th>{tr('Статус', 'Status')}</th>
+                <th className="num">{tr('Раздачи', 'Evidence')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {displayRows.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="pd-empty">
+                    {tr('Нет игроков по текущему фильтру.', 'No players match filter.')}
+                  </td>
+                </tr>
+              ) : (
+                displayRows.map((row) => {
+                  const vb = afVerdictMeta(row.verdict, lang);
+                  const uids = row.evidence_hand_uids ?? [];
+                  return (
+                    <tr key={row.player_id}>
+                      <td>
+                        <b>{row.player_name}</b>
+                        <div className="dim" style={{ fontSize: 11 }}>{roomLabel(row.room)}</div>
+                      </td>
+                      <td className="num">{fmtInt(row.hands, lang)}</td>
+                      <td className="num">
+                        {fmtPct(row.vpip_pct, 0)} / {fmtPct(row.pfr_pct, 0)}
+                      </td>
+                      <td
+                        className="num"
+                        style={{
+                          color:
+                            row.ev_bb_per_100 == null
+                              ? 'var(--faint)'
+                              : row.ev_bb_per_100 >= 0
+                                ? 'var(--hero)'
+                                : 'var(--a-allin)',
+                        }}
+                      >
+                        {fmtSigned(row.ev_bb_per_100, 1)}
+                      </td>
+                      <td style={{ maxWidth: 360 }}>
+                        <span className="dim" style={{ fontSize: 12 }}>
+                          {row.why || (row.prove_hits > 0 ? `${tr('Совпадений:', 'Prove hits:')} ${row.prove_hits}` : '--')}
+                        </span>
+                      </td>
+                      <td>
+                        <span className={`pd-badge ${vb.cls}`}>{vb.label}</span>
+                      </td>
+                      <td className="num">
+                        {uids.length > 0 ? (
+                          <button
+                            type="button"
+                            className="pd-btn xs"
+                            onClick={() => onOpenHands(`${row.player_name} · ${tr('Улики', 'Evidence')}`, uids)}
+                          >
+                            {fmtInt(uids.length, lang)}
+                          </button>
+                        ) : (
+                          <span className="faint">--</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+        {filteredRoster.length > 500 ? (
+          <div style={{ padding: '6px 12px', fontSize: 11.5, color: 'var(--faint)' }}>
+            {tr(
+              `Показаны первые 500 из ${fmtInt(filteredRoster.length, lang)} строк. Нажмите «Открыть во вкладке» для полной виртуальной таблицы.`,
+              `Showing first 500 of ${fmtInt(filteredRoster.length, lang)} rows. Click "Open in tab" for the full virtualized table.`
+            )}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+};
+
+function simCoveredAxes(c: SimilarityPair['components']): number {
+  let n = 0;
+  if (c.pre_stats != null && Number.isFinite(c.pre_stats)) n += 1;
+  if (c.pre_ranges != null && Number.isFinite(c.pre_ranges)) n += 1;
+  if (c.open_sizes != null && Number.isFinite(c.open_sizes)) n += 1;
+  if (c.post_stats != null && Number.isFinite(c.post_stats)) n += 1;
+  if (c.post_sizes != null && Number.isFinite(c.post_sizes)) n += 1;
+  if (c.post_by_hand != null && Number.isFinite(c.post_by_hand)) n += 1;
+  return n;
+}
+
+function fmtSimCanvasPct(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return '--';
+  return `${Math.round(v * 100)}%`;
+}
+
+function simCanvasFlagLabel(flag: string, lang: 'ru' | 'en'): string {
+  const en = lang === 'en';
+  switch (flag) {
+    case 'high_similarity':
+      return en ? 'High Similarity' : 'Высокое сходство';
+    case 'coseat':
+    case 'elevated_coseat':
+      return en ? 'Shared Tables' : 'Общие столы';
+    case 'account_change':
+    case 'temporal_handoff':
+      return en ? 'Account Handoff' : 'Смена аккаунта';
+    case 'account_change_candidate':
+      return en ? 'Account Handoff Candidate' : 'Кандидат на смену аккаунта';
+    case 'chipdump':
+    case 'h2h_transfer_anomaly':
+      return en ? 'H2H Anomaly' : 'Аномалия H2H';
+    default:
+      return flag;
+  }
+}
+
+const AntiFraudSimilarityCanvasView: React.FC<{
+  data: AntiFraudSimilarityResponse;
+  onOpenHands: (label: string, uids: number[]) => void;
+}> = ({ data, onOpenHands }) => {
+  const { lang, tr } = useI18n();
+  const [search, setSearch] = useState('');
+  const [onlyShared, setOnlyShared] = useState(false);
+  const [onlyH2h, setOnlyH2h] = useState(false);
+
+  const sortedPairs = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const base = data.pairs.filter((p) => {
+      if (onlyShared && !(p.shared_tables > 0 || p.flags.some((f) => f === 'coseat' || f === 'elevated_coseat'))) {
+        return false;
+      }
+      if (onlyH2h && !p.flags.some((f) => f === 'chipdump' || f === 'h2h_transfer_anomaly')) {
+        return false;
+      }
+      if (q && !`${p.player_a_name} ${p.player_b_name}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    return [...base].sort((a, b) => {
+      const relA = simCoveredAxes(a.components) >= 3 ? 1 : 0;
+      const relB = simCoveredAxes(b.components) >= 3 ? 1 : 0;
+      if (relA !== relB) return relB - relA;
+      return (b.overall_similarity ?? -1) - (a.overall_similarity ?? -1);
+    });
+  }, [data.pairs, onlyH2h, onlyShared, search]);
+
+  const kpiItems = useMemo<KpiItemShape[]>(() => {
+    const highRel = data.pairs.filter(
+      (p) => simCoveredAxes(p.components) >= 3 && (p.overall_similarity ?? 0) >= 0.8
+    ).length;
+    const sharedCnt = data.pairs.filter(
+      (p) => p.shared_tables > 0 || p.flags.some((f) => f === 'coseat' || f === 'elevated_coseat')
+    ).length;
+    return [
+      {
+        label: tr('Сравнено игроков', 'Players Compared'),
+        value: fmtInt(data.players_compared, lang),
+        sub: `${Math.round(data.run_ms ?? 0)} ${tr('мс', 'ms')}`,
+      },
+      {
+        label: tr('Найдено пар', 'Pairs Found'),
+        value: fmtInt(data.pairs.length, lang),
+        tone: 'gold',
+        sub: tr('Сортировка: надёжные (≥3 осей)', 'Ranked: reliable (≥3 axes) first'),
+      },
+      {
+        label: tr('Сходство ≥80% (≥3/6)', 'High Match ≥80% (≥3/6)'),
+        value: fmtInt(highRel, lang),
+        tone: highRel > 0 ? 'bad' : 'neutral',
+        sub: tr('Малоохватные (<3 осей) не считаются', 'Low-coverage (<3 axes) excluded'),
+      },
+      {
+        label: tr('С общими столами', 'Shared Tables'),
+        value: fmtInt(sharedCnt, lang),
+        tone: sharedCnt > 0 ? 'info' : 'neutral',
+        sub: tr('Пересечение за одними столами', 'Observed sharing tables'),
+      },
+    ];
+  }, [data, lang, tr]);
+
+  return (
+    <div className="rep-canvas">
+      <KpiBlockView items={kpiItems} onOpenHands={onOpenHands} />
+
+      <div className="rep-card">
+        <div className="rep-card-head" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <input
+            className="pd-input xs"
+            style={{ width: 200, height: 27 }}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={tr('Ник игрока в паре…', 'Filter players…')}
+          />
+          <div style={{ display: 'inline-flex', gap: 6, marginLeft: 'auto', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className={`pd-btn xs ${onlyShared ? 'active' : 'ghost'}`}
+              aria-pressed={onlyShared}
+              onClick={() => setOnlyShared((v) => !v)}
+            >
+              {tr('Общие столы', 'Shared Tables')}
+            </button>
+            <button
+              type="button"
+              className={`pd-btn xs ${onlyH2h ? 'active' : 'ghost'}`}
+              aria-pressed={onlyH2h}
+              onClick={() => setOnlyH2h((v) => !v)}
+            >
+              {tr('Аномалия H2H', 'H2H Anomaly')}
+            </button>
+          </div>
+        </div>
+
+        <div className="rep-table-wrap">
+          <table className="rep-table compact">
+            <thead>
+              <tr>
+                <th>{tr('Игрок A ↔ Игрок B', 'Player A ↔ Player B')}</th>
+                <th className="num">{tr('Сходство', 'Similarity')}</th>
+                <th className="num">{tr('Оси', 'Axes')}</th>
+                <th className="num">{tr('Префлоп', 'Pre')}</th>
+                <th className="num">{tr('Спектры', 'Ranges')}</th>
+                <th className="num">{tr('Опен', 'Open')}</th>
+                <th className="num">{tr('Постфлоп', 'Post')}</th>
+                <th className="num">{tr('Сайз.', 'Size')}</th>
+                <th className="num">{tr('Хэнд', 'Hand')}</th>
+                <th className="num">{tr('Столы', 'Tables')}</th>
+                <th className="num">{tr('Даты', 'Dates')}</th>
+                <th className="num">H2H bb</th>
+                <th>{tr('Сигналы', 'Signals')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sortedPairs.length === 0 ? (
+                <tr>
+                  <td colSpan={13} className="pd-empty">
+                    {tr('Нет пар под текущий фильтр.', 'No pairs match filter.')}
+                  </td>
+                </tr>
+              ) : (
+                sortedPairs.map((pair, idx) => {
+                  const cov = simCoveredAxes(pair.components);
+                  const lowCov = cov < 3;
+                  const honestFlags = pair.flags.filter((f) => !(lowCov && f === 'high_similarity'));
+                  return (
+                    <tr key={`${pair.player_a_id}_${pair.player_b_id}_${idx}`}>
+                      <td style={{ fontWeight: 650, whiteSpace: 'nowrap' }}>
+                        {pair.player_a_name} <span className="faint">↔</span> {pair.player_b_name}
+                      </td>
+                      <td
+                        className="num"
+                        style={{
+                          fontWeight: 700,
+                          color: lowCov
+                            ? 'var(--faint)'
+                            : (pair.overall_similarity ?? 0) >= 0.8
+                              ? 'var(--a-allin)'
+                              : 'var(--accent)',
+                        }}
+                      >
+                        {fmtSimCanvasPct(pair.overall_similarity)}
+                      </td>
+                      <td className="num">
+                        <span className={`pd-badge ${cov >= 4 ? 'green' : cov >= 3 ? 'gold' : ''}`}>
+                          {cov}/6
+                        </span>
+                      </td>
+                      <td className="num">{fmtSimCanvasPct(pair.components.pre_stats)}</td>
+                      <td className="num">{fmtSimCanvasPct(pair.components.pre_ranges)}</td>
+                      <td className="num">{fmtSimCanvasPct(pair.components.open_sizes)}</td>
+                      <td className="num">{fmtSimCanvasPct(pair.components.post_stats)}</td>
+                      <td className="num">{fmtSimCanvasPct(pair.components.post_sizes)}</td>
+                      <td className="num">{fmtSimCanvasPct(pair.components.post_by_hand)}</td>
+                      <td className="num">{fmtInt(pair.shared_tables, lang)}</td>
+                      <td className="num">{fmtPct(pair.temporal_overlap_pct, 0)}</td>
+                      <td className="num">{fmtSigned(pair.h2h_net_a_to_b_bb, 1)}</td>
+                      <td>
+                        {honestFlags.length > 0 ? (
+                          honestFlags.map((f) => (
+                            <span key={f} className="pd-badge gold" style={{ marginRight: 4 }}>
+                              {simCanvasFlagLabel(f, lang)}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="faint">{lowCov ? tr('мало данных', 'low data') : '--'}</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+};
 
 function clampSpan(span?: number): number {
   if (typeof span !== 'number' || !Number.isFinite(span)) return 12;
@@ -2080,9 +3080,48 @@ export const ReportCanvas: React.FC<ReportCanvasProps> = ({
     () => (!dashboard && !spotMap && isSubjectsComparePayload(payload) ? payload : null),
     [dashboard, spotMap, payload]
   );
+  const spinReport = useMemo(
+    () =>
+      !dashboard && !spotMap && !subjectsCompare && isSpinReportPayload(payload, kind)
+        ? payload
+        : null,
+    [dashboard, spotMap, subjectsCompare, payload, kind]
+  );
+  const antifraudRun = useMemo(
+    () =>
+      !dashboard &&
+      !spotMap &&
+      !subjectsCompare &&
+      !spinReport &&
+      isAntiFraudRunPayload(payload, kind)
+        ? payload
+        : null,
+    [dashboard, spotMap, subjectsCompare, spinReport, payload, kind]
+  );
+  const antifraudSimilarity = useMemo(
+    () =>
+      !dashboard &&
+      !spotMap &&
+      !subjectsCompare &&
+      !spinReport &&
+      !antifraudRun &&
+      isAntiFraudSimilarityPayload(payload, kind)
+        ? payload
+        : null,
+    [dashboard, spotMap, subjectsCompare, spinReport, antifraudRun, payload, kind]
+  );
 
   const genericRows = useMemo(() => {
-    if (dashboard || spotMap || subjectsCompare) return null;
+    if (
+      dashboard ||
+      spotMap ||
+      subjectsCompare ||
+      spinReport ||
+      antifraudRun ||
+      antifraudSimilarity
+    ) {
+      return null;
+    }
     const raw =
       (Array.isArray(payload.buckets) && payload.buckets) ||
       (Array.isArray(payload.rows) && payload.rows) ||
@@ -2092,7 +3131,7 @@ export const ReportCanvas: React.FC<ReportCanvasProps> = ({
     if (!raw || raw.length === 0) return null;
     const rows = raw.filter((r): r is Record<string, unknown> => Boolean(r && typeof r === 'object'));
     return rows.length > 0 ? rows : null;
-  }, [dashboard, spotMap, subjectsCompare, payload]);
+  }, [dashboard, spotMap, subjectsCompare, spinReport, antifraudRun, antifraudSimilarity, kind, payload]);
 
   const activeDashboardBlocks = useMemo<DashboardBlockShape[]>(() => {
     if (!dashboard) return [];
@@ -2203,6 +3242,18 @@ export const ReportCanvas: React.FC<ReportCanvasProps> = ({
         />
       </div>
     );
+  }
+
+  if (spinReport) {
+    return <SpinReportCanvasView data={spinReport} onOpenHands={onOpenHands} />;
+  }
+
+  if (antifraudRun) {
+    return <AntiFraudRunCanvasView data={antifraudRun} onOpenHands={onOpenHands} />;
+  }
+
+  if (antifraudSimilarity) {
+    return <AntiFraudSimilarityCanvasView data={antifraudSimilarity} onOpenHands={onOpenHands} />;
   }
 
   if (genericRows) {

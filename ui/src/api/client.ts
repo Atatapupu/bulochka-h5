@@ -97,6 +97,7 @@ import type {
   ResearchPresetDto,
   ResearchRunDetail,
   ResearchRunSummary,
+  SaveResearchRunRequest,
   ScanH2nAliasesResponse,
   ScriptRunResponse,
   SizingBucketsConfig,
@@ -979,9 +980,15 @@ export const api = {
 
   /* 8. Research & Scripts */
   listResearch: (opts?: { kind?: string; limit?: number; offset?: number }) =>
-    requestJson<{ runs: ResearchRunSummary[]; folders: string[] }>(
+    requestJson<{ runs: ResearchRunSummary[]; folders: string[]; current_db_snapshot_sig?: string }>(
       `/api/research${buildQuery(opts ?? {})}`
     ),
+
+  saveResearchRun: (payload: SaveResearchRunRequest) =>
+    requestJson<ResearchRunSummary>('/api/research/runs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   compareResearch: (payload: ResearchCompareRequest, signal?: AbortSignal) =>
     requestJson<ResearchCompareResponse>('/api/research/compare', {
@@ -1172,6 +1179,9 @@ export const api = {
       min_hands?: number;
       filter?: FilterSpec | null;
       custom_profile_json?: Record<string, unknown> | null;
+      save?: boolean;
+      title?: string;
+      folder?: string;
     },
     signal?: AbortSignal
   ) =>
@@ -1195,6 +1205,11 @@ export const api = {
       top_pairs?: number;
       include_detectors?: boolean;
       filter?: FilterSpec | null;
+      save?: boolean;
+      title?: string;
+      folder?: string;
+      scan_limit?: number;
+      focus_player_id?: number | null;
     },
     signal?: AbortSignal
   ) =>

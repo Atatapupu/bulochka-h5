@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   LayoutGrid,
   RefreshCw,
+  Save,
   Search,
   TrendingUp,
 } from 'lucide-react';
@@ -9,11 +10,13 @@ import { api } from '../../api/client';
 import type {
   FilterSpec,
   OpenHandFn,
+  ResearchRunDetail,
   SpinAnalyticsReport,
   SpinGameRow,
   SpinStackBracketRow,
   SubjectSpec,
 } from '../../api/types';
+import { Modal } from '../Modal';
 import { useI18n } from '../../i18n';
 import { fmtDateCompact, fmtInt, fmtNum, fmtPct, fmtSigned, roomLabel } from '../../utils/format';
 
@@ -26,6 +29,10 @@ interface SpinReportPanelProps {
   subject: SubjectSpec;
   subjectLabel: string;
   filter: FilterSpec | null;
+  runFolders?: string[];
+  loadedRun?: ResearchRunDetail | null;
+  onConsumedLoadedRun?: () => void;
+  onSavedRun?: (runId: number) => void;
   onOpenHand: OpenHandFn;
   onOpenGraph?: () => void;
   onOpenStarterSpinPopup?: () => Promise<void> | void;
@@ -60,10 +67,15 @@ function fmtPrizeCell(cents: number | null | undefined, sym: string): string {
 export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
   visible = true,
   dbKey,
+  dbIdentity,
   subjectReady = true,
   subject,
   subjectLabel,
   filter,
+  runFolders = [],
+  loadedRun = null,
+  onConsumedLoadedRun,
+  onSavedRun,
   onOpenHand,
   onOpenGraph,
   onOpenStarterSpinPopup,
@@ -75,55 +87,207 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
 
   const [data, setData] = useState<SpinAnalyticsReport | null>(null);
   const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [savedMeta, setSavedMeta] = useState<{
+    runId?: number | null;
+    title?: string;
+    createdAt?: number;
+    dbSig?: string | null;
+    isStale?: boolean;
+  } | null>(null);
+  const [hydratedSubject, setHydratedSubject] = useState<{ spec: SubjectSpec; label: string } | null>(null);
+  const hydratedFilterRef = useRef<{ has: boolean; value: FilterSpec | null }>({ has: false, value: null });
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
+  const [saveTitle, setSaveTitle] = useState('');
+  const [saveFolder, setSaveFolder] = useState('');
   const [subView, setSubView] = useState<SpinSubView>('multipliers');
   const [stackTableFilter, setStackTableFilter] = useState<'all' | '5-6max' | '4max' | '3max' | 'hu'>('all');
   const [gameSearch, setGameSearch] = useState('');
   const [openingPopup, setOpeningPopup] = useState(false);
   const seqRef = useRef(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const lastLoadedKeyRef = useRef<string>('');
+  const skipAutoLoadRef = useRef<boolean>(false);
 
-  const loadReport = useCallback(
-    async (signal?: AbortSignal) => {
-      if (!dbKey || !subjectReady) {
-        setData(null);
-        return;
-      }
-      if (!visible) return;
-      const seq = ++seqRef.current;
-      setLoading(true);
-      setError(null);
-      try {
-        const res = await api.getSpinReport(
-          {
-            subject,
-            filter,
-            max_games_listed: 200,
-          },
-          signal
-        );
-        if (signal?.aborted || seq !== seqRef.current) return;
-        setData(res);
-      } catch (err: unknown) {
-        if (signal?.aborted || seq !== seqRef.current) return;
-        const msg =
-          err instanceof Error
-            ? err.message
-            : trRef.current('Не удалось построить отчёт по Спинам', 'Failed to build Spin report');
-        setError(msg);
-      } finally {
-        if (!signal?.aborted && seq === seqRef.current) {
-          setLoading(false);
-        }
-      }
-    },
-    [visible, dbKey, subjectReady, subject, filter]
+  const stableDb = dbIdentity ?? (dbKey ? dbKey.replace(/:[^:]*$/, '') : '');
+  const scopeKey = useMemo(
+    () => `${stableDb}|${JSON.stringify(subject)}|${JSON.stringify(filter ?? null)}`,
+    [stableDb, subject, filter]
   );
 
-  useEffect(() => {
+  const headerSubjectLabel =
+    subject.kind === 'all' ? tr('Вся база (пул)', 'All Hands (Pool)') : subjectLabel;
+  const effectiveSubject = hydratedSubject?.spec ?? subject;
+  const effectiveSubjectLabel =
+    hydratedSubject?.label || data?.subject_label?.trim() || headerSubjectLabel;
+  const targetPlayerId = effectiveSubject.kind === 'player' ? effectiveSubject.player_id : null;
+  const targetAliasId = effectiveSubject.kind === 'alias' ? effectiveSubject.alias_id : null;
+
+  const loadReport = useCallback(async () => {
+    if (!dbKey || !subjectReady) {
+      setData(null);
+      setSavedMeta(null);
+      setHydratedSubject(null);
+      hydratedFilterRef.current = { has: false, value: null };
+      return;
+    }
+    activeAbortRef.current?.abort();
     const ac = new AbortController();
-    void loadReport(ac.signal);
-    return () => ac.abort();
-  }, [loadReport]);
+    activeAbortRef.current = ac;
+    const seq = ++seqRef.current;
+    setHydratedSubject(null);
+    hydratedFilterRef.current = { has: false, value: null };
+    setLoading(true);
+    setError(null);
+    lastLoadedKeyRef.current = scopeKey;
+    try {
+      const res = await api.getSpinReport(
+        {
+          subject,
+          filter,
+          max_games_listed: 200,
+        },
+        ac.signal
+      );
+      if (ac.signal.aborted || seq !== seqRef.current) return;
+      setData(res);
+      setSavedMeta(null);
+    } catch (err: unknown) {
+      if (ac.signal.aborted || seq !== seqRef.current) return;
+      const msg =
+        err instanceof Error
+          ? err.message
+          : trRef.current('Не удалось построить отчёт по Спинам', 'Failed to build Spin report');
+      setError(msg);
+    } finally {
+      if (!ac.signal.aborted && seq === seqRef.current) {
+        activeAbortRef.current = null;
+        setLoading(false);
+      }
+    }
+  }, [dbKey, subjectReady, scopeKey, subject, filter]);
+
+  const loadReportRef = useRef(loadReport);
+  loadReportRef.current = loadReport;
+
+  useEffect(() => {
+    if (!dbKey) {
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+      lastLoadedKeyRef.current = '';
+      setData(null);
+      setSavedMeta(null);
+      setHydratedSubject(null);
+      hydratedFilterRef.current = { has: false, value: null };
+      setLoading(false);
+      return;
+    }
+    if (!visible || !subjectReady) return;
+    if (loadedRun?.kind === 'spin_report' || skipAutoLoadRef.current) {
+      lastLoadedKeyRef.current = scopeKey;
+      skipAutoLoadRef.current = false;
+      return;
+    }
+    if (lastLoadedKeyRef.current === scopeKey) return;
+    void loadReportRef.current();
+  }, [visible, dbKey, subjectReady, scopeKey, loadedRun]);
+
+  useEffect(() => {
+    if (!loadedRun || loadedRun.kind !== 'spin_report') return;
+    const rawPayload = loadedRun.payload as unknown as SpinAnalyticsReport | null;
+    if (!rawPayload || typeof rawPayload.tournaments_count !== 'number' || !Array.isArray(rawPayload.by_multiplier)) {
+      onConsumedLoadedRun?.();
+      return;
+    }
+    activeAbortRef.current?.abort();
+    activeAbortRef.current = null;
+    seqRef.current += 1;
+    skipAutoLoadRef.current = true;
+    lastLoadedKeyRef.current = scopeKey;
+    const params = (loadedRun.params ?? {}) as Record<string, unknown>;
+    const savedSpec =
+      params.subject && typeof params.subject === 'object'
+        ? (params.subject as SubjectSpec)
+        : subject;
+    const savedLabel =
+      rawPayload.subject_label?.trim() ||
+      (typeof params.subject_label === 'string' ? params.subject_label.trim() : '') ||
+      headerSubjectLabel;
+    hydratedFilterRef.current = {
+      has: 'filter' in params,
+      value: params.filter && typeof params.filter === 'object' ? (params.filter as FilterSpec) : null,
+    };
+    setError(null);
+    setLoading(false);
+    setHydratedSubject({ spec: savedSpec, label: savedLabel });
+    setData(rawPayload);
+    setSavedMeta({
+      runId: loadedRun.run_id,
+      title: loadedRun.title,
+      createdAt: loadedRun.created_at,
+      dbSig: loadedRun.db_snapshot_sig ?? rawPayload.db_snapshot_sig ?? null,
+      isStale: loadedRun.is_stale,
+    });
+    onConsumedLoadedRun?.();
+  }, [loadedRun, scopeKey, subject, headerSubjectLabel, onConsumedLoadedRun]);
+
+  useEffect(() => {
+    return () => {
+      activeAbortRef.current?.abort();
+      activeAbortRef.current = null;
+    };
+  }, []);
+
+  const openSaveModal = () => {
+    if (!data) return;
+    setSaveTitle(savedMeta?.title?.trim() || tr(`Спины · ${effectiveSubjectLabel}`, `Spins · ${effectiveSubjectLabel}`));
+    setSaveModalOpen(true);
+  };
+
+  const handleConfirmSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!data || !saveTitle.trim()) return;
+    setSaving(true);
+    try {
+      const saved = await api.saveResearchRun({
+        title: saveTitle.trim(),
+        kind: 'spin_report',
+        folder: saveFolder.trim(),
+        params: {
+          subject: effectiveSubject,
+          subject_label: effectiveSubjectLabel,
+          filter: hydratedFilterRef.current.has ? hydratedFilterRef.current.value : filter,
+          eval_ms: data.eval_ms,
+          db_snapshot_sig: data.db_snapshot_sig ?? savedMeta?.dbSig ?? null,
+        },
+        payload: data as unknown as Record<string, unknown>,
+      });
+      setSavedMeta({
+        runId: saved.run_id,
+        title: saved.title,
+        createdAt: saved.created_at,
+        dbSig: saved.db_snapshot_sig ?? data.db_snapshot_sig ?? null,
+        isStale: false,
+      });
+      setSaveModalOpen(false);
+      onNotify(
+        'good',
+        tr(
+          `Отчёт «${saved.title}» сохранён мгновенно без пересчёта`,
+          `Report "${saved.title}" saved instantly without recomputation`
+        )
+      );
+      onSavedRun?.(saved.run_id);
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Ошибка сохранения отчёта', 'Failed to save report')
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
 
   const handleOpenStarterSpin = async () => {
     if (!onOpenStarterSpinPopup || openingPopup) return;
@@ -202,7 +366,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
       onNotify('info', tr(`Для «${label}» нет привязанных раздач`, `No hands linked for "${label}"`));
       return;
     }
-    onOpenHand(uids[0], uids);
+    onOpenHand(uids[0], uids, undefined, targetPlayerId, null, targetAliasId);
   };
 
   const handleOpenGame = (g: SpinGameRow) => {
@@ -229,7 +393,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
               </h3>
               <span
                 className="pd-badge gold"
-                title={subject.kind === 'all' ? tr('Вся база (пул)', 'All Hands (Pool)') : subjectLabel}
+                title={effectiveSubjectLabel}
                 style={{
                   maxWidth: 300,
                   overflow: 'hidden',
@@ -238,11 +402,31 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                   display: 'inline-block',
                 }}
               >
-                {subject.kind === 'all' ? tr('Вся база (пул)', 'All Hands (Pool)') : subjectLabel}
+                {effectiveSubjectLabel}
               </span>
               {data ? (
                 <span className="dim" style={{ fontSize: 11.5, fontVariantNumeric: 'tabular-nums' }}>
                   {Math.round(data.eval_ms)} {tr('мс', 'ms')}
+                </span>
+              ) : null}
+              {savedMeta ? (
+                <span className="pd-badge" data-testid="spin-saved-badge" style={{ fontSize: 10.5 }}>
+                  {tr('Сохранено', 'Saved')}
+                  {savedMeta.createdAt ? ` · ${fmtDateCompact(savedMeta.createdAt)}` : ''}
+                </span>
+              ) : null}
+              {savedMeta?.isStale ? (
+                <span
+                  className="pd-badge"
+                  data-testid="spin-stale-badge"
+                  style={{
+                    fontSize: 10.5,
+                    borderColor: 'rgba(245, 179, 66, 0.55)',
+                    color: '#f5b342',
+                    background: 'rgba(245, 179, 66, 0.12)',
+                  }}
+                >
+                  {tr('База обновилась', 'DB updated')}
                 </span>
               ) : null}
             </div>
@@ -256,6 +440,17 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
               >
                 <RefreshCw size={13} className={loading ? 'pd-spin' : undefined} />
                 {tr('Обновить', 'Refresh')}
+              </button>
+              <button
+                type="button"
+                className="pd-btn sm"
+                data-testid="spin-save-report-btn"
+                disabled={loading || saving || !data}
+                onClick={openSaveModal}
+                title={tr('Сохранить готовый снимок в «Отчёты и скрипты» без пересчёта', 'Save computed snapshot to Reports & Scripts without recomputing')}
+              >
+                <Save size={13} />
+                {saving ? tr('Сохраняю…', 'Saving…') : tr('Сохранить отчёт', 'Save Report')}
               </button>
               {onOpenGraph ? (
                 <button
@@ -911,6 +1106,54 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
           </>
         ) : null}
       </div>
+
+      <Modal
+        open={saveModalOpen}
+        onClose={() => !saving && setSaveModalOpen(false)}
+        title={tr('Сохранить отчёт по Спинам', 'Save Spin Report')}
+      >
+        <form onSubmit={(e) => void handleConfirmSave(e)} style={{ display: 'grid', gap: 10 }}>
+          <label className="pots-field-col">
+            <span>{tr('Название', 'Title')}</span>
+            <input
+              className="pd-input"
+              data-testid="spin-save-title-input"
+              required
+              autoFocus
+              value={saveTitle}
+              onChange={(e) => setSaveTitle(e.target.value)}
+            />
+          </label>
+          <label className="pots-field-col">
+            <span>{tr('Папка (через /)', 'Folder (use / for nested)')}</span>
+            <input
+              className="pd-input"
+              list="spin-run-folders"
+              value={saveFolder}
+              onChange={(e) => setSaveFolder(e.target.value)}
+              placeholder={tr('Корень (без папки)', 'Root (no folder)')}
+            />
+            <datalist id="spin-run-folders">
+              {runFolders.map((f) => (
+                <option key={f} value={f} />
+              ))}
+            </datalist>
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="pd-btn" disabled={saving} onClick={() => setSaveModalOpen(false)}>
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="submit"
+              className="pd-btn gold"
+              data-testid="spin-save-confirm"
+              disabled={saving || !saveTitle.trim()}
+            >
+              {saving ? tr('Сохраняю…', 'Saving…') : tr('Сохранить', 'Save')}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 };

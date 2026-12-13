@@ -31,6 +31,7 @@ import type {
   ResearchComparePayloadDto,
   ResearchCompareStatReq,
   ResearchPresetDto,
+  ResearchRunDetail,
   StatCatalogItem,
   StudySetMode,
   SubjectSpec,
@@ -41,7 +42,7 @@ import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
 import { useI18n } from '../../i18n';
 import { registerEscapeHandler } from '../../utils/escapeStack';
-import { fmtInt, fmtNum, fmtSigned, fmtSignedBb, roomLabel } from '../../utils/format';
+import { fmtDateCompact, fmtInt, fmtNum, fmtSigned, fmtSignedBb, roomLabel } from '../../utils/format';
 
 interface SelectedCustomStat {
   stat_id: string;
@@ -160,6 +161,9 @@ interface ResearchCompareMatrixProps {
   sizingRev?: number;
   catalog?: StatCatalogItem[];
   filter: FilterSpec | null;
+  runFolders?: string[];
+  loadedRun?: ResearchRunDetail | null;
+  onConsumedLoadedRun?: () => void;
   bulochkaStatus?: BulochkaStatusDto | null;
   onSendHandsToVychitka?: (handUids: number[], spotLabel: string) => void;
   onOpenStudySet?: (setId: string, mode: StudySetMode) => void;
@@ -180,6 +184,9 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   sizingRev = 0,
   catalog: externalCatalog,
   filter,
+  runFolders = [],
+  loadedRun = null,
+  onConsumedLoadedRun,
   bulochkaStatus = null,
   onSendHandsToVychitka,
   onOpenStudySet,
@@ -270,6 +277,16 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   const [evalMs, setEvalMs] = useState<number | null>(null);
   const [matrix, setMatrix] = useState<ResearchComparePayloadDto | null>(null);
   const [lastRunKey, setLastRunKey] = useState<string | null>(null);
+  const [savedMeta, setSavedMeta] = useState<{
+    runId?: number | null;
+    title?: string;
+    createdAt?: number;
+    dbSig?: string | null;
+    isStale?: boolean;
+  } | null>(null);
+  const [saveRunModalOpen, setSaveRunModalOpen] = useState(false);
+  const [saveRunTitle, setSaveRunTitle] = useState('');
+  const [saveRunFolder, setSaveRunFolder] = useState('');
   const [inspectedCell, setInspectedCell] = useState<{
     cellKey: string;
     statId: string;
@@ -287,6 +304,115 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   const evaluatedSpecsRef = useRef<Record<string, SubjectSpec>>({});
   const evaluatedStatPopupsRef = useRef<Record<string, number | null>>({});
   const evaluatedFilterRef = useRef<FilterSpec | null>(null);
+  const hasEvaluatedFilterRef = useRef<boolean>(false);
+  const resultDbSigRef = useRef<string | null>(null);
+  const userStartedRunRef = useRef<boolean>(false);
+
+  const hydrateFromRun = useCallback((detail: ResearchRunDetail) => {
+    const rawPayload = detail.payload as unknown as ResearchComparePayloadDto | null;
+    if (
+      !rawPayload ||
+      !Array.isArray(rawPayload.subjects) ||
+      !Array.isArray(rawPayload.rows)
+    ) {
+      return false;
+    }
+    userStartedRunRef.current = true;
+    const params = (detail.params ?? {}) as Record<string, unknown>;
+    const restoredSubjects: MatrixSubject[] = [];
+    const paramSubjs = Array.isArray(params.subjects) ? params.subjects : [];
+    for (const s of paramSubjs) {
+      if (!s || typeof s !== 'object') continue;
+      const obj = s as { id?: unknown; label?: unknown; spec?: SubjectSpec };
+      if (typeof obj.id !== 'string' || !obj.spec || typeof obj.spec !== 'object') continue;
+      const kindTag: MatrixSubject['kindTag'] =
+        obj.spec.kind === 'all'
+          ? 'Пул'
+          : obj.spec.kind === 'cohort'
+            ? 'Когорта'
+            : obj.spec.kind === 'alias'
+              ? 'Алиас'
+              : 'Игрок';
+      restoredSubjects.push({
+        id: obj.id,
+        label: typeof obj.label === 'string' && obj.label.trim() ? obj.label : obj.id,
+        kindTag,
+        spec: obj.spec,
+      });
+    }
+    if (restoredSubjects.length > 0) {
+      setSubjects(restoredSubjects);
+    }
+
+    const specMap: Record<string, SubjectSpec> = {};
+    for (const s of restoredSubjects) {
+      specMap[s.id] = s.spec;
+    }
+    evaluatedSpecsRef.current = specMap;
+
+    const paramStats = Array.isArray(params.stats) ? params.stats : [];
+    const statPopupMap: Record<string, number | null> = {};
+    if (paramStats.length > 0) {
+      const nextStats: SelectedCustomStat[] = [];
+      for (const st of paramStats) {
+        if (!st || typeof st !== 'object') continue;
+        const obj = st as { stat_id?: unknown; label?: unknown; popup_id?: unknown };
+        if (typeof obj.stat_id !== 'string' || !obj.stat_id) continue;
+        const pid = typeof obj.popup_id === 'number' ? obj.popup_id : null;
+        statPopupMap[obj.stat_id] = pid;
+        nextStats.push({
+          stat_id: obj.stat_id,
+          label: typeof obj.label === 'string' && obj.label.trim() ? obj.label : obj.stat_id,
+          popup_id: pid,
+        });
+      }
+      if (nextStats.length > 0) {
+        setCustomStats(nextStats);
+        setPreset('custom');
+        setActiveMatrixPresetId(null);
+      }
+    } else {
+      for (const row of rawPayload.rows) {
+        statPopupMap[row.stat_id] = null;
+      }
+    }
+    evaluatedStatPopupsRef.current = statPopupMap;
+    evaluatedFilterRef.current =
+      params.filter && typeof params.filter === 'object'
+        ? (params.filter as FilterSpec)
+        : null;
+    hasEvaluatedFilterRef.current = true;
+
+    if (typeof params.reference_subject_id === 'string' && params.reference_subject_id) {
+      setRefSubjectId(params.reference_subject_id);
+    } else if (rawPayload.reference_subject_id) {
+      setRefSubjectId(rawPayload.reference_subject_id);
+    }
+    if (typeof params.transposed === 'boolean') {
+      setTransposed(params.transposed);
+    }
+    const dbSig =
+      detail.db_snapshot_sig ??
+      (typeof params.db_snapshot_sig === 'string' ? params.db_snapshot_sig : null);
+    resultDbSigRef.current = dbSig;
+    setMatrix(rawPayload);
+    setEvalMs(typeof params.eval_ms === 'number' ? params.eval_ms : null);
+    setLastRunKey(null);
+    setSavedMeta({
+      runId: detail.run_id,
+      title: detail.title,
+      createdAt: detail.created_at,
+      dbSig,
+      isStale: detail.is_stale,
+    });
+    return true;
+  }, []);
+
+  useEffect(() => {
+    if (!loadedRun || loadedRun.kind !== 'subjects_compare') return;
+    hydrateFromRun(loadedRun);
+    onConsumedLoadedRun?.();
+  }, [loadedRun, hydrateFromRun, onConsumedLoadedRun]);
 
   // Abort any in-flight matrix run or save on unmount
   useEffect(() => {
@@ -361,9 +487,15 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     popupStatsAbortRef.current = null;
     evaluatedSpecsRef.current = {};
     evaluatedFilterRef.current = null;
+    hasEvaluatedFilterRef.current = false;
+    evaluatedStatPopupsRef.current = {};
+    resultDbSigRef.current = null;
+    userStartedRunRef.current = false;
     setMatrix(null);
     setEvalMs(null);
     setLastRunKey(null);
+    setSavedMeta(null);
+    setSaveRunModalOpen(false);
     setLoading(false);
     setSaving(false);
     setInspectedCell(null);
@@ -423,8 +555,24 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           });
         }
       }
-      setSubjects(defaults);
-      setRefSubjectId('pool');
+      if (!userStartedRunRef.current) {
+        setSubjects(defaults);
+        setRefSubjectId('pool');
+      }
+      if (dbActive && !userStartedRunRef.current) {
+        api
+          .listResearch({ kind: 'subjects_compare', limit: 1 })
+          .then((listRes) => {
+            if (cancelled || userStartedRunRef.current || listRes.runs.length === 0) return;
+            return api.getResearchRun(listRes.runs[0].run_id).then((detail) => {
+              if (cancelled || userStartedRunRef.current) return;
+              hydrateFromRun(detail);
+            });
+          })
+          .catch(() => {
+            // ignore transient snapshot restore errors
+          });
+      }
     });
     return () => {
       cancelled = true;
@@ -615,6 +763,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
 
   const runCompare = useCallback(async () => {
     if (subjects.length === 0 || activeStats.length === 0) return;
+    userStartedRunRef.current = true;
     runAbortRef.current?.abort();
     const ac = new AbortController();
     runAbortRef.current = ac;
@@ -622,15 +771,20 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     const snapSubjects = subjects.map((s) => ({ id: s.id, label: s.label, spec: s.spec }));
     const snapFilter = filter;
     const snapKey = paramsKey;
+    const autoTitle = `${subjects.map((s) => s.label).slice(0, 3).join(' vs ')}${
+      subjects.length > 3 ? ` (+${subjects.length - 3})` : ''
+    }`;
     try {
       const res = await api.compareResearch(
         {
+          title: autoTitle,
           subjects: snapSubjects,
           stats: activeStats,
           reference_subject_id: effectiveRefId,
           filter: snapFilter,
-          max_sample_hands: 0,
-          save: false,
+          max_sample_hands: 25,
+          transposed,
+          save: true,
         },
         ac.signal
       );
@@ -646,9 +800,21 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       evaluatedSpecsRef.current = specMap;
       evaluatedStatPopupsRef.current = statPopupMap;
       evaluatedFilterRef.current = snapFilter;
+      hasEvaluatedFilterRef.current = true;
+      resultDbSigRef.current = res.db_snapshot_sig ?? null;
       setMatrix(res.payload);
       setEvalMs(res.eval_ms);
       setLastRunKey(snapKey);
+      setSavedMeta({
+        runId: res.saved_run_id ?? null,
+        title: autoTitle,
+        createdAt: Math.floor(Date.now() / 1000),
+        dbSig: res.db_snapshot_sig ?? null,
+        isStale: false,
+      });
+      if (res.saved_run_id != null) {
+        onSavedRun?.(res.saved_run_id);
+      }
     } catch (err: unknown) {
       if (ac.signal.aborted) return;
       onNotify(
@@ -663,7 +829,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
         setLoading(false);
       }
     }
-  }, [subjects, activeStats, effectiveRefId, filter, paramsKey, onNotify, tr]);
+  }, [subjects, activeStats, effectiveRefId, filter, paramsKey, transposed, onSavedRun, onNotify, tr]);
 
   const addSubject = useCallback((item: MatrixSubject) => {
     setSubjects((prev) => {
@@ -764,56 +930,59 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     }
   };
 
-  const handleSaveMatrix = async () => {
-    if (subjects.length === 0 || activeStats.length === 0) return;
-    saveAbortRef.current?.abort();
-    const ac = new AbortController();
-    saveAbortRef.current = ac;
+  const openSaveRunModal = () => {
+    if (!matrix) return;
+    const defaultTitle = `${subjects.map((s) => s.label).slice(0, 3).join(' vs ')}${
+      subjects.length > 3 ? ` (+${subjects.length - 3})` : ''
+    }`;
+    setSaveRunTitle(savedMeta?.title?.trim() || defaultTitle);
+    setSaveRunModalOpen(true);
+  };
+
+  const handleConfirmSaveRun = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!matrix || !saveRunTitle.trim()) return;
     setSaving(true);
-    const snapSubjects = subjects.map((s) => ({ id: s.id, label: s.label, spec: s.spec }));
-    const snapFilter = filter;
-    const snapKey = paramsKey;
     try {
-      const title = `${subjects.map((s) => s.label).slice(0, 3).join(' vs ')}${
-        subjects.length > 3 ? ` (+${subjects.length - 3})` : ''
-      }`;
-      const res = await api.compareResearch(
-        {
-          title,
+      const snapSubjects = subjects.map((s) => ({
+        id: s.id,
+        label: s.label,
+        spec: evaluatedSpecsRef.current[s.id] ?? s.spec,
+      }));
+      const saved = await api.saveResearchRun({
+        title: saveRunTitle.trim(),
+        kind: 'subjects_compare',
+        folder: saveRunFolder.trim(),
+        params: {
           subjects: snapSubjects,
           stats: activeStats,
-          reference_subject_id: effectiveRefId,
-          filter: snapFilter,
-          max_sample_hands: 30,
-          save: true,
+          subject_labels: matrix.subjects.map(([, l]) => l),
+          stats_count: matrix.rows.length,
+          reference_subject_id: matrix.reference_subject_id,
+          filter: hasEvaluatedFilterRef.current ? evaluatedFilterRef.current : filter,
+          transposed,
+          eval_ms: evalMs,
+          db_snapshot_sig: resultDbSigRef.current,
         },
-        ac.signal
-      );
-      if (ac.signal.aborted) return;
-      const specMap: Record<string, SubjectSpec> = {};
-      for (const s of snapSubjects) {
-        specMap[s.id] = s.spec;
-      }
-      const statPopupMap: Record<string, number | null> = {};
-      for (const st of activeStats) {
-        statPopupMap[st.stat_id] = st.popup_id ?? null;
-      }
-      evaluatedSpecsRef.current = specMap;
-      evaluatedStatPopupsRef.current = statPopupMap;
-      evaluatedFilterRef.current = snapFilter;
-      setMatrix(res.payload);
-      setEvalMs(res.eval_ms);
-      setLastRunKey(snapKey);
+        payload: matrix as unknown as Record<string, unknown>,
+      });
+      setSavedMeta({
+        runId: saved.run_id,
+        title: saved.title,
+        createdAt: saved.created_at,
+        dbSig: saved.db_snapshot_sig ?? resultDbSigRef.current,
+        isStale: false,
+      });
+      setSaveRunModalOpen(false);
       onNotify(
         'good',
         tr(
-          `Матрица сохранена в «Отчёты и скрипты» (#${res.saved_run_id})`,
-          `Matrix saved to Reports & Scripts (#${res.saved_run_id})`
+          `Матрица «${saved.title}» сохранена мгновенно без пересчёта`,
+          `Matrix "${saved.title}" saved instantly without recomputation`
         )
       );
-      if (res.saved_run_id != null) onSavedRun?.(res.saved_run_id);
+      onSavedRun?.(saved.run_id);
     } catch (err: unknown) {
-      if (ac.signal.aborted) return;
       onNotify(
         'bad',
         err instanceof Error
@@ -821,10 +990,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           : tr('Не удалось сохранить отчёт', 'Failed to save report')
       );
     } finally {
-      if (saveAbortRef.current === ac) {
-        saveAbortRef.current = null;
-        setSaving(false);
-      }
+      setSaving(false);
     }
   };
 
@@ -962,7 +1128,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
         return;
       }
 
-      const useFilter = evaluatedFilterRef.current ?? filter;
+      const useFilter = hasEvaluatedFilterRef.current ? evaluatedFilterRef.current : filter;
       const popupIdForStat = evaluatedStatPopupsRef.current[statId] ?? null;
       const initialHandSet: HandSet = cell.actions > 0 ? 'action' : 'opportunity';
       const cellKey = `${subjectId}:${statId}`;
@@ -1503,9 +1669,10 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
             <button
               type="button"
               className="pd-btn sm"
+              data-testid="cmp-save-report-btn"
               disabled={saving || loading || !matrix}
-              onClick={() => void handleSaveMatrix()}
-              title={tr('Сохранить рассчитанный снимок в «Отчёты этой базы»', 'Save computed snapshot to Reports in this DB')}
+              onClick={openSaveRunModal}
+              title={tr('Сохранить готовый снимок в «Отчёты и скрипты» без пересчёта', 'Save computed snapshot to Reports & Scripts without recomputing')}
             >
               <Save size={13} />
               {saving ? tr('Сохранение...', 'Saving...') : tr('Сохранить отчёт', 'Save Report')}
@@ -1973,7 +2140,27 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
               <span className="pop-eval-dot" title={tr('Расчёт...', 'Evaluating...')} />
             ) : null}
           </div>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {savedMeta ? (
+              <span className="pd-badge" data-testid="cmp-saved-badge" style={{ fontSize: 11 }}>
+                {tr('Сохранено', 'Saved')}
+                {savedMeta.createdAt ? ` · ${fmtDateCompact(savedMeta.createdAt)}` : ''}
+              </span>
+            ) : null}
+            {savedMeta?.isStale ? (
+              <span
+                className="pd-badge"
+                data-testid="cmp-stale-badge"
+                style={{
+                  fontSize: 11,
+                  borderColor: 'rgba(245, 179, 66, 0.55)',
+                  color: '#f5b342',
+                  background: 'rgba(245, 179, 66, 0.12)',
+                }}
+              >
+                {tr('База обновилась', 'DB updated')}
+              </span>
+            ) : null}
             <span className="dim" style={{ fontSize: 11.5 }}>
               {tr('Клик по ячейке → инспектор и все раздачи · ★ эталон градиента', 'Click cell → inspector & all hands · ★ gradient baseline')}
               {evalMs != null ? ` · ${Math.round(evalMs)} ${tr('мс', 'ms')}` : ''}
@@ -2265,6 +2452,54 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           }
         }}
       />
+
+      <Modal
+        open={saveRunModalOpen}
+        onClose={() => !saving && setSaveRunModalOpen(false)}
+        title={tr('Сохранить отчёт сравнения', 'Save Comparison Report')}
+      >
+        <form onSubmit={(e) => void handleConfirmSaveRun(e)} style={{ display: 'grid', gap: 10 }}>
+          <label className="pots-field-col">
+            <span>{tr('Название', 'Title')}</span>
+            <input
+              className="pd-input"
+              data-testid="cmp-save-title-input"
+              required
+              autoFocus
+              value={saveRunTitle}
+              onChange={(e) => setSaveRunTitle(e.target.value)}
+            />
+          </label>
+          <label className="pots-field-col">
+            <span>{tr('Папка (через /)', 'Folder (use / for nested)')}</span>
+            <input
+              className="pd-input"
+              list="cmp-run-folders"
+              value={saveRunFolder}
+              onChange={(e) => setSaveRunFolder(e.target.value)}
+              placeholder={tr('Корень (без папки)', 'Root (no folder)')}
+            />
+            <datalist id="cmp-run-folders">
+              {runFolders.map((f) => (
+                <option key={f} value={f} />
+              ))}
+            </datalist>
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="pd-btn" disabled={saving} onClick={() => setSaveRunModalOpen(false)}>
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="submit"
+              className="pd-btn gold"
+              data-testid="cmp-save-report-confirm"
+              disabled={saving || !saveRunTitle.trim()}
+            >
+              {saving ? tr('Сохраняю…', 'Saving…') : tr('Сохранить', 'Save')}
+            </button>
+          </div>
+        </form>
+      </Modal>
 
       <Modal
         open={confirmDeletePreset != null}

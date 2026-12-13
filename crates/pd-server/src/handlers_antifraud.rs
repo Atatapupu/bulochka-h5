@@ -13,7 +13,7 @@ use pd_antifraud::{
     SpinBlastConfig, SpinBlastProfileReport,
 };
 use pd_model::Room;
-use pd_storage::PlayerSummaryQuery;
+use pd_storage::{normalize_folder_path, PlayerSummaryQuery};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -624,9 +624,19 @@ pub struct RunAntiFraudRequest {
     pub filter: Option<FilterSpec>,
     #[serde(default)]
     pub custom_profile_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub save: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
-#[derive(Serialize)]
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Serialize)]
 pub struct PoolSummaryDto {
     pub n_players: u64,
     pub mean_hands: Option<f64>,
@@ -635,7 +645,7 @@ pub struct PoolSummaryDto {
     pub sigma_hands: Option<f64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct ReasonItemDto {
     pub layer: &'static str,
     pub rule_id: String,
@@ -647,7 +657,7 @@ pub struct ReasonItemDto {
     pub status: &'static str,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct AntiFraudRosterRowDto {
     pub player_id: u64,
     pub room: String,
@@ -673,7 +683,7 @@ pub struct AntiFraudRosterRowDto {
     pub note: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct RunAntiFraudResponse {
     pub profile_id: String,
     pub profile_name: String,
@@ -683,6 +693,82 @@ pub struct RunAntiFraudResponse {
     pub needs_review: usize,
     pub pool_summary: PoolSummaryDto,
     pub roster: Vec<AntiFraudRosterRowDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_run_id: Option<i64>,
+    pub db_snapshot_sig: String,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub roster_truncated_clear: usize,
+}
+
+pub const MAX_SAVED_ANTIFRAUD_CLEAR_ROWS: usize = 2_000;
+
+/// Keep 100% of `review`/`watch`/`vetoed` and analyst-marked rows while capping large `clear`
+/// tails so persisted SQLite reports remain fast and compact without losing summary totals.
+pub(crate) fn cap_antifraud_roster_for_storage(
+    mut resp: RunAntiFraudResponse,
+    max_clear_rows: usize,
+) -> RunAntiFraudResponse {
+    let mut kept = Vec::with_capacity(resp.roster.len().min(max_clear_rows.saturating_add(256)));
+    let mut clear_kept = 0usize;
+    let mut clear_omitted = 0usize;
+    for row in resp.roster.drain(..) {
+        let priority = row.verdict != "clear" || row.mark.as_deref().is_some_and(|m| !m.is_empty());
+        if priority || clear_kept < max_clear_rows {
+            if !priority {
+                clear_kept += 1;
+            }
+            kept.push(row);
+        } else {
+            clear_omitted += 1;
+        }
+    }
+    resp.roster = kept;
+    resp.roster_truncated_clear = resp.roster_truncated_clear.saturating_add(clear_omitted);
+    resp
+}
+
+pub(crate) fn trim_antifraud_payload_value_for_storage(
+    mut val: serde_json::Value,
+    max_clear_rows: usize,
+) -> serde_json::Value {
+    let Some(obj) = val.as_object_mut() else {
+        return val;
+    };
+    let Some(arr) = obj.get_mut("roster").and_then(|v| v.as_array_mut()) else {
+        return val;
+    };
+    let mut kept = Vec::with_capacity(arr.len().min(max_clear_rows.saturating_add(256)));
+    let mut clear_kept = 0usize;
+    let mut clear_omitted = 0usize;
+    for row in arr.drain(..) {
+        let verdict = row.get("verdict").and_then(|v| v.as_str()).unwrap_or("clear");
+        let has_mark = row
+            .get("mark")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| !m.is_empty());
+        let priority = verdict != "clear" || has_mark;
+        if priority || clear_kept < max_clear_rows {
+            if !priority {
+                clear_kept += 1;
+            }
+            kept.push(row);
+        } else {
+            clear_omitted += 1;
+        }
+    }
+    *arr = kept;
+    let prev_omitted = obj
+        .get("roster_truncated_clear")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    let total_omitted = prev_omitted.saturating_add(clear_omitted);
+    if total_omitted > 0 {
+        obj.insert(
+            "roster_truncated_clear".to_string(),
+            serde_json::json!(total_omitted),
+        );
+    }
+    val
 }
 
 fn resolve_requested_profile(
@@ -857,14 +943,16 @@ pub async fn run_antifraud(
             });
         }
 
+        let db_sig = db.db_snapshot_sig();
         let evaluated_players = roster.len();
         let flagged_for_review = roster.iter().filter(|r| r.needs_review).count();
         let profile_name = friendly_profile_name(&report.profile_id, &report.profile_label);
+        let run_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        Ok(RunAntiFraudResponse {
+        let mut resp = RunAntiFraudResponse {
             profile_id: report.profile_id,
             profile_name,
-            run_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            run_ms,
             evaluated_players,
             flagged_for_review,
             needs_review: flagged_for_review,
@@ -876,7 +964,56 @@ pub async fn run_antifraud(
                 sigma_hands: hand_sum.std_dev,
             },
             roster,
-        })
+            saved_run_id: None,
+            db_snapshot_sig: db_sig.clone(),
+            roster_truncated_clear: 0,
+        };
+
+        if req.save {
+            let run_title = req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Скрининг · {} (≥{} рук)",
+                        resp.profile_name,
+                        req.min_hands.unwrap_or(0)
+                    )
+                });
+            let target_folder = normalize_folder_path(req.folder.as_deref().unwrap_or(""));
+            let params_val = serde_json::json!({
+                "profile_id": resp.profile_id,
+                "profile_name": resp.profile_name,
+                "profile_path": req.profile_path,
+                "min_hands": req.min_hands,
+                "filter": req.filter,
+                "evaluated_players": resp.evaluated_players,
+                "flagged_for_review": resp.flagged_for_review,
+                "run_ms": resp.run_ms,
+                "db_snapshot_sig": db_sig,
+            });
+            let params_json = serde_json::to_string(&params_val)?;
+            let storage_resp = cap_antifraud_roster_for_storage(
+                resp.clone(),
+                MAX_SAVED_ANTIFRAUD_CLEAR_ROWS,
+            );
+            let payload_json = serde_json::to_string(&storage_resp)?;
+            let rec = db.create_research_run_in_folder(
+                &run_title,
+                "antifraud_run",
+                "",
+                "native_rust",
+                &params_json,
+                &payload_json,
+                &target_folder,
+            )?;
+            resp.saved_run_id = Some(rec.run_id);
+        }
+
+        Ok(resp)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1045,13 +1182,23 @@ pub struct SimilarityRequest {
     pub include_detectors: bool,
     #[serde(default)]
     pub filter: Option<FilterSpec>,
+    #[serde(default)]
+    pub save: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub scan_limit: Option<usize>,
+    #[serde(default)]
+    pub focus_player_id: Option<u64>,
 }
 
 fn default_true() -> bool {
     true
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct SimilarityComponentsDto {
     pub pre_stats: Option<f64>,
     pub pre_ranges: Option<f64>,
@@ -1061,7 +1208,7 @@ pub struct SimilarityComponentsDto {
     pub post_by_hand: Option<f64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct SimilarityPairDto {
     pub player_a_id: u64,
     pub player_a_name: String,
@@ -1079,11 +1226,14 @@ pub struct SimilarityPairDto {
     pub flags: Vec<String>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct SimilarityResponse {
     pub run_ms: f64,
     pub players_compared: usize,
     pub pairs: Vec<SimilarityPairDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_run_id: Option<i64>,
+    pub db_snapshot_sig: String,
 }
 
 fn compute_temporal_overlap_pct(
@@ -1342,11 +1492,56 @@ pub async fn compute_similarity(
         });
         pairs.truncate(top_pairs);
 
-        Ok(SimilarityResponse {
+        let db_sig = db.db_snapshot_sig();
+        let mut resp = SimilarityResponse {
             run_ms: t0.elapsed().as_secs_f64() * 1000.0,
             players_compared,
             pairs,
-        })
+            saved_run_id: None,
+            db_snapshot_sig: db_sig.clone(),
+        };
+
+        if req.save {
+            let run_title = req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "Клоны и связи · {} игроков ({} пар)",
+                        resp.players_compared,
+                        resp.pairs.len()
+                    )
+                });
+            let target_folder = normalize_folder_path(req.folder.as_deref().unwrap_or(""));
+            let params_val = serde_json::json!({
+                "min_hands": min_hands,
+                "top_pairs": top_pairs,
+                "scan_limit": req.scan_limit,
+                "focus_player_id": req.focus_player_id,
+                "players_compared": resp.players_compared,
+                "include_detectors": req.include_detectors,
+                "filter": req.filter,
+                "run_ms": resp.run_ms,
+                "db_snapshot_sig": db_sig,
+            });
+            let params_json = serde_json::to_string(&params_val)?;
+            let payload_json = serde_json::to_string(&resp)?;
+            let rec = db.create_research_run_in_folder(
+                &run_title,
+                "antifraud_similarity",
+                "",
+                "native_rust",
+                &params_json,
+                &payload_json,
+                &target_folder,
+            )?;
+            resp.saved_run_id = Some(rec.run_id);
+        }
+
+        Ok(resp)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;

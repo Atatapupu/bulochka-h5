@@ -1631,6 +1631,7 @@ export interface ResearchCompareRequest {
   reference_subject_id?: string | null;
   filter?: FilterSpec | null;
   max_sample_hands?: number;
+  transposed?: boolean;
   save?: boolean;
   folder?: string;
 }
@@ -1679,6 +1680,7 @@ export interface ResearchComparePayloadDto {
 export interface ResearchCompareResponse {
   eval_ms: number;
   saved_run_id: number | null;
+  db_snapshot_sig?: string;
   payload: ResearchComparePayloadDto;
 }
 
@@ -1691,10 +1693,23 @@ export interface ResearchRunSummary {
   params: Record<string, unknown>;
   folder: string;
   created_at: number;
+  db_snapshot_sig?: string | null;
 }
 
 export interface ResearchRunDetail extends ResearchRunSummary {
   payload: Record<string, unknown>;
+  current_db_snapshot_sig?: string;
+  is_stale?: boolean;
+}
+
+export interface SaveResearchRunRequest {
+  title: string;
+  kind: string;
+  folder?: string;
+  params?: Record<string, unknown>;
+  payload?: unknown;
+  pot_report?: PotReportResult;
+  pots_request?: PotsReportRequest;
 }
 
 export interface ResearchPresetDto {
@@ -2073,6 +2088,7 @@ export interface PotsReportResponse {
   eval_ms: number;
   saved_run_id?: number | null;
   saved_preset?: ResearchPresetDto | null;
+  db_snapshot_sig?: string;
   report: PotReportResult;
   initial_hands?: PotHandsPageResult | null;
 }
@@ -2146,6 +2162,9 @@ export interface AntiFraudRunResponse {
     sigma_hands: number | null;
   };
   roster: AntiFraudRosterItem[];
+  saved_run_id?: number | null;
+  db_snapshot_sig?: string;
+  roster_truncated_clear?: number;
 }
 
 export interface PortraitCube {
@@ -2200,6 +2219,8 @@ export interface AntiFraudSimilarityResponse {
   run_ms: number;
   players_compared: number;
   pairs: SimilarityPair[];
+  saved_run_id?: number | null;
+  db_snapshot_sig?: string;
 }
 
 export interface PlayerMarkDto {
@@ -2927,12 +2948,17 @@ export interface SpinAnalyticsReport {
   by_multiplier: SpinMultiplierRow[];
   stack_brackets: SpinStackBracketRow[];
   games: SpinGameRow[];
+  saved_run_id?: number | null;
+  db_snapshot_sig?: string;
 }
 
 export interface SpinReportRequest {
   subject: SubjectSpec;
   filter?: FilterSpec | null;
   max_games_listed?: number;
+  save?: boolean;
+  title?: string;
+  folder?: string;
 }
 
 export type ExportSourceMode = 'db' | 'cabinet' | 'hand_uids';
@@ -3004,4 +3030,6 @@ export type ExportModalPreset =
       label: string;
       handUids?: number[];
       fetchHandUids?: () => Promise<number[]>;
+      subject?: SubjectSpec;
+      subjectLabel?: string;
     };

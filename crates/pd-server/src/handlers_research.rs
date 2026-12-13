@@ -28,12 +28,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const MAX_EMBEDDED_SCRIPT_BYTES: usize = 512 * 1024;
+const MAX_RESEARCH_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Deserialize)]
 pub struct ListResearchQuery {
     pub kind: Option<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+}
+
+fn extract_snapshot_sig(params: &serde_json::Value) -> Option<String> {
+    params
+        .get("db_snapshot_sig")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -46,6 +56,8 @@ pub struct ResearchRunSummaryDto {
     pub params: serde_json::Value,
     pub folder: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_snapshot_sig: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -59,10 +71,15 @@ pub struct ResearchRunDetailDto {
     pub payload: serde_json::Value,
     pub folder: String,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_snapshot_sig: Option<String>,
+    pub current_db_snapshot_sig: String,
+    pub is_stale: bool,
 }
 
 fn to_summary(rec: ResearchRunRecord) -> ResearchRunSummaryDto {
     let params = serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
+    let db_snapshot_sig = extract_snapshot_sig(&params);
     ResearchRunSummaryDto {
         run_id: rec.run_id,
         title: rec.title,
@@ -72,12 +89,17 @@ fn to_summary(rec: ResearchRunRecord) -> ResearchRunSummaryDto {
         params,
         folder: rec.folder,
         created_at: rec.created_at,
+        db_snapshot_sig,
     }
 }
 
-fn to_detail(rec: ResearchRunRecord) -> ResearchRunDetailDto {
+fn to_detail(rec: ResearchRunRecord, current_sig: &str) -> ResearchRunDetailDto {
     let params = serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
     let payload = serde_json::from_str(&rec.payload_json).unwrap_or_else(|_| serde_json::json!({}));
+    let db_snapshot_sig = extract_snapshot_sig(&params);
+    let is_stale = db_snapshot_sig
+        .as_deref()
+        .is_some_and(|s| !s.is_empty() && !current_sig.is_empty() && s != current_sig);
     ResearchRunDetailDto {
         run_id: rec.run_id,
         title: rec.title,
@@ -88,6 +110,9 @@ fn to_detail(rec: ResearchRunRecord) -> ResearchRunDetailDto {
         payload,
         folder: rec.folder,
         created_at: rec.created_at,
+        db_snapshot_sig,
+        current_db_snapshot_sig: current_sig.to_string(),
+        is_stale,
     }
 }
 
@@ -95,6 +120,7 @@ fn to_detail(rec: ResearchRunRecord) -> ResearchRunDetailDto {
 pub struct ListResearchResponse {
     pub runs: Vec<ResearchRunSummaryDto>,
     pub folders: Vec<String>,
+    pub current_db_snapshot_sig: String,
 }
 
 pub async fn list_research_runs(
@@ -106,19 +132,25 @@ pub async fn list_research_runs(
     let offset = q.offset.unwrap_or(0);
     let kind = q.kind.filter(|s| !s.trim().is_empty());
 
-    let (runs, folders) =
-        tokio::task::spawn_blocking(move || -> ApiResult<(Vec<ResearchRunSummaryDto>, Vec<String>)> {
+    let (runs, folders, current_sig) = tokio::task::spawn_blocking(
+        move || -> ApiResult<(Vec<ResearchRunSummaryDto>, Vec<String>, String)> {
             let db = db_arc
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            let rows = db.list_research_runs(kind.as_deref(), limit, offset)?;
+            let current_sig = db.db_snapshot_sig();
+            let rows = db.list_research_run_summaries(kind.as_deref(), limit, offset)?;
             let folders = db.list_research_run_folders()?;
-            Ok((rows.into_iter().map(to_summary).collect(), folders))
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+            Ok((rows.into_iter().map(to_summary).collect(), folders, current_sig))
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(ListResearchResponse { runs, folders }))
+    Ok(Json(ListResearchResponse {
+        runs,
+        folders,
+        current_db_snapshot_sig: current_sig,
+    }))
 }
 
 pub async fn get_research_run(
@@ -130,15 +162,187 @@ pub async fn get_research_run(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let current_sig = db.db_snapshot_sig();
         let rec = db
             .get_research_run(run_id)?
             .ok_or_else(|| ApiError::not_found(format!("research run {run_id} not found")))?;
-        Ok(to_detail(rec))
+        Ok(to_detail(rec, &current_sig))
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(detail))
+}
+
+#[derive(Deserialize)]
+pub struct SaveResearchRunRequest {
+    pub title: String,
+    pub kind: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub pot_report: Option<PotReportResult>,
+    #[serde(default)]
+    pub pots_request: Option<PotsReportRequest>,
+}
+
+/// Populate `top_won`, `top_lost`, and `largest_pots` from an existing O(1) pot index without DB scans.
+fn enrich_pot_report_top_hands_from_idx(
+    db: &pd_storage::Database,
+    idx: &pd_stats::pot_report::CachedPotHandIndex,
+    report: &mut PotReportResult,
+) {
+    if let Ok(p) = query_cached_pot_hands(db, idx, None, PotHandsSort::WonDesc, 0, 50) {
+        report.top_won = p.items;
+    }
+    if let Ok(p) = query_cached_pot_hands(db, idx, None, PotHandsSort::LostAsc, 0, 50) {
+        report.top_lost = p.items;
+    }
+    if let Ok(p) = query_cached_pot_hands(db, idx, None, PotHandsSort::PotDesc, 0, 50) {
+        report.largest_pots = p.items;
+    }
+}
+
+/// Instant snapshot save (`POST /api/research/runs`): stores an already-computed report
+/// (`subjects_compare`, `pots_report`, `spin_report`, `antifraud_run`, `antifraud_similarity`, etc.)
+/// without re-scanning hands.
+pub async fn save_research_run(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SaveResearchRunRequest>,
+) -> ApiResult<Json<ResearchRunSummaryDto>> {
+    let title = req.title.trim().to_string();
+    if title.is_empty() {
+        return Err(ApiError::bad_request("report title cannot be empty"));
+    }
+    if title.chars().count() > 240 {
+        return Err(ApiError::bad_request("report title exceeds 240 characters"));
+    }
+    let kind = req.kind.trim().to_string();
+    if kind.is_empty()
+        || kind.len() > 64
+        || !kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ApiError::bad_request(
+            "invalid report kind (expected 1..=64 ASCII alphanumeric/'_'/'-' characters)",
+        ));
+    }
+
+    let target_folder = normalize_folder_path(&req.folder);
+    let (db_path, db_arc) = state.active_db()?;
+    let db_path_str = crate::dto::strip_windows_unc_prefix_str(&db_path.display().to_string());
+    let state_cl = state.clone();
+
+    let summary = tokio::task::spawn_blocking(move || -> ApiResult<ResearchRunSummaryDto> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let db_sig = db.db_snapshot_sig();
+
+        let mut params_val = if kind == "pots_report" {
+            if let Some(ref preq) = req.pots_request {
+                let mut base = serde_json::to_value(preq)?;
+                if let (Some(base_obj), Some(req_obj)) =
+                    (base.as_object_mut(), req.params.as_object())
+                {
+                    for (k, v) in req_obj {
+                        base_obj.insert(k.clone(), v.clone());
+                    }
+                }
+                base
+            } else if req.params.is_object() {
+                req.params
+            } else if req.params.is_null() {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({ "value": req.params })
+            }
+        } else if req.params.is_object() {
+            req.params
+        } else if req.params.is_null() {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({ "value": req.params })
+        };
+
+        if let Some(obj) = params_val.as_object_mut() {
+            let has_sig = obj
+                .get("db_snapshot_sig")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_sig {
+                obj.insert(
+                    "db_snapshot_sig".to_string(),
+                    serde_json::Value::String(db_sig.clone()),
+                );
+            }
+        }
+
+        let payload_val = if kind == "pots_report" {
+            if let Some(mut report) = req.pot_report {
+                if report.top_won.is_empty()
+                    && report.top_lost.is_empty()
+                    && report.largest_pots.is_empty()
+                {
+                    if let Some(ref preq) = req.pots_request {
+                        if let (Ok(spec), Ok((subj, _))) = (
+                            build_pot_report_spec(preq),
+                            resolve_subject_global(&state_cl, &db, &preq.subject),
+                        ) {
+                            let pots_key =
+                                pots_report_cache_key(&db_path_str, &db_sig, &subj, &spec);
+                            let idx_opt = state_cl
+                                .pots_report_index_cache
+                                .lock()
+                                .ok()
+                                .and_then(|mut c| c.get(&pots_key));
+                            if let Some(idx) = idx_opt {
+                                enrich_pot_report_top_hands_from_idx(&db, &idx, &mut report);
+                            }
+                        }
+                    }
+                }
+                pot_report_to_dashboard_json(&title, &report)
+            } else {
+                req.payload
+            }
+        } else if kind == "antifraud_run" {
+            crate::handlers_antifraud::trim_antifraud_payload_value_for_storage(
+                req.payload,
+                crate::handlers_antifraud::MAX_SAVED_ANTIFRAUD_CLEAR_ROWS,
+            )
+        } else {
+            req.payload
+        };
+
+        let params_json = serde_json::to_string(&params_val)?;
+        let payload_json = serde_json::to_string(&payload_val)?;
+        if params_json.len().saturating_add(payload_json.len()) > MAX_RESEARCH_PAYLOAD_BYTES {
+            return Err(ApiError::bad_request(
+                "saved research report exceeds 32 MB limit",
+            ));
+        }
+
+        let rec = db.create_research_run_in_folder(
+            &title,
+            &kind,
+            "",
+            "native_rust",
+            &params_json,
+            &payload_json,
+            &target_folder,
+        )?;
+        Ok(to_summary(rec))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(summary))
 }
 
 #[derive(Serialize)]
@@ -671,7 +875,7 @@ fn collect_new_runs_since(
     let mut out = Vec::new();
     let mut offset = 0usize;
     loop {
-        let latest = db.list_research_runs(None, PAGE, offset)?;
+        let latest = db.list_research_run_summaries(None, PAGE, offset)?;
         let page_len = latest.len();
         let mut reached_old = false;
         for mut r in latest {
@@ -733,7 +937,7 @@ async fn execute_python_research_script(
         let db = db_arc_before
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let runs = db.list_research_runs(None, 1, 0)?;
+        let runs = db.list_research_run_summaries(None, 1, 0)?;
         Ok(runs.first().map_or(0, |r| r.run_id))
     })
     .await
@@ -1039,7 +1243,7 @@ pub async fn run_research_script(
 // POST /api/research/compare — Live Subjects x Stats Research Matrix
 // ============================================================================
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct CompareSubjectItemReq {
     pub id: String,
     #[serde(default)]
@@ -1047,7 +1251,7 @@ pub struct CompareSubjectItemReq {
     pub spec: SubjectSpec,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct CompareStatItemReq {
     pub stat_id: String,
     #[serde(default)]
@@ -1075,6 +1279,8 @@ pub struct CompareSubjectsRequest {
     #[serde(default)]
     pub max_sample_hands: Option<usize>,
     #[serde(default)]
+    pub transposed: bool,
+    #[serde(default)]
     pub save: bool,
     #[serde(default)]
     pub folder: Option<String>,
@@ -1093,6 +1299,7 @@ fn copy_stat_with_deps(
 pub struct CompareSubjectsResponse {
     pub eval_ms: f64,
     pub saved_run_id: Option<i64>,
+    pub db_snapshot_sig: String,
     pub payload: SubjectsComparePayload,
 }
 
@@ -1191,10 +1398,11 @@ pub async fn compare_subjects(
             resolved_stat_ids.push(st.stat_id.clone());
         }
 
-        let (title, payload) = {
+        let (title, payload, db_sig, saved_run_id) = {
             let db = db_arc
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let db_sig = db.db_snapshot_sig();
             let base_filter = build_query_filter(req.filter.as_ref())?;
 
             let mut resolved_subjects = Vec::with_capacity(req.subjects.len());
@@ -1258,42 +1466,47 @@ pub async fn compare_subjects(
             };
 
             let payload = build_subjects_compare_cancellable(&db, &reg, &spec, &is_aborted)?;
-            (title, payload)
+            let eval_ms_so_far = t0.elapsed().as_secs_f64() * 1000.0;
+            let saved_run_id = if req.save {
+                let params = serde_json::json!({
+                    "subjects": req.subjects,
+                    "stats": req.stats,
+                    "subject_labels": payload.subjects.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>(),
+                    "stats_count": payload.rows.len(),
+                    "reference_subject_id": payload.reference_subject_id,
+                    "filter": req.filter,
+                    "transposed": req.transposed,
+                    "eval_ms": eval_ms_so_far,
+                    "db_snapshot_sig": db_sig,
+                });
+                let params_json = serde_json::to_string(&params)?;
+                let payload_json = serde_json::to_string(&payload)?;
+                let target_folder = req
+                    .folder
+                    .as_deref()
+                    .map(normalize_folder_path)
+                    .unwrap_or_default();
+                let rec = db.create_research_run_in_folder(
+                    &title,
+                    "subjects_compare",
+                    "",
+                    "native_rust",
+                    &params_json,
+                    &payload_json,
+                    &target_folder,
+                )?;
+                Some(rec.run_id)
+            } else {
+                None
+            };
+            (title, payload, db_sig, saved_run_id)
         };
-        let saved_run_id = if req.save {
-            let db = db_arc
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            let params = serde_json::json!({
-                "subjects": payload.subjects.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>(),
-                "stats_count": payload.rows.len(),
-                "reference_subject_id": payload.reference_subject_id,
-                "db_snapshot_sig": db.db_snapshot_sig(),
-            });
-            let params_json = serde_json::to_string(&params)?;
-            let payload_json = serde_json::to_string(&payload)?;
-            let target_folder = req
-                .folder
-                .as_deref()
-                .map(normalize_folder_path)
-                .unwrap_or_default();
-            let rec = db.create_research_run_in_folder(
-                &title,
-                "subjects_compare",
-                "",
-                "",
-                &params_json,
-                &payload_json,
-                &target_folder,
-            )?;
-            Some(rec.run_id)
-        } else {
-            None
-        };
+        let _ = title;
 
         Ok(CompareSubjectsResponse {
             eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
             saved_run_id,
+            db_snapshot_sig: db_sig,
             payload,
         })
     })
@@ -1315,12 +1528,27 @@ pub struct SpinReportRequest {
     pub filter: Option<FilterSpec>,
     #[serde(default)]
     pub max_games_listed: Option<usize>,
+    #[serde(default)]
+    pub save: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct SpinReportResponse {
+    #[serde(flatten)]
+    pub report: SpinAnalyticsReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_run_id: Option<i64>,
+    pub db_snapshot_sig: String,
 }
 
 pub async fn spin_report(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SpinReportRequest>,
-) -> ApiResult<Json<SpinAnalyticsReport>> {
+) -> ApiResult<Json<SpinReportResponse>> {
     let (_p, db_arc) = state.active_db()?;
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
@@ -1337,7 +1565,7 @@ pub async fn spin_report(
     let state_cl = state.clone();
     let max_games = req.max_games_listed.unwrap_or(200).min(1000);
 
-    let resp = tokio::task::spawn_blocking(move || -> ApiResult<SpinAnalyticsReport> {
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<SpinReportResponse> {
         let _permit = permit;
         let is_aborted = || client_cancelled.load(Ordering::Relaxed);
         if is_aborted() {
@@ -1346,16 +1574,53 @@ pub async fn spin_report(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let db_sig = db.db_snapshot_sig();
         let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
         let qf = build_query_filter(req.filter.as_ref())?;
-        Ok(build_spin_analytics_report_cancellable(
+        let report = build_spin_analytics_report_cancellable(
             &db,
             &subject,
             subject_label,
             &qf,
             max_games,
             &is_aborted,
-        )?)
+        )?;
+        let saved_run_id = if req.save {
+            let run_title = req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Спины · {}", report.subject_label));
+            let target_folder = normalize_folder_path(req.folder.as_deref().unwrap_or(""));
+            let params_val = serde_json::json!({
+                "subject": req.subject,
+                "subject_label": report.subject_label,
+                "filter": req.filter,
+                "eval_ms": report.eval_ms,
+                "db_snapshot_sig": db_sig,
+            });
+            let params_json = serde_json::to_string(&params_val)?;
+            let payload_json = serde_json::to_string(&report)?;
+            let rec = db.create_research_run_in_folder(
+                &run_title,
+                "spin_report",
+                "",
+                "native_rust",
+                &params_json,
+                &payload_json,
+                &target_folder,
+            )?;
+            Some(rec.run_id)
+        } else {
+            None
+        };
+        Ok(SpinReportResponse {
+            report,
+            saved_run_id,
+            db_snapshot_sig: db_sig,
+        })
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1815,6 +2080,7 @@ pub async fn import_research_run(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let current_sig = db.db_snapshot_sig();
         let rec = db.create_research_run_in_folder(
             parsed.title.trim(),
             parsed.kind.trim(),
@@ -1824,7 +2090,7 @@ pub async fn import_research_run(
             &payload_json,
             &target_folder,
         )?;
-        Ok(to_detail(rec))
+        Ok(to_detail(rec, &current_sig))
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1930,6 +2196,7 @@ pub struct PotsReportResponse {
     pub saved_run_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_preset: Option<ResearchPresetDto>,
+    pub db_snapshot_sig: String,
     pub report: PotReportResult,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initial_hands: Option<PotHandsPageResult>,
@@ -2081,7 +2348,7 @@ pub async fn compute_pots_report(
         }
         let spec = build_pot_report_spec(&req)?;
 
-        let (report, initial_hands) = {
+        let (report, initial_hands, db_sig, saved_report_enriched) = {
             let db = db_arc
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
@@ -2161,7 +2428,21 @@ pub async fn compute_pots_report(
                 None
             };
 
-            (report, init_hands)
+            let saved_report_enriched = if req.save
+                && report.top_won.is_empty()
+                && report.top_lost.is_empty()
+                && report.largest_pots.is_empty()
+            {
+                arc_idx.as_ref().map(|idx| {
+                    let mut cloned = report.clone();
+                    enrich_pot_report_top_hands_from_idx(&db, idx, &mut cloned);
+                    cloned
+                })
+            } else {
+                None
+            };
+
+            (report, init_hands, db_sig, saved_report_enriched)
         };
 
         let eval_ms = report.eval_ms;
@@ -2174,8 +2455,16 @@ pub async fn compute_pots_report(
             .unwrap_or_else(|| format!("Банки и позиции · {}", report.subject_label));
 
         let saved_run_id = if req.save {
-            let dashboard = pot_report_to_dashboard_json(&report_title, &report);
-            let params_json = serde_json::to_string(&req)?;
+            let report_for_save = saved_report_enriched.as_ref().unwrap_or(&report);
+            let dashboard = pot_report_to_dashboard_json(&report_title, report_for_save);
+            let mut params_val = serde_json::to_value(&req)?;
+            if let Some(obj) = params_val.as_object_mut() {
+                obj.insert(
+                    "db_snapshot_sig".to_string(),
+                    serde_json::Value::String(db_sig.clone()),
+                );
+            }
+            let params_json = serde_json::to_string(&params_val)?;
             let payload_json = serde_json::to_string(&dashboard)?;
             let target_folder = normalize_folder_path(req.folder.as_deref().unwrap_or(""));
             let db = db_arc
@@ -2266,6 +2555,7 @@ pub async fn compute_pots_report(
             eval_ms,
             saved_run_id,
             saved_preset,
+            db_snapshot_sig: db_sig,
             report,
             initial_hands,
         })

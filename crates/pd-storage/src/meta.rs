@@ -2859,15 +2859,21 @@ impl MetaStore {
         }
     }
 
-    pub fn list_research_runs(
+    fn list_research_runs_inner(
         &self,
         kind: Option<&str>,
         limit: usize,
         offset: usize,
+        include_payload: bool,
     ) -> Result<Vec<ResearchRunRecord>> {
         let conn = self.conn();
         let limit_i64 = limit.min(i64::MAX as usize) as i64;
         let offset_i64 = offset.min(i64::MAX as usize) as i64;
+        let payload_expr = if include_payload {
+            "payload_json"
+        } else {
+            "'' AS payload_json"
+        };
         let folder_expr = if self.has_research_folder_col {
             "folder"
         } else {
@@ -2876,7 +2882,7 @@ impl MetaStore {
         let mut out = Vec::new();
         if let Some(k) = kind {
             let sql = format!(
-                "SELECT run_id, title, kind, script_path, script_hash, params_json, payload_json, {folder_expr}, created_at
+                "SELECT run_id, title, kind, script_path, script_hash, params_json, {payload_expr}, {folder_expr}, created_at
                  FROM research_runs WHERE kind = ?1
                  ORDER BY created_at DESC, run_id DESC LIMIT ?2 OFFSET ?3"
             );
@@ -2887,7 +2893,7 @@ impl MetaStore {
             }
         } else {
             let sql = format!(
-                "SELECT run_id, title, kind, script_path, script_hash, params_json, payload_json, {folder_expr}, created_at
+                "SELECT run_id, title, kind, script_path, script_hash, params_json, {payload_expr}, {folder_expr}, created_at
                  FROM research_runs
                  ORDER BY created_at DESC, run_id DESC LIMIT ?1 OFFSET ?2"
             );
@@ -2898,6 +2904,25 @@ impl MetaStore {
             }
         }
         Ok(out)
+    }
+
+    pub fn list_research_runs(
+        &self,
+        kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ResearchRunRecord>> {
+        self.list_research_runs_inner(kind, limit, offset, true)
+    }
+
+    /// List research run metadata without deserializing large `payload_json` blobs from SQLite.
+    pub fn list_research_run_summaries(
+        &self,
+        kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ResearchRunRecord>> {
+        self.list_research_runs_inner(kind, limit, offset, false)
     }
 
     pub fn update_research_run(

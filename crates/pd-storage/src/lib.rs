@@ -5553,6 +5553,15 @@ impl Database {
         self.meta.list_research_runs(kind, limit, offset)
     }
 
+    pub fn list_research_run_summaries(
+        &self,
+        kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ResearchRunRecord>> {
+        self.meta.list_research_run_summaries(kind, limit, offset)
+    }
+
     pub fn update_research_run(
         &self,
         run_id: i64,

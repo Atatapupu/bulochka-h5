@@ -50,6 +50,7 @@ import type {
   PotTopHand,
   PotTypeFilter,
   ResearchPresetDto,
+  ResearchRunDetail,
   StasFilterTag,
   StudySetMode,
   SubjectSpec,
@@ -332,6 +333,8 @@ interface PotsReportPanelProps {
   presetFolders: string[];
   loadedPreset?: { id: number; name: string; params: Record<string, unknown> } | null;
   onConsumedLoadedPreset?: () => void;
+  loadedRun?: ResearchRunDetail | null;
+  onConsumedLoadedRun?: () => void;
   bulochkaStatus?: BulochkaStatusDto | null;
   onSendHandsToVychitka?: (handUids: number[], spotLabel: string) => void;
   onOpenExport?: (preset: ExportModalPreset) => void;
@@ -465,6 +468,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   presetFolders,
   loadedPreset = null,
   onConsumedLoadedPreset,
+  loadedRun = null,
+  onConsumedLoadedRun,
   bulochkaStatus = null,
   onSendHandsToVychitka,
   onOpenExport,
@@ -591,6 +596,17 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<PotReportResult | null>(null);
   const [resultScopeKey, setResultScopeKey] = useState<string>('');
+  const [hydratedSubject, setHydratedSubject] = useState<{ spec: SubjectSpec; label: string; filter: FilterSpec | null } | null>(null);
+  const [savedMeta, setSavedMeta] = useState<{
+    runId?: number | null;
+    title?: string;
+    createdAt?: number;
+    dbSig?: string | null;
+    isStale?: boolean;
+  } | null>(null);
+  const resultDbSigRef = useRef<string | null>(null);
+  const skipNextAutoRunRef = useRef<boolean>(false);
+  const hugeAutoRestoreCheckedRef = useRef<string>('');
   const lastAppliedReqRef = useRef<PotsReportRequest | null>(null);
   const handsCardRef = useRef<HTMLDivElement | null>(null);
   const reportAbortRef = useRef<AbortController | null>(null);
@@ -729,8 +745,11 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [saveDesc, setSaveDesc] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const targetPlayerId = subject.kind === 'player' ? subject.player_id : null;
-  const targetAliasId = subject.kind === 'alias' ? subject.alias_id : null;
+  const effectiveSubject = hydratedSubject?.spec ?? subject;
+  const effectiveSubjectLabel = hydratedSubject?.label || subjectLabel;
+  const effectiveFilter = hydratedSubject ? hydratedSubject.filter : filter;
+  const targetPlayerId = effectiveSubject.kind === 'player' ? effectiveSubject.player_id : null;
+  const targetAliasId = effectiveSubject.kind === 'alias' ? effectiveSubject.alias_id : null;
   const handsBulUids = useMemo(() => {
     const out: number[] = [];
     const seen = new Set<number>();
@@ -771,25 +790,25 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dbKey, handsBulUidsKey, targetPlayerId, targetAliasId, bulochkaStatus?.connected]);
   const isHugeAllPlayers = subject.kind === 'all' && totalHands > 5_000_000;
-  const currentScopeKey = `${dbKey}|${JSON.stringify(subject)}`;
+  const currentScopeKey = `${dbKey}|${JSON.stringify(effectiveSubject)}`;
   const hasExplicitNonCashFilter =
-    filter?.game_formats != null &&
-    filter.game_formats.length > 0 &&
-    filter.game_formats.some((gf) => !isCashFormatKey(gf));
+    effectiveFilter?.game_formats != null &&
+    effectiveFilter.game_formats.length > 0 &&
+    effectiveFilter.game_formats.some((gf) => !isCashFormatKey(gf));
   const scopeMatchesResult = result != null && resultScopeKey === currentScopeKey;
   const isCashOnlyScope = useMemo(
     () =>
       (scopeMatchesResult && Boolean(result?.summary.is_cash) && !hasExplicitNonCashFilter) ||
-      (filter?.game_formats != null &&
-        filter.game_formats.length > 0 &&
-        filter.game_formats.every((gf) => isCashFormatKey(gf))),
-    [scopeMatchesResult, result?.summary.is_cash, hasExplicitNonCashFilter, filter?.game_formats]
+      (effectiveFilter?.game_formats != null &&
+        effectiveFilter.game_formats.length > 0 &&
+        effectiveFilter.game_formats.every((gf) => isCashFormatKey(gf))),
+    [scopeMatchesResult, result?.summary.is_cash, hasExplicitNonCashFilter, effectiveFilter?.game_formats]
   );
   const explicitFormatKind: 'cash' | 'mtt' | null = hasExplicitNonCashFilter
     ? 'mtt'
-    : filter?.game_formats != null &&
-      filter.game_formats.length > 0 &&
-      filter.game_formats.every((gf) => isCashFormatKey(gf))
+    : effectiveFilter?.game_formats != null &&
+      effectiveFilter.game_formats.length > 0 &&
+      effectiveFilter.game_formats.every((gf) => isCashFormatKey(gf))
     ? 'cash'
     : null;
   const bbMatchesScope =
@@ -1132,8 +1151,22 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           ac.signal
         );
         if (ac.signal.aborted || seq !== reportSeqRef.current) return;
+        resultDbSigRef.current = res.db_snapshot_sig ?? null;
+        setHydratedSubject(null);
         setResult(res.report);
         setResultScopeKey(`${dbKey}|${JSON.stringify(req.subject)}`);
+        if (res.saved_run_id != null) {
+          setSavedMeta({
+            runId: res.saved_run_id,
+            title: req.title ?? undefined,
+            createdAt: Math.floor(Date.now() / 1000),
+            dbSig: res.db_snapshot_sig ?? null,
+            isStale: false,
+          });
+          onSavedRun?.(res.saved_run_id);
+        } else {
+          setSavedMeta(null);
+        }
         if (res.initial_hands) {
           setHandsItems(res.initial_hands.items);
           setHandsTotal(res.initial_hands.total_count);
@@ -1157,7 +1190,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         }
       }
     },
-    [dbKey, abortAllRequests, buildRequestPayload, fetchHandsPage, handsSort, tr]
+    [dbKey, abortAllRequests, buildRequestPayload, fetchHandsPage, handsSort, onSavedRun, tr]
   );
 
   // Keep latest runReport in ref so filter-state changes NEVER trigger spurious effect cleanup aborts!
@@ -1170,16 +1203,23 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const autoKey = `${dbKey}|${scopeFilterKey}`;
   const lastHardKeyRef = useRef<string>('');
   const lastAutoKeyRef = useRef<string>('');
+  const hydrateSavedRunRef = useRef<(detail: ResearchRunDetail, suppressNextAutoRun?: boolean) => boolean>(() => false);
+
   useEffect(() => {
     if (!dbKey) {
       lastAutoKeyRef.current = '';
       lastHardKeyRef.current = '';
+      hugeAutoRestoreCheckedRef.current = '';
+      resultDbSigRef.current = null;
+      setHydratedSubject(null);
+      setSavedMeta(null);
       return;
     }
     if (!visible || !subjectReady) return;
-    if (loadedPreset) {
+    if (loadedPreset || loadedRun?.kind === 'pots_report' || skipNextAutoRunRef.current) {
       lastAutoKeyRef.current = autoKey;
       lastHardKeyRef.current = hardKey;
+      skipNextAutoRunRef.current = false;
       return;
     }
     if (lastAutoKeyRef.current === autoKey) return;
@@ -1193,18 +1233,36 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       setHandsLoadingMore(false);
       setResult(null);
       setResultScopeKey('');
+      setHydratedSubject(null);
       setActiveDrill(null);
       setHandsItems([]);
       setHandsRawOffset(0);
       setHandsTotal(0);
       setHandsHasMore(false);
+      setSavedMeta(null);
+      if (hugeAutoRestoreCheckedRef.current !== stableDb) {
+        hugeAutoRestoreCheckedRef.current = stableDb;
+        const seqAtCheck = reportSeqRef.current;
+        api
+          .listResearch({ kind: 'pots_report', limit: 1 })
+          .then((listRes) => {
+            if (seqAtCheck !== reportSeqRef.current || listRes.runs.length === 0) return;
+            return api.getResearchRun(listRes.runs[0].run_id).then((detail) => {
+              if (seqAtCheck !== reportSeqRef.current) return;
+              hydrateSavedRunRef.current(detail, false);
+            });
+          })
+          .catch(() => {
+            // ignore transient restore errors on huge DB
+          });
+      }
       return;
     }
     if (hardChanged) {
       setActiveDrill(null);
     }
     void runReportRef.current(undefined, undefined, !hardChanged);
-  }, [visible, autoKey, hardKey, dbKey, subjectReady, isHugeAllPlayers, loadedPreset, abortAllRequests]);
+  }, [visible, autoKey, hardKey, dbKey, stableDb, subjectReady, isHugeAllPlayers, loadedPreset, loadedRun, abortAllRequests]);
 
   // Abort in-flight requests strictly on unmount
   useEffect(() => {
@@ -1375,6 +1433,95 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     void runReportRef.current(reqPayload);
     onNotify('info', tr(`Применён шаблон «${loadedPreset.name}»`, `Loaded template "${loadedPreset.name}"`));
   }, [visible, loadedPreset, applySavedFilterParams, onConsumedLoadedPreset, onNotify, tr]);
+
+  const hydrateSavedPotRun = useCallback(
+    (detail: ResearchRunDetail, suppressNextAutoRun = false): boolean => {
+      const rawPayload = (detail.payload ?? {}) as Record<string, unknown>;
+      const potReport = rawPayload.pot_report as PotReportResult | undefined;
+      if (
+        !potReport ||
+        typeof potReport !== 'object' ||
+        !potReport.summary ||
+        !Array.isArray(potReport.by_position)
+      ) {
+        return false;
+      }
+      reportSeqRef.current += 1;
+      abortAllRequests();
+      if (suppressNextAutoRun) {
+        skipNextAutoRunRef.current = true;
+      }
+      const params = (detail.params ?? {}) as Record<string, unknown>;
+      const reqPayload = applySavedFilterParams(params);
+      const savedFilter: FilterSpec | null =
+        params.filter && typeof params.filter === 'object' && !Array.isArray(params.filter)
+          ? (params.filter as FilterSpec)
+          : 'filter' in params
+            ? null
+            : (reqPayload.filter ?? null);
+      const restoredReq: PotsReportRequest = {
+        ...reqPayload,
+        subject:
+          params.subject && typeof params.subject === 'object'
+            ? (params.subject as SubjectSpec)
+            : reqPayload.subject,
+        filter: savedFilter,
+      };
+      lastAppliedReqRef.current = restoredReq;
+      const restoredLabel =
+        (typeof potReport.subject_label === 'string' && potReport.subject_label.trim()) ||
+        (typeof params.subject_label === 'string' && params.subject_label.trim()) ||
+        subjectLabel;
+      setHydratedSubject({ spec: restoredReq.subject, label: restoredLabel, filter: savedFilter });
+      const sig =
+        detail.db_snapshot_sig ??
+        (typeof params.db_snapshot_sig === 'string' ? params.db_snapshot_sig : null);
+      resultDbSigRef.current = sig;
+      setError(null);
+      setLoading(false);
+      setActiveDrill(null);
+      setResult(potReport);
+      setResultScopeKey(`${dbKey}|${JSON.stringify(restoredReq.subject)}`);
+      const initHands = Array.isArray(potReport.top_won) ? potReport.top_won : [];
+      setHandsItems(initHands);
+      setHandsTotal(
+        initHands.length > 0 ? Math.max(initHands.length, potReport.matched_hands ?? initHands.length) : 0
+      );
+      setHandsHasMore(initHands.length > 0 && (potReport.matched_hands ?? 0) > initHands.length);
+      setHandsRawOffset(initHands.length);
+      setHandsLoading(false);
+      setHandsLoadingMore(false);
+      setSavedMeta({
+        runId: detail.run_id,
+        title: detail.title,
+        createdAt: detail.created_at,
+        dbSig: sig,
+        isStale: detail.is_stale,
+      });
+      return true;
+    },
+    [abortAllRequests, applySavedFilterParams, dbKey, subjectLabel]
+  );
+
+  hydrateSavedRunRef.current = hydrateSavedPotRun;
+
+  useEffect(() => {
+    if (!loadedRun || loadedRun.kind !== 'pots_report') return;
+    lastAutoKeyRef.current = autoKey;
+    lastHardKeyRef.current = hardKey;
+    hugeAutoRestoreCheckedRef.current = stableDb;
+    const ok = hydrateSavedPotRun(loadedRun, true);
+    onConsumedLoadedRun?.();
+    if (!ok) {
+      onNotify(
+        'info',
+        tr(
+          'В старом снимке не сохранён интерактивный срез — пересчитайте через «Обновить».',
+          'Older snapshot lacks interactive Pots data — click Run to recompute.'
+        )
+      );
+    }
+  }, [loadedRun, autoKey, hardKey, stableDb, hydrateSavedPotRun, onConsumedLoadedRun, onNotify, tr]);
 
   const handleApplySavedSpot = useCallback(
     (spot: ResearchPresetDto) => {
@@ -1593,7 +1740,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setLoadingTourneyKey(reqKey);
     try {
       const res = await api.queryPotsReportTournamentHands({
-        subject,
+        subject: effectiveSubject,
         player_id: pid,
         room_id: row.room_id,
         tournament_hash: row.tournament_hash,
@@ -1604,7 +1751,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         onNotify('info', tr('В турнире не найдено раздач', 'No hands found in tournament'));
         return;
       }
-      const subjLbl = row.player_name?.trim() || result?.subject_label || subjectLabel;
+      const subjLbl = row.player_name?.trim() || result?.subject_label || effectiveSubjectLabel;
       const allUids = res.hands.map((h) => h.hand_uid);
       const previews = res.hands.map((h) => topHandToPreview(h, subjLbl));
       const startUid =
@@ -1703,7 +1850,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
 
   const handleOpenHandWithPager = (clickedHand: PotTopHand) => {
     const reqBase = lastAppliedReqRef.current ?? buildRequestPayload();
-    const subjLbl = result?.subject_label ?? subjectLabel;
+    const subjLbl = result?.subject_label ?? effectiveSubjectLabel;
     const allUids = handsItems.map((h) => h.hand_uid);
     const previews = handsItems.map((h) => topHandToPreview(h, subjLbl));
     const pager: HandListPager = {
@@ -1738,7 +1885,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setSaveModalMode(mode);
     setSaveName(
       mode === 'run'
-        ? tr(`Банки и позиции · ${subjectLabel}`, `Pots & Positions · ${subjectLabel}`)
+        ? tr(`Банки и позиции · ${effectiveSubjectLabel}`, `Pots & Positions · ${effectiveSubjectLabel}`)
         : tr('Мой отчёт по банкам', 'My Pots Report')
     );
     setSaveFolder('');
@@ -1755,20 +1902,45 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setSaving(true);
     try {
       if (saveModalMode === 'run') {
-        const req = buildRequestPayload({
-          sections: { ...ALL_SECTIONS, top_hands: true },
-          top_hands_limit: 200,
-          max_bucket_sample_hands: 60,
-          save: true,
-          title: nm,
-          folder: saveFolder.trim(),
-        });
-        const res = await api.computePotsReport(req, ac.signal);
-        if (ac.signal.aborted) return;
-        if (res.saved_run_id != null) {
-          onSavedRun?.(res.saved_run_id);
+        if (!result) {
+          setSaving(false);
+          return;
         }
-        onNotify('good', tr(`Отчёт «${nm}» сохранён`, `Report "${nm}" saved`));
+        const reqPayload =
+          lastAppliedReqRef.current ??
+          buildRequestPayload({
+            sections: { ...ALL_SECTIONS, top_hands: true },
+            top_hands_limit: 200,
+            max_bucket_sample_hands: 60,
+          });
+        const saved = await api.saveResearchRun({
+          title: nm,
+          kind: 'pots_report',
+          folder: saveFolder.trim(),
+          params: {
+            ...(reqPayload as unknown as Record<string, unknown>),
+            subject_label: effectiveSubjectLabel,
+            db_snapshot_sig: resultDbSigRef.current,
+          },
+          pot_report: result,
+          pots_request: reqPayload,
+        });
+        if (ac.signal.aborted) return;
+        setSavedMeta({
+          runId: saved.run_id,
+          title: saved.title,
+          createdAt: saved.created_at,
+          dbSig: saved.db_snapshot_sig ?? resultDbSigRef.current,
+          isStale: false,
+        });
+        onSavedRun?.(saved.run_id);
+        onNotify(
+          'good',
+          tr(
+            `Отчёт «${saved.title}» сохранён мгновенно без пересчёта`,
+            `Report "${saved.title}" saved instantly without recomputation`
+          )
+        );
       } else if (saveModalMode === 'preset') {
         const req = buildRequestPayload();
         const { subject: _subj, filter: fullFilter, ...restParams } = req;
@@ -2484,7 +2656,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 <span className="pots-title">{tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')}</span>
                 <span
                   className="pd-badge"
-                  title={subjectLabel}
+                  title={effectiveSubjectLabel}
                   style={{
                     fontSize: 11,
                     maxWidth: 300,
@@ -2494,11 +2666,31 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     display: 'inline-block',
                   }}
                 >
-                  {subjectLabel}
+                  {effectiveSubjectLabel}
                 </span>
                 {result ? (
                   <span className="faint" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
                     {fmtInt(result.matched_hands)} {tr('рук', 'hands')} · {result.eval_ms.toFixed(0)} {tr('мс', 'ms')}
+                  </span>
+                ) : null}
+                {savedMeta ? (
+                  <span className="pd-badge" data-testid="pots-saved-badge" style={{ fontSize: 10.5 }}>
+                    {tr('Сохранено', 'Saved')}
+                    {savedMeta.createdAt ? ` · ${fmtDateCompact(savedMeta.createdAt)}` : ''}
+                  </span>
+                ) : null}
+                {savedMeta?.isStale ? (
+                  <span
+                    className="pd-badge"
+                    data-testid="pots-stale-badge"
+                    style={{
+                      fontSize: 10.5,
+                      borderColor: 'rgba(245, 179, 66, 0.55)',
+                      color: '#f5b342',
+                      background: 'rgba(245, 179, 66, 0.12)',
+                    }}
+                  >
+                    {tr('База обновилась', 'DB updated')}
                   </span>
                 ) : null}
               </div>
@@ -2575,6 +2767,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 <button
                   type="button"
                   className="pd-btn xs"
+                  data-testid="pots-save-report-btn"
                   disabled={loading || !result}
                   onClick={() => openSaveModal('run')}
                   title={tr('Сохранить отчёт в папку текущей базы', 'Save report to a folder in this DB')}
@@ -3663,7 +3856,18 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 'Select a player/alias or set filters and click Run to build the report.'
               )}
             </div>
-            <button type="button" className="pd-btn gold" onClick={() => void runReport()}>
+            <button
+              type="button"
+              className="pd-btn gold"
+              onClick={() =>
+                void runReport(
+                  buildRequestPayload({
+                    save: true,
+                    title: tr(`Банки и позиции · ${subjectLabel}`, `Pots & Positions · ${subjectLabel}`),
+                  })
+                )
+              }
+            >
               <Play size={13} />
               {tr('Построить отчёт по всей базе', 'Run Full-Field Report')}
             </button>
@@ -3943,7 +4147,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                           rawTourneys.map((t) => (t.player_name ?? '').trim()).filter(Boolean)
                         );
                         const showTourneyPlayerCol =
-                          subject.kind === 'alias' || subject.kind === 'all' || distinctPlayers.size > 1;
+                          effectiveSubject.kind === 'alias' || effectiveSubject.kind === 'all' || distinctPlayers.size > 1;
                         const qTourney = rawTourneys.length > 10 ? mttSearch.trim().toLowerCase() : '';
                         const filteredTourneys = qTourney
                           ? rawTourneys.filter((t) => {
@@ -4195,9 +4399,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                                               textOverflow: 'ellipsis',
                                               fontWeight: 560,
                                             }}
-                                            title={t.player_name || subjectLabel}
+                                            title={t.player_name || effectiveSubjectLabel}
                                           >
-                                            {t.player_name || subjectLabel}
+                                            {t.player_name || effectiveSubjectLabel}
                                           </td>
                                         ) : null}
                                         <td style={{ whiteSpace: 'nowrap' }}>
@@ -4573,9 +4777,11 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                       onOpenExport({
                         mode: 'spot',
                         label: activeDrill
-                          ? `${activeDrill.label} · ${subjectLabel}`
-                          : tr(`Банки · ${subjectLabel}`, `Pots · ${subjectLabel}`),
+                          ? `${activeDrill.label} · ${effectiveSubjectLabel}`
+                          : tr(`Банки · ${effectiveSubjectLabel}`, `Pots · ${effectiveSubjectLabel}`),
                         fetchHandUids: () => fetchPotHandUids(50_000, false),
+                        subject: effectiveSubject,
+                        subjectLabel: effectiveSubjectLabel,
                       })
                     }
                     title={tr(
@@ -4599,8 +4805,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                         onSendHandsToVychitka?.(
                           handsItems.map((h) => h.hand_uid),
                           activeDrill
-                            ? `${activeDrill.label} · ${subjectLabel}`
-                            : tr(`Банки · ${subjectLabel}`, `Pots · ${subjectLabel}`)
+                            ? `${activeDrill.label} · ${effectiveSubjectLabel}`
+                            : tr(`Банки · ${effectiveSubjectLabel}`, `Pots · ${effectiveSubjectLabel}`)
                         );
                       }
                     }}
@@ -4882,6 +5088,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             <span>{tr('Название', 'Name')}</span>
             <input
               className="pd-input"
+              data-testid="pots-save-title-input"
               required
               autoFocus
               value={saveName}
@@ -4923,7 +5130,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             <button type="button" className="pd-btn" disabled={saving} onClick={() => setSaveModalMode(null)}>
               {tr('Отмена', 'Cancel')}
             </button>
-            <button type="submit" className="pd-btn gold" disabled={saving || !saveName.trim()}>
+            <button type="submit" className="pd-btn gold" data-testid="pots-save-confirm" disabled={saving || !saveName.trim()}>
               {saving ? tr('Сохраняю…', 'Saving…') : tr('Сохранить', 'Save')}
             </button>
           </div>
@@ -5049,13 +5256,13 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       <SpotAnalysisModal
         open={aiModalOpen}
         onClose={() => setAiModalOpen(false)}
-        subject={subject}
-        subjectLabel={subjectLabel}
-        filter={filter}
+        subject={effectiveSubject}
+        subjectLabel={effectiveSubjectLabel}
+        filter={effectiveFilter}
         spotTitle={
           activeDrill
-            ? `${activeDrill.label} · ${subjectLabel}`
-            : tr(`Банки · ${subjectLabel}`, `Pots · ${subjectLabel}`)
+            ? `${activeDrill.label} · ${effectiveSubjectLabel}`
+            : tr(`Банки · ${effectiveSubjectLabel}`, `Pots · ${effectiveSubjectLabel}`)
         }
         initialHandUids={potsInitialHandUids}
         totalAvailableHands={handsTotal}
