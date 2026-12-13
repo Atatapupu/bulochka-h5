@@ -12,12 +12,12 @@
 
 use crate::error::{AntiFraudError, Result};
 use crate::stats_math::{antifraud_pool, HonestSummary};
-use pd_model::{pf_flags, PlayerHandRec, Room, Street};
+use pd_model::{pf_flags, ActionKind, EventV2Rec, PlayerHandRec, Room, Street};
 use pd_stats::{
     default_registry, is_identity_value_expr, portrait_cubes_pack, ActionMask, CmpOp,
     DrilldownFilter, ExpressionStatDef, HandSet, NumericField, PlainStatDef, PortraitCubesPack,
-    PortraitGroup, Pred, QueryFilter, StackBasis, StatDef, StatEngine, StatRegistry, StatResult,
-    StatScope, StatValueMode, Subject,
+    PortraitGroup, Pred, QueryFilter, StatDef, StatEngine, StatRegistry, StatResult, StatScope,
+    StatValueMode, Subject,
 };
 use pd_storage::{Database, SegmentReader};
 use rayon::prelude::*;
@@ -1366,7 +1366,6 @@ where
 enum FastEvidenceKind {
     AllHands,
     Vpip,
-    Pfr,
 }
 
 impl FastEvidenceKind {
@@ -1375,7 +1374,6 @@ impl FastEvidenceKind {
         match self {
             Self::AllHands => 0,
             Self::Vpip => pf_flags::VPIP,
-            Self::Pfr => pf_flags::PFR,
         }
     }
 
@@ -1388,27 +1386,51 @@ impl FastEvidenceKind {
                     && hand.event_count > 0
                     && (rec.preflop_flags & pf_flags::VPIP) != 0
             }
-            Self::Pfr => {
-                rec.seat_idx < 16
-                    && hand.event_count > 0
-                    && (rec.preflop_flags & pf_flags::PFR) != 0
-            }
         }
     }
 }
 
-/// Detect whether `ev_stat` for `HandSet::Action` is provably 100% equivalent to an O(1)
-/// `PlayerHandRec.preflop_flags` check without event decompression.
+/// Exact VM replay check for `Pred::ActedPre && Pred::Vpip` on `seat_idx` (`vm.rs:7505-7607`):
+/// `SingleSeatSink` sets `acted_pre = true` and `vpip = true` on preflop `Call | Bet | Raise`
+/// before any hero fold; stops immediately if hero folds preflop or street leaves preflop.
+#[inline]
+fn verify_preflop_vpip_events(events: &[EventV2Rec], seat_idx: u8) -> bool {
+    if seat_idx >= 16 {
+        return false;
+    }
+    for ev in events {
+        if Street::from_u8(ev.street) != Street::Preflop {
+            continue;
+        }
+        if ev.actor_seat != seat_idx {
+            continue;
+        }
+        match ActionKind::from_u8(ev.action) {
+            ActionKind::Call | ActionKind::Bet | ActionKind::Raise => return true,
+            ActionKind::Fold => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Detect whether `ev_stat` for `HandSet::Action` is provably 100% sound for the batched
+/// newest-first wave evidence scan:
+/// - Requires `query.stack_filters.is_empty()` so `bb_units == 0` `StartingOwnStack` semantics
+///   always match `drilldown.rs`.
+/// - `AllHands` (`True && True`): 100% exact without event reads.
+/// - `Vpip` (`ActedPre && Vpip`): `pf_flags::VPIP` is a proven superset of VM `scratch.vpip`
+///   (every canonical preflop Call/Bet/Raise sets `pf_flags::VPIP` unconditionally), and top-K
+///   candidates are verified against `EventSuperchunkCursor` so legacy/corrupt hands without
+///   preflop events never produce false positives.
+/// - `Pfr` is intentionally routed through exact VM drilldown because non-raising preflop
+///   `ActionKind::Raise` leaves `pf_flags::PFR` unset while VM sets `scratch.pfr = true`.
 fn detect_fast_evidence_kind(
     reg: &StatRegistry,
     query: &QueryFilter,
     ev_stat: &str,
 ) -> Option<FastEvidenceKind> {
-    if query
-        .stack_filters
-        .iter()
-        .any(|sf| !matches!(sf.basis, StackBasis::StartingOwnStack))
-    {
+    if !query.stack_filters.is_empty() {
         return None;
     }
     let deps = reg.resolve_plain_dependencies(ev_stat).ok()?;
@@ -1429,7 +1451,6 @@ fn detect_fast_evidence_kind(
             Some(FastEvidenceKind::AllHands)
         }
         (StatValueMode::Frequency, Pred::ActedPre, Pred::Vpip) => Some(FastEvidenceKind::Vpip),
-        (StatValueMode::Frequency, Pred::ActedPre, Pred::Pfr) => Some(FastEvidenceKind::Pfr),
         _ => None,
     }
 }
@@ -1443,6 +1464,82 @@ fn prune_top_k_evidence(v: &mut Vec<(i64, u64, u8)>, max_ev: usize) {
     if v.len() > max_ev {
         v.truncate(max_ev);
     }
+}
+
+/// Confirm up to `max_ev` newest `Vpip` candidates per player in `seg` via sequential
+/// `EventSuperchunkCursor` verification (handles legacy/corrupt hands with stale `pf_flags::VPIP`).
+fn confirm_vpip_candidates_in_seg(
+    seg: &SegmentReader,
+    mut raw_by_player: HashMap<u64, Vec<(i64, u64, u32, u8)>>,
+    max_ev: usize,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<HashMap<u64, Vec<(i64, u64, u8)>>> {
+    let mut confirmed: HashMap<u64, Vec<(i64, u64, u8)>> =
+        HashMap::with_capacity(raw_by_player.len());
+    if raw_by_player.is_empty() {
+        return Ok(confirmed);
+    }
+    // Sort and dedup each player's candidates newest-first; track cursor index per player.
+    let mut cursors: Vec<(u64, usize, Vec<(i64, u64, u32, u8)>)> =
+        Vec::with_capacity(raw_by_player.len());
+    for (pid, mut cands) in raw_by_player.drain() {
+        if cands.len() > 1 {
+            cands.sort_unstable_by_key(|&(ts, uid, _, seat)| (Reverse(ts), Reverse(uid), seat));
+            cands.dedup_by_key(|&mut (_, uid, _, seat)| (uid, seat));
+        }
+        cursors.push((pid, 0usize, cands));
+    }
+
+    let hands = seg.hands();
+    let mut ev_cursor = crate::behavioral::EventSuperchunkCursor::new(seg);
+    let mut batch: Vec<(u32, usize, i64, u64, u8)> = Vec::new();
+
+    // Normally 1 round verifies all top-`max_ev` hits in ascending `hand_local_idx` order;
+    // only loops if a corrupt/legacy hand fails event verification and needs a backfill candidate.
+    loop {
+        batch.clear();
+        for (c_idx, (pid, pos, cands)) in cursors.iter_mut().enumerate() {
+            let have = confirmed.get(pid).map_or(0, Vec::len);
+            let need = max_ev.saturating_sub(have);
+            if need == 0 || *pos >= cands.len() {
+                continue;
+            }
+            let end = (*pos + need).min(cands.len());
+            for &(ts, uid, h_idx, seat) in &cands[*pos..end] {
+                batch.push((h_idx, c_idx, ts, uid, seat));
+            }
+            *pos = end;
+        }
+        if batch.is_empty() {
+            break;
+        }
+        batch.sort_unstable_by_key(|x| (x.0, x.4));
+        let last_b_idx = batch
+            .last()
+            .map(|x| seg.event_block_for_hand_idx(x.0))
+            .unwrap_or(0);
+        let total = batch.len();
+        for (i, &(h_idx, c_idx, ts, uid, seat)) in batch.iter().enumerate() {
+            if (i & 0xFF) == 0 && is_cancelled() {
+                return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+            }
+            let Some(hand) = hands.get(h_idx as usize) else {
+                continue;
+            };
+            let remaining_after = total.saturating_sub(i + 1);
+            let ev_slice =
+                ev_cursor.read_for_hand(hand, h_idx, remaining_after, last_b_idx, is_cancelled)?;
+            if verify_preflop_vpip_events(ev_slice, seat) {
+                let pid = cursors[c_idx].0;
+                confirmed.entry(pid).or_default().push((ts, uid, seat));
+            }
+        }
+    }
+
+    for v in confirmed.values_mut() {
+        prune_top_k_evidence(v, max_ev);
+    }
+    Ok(confirmed)
 }
 
 /// Collect bounded evidence hand UIDs for ALL passed players simultaneously with 100% exact parity
@@ -1549,10 +1646,11 @@ fn collect_profile_evidence_batch<F: Fn() -> bool + Sync>(
                         if is_cancelled() {
                             return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                         }
-                        let mut local: HashMap<u64, Vec<(i64, u64, u8)>> = HashMap::new();
+                        let mut local_all: HashMap<u64, Vec<(i64, u64, u8)>> = HashMap::new();
+                        let mut local_vpip: HashMap<u64, Vec<(i64, u64, u32, u8)>> = HashMap::new();
                         let hands = seg.hands();
                         if hands.is_empty() {
-                            return Ok(local);
+                            return Ok(local_all);
                         }
                         let cancel_flag = AtomicBool::new(false);
                         let mut push_match = |mut rec: PlayerHandRec| {
@@ -1582,19 +1680,31 @@ fn collect_profile_evidence_batch<F: Fn() -> bool + Sync>(
                             if !compiled.matches_hand(hand, &rec) {
                                 return;
                             }
-                            let v = local.entry(rec.player_id).or_default();
-                            v.push((hand.timestamp_utc, hand.hand_uid, rec.seat_idx));
-                            if v.len() >= max_ev.saturating_mul(4).max(32) {
-                                prune_top_k_evidence(v, max_ev);
+                            match fast_kind {
+                                FastEvidenceKind::AllHands => {
+                                    let v = local_all.entry(rec.player_id).or_default();
+                                    v.push((hand.timestamp_utc, hand.hand_uid, rec.seat_idx));
+                                    if v.len() >= max_ev.saturating_mul(4).max(32) {
+                                        prune_top_k_evidence(v, max_ev);
+                                    }
+                                }
+                                FastEvidenceKind::Vpip => {
+                                    local_vpip.entry(rec.player_id).or_default().push((
+                                        hand.timestamp_utc,
+                                        hand.hand_uid,
+                                        rec.hand_local_idx,
+                                        rec.seat_idx,
+                                    ));
+                                }
                             }
                         };
 
                         if let Some(ref members) = small_members {
-                            let recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                            let recs = crate::behavioral::read_multi_player_hands_polled(
+                                seg,
                                 members,
                                 req_pf,
-                                false,
-                                Some(&cancel_flag),
+                                is_cancelled,
                                 |rec, _, _| {
                                     if db.is_upload_tombstoned(rec.upload_id) {
                                         return false;
@@ -1647,10 +1757,17 @@ fn collect_profile_evidence_batch<F: Fn() -> bool + Sync>(
                             bulk_res?;
                         }
 
-                        for v in local.values_mut() {
-                            prune_top_k_evidence(v, max_ev);
+                        match fast_kind {
+                            FastEvidenceKind::AllHands => {
+                                for v in local_all.values_mut() {
+                                    prune_top_k_evidence(v, max_ev);
+                                }
+                                Ok(local_all)
+                            }
+                            FastEvidenceKind::Vpip => {
+                                confirm_vpip_candidates_in_seg(seg, local_vpip, max_ev, is_cancelled)
+                            }
                         }
-                        Ok(local)
                     })
                     .collect::<Result<Vec<_>>>()
             })?;
@@ -2065,6 +2182,222 @@ mod ws4_parity_tests {
             }
             assert_eq!(pfr_batch.get(&pid).cloned().unwrap_or_default(), exp);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws4_bughunt_pfr_non_raising_raise_and_stack_filter_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_af_ws4_layers_bh_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+
+        let bb = 100 * UNIT_SCALE;
+        // Construct a hand with a non-raising preflop `ActionKind::Raise` (short-stack raise <= current_bet)
+        // where `canonicalize_and_verify` leaves `pf_flags::PFR` unset while VM sets `scratch.pfr = true`.
+        let seats = vec![
+            RawSeat {
+                seat_no: 1,
+                player_name: "ShortRaiser".to_string(),
+                starting_stack: 2 * bb,
+                bounty: 0,
+                is_hero: true,
+                is_sitting_out: false,
+                hole_cards: HoleCards::parse_tokens("As Ks"),
+                showed_hand: false,
+                mucked_hand: false,
+            },
+            RawSeat {
+                seat_no: 2,
+                player_name: "BigOpener".to_string(),
+                starting_stack: 100 * bb,
+                bounty: 0,
+                is_hero: false,
+                is_sitting_out: false,
+                hole_cards: HoleCards::EMPTY,
+                showed_hand: false,
+                mucked_hand: false,
+            },
+            RawSeat {
+                seat_no: 3,
+                player_name: "Third".to_string(),
+                starting_stack: 100 * bb,
+                bounty: 0,
+                is_hero: false,
+                is_sitting_out: false,
+                hole_cards: HoleCards::EMPTY,
+                showed_hand: false,
+                mucked_hand: false,
+            },
+        ];
+        let events = vec![
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::Raise,
+                amount: 2 * bb,
+                is_raise_to: true,
+                is_allin_marked: false,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent {
+                actor_seat: 2,
+                street: Street::Preflop,
+                action: ActionKind::Raise,
+                amount: 5 * bb,
+                is_raise_to: true,
+                is_allin_marked: false,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            // Seat 3 emits ActionKind::Raise with amount <= current_bet (non-raising Raise: pf_flags::PFR unset!)
+            RawEvent {
+                actor_seat: 3,
+                street: Street::Preflop,
+                action: ActionKind::Raise,
+                amount: 3 * bb,
+                is_raise_to: true,
+                is_allin_marked: false,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 10 * bb),
+        ];
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "nr_raise_1".to_string(),
+            tournament_id: None,
+            table_name: "NR1".to_string(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_750_000_500,
+            sb_units: bb / 2,
+            bb_units: bb,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Usd,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats,
+            events,
+            boards: BoardSet::EMPTY,
+            raw_text: "Hand #nr_raise_1".to_string(),
+        };
+        let hand = canonicalize_and_verify(raw, 1, 1).unwrap();
+        db.ingest_hands("nr.txt", vec![hand], vec![]).unwrap();
+
+        let reg = antifraud_registry();
+        let pid3 = db.resolve_player_id(Room::PokerStars, "Third").unwrap().unwrap();
+        let pid1 = db
+            .resolve_player_id(Room::PokerStars, "ShortRaiser")
+            .unwrap()
+            .unwrap();
+        let pids = [pid1, pid3];
+
+        // 1. PFR must route through exact VM and match query_stat_hands on non-raising preflop Raise.
+        let q_empty = QueryFilter::new();
+        assert!(detect_fast_evidence_kind(&reg, &q_empty, "PFR").is_none());
+        let pfr_got = collect_profile_evidence_batch(
+            &db,
+            &reg,
+            &q_empty,
+            Some("PFR"),
+            &pids,
+            5,
+            &|| false,
+        )
+        .unwrap();
+        for &pid in &pids {
+            let exp: Vec<u64> = pd_stats::query_stat_hands(
+                &db,
+                &reg,
+                &Subject::player(pid),
+                &q_empty,
+                "PFR",
+                HandSet::Action,
+                None,
+                &DrilldownFilter::none(),
+                5,
+                0,
+            )
+            .unwrap()
+            .hands
+            .into_iter()
+            .map(|e| e.hand_uid)
+            .collect();
+            assert_eq!(pfr_got.get(&pid).cloned().unwrap_or_default(), exp);
+        }
+
+        // 2. VPIP must also match query_stat_hands with 0 diff (and verify_preflop_vpip_events works).
+        let vpip_got = collect_profile_evidence_batch(
+            &db,
+            &reg,
+            &q_empty,
+            Some("VPIP"),
+            &pids,
+            5,
+            &|| false,
+        )
+        .unwrap();
+        for &pid in &pids {
+            let exp: Vec<u64> = pd_stats::query_stat_hands(
+                &db,
+                &reg,
+                &Subject::player(pid),
+                &q_empty,
+                "VPIP",
+                HandSet::Action,
+                None,
+                &DrilldownFilter::none(),
+                5,
+                0,
+            )
+            .unwrap()
+            .hands
+            .into_iter()
+            .map(|e| e.hand_uid)
+            .collect();
+            assert_eq!(vpip_got.get(&pid).cloned().unwrap_or_default(), exp);
+        }
+
+        // 3. Any stack_filter (even StartingOwnStack) must disable zero-event fast-path so bb_units==0 semantics stay 100% exact.
+        let mut q_stack = QueryFilter::new();
+        q_stack.stack_filters.push(pd_stats::StackFilter {
+            basis: pd_stats::StackBasis::StartingOwnStack,
+            min_bb: Some(10.0),
+            max_bb: Some(200.0),
+            max_exclusive: false,
+        });
+        assert!(detect_fast_evidence_kind(&reg, &q_stack, "VPIP").is_none());
+        assert!(detect_fast_evidence_kind(&reg, &q_stack, "HANDS").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

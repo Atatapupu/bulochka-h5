@@ -787,11 +787,11 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
                 };
 
                 if use_csr_multi {
-                    let recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                    let recs = crate::behavioral::read_multi_player_hands_polled(
+                        seg,
                         &members_sorted,
                         0,
-                        false,
-                        Some(&cancel_flag),
+                        is_cancelled,
                         |rec, _, _| {
                             if db.is_upload_tombstoned(rec.upload_id) {
                                 return false;
