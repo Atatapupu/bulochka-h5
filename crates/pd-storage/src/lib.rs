@@ -2,6 +2,7 @@ pub mod bulochka_cabinet;
 pub mod config_store;
 pub mod dedup;
 pub mod error;
+pub mod fast_index;
 pub mod meta;
 pub mod segment;
 
@@ -28,6 +29,11 @@ pub use dedup::{
     DedupStore, HandLocation, UNKNOWN_EXPOSED_MASK,
 };
 pub use error::{Result, StorageError};
+pub use fast_index::{
+    read_sidecar_header, FastIndexBuildReport, HandSeatsHotView, HAND_SEATS_HOT_FILENAME,
+    HAND_SEATS_HOT_MAGIC, HAND_SEATS_HOT_VERSION, SEATS_FLAG_HAS_BOUNTY, SEATS_FLAG_HAS_RAKE,
+    SEATS_FLAG_HAS_SPLASH, SEATS_FLAG_HAS_UPLOAD_IDS,
+};
 pub use meta::{
     quarantine_fingerprint, read_legacy_asks_from_inactive_db,
     read_legacy_study_data_from_inactive_db, read_player_names_from_inactive_db, AliasRecord,
@@ -39,11 +45,12 @@ pub use meta::{
     QuarantineRecord, ResearchRunRecord, TournamentSummaryRecord, UploadRecord,
 };
 pub use segment::{
-    read_segment_header, segment_dir_name, EventBlockEntry, PlayerBlockEntry, SegmentReader,
-    SegmentWriter, BLOCK_LRU_SLOTS, EVENT_BLOCK_HANDS, EVENT_BLOCK_HANDS_V2,
-    EVENT_BLOCK_HANDS_V3, PLAYER_BLOCK_RECS, RAW_BLOCK_HANDS, SEGMENT_VERSION,
-    SEGMENT_VERSION_V1, SEGMENT_VERSION_V2, SEGMENT_VERSION_V3, ZSTD_COLUMN_LEVEL,
-    ZSTD_COMPRESSION_LEVEL,
+    read_segment_header, segment_dir_name, EventBlockEntry, EventCursor, EventSuperchunkCursor,
+    EventSuperchunkScratch, PlayerBlockEntry, PlayerEventCache, SegmentReader, SegmentWriter,
+    BLOCK_LRU_MAX_BYTES, BLOCK_LRU_SLOTS, DEFAULT_EVENT_SUPERCHUNK_BLOCKS, EVENT_BLOCK_HANDS,
+    EVENT_BLOCK_HANDS_V2, EVENT_BLOCK_HANDS_V3, EVENT_SUPERCHUNK_MAX_BYTES, PLAYER_BLOCK_RECS,
+    RAW_BLOCK_HANDS, SEGMENT_VERSION, SEGMENT_VERSION_V1, SEGMENT_VERSION_V2, SEGMENT_VERSION_V3,
+    ZSTD_COLUMN_LEVEL, ZSTD_COMPRESSION_LEVEL,
 };
 
 use error::{atomic_write_file, now_unix_secs};
@@ -721,7 +728,9 @@ pub struct Database {
     segment_idx_by_id: HashMap<u32, usize>,
     /// Last UID of each segment in manifest order. Absent if ranges overlap or are unordered.
     segment_uid_ends: Option<Vec<u64>>,
-    tombstoned_uploads: HashSet<u32>,
+    /// Cached in-memory set of tombstoned `upload_id`s wrapped in `Arc` for O(1) lock-free sharing
+    /// across query workers (updated atomically on rollback/refresh without per-query SQLite hits).
+    tombstoned_uploads: Arc<HashSet<u32>>,
     /// Lazy per-room cache (`room_id -> (player_name -> player_id)`), populated on first write chunk.
     player_cache: Option<HashMap<u8, FastStrMap<u64>>>,
     /// Lazy reverse lookup (`player_id -> (room_id, player_name)`) populated on first `player_name` lookup.
@@ -1040,7 +1049,7 @@ impl Database {
             return Err(StorageError::Cancelled);
         }
 
-        let tombstoned_uploads = meta.load_tombstoned_uploads()?;
+        let tombstoned_uploads = Arc::new(meta.load_tombstoned_uploads()?);
 
         let seg_count = manifest.active_segments.len();
         if let Some(ref p) = progress {
@@ -1566,18 +1575,37 @@ impl Database {
     }
 
     #[inline]
+    pub fn has_tombstoned_uploads(&self) -> bool {
+        !self.tombstoned_uploads.is_empty()
+    }
+
+    #[inline]
     pub fn tombstoned_uploads(&self) -> &HashSet<u32> {
-        &self.tombstoned_uploads
+        self.tombstoned_uploads.as_ref()
+    }
+
+    /// O(1) zero-copy owned handle to the cached tombstoned `upload_id` set (avoids cloning the
+    /// `HashSet` or hitting SQLite on every query).
+    #[inline]
+    pub fn tombstoned_uploads_arc(&self) -> Arc<HashSet<u32>> {
+        Arc::clone(&self.tombstoned_uploads)
+    }
+
+    /// Reload cached `tombstoned_uploads` from `meta.sqlite` and invalidate live count caches.
+    pub fn refresh_tombstoned_uploads(&mut self) -> Result<()> {
+        self.tombstoned_uploads = Arc::new(self.meta.load_tombstoned_uploads()?);
+        self.invalidate_disk_bytes_cache();
+        Ok(())
     }
 
     #[inline]
     pub fn has_overlays(&self) -> bool {
-        self.dedup.has_live_overlays(&self.tombstoned_uploads)
+        self.dedup.has_live_overlays(self.tombstoned_uploads.as_ref())
     }
 
     #[inline]
     pub fn apply_card_overlay(&self, rec: &mut PlayerHandRec) -> bool {
-        self.dedup.apply_overlay(rec, &self.tombstoned_uploads)
+        self.dedup.apply_overlay(rec, self.tombstoned_uploads.as_ref())
     }
 
     /// Lightweight `Sync` read-only view for applying card overlays inside parallel Rayon scans
@@ -1586,8 +1614,122 @@ impl Database {
     pub fn card_overlay_view(&self) -> CardOverlayView<'_> {
         CardOverlayView {
             dedup: &self.dedup,
-            tombstoned: &self.tombstoned_uploads,
+            tombstoned: self.tombstoned_uploads.as_ref(),
         }
+    }
+
+    /// Lazily build zero-copy columnar fast-index sidecars (`hand_seats_hot.bin`) across all active
+    /// segments in parallel on writable databases.
+    ///
+    /// On read-only databases (or read-only filesystems), performs zero writes and returns `Ok`
+    /// cleanly with `segments_skipped_read_only` populated.
+    pub fn ensure_fast_indexes(&self) -> Result<FastIndexBuildReport> {
+        self.ensure_fast_indexes_cancellable(None)
+    }
+
+    /// Cancellable variant of [`Database::ensure_fast_indexes`].
+    pub fn ensure_fast_indexes_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<FastIndexBuildReport> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(StorageError::Cancelled);
+        }
+        let segments_total = self.segments.len();
+        if segments_total == 0 {
+            return Ok(FastIndexBuildReport::default());
+        }
+
+        if self.read_only {
+            let mut already = 0usize;
+            let mut total_bytes = 0u64;
+            for seg in &self.segments {
+                if seg.has_hand_seats_hot() {
+                    already += 1;
+                    total_bytes = total_bytes.saturating_add(seg.hand_seats_hot_disk_bytes());
+                }
+            }
+            return Ok(FastIndexBuildReport {
+                segments_total,
+                segments_already_indexed: already,
+                segments_built: 0,
+                segments_skipped_read_only: segments_total - already,
+                total_bytes_on_disk: total_bytes,
+            });
+        }
+
+        let mut already = 0usize;
+        let mut missing_indices: Vec<usize> = Vec::new();
+        let mut total_bytes = 0u64;
+        for (idx, seg) in self.segments.iter().enumerate() {
+            if seg.has_hand_seats_hot() {
+                already += 1;
+                total_bytes = total_bytes.saturating_add(seg.hand_seats_hot_disk_bytes());
+            } else {
+                missing_indices.push(idx);
+            }
+        }
+
+        if missing_indices.is_empty() {
+            return Ok(FastIndexBuildReport {
+                segments_total,
+                segments_already_indexed: already,
+                segments_built: 0,
+                segments_skipped_read_only: 0,
+                total_bytes_on_disk: total_bytes,
+            });
+        }
+
+        let build_one = |&seg_idx: &usize| -> Result<(bool, u64)> {
+            let seg = &self.segments[seg_idx];
+            match seg.ensure_hand_seats_hot_cancellable(cancel)? {
+                Some(_) => Ok((true, seg.hand_seats_hot_disk_bytes())),
+                None => Ok((false, 0)),
+            }
+        };
+
+        let outcomes: Vec<Result<(bool, u64)>> = if missing_indices.len() >= 2 {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| (n.get() / 2).clamp(2, 8))
+                .unwrap_or(4);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n_threads)
+                .thread_name(|i| format!("pddb-fastidx-{i}"))
+                .build()
+                .ok();
+            if let Some(pool) = pool {
+                pool.install(|| missing_indices.par_iter().map(build_one).collect())
+            } else {
+                missing_indices.iter().map(build_one).collect()
+            }
+        } else {
+            missing_indices.iter().map(build_one).collect()
+        };
+
+        let mut built = 0usize;
+        let mut skipped_ro = 0usize;
+        for res in outcomes {
+            let (was_built, bytes) = res?;
+            if was_built {
+                built += 1;
+                total_bytes = total_bytes.saturating_add(bytes);
+            } else {
+                skipped_ro += 1;
+            }
+        }
+
+        if built > 0 {
+            self.cached_disk_bytes
+                .store(DISK_BYTES_UNSET, Ordering::Relaxed);
+        }
+
+        Ok(FastIndexBuildReport {
+            segments_total,
+            segments_already_indexed: already,
+            segments_built: built,
+            segments_skipped_read_only: skipped_ro,
+            total_bytes_on_disk: total_bytes,
+        })
     }
 
     fn require_writable(&self) -> Result<()> {
@@ -3518,7 +3660,7 @@ impl Database {
         let deltas: Vec<_> = neg_deltas.into_iter().collect();
         let updated = self.meta.rollback_upload_with_summary(upload_id, &deltas)?;
         if updated {
-            self.tombstoned_uploads.insert(upload_id);
+            Arc::make_mut(&mut self.tombstoned_uploads).insert(upload_id);
             self.quarantine_seen = None;
             self.invalidate_disk_bytes_cache();
         }
@@ -3721,7 +3863,7 @@ impl Database {
         Ok(CompactionPlan {
             segments_before: old_seg_ids.len(),
             old_seg_ids,
-            expected_tombstones: self.tombstoned_uploads.clone(),
+            expected_tombstones: (*self.tombstoned_uploads).clone(),
             hands_total,
             keep_raw_text,
             has_overlays,
@@ -3766,7 +3908,7 @@ impl Database {
                 || batch.db_root != self.root
                 || plan.next_seg_id != self.manifest.next_segment_id
                 || plan.old_seg_ids != self.manifest.active_segments
-                || plan.expected_tombstones != self.tombstoned_uploads
+                || plan.expected_tombstones != *self.tombstoned_uploads
             {
                 return Err(StorageError::Busy("database changed before compaction".into()));
             }
@@ -4019,7 +4161,7 @@ impl Database {
             ));
         }
         let cur_seg_ids: Vec<u32> = self.segments.iter().map(|s| s.segment_id()).collect();
-        if cur_seg_ids != plan.old_seg_ids || self.tombstoned_uploads != plan.expected_tombstones {
+        if cur_seg_ids != plan.old_seg_ids || *self.tombstoned_uploads != plan.expected_tombstones {
             batch.cleanup_staged();
             return Err(StorageError::Busy(
                 "database changed while compaction was running — retry compaction".into(),
@@ -5095,6 +5237,11 @@ impl Database {
     /// Total number of players with cached rows in `meta.sqlite::player_summary`.
     pub fn count_player_summaries(&self) -> Result<u64> {
         self.meta.count_player_summaries()
+    }
+
+    /// Maximum `player_id` currently in `meta.sqlite::players` (O(1) PK index lookup).
+    pub fn max_player_id(&self) -> Result<u64> {
+        self.meta.max_player_id()
     }
 
     pub fn list_uploads(&self) -> Result<Vec<UploadRecord>> {

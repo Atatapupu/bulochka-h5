@@ -6,8 +6,8 @@ pub mod hand;
 pub mod room;
 
 pub use binary::{
-    EventV2Rec, HandRec, PlayerCsrEntry, PlayerHandRec, RawIndexEntry, SegmentHeader,
-    SEGMENT_MAGIC, SEGMENT_VERSION,
+    seat_hot_flags, EventV2Rec, HandRec, PlayerCsrEntry, PlayerHandRec, RawIndexEntry, SeatFinRec,
+    SeatPacked, SegmentHeader, SidecarHeader, SEGMENT_MAGIC, SEGMENT_VERSION,
 };
 pub use canonicalize::{canonicalize_and_verify, CanonicalHand, CanonicalPlayer};
 pub use card::{BoardSet, Card, HoleCards, NO_CARD};

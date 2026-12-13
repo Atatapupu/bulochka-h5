@@ -1,12 +1,16 @@
 use crate::error::{Result, StorageError};
+use crate::fast_index::{
+    self, HandSeatsHotView, HAND_SEATS_HOT_FILENAME, HAND_SEATS_HOT_MAGIC, HAND_SEATS_HOT_VERSION,
+};
 use crate::meta::PlayerSummaryDelta;
 use bytemuck::{Pod, Zeroable};
 use memmap2::Mmap;
 use pd_model::{
     ev_flags, pf_flags, ActionKind, EventV2Rec, HandRec, PlayerCsrEntry, PlayerHandRec,
-    RawIndexEntry, SegmentHeader, Street, SEGMENT_MAGIC,
+    RawIndexEntry, SegmentHeader, SidecarHeader, Street, SEGMENT_MAGIC,
 };
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -17,7 +21,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod cursor;
-pub use cursor::{EventCursor, PlayerEventCache};
+pub use cursor::{
+    EventCursor, EventSuperchunkCursor, EventSuperchunkScratch, PlayerEventCache,
+    DEFAULT_EVENT_SUPERCHUNK_BLOCKS,
+};
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct HandSummaryMasks {
@@ -174,8 +181,14 @@ pub const ZSTD_COLUMN_LEVEL: i32 = 1;
 /// Zstd compression level for raw hand text blocks (high ratio + fast decompression).
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
-/// Number of decompressed blocks cached in each v2 segment's LRU block cache.
-pub const BLOCK_LRU_SLOTS: usize = 4;
+/// Number of decompressed blocks cached in each v2/v3 segment's LRU block cache.
+/// 16 slots holds an entire 6-to-9-max table's player blocks hot without thrashing on consecutive
+/// `hand_players()` lookups, bounded by [`BLOCK_LRU_MAX_BYTES`] to keep RSS capped on large DBs.
+pub const BLOCK_LRU_SLOTS: usize = 16;
+
+/// Hard byte ceiling per segment LRU (`event_lru` / `player_lru`) so RSS stays strictly bounded
+/// even on wide legacy v2 blocks (16 × 393 KiB player blocks = 6.29 MiB fits comfortably under 8 MiB).
+pub const BLOCK_LRU_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 const HAND_PLAYERS_MAGIC: [u8; 8] = *b"PDDBHPI1";
 const RAW_BLOCK_CACHE_SLOTS: usize = 4;
@@ -1004,6 +1017,16 @@ impl SegmentWriter {
                 })
                 .collect()
         };
+        // 5b. Write zero-copy hand-ordered columnar seat sidecar (`hand_seats_hot.bin`) while
+        // `player_hands`, `hp_offsets`, and `hp_positions` are still resident in RAM (~1 MiB buffer).
+        fast_index::write_hand_seats_hot_during_finish(
+            &self.segment_dir,
+            &header,
+            &self.hands,
+            &player_hands,
+            &hp_offsets,
+            &hp_positions,
+        )?;
         drop(player_hands);
 
         let mut player_blocks_idx: Vec<PlayerBlockEntry> = Vec::with_capacity(n_player_blocks);
@@ -1212,15 +1235,17 @@ impl RawBlockCache {
     }
 }
 
-/// Bounded 16-slot true LRU cache for decompressed v2 columnar blocks.
+/// Bounded 16-slot (and <= [`BLOCK_LRU_MAX_BYTES`]) true LRU cache for decompressed v2/v3 columnar blocks.
 struct TypedBlockLru<T> {
     slots: Vec<(usize, Arc<[T]>)>,
+    bytes: usize,
 }
 
 impl<T> TypedBlockLru<T> {
     fn new() -> Self {
         Self {
             slots: Vec::with_capacity(BLOCK_LRU_SLOTS),
+            bytes: 0,
         }
     }
 
@@ -1233,16 +1258,29 @@ impl<T> TypedBlockLru<T> {
     }
 
     fn insert(&mut self, block_idx: usize, data: Arc<[T]>) {
+        let new_bytes = std::mem::size_of_val(&*data);
         if let Some(pos) = self.slots.iter().position(|(idx, _)| *idx == block_idx) {
-            self.slots.remove(pos);
-        } else if self.slots.len() >= BLOCK_LRU_SLOTS {
-            self.slots.remove(0);
+            let old = self.slots.remove(pos);
+            self.bytes = self.bytes.saturating_sub(std::mem::size_of_val(&*old.1));
         }
+        if new_bytes > BLOCK_LRU_MAX_BYTES {
+            return;
+        }
+        while self.slots.len() >= BLOCK_LRU_SLOTS
+            || (!self.slots.is_empty() && self.bytes.saturating_add(new_bytes) > BLOCK_LRU_MAX_BYTES)
+        {
+            let evicted = self.slots.remove(0);
+            self.bytes = self
+                .bytes
+                .saturating_sub(std::mem::size_of_val(&*evicted.1));
+        }
+        self.bytes = self.bytes.saturating_add(new_bytes);
         self.slots.push((block_idx, data));
     }
 
     fn clear(&mut self) {
         self.slots.clear();
+        self.bytes = 0;
     }
 }
 
@@ -1301,6 +1339,8 @@ pub struct SegmentReader {
     has_tournament_hashes_cache: OnceLock<bool>,
     room_hand_ids_mmap: OnceLock<Option<MmapFile>>,
     has_room_hand_ids_cache: OnceLock<bool>,
+    hand_seats_hot_mmap: OnceLock<Mmap>,
+    hand_seats_hot_missing: AtomicBool,
     raw_cache: Mutex<RawBlockCache>,
 }
 
@@ -1477,6 +1517,8 @@ impl SegmentReader {
             has_tournament_hashes_cache: OnceLock::new(),
             room_hand_ids_mmap: OnceLock::new(),
             has_room_hand_ids_cache: OnceLock::new(),
+            hand_seats_hot_mmap: OnceLock::new(),
+            hand_seats_hot_missing: AtomicBool::new(false),
             raw_cache: Mutex::new(RawBlockCache::new()),
         })
     }
@@ -1571,10 +1613,10 @@ impl SegmentReader {
             .get_or_init(|| self.dir.join("tournament_hashes.bin").is_file())
     }
 
-    /// O(1) lookup of the precomputed 64-bit `tournament_hash` for `local_idx` (`0` when cash/absent).
+    /// Returns the memory-mapped slice of precomputed 64-bit `tournament_hash` values (`n_hands` entries).
     /// Lazily maps `tournament_hashes.bin` on first access; transient I/O errors are never cached forever.
     #[inline]
-    pub fn tournament_hash(&self, local_idx: u32) -> u64 {
+    pub fn tournament_hashes_slice(&self) -> Option<&[u64]> {
         let mm_opt = if let Some(cached) = self.tournament_hashes_mmap.get() {
             cached.as_ref()
         } else {
@@ -1597,15 +1639,180 @@ impl SegmentReader {
                 }
                 Err(_) => {
                     // Transient I/O error: do NOT poison OnceLock forever.
-                    return 0;
+                    return None;
                 }
             }
         };
-        let Some(mm) = mm_opt else {
-            return 0;
-        };
-        let hashes: &[u64] = bytemuck::cast_slice(mm.as_bytes());
-        hashes.get(local_idx as usize).copied().unwrap_or(0)
+        let mm = mm_opt?;
+        Some(bytemuck::cast_slice(mm.as_bytes()))
+    }
+
+    /// O(1) lookup of the precomputed 64-bit `tournament_hash` for `local_idx` (`0` when cash/absent).
+    /// Lazily maps `tournament_hashes.bin` on first access; transient I/O errors are never cached forever.
+    #[inline]
+    pub fn tournament_hash(&self, local_idx: u32) -> u64 {
+        self.tournament_hashes_slice()
+            .and_then(|hashes| hashes.get(local_idx as usize).copied())
+            .unwrap_or(0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Generic Safe Atomic Sidecar I/O & Zero-Copy `hand_seats_hot.bin` Access
+    // -------------------------------------------------------------------------
+
+    /// Full path `seg_XXXXXX/<filename>` for a per-segment sidecar file.
+    #[inline]
+    pub fn sidecar_path(&self, filename: &str) -> PathBuf {
+        fast_index::sidecar_path_in_dir(&self.dir, filename)
+    }
+
+    /// Build a standard 48-byte [`SidecarHeader`] stamped with this segment's identity and counts.
+    #[inline]
+    pub fn sidecar_header(&self, magic: [u8; 8], version: u32, flags: u32) -> SidecarHeader {
+        SidecarHeader::from_segment_header(&self.header, magic, version, flags)
+    }
+
+    /// Open and memory-map `seg_XXXXXX/<filename>`, validating its 48-byte [`SidecarHeader`]
+    /// (`magic`, `version`, `segment_id`, `n_hands`, `n_events`, `n_player_hands`).
+    /// Returns `None` if missing, truncated, corrupted, stale, or on transient I/O error.
+    #[inline]
+    pub fn open_sidecar_mmap(
+        &self,
+        filename: &str,
+        expected_magic: [u8; 8],
+        expected_version: u32,
+    ) -> Option<Mmap> {
+        fast_index::open_validated_sidecar_mmap(
+            &self.dir,
+            &self.header,
+            filename,
+            expected_magic,
+            expected_version,
+        )
+    }
+
+    /// Atomically write `seg_XXXXXX/<filename>` with a standard 48-byte [`SidecarHeader`]
+    /// (`flags = 0`): writes `<filename>.tmp.<pid>.<tid>.<seq>`, invokes `payload_writer`,
+    /// flushes + `sync_all`, and atomically renames into place.
+    ///
+    /// Returns `Ok(true)` if installed (or already installed by a concurrent thread), or
+    /// `Ok(false)` cleanly without erroring on read-only filesystems.
+    pub fn write_sidecar_atomic<F>(
+        &self,
+        filename: &str,
+        magic: [u8; 8],
+        version: u32,
+        payload_writer: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(&mut BufWriter<File>) -> Result<()>,
+    {
+        self.write_sidecar_atomic_with_flags(filename, magic, version, 0, payload_writer)
+    }
+
+    /// Variant of [`Self::write_sidecar_atomic`] that records custom sidecar `flags` in the
+    /// 48-byte [`SidecarHeader`].
+    pub fn write_sidecar_atomic_with_flags<F>(
+        &self,
+        filename: &str,
+        magic: [u8; 8],
+        version: u32,
+        flags: u32,
+        payload_writer: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(&mut BufWriter<File>) -> Result<()>,
+    {
+        fast_index::write_sidecar_atomic_in_dir(
+            &self.dir,
+            &self.header,
+            filename,
+            magic,
+            version,
+            flags,
+            payload_writer,
+        )
+    }
+
+    /// Zero-copy columnar view of `hand_seats_hot.bin` if present and valid (lazily mapped on first use).
+    /// Returns `None` without writing when absent or corrupt; call [`Self::ensure_hand_seats_hot`]
+    /// to lazily build it atomically on writable filesystems.
+    #[inline]
+    pub fn hand_seats_hot(&self) -> Option<HandSeatsHotView<'_>> {
+        if let Some(mm) = self.hand_seats_hot_mmap.get() {
+            return HandSeatsHotView::parse(mm, &self.header);
+        }
+        if self.hand_seats_hot_missing.load(Ordering::Acquire) {
+            return None;
+        }
+        if let Some(mm) = self.open_sidecar_mmap(
+            HAND_SEATS_HOT_FILENAME,
+            HAND_SEATS_HOT_MAGIC,
+            HAND_SEATS_HOT_VERSION,
+        ) {
+            if HandSeatsHotView::parse(&mm, &self.header).is_some() {
+                let _ = self.hand_seats_hot_mmap.set(mm);
+                let cached = self.hand_seats_hot_mmap.get()?;
+                return HandSeatsHotView::parse(cached, &self.header);
+            }
+        }
+        // Only cache the negative probe when the file genuinely does not exist (avoid caching
+        // transient I/O errors forever). `ensure_hand_seats_hot` resets this flag upon building.
+        if !self.dir.join(HAND_SEATS_HOT_FILENAME).is_file() {
+            self.hand_seats_hot_missing.store(true, Ordering::Release);
+        }
+        None
+    }
+
+    /// Returns `true` if a valid `hand_seats_hot.bin` sidecar is already mapped or present on disk.
+    #[inline]
+    pub fn has_hand_seats_hot(&self) -> bool {
+        self.hand_seats_hot().is_some()
+    }
+
+    /// Byte size of `hand_seats_hot.bin` if mapped or present on disk (`0` if absent).
+    #[inline]
+    pub fn hand_seats_hot_disk_bytes(&self) -> u64 {
+        if let Some(mm) = self.hand_seats_hot_mmap.get() {
+            return mm.len() as u64;
+        }
+        fs::metadata(self.dir.join(HAND_SEATS_HOT_FILENAME))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    /// Ensure `hand_seats_hot.bin` exists for this segment (building it atomically via
+    /// `tmp -> rename` if missing/corrupt) and return its zero-copy [`HandSeatsHotView`].
+    /// Gracefully returns `Ok(None)` on read-only filesystems without erroring.
+    pub fn ensure_hand_seats_hot(&self) -> Result<Option<HandSeatsHotView<'_>>> {
+        self.ensure_hand_seats_hot_cancellable(None)
+    }
+
+    /// Cancellable variant of [`Self::ensure_hand_seats_hot`].
+    pub fn ensure_hand_seats_hot_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<HandSeatsHotView<'_>>> {
+        if let Some(view) = self.hand_seats_hot() {
+            return Ok(Some(view));
+        }
+        if !fast_index::build_hand_seats_hot_for_segment(self, cancel)? {
+            return Ok(None);
+        }
+        self.hand_seats_hot_missing.store(false, Ordering::Release);
+        if let Some(mm) = self.open_sidecar_mmap(
+            HAND_SEATS_HOT_FILENAME,
+            HAND_SEATS_HOT_MAGIC,
+            HAND_SEATS_HOT_VERSION,
+        ) {
+            if HandSeatsHotView::parse(&mm, &self.header).is_some() {
+                let _ = self.hand_seats_hot_mmap.set(mm);
+                if let Some(cached) = self.hand_seats_hot_mmap.get() {
+                    return Ok(HandSeatsHotView::parse(cached, &self.header));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Drop cached `tournament_hashes.bin` mmap and presence flag (e.g. after atomic backfill).
@@ -1718,6 +1925,9 @@ impl SegmentReader {
             .unwrap_or(false)
         {
             sum = sum.saturating_add(self.header.n_hands.saturating_mul(8));
+        }
+        if let Some(hsh) = self.hand_seats_hot_mmap.get() {
+            sum = sum.saturating_add(hsh.len() as u64);
         }
         if self.has_raw_text {
             sum = sum.saturating_add(
@@ -1934,6 +2144,275 @@ impl SegmentReader {
                 };
                 let evs = self.decompress_event_block_raw(block_idx)?;
                 Ok(Some((h_start, h_end, entry.first_event_offset, evs)))
+            }
+        }
+    }
+
+    /// Number of compressed player blocks in this segment (`1` on v1 if non-empty).
+    #[inline]
+    pub fn player_block_count(&self) -> usize {
+        match &self.payload {
+            SegmentPayload::V1 { .. } => usize::from(self.header.n_player_hands > 0),
+            SegmentPayload::V2 {
+                player_blocks_mmap, ..
+            } => {
+                let blocks: &[PlayerBlockEntry] =
+                    bytemuck::cast_slice(player_blocks_mmap.as_bytes());
+                blocks.len()
+            }
+        }
+    }
+
+    /// Serial (current-thread) variant of [`SegmentReader::read_all_player_hands_into_cancellable`]
+    /// for callers that already parallelize across segments without nested thread-pool barriers.
+    /// Uses 64-block super-chunk I/O on v2/v3 segments to minimize syscalls.
+    pub fn read_all_player_hands_serial_into_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+        buf: &mut Vec<PlayerHandRec>,
+    ) -> Result<usize> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(StorageError::Cancelled);
+        }
+        match &self.payload {
+            SegmentPayload::V1 {
+                player_hands_mmap, ..
+            } => {
+                let slice: &[PlayerHandRec] = bytemuck::cast_slice(player_hands_mmap.as_bytes());
+                if buf.len() < slice.len() {
+                    buf.resize(slice.len(), PlayerHandRec::zeroed());
+                }
+                buf[..slice.len()].copy_from_slice(slice);
+                Ok(slice.len())
+            }
+            SegmentPayload::V2 {
+                player_hands_zst_file,
+                player_hands_zst_len,
+                player_blocks_mmap,
+                all_player_hands_slot,
+                ..
+            } => {
+                if let Some(existing) = all_player_hands_slot.get() {
+                    if buf.len() < existing.len() {
+                        buf.resize(existing.len(), PlayerHandRec::zeroed());
+                    }
+                    buf[..existing.len()].copy_from_slice(existing);
+                    return Ok(existing.len());
+                }
+                let blocks: &[PlayerBlockEntry] =
+                    bytemuck::cast_slice(player_blocks_mmap.as_bytes());
+                let n_blocks = blocks.len();
+                if n_blocks == 0 {
+                    return Ok(0);
+                }
+                let mut exact_total = 0usize;
+                for e in blocks {
+                    exact_total = exact_total.saturating_add(e.rec_count as usize);
+                }
+                if exact_total == 0 {
+                    return Ok(0);
+                }
+                if buf.len() < exact_total {
+                    buf.resize(exact_total, PlayerHandRec::zeroed());
+                }
+                let mut comp_buf: Vec<u8> = Vec::new();
+                let mut off = 0usize;
+                let mut start_b = 0usize;
+                while start_b < n_blocks {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(StorageError::Cancelled);
+                    }
+                    let span_opt = plan_superchunk_span(
+                        blocks,
+                        start_b,
+                        PLAYER_SUPERCHUNK_BLOCKS,
+                        *player_hands_zst_len,
+                        PLAYER_SUPERCHUNK_MAX_BYTES,
+                        &self.dir,
+                        "player_hands.zst",
+                        |e| (e.block_offset, e.compressed_len),
+                    )?;
+                    if let Some(span) = span_opt {
+                        if span.total_bytes > 0 {
+                            if comp_buf.len() < span.total_bytes {
+                                comp_buf.resize(span.total_bytes, 0);
+                            }
+                            read_file_exact_at(
+                                player_hands_zst_file,
+                                span.base_off,
+                                &mut comp_buf[..span.total_bytes],
+                                &self.dir,
+                                "player_hands.zst",
+                            )?;
+                            let comp_slice = &comp_buf[..span.total_bytes];
+                            for (rel_idx, entry) in
+                                blocks[start_b..span.actual_end].iter().enumerate()
+                            {
+                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                    return Err(StorageError::Cancelled);
+                                }
+                                let cnt = entry.rec_count as usize;
+                                if cnt == 0 {
+                                    continue;
+                                }
+                                let dst = &mut buf[off..off + cnt];
+                                let mut decoded = false;
+                                if entry.compressed_len > 0 {
+                                    if let Some(rel_start_u64) =
+                                        entry.block_offset.checked_sub(span.base_off)
+                                    {
+                                        if let Ok(rel_start) = usize::try_from(rel_start_u64) {
+                                            if let Some(rel_end) = rel_start
+                                                .checked_add(entry.compressed_len as usize)
+                                            {
+                                                if rel_end <= comp_slice.len() {
+                                                    decompress_pod_into_slice::<PlayerHandRec>(
+                                                        &comp_slice[rel_start..rel_end],
+                                                        dst,
+                                                        &self.dir,
+                                                        "player_hands.zst",
+                                                    )?;
+                                                    decoded = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !decoded {
+                                    self.decompress_player_block_into_slice(
+                                        start_b + rel_idx,
+                                        dst,
+                                    )?;
+                                }
+                                off += cnt;
+                            }
+                        } else {
+                            for b in start_b..span.actual_end {
+                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                    return Err(StorageError::Cancelled);
+                                }
+                                let cnt = blocks[b].rec_count as usize;
+                                if cnt == 0 {
+                                    continue;
+                                }
+                                self.decompress_player_block_into_slice(
+                                    b,
+                                    &mut buf[off..off + cnt],
+                                )?;
+                                off += cnt;
+                            }
+                        }
+                        start_b = span.actual_end;
+                    } else {
+                        let fallback_end = (start_b + PLAYER_SUPERCHUNK_BLOCKS).min(n_blocks);
+                        for b in start_b..fallback_end {
+                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                return Err(StorageError::Cancelled);
+                            }
+                            let cnt = blocks[b].rec_count as usize;
+                            if cnt == 0 {
+                                continue;
+                            }
+                            self.decompress_player_block_into_slice(
+                                b,
+                                &mut buf[off..off + cnt],
+                            )?;
+                            off += cnt;
+                        }
+                        start_b = fallback_end;
+                    }
+                }
+                Ok(off)
+            }
+        }
+    }
+
+    /// Reads specific `PlayerHandRec` rows by their positions in `player_hands` (e.g. from
+    /// [`SegmentReader::hand_players_index`]), decompressing each referenced 4,096-record player
+    /// block at most once into a single reusable buffer (zero permanent cache growth).
+    ///
+    /// **Ordering & Deduplication Contract (unified across V1, cached V2/V3, and uncached V2/V3):**
+    /// - Input `positions` are sorted in ascending order and deduplicated (zero-copy when already
+    ///   strictly ascending).
+    /// - Returned `PlayerHandRec` rows are therefore deduplicated and ordered by ascending
+    ///   `player_hands` position (canonical `(player_id, hand_uid, seat_idx)` order).
+    /// - Out-of-bounds positions are silently skipped.
+    pub fn read_player_positions_ephemeral(&self, positions: &[u32]) -> Result<Vec<PlayerHandRec>> {
+        if positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sorted: Cow<'_, [u32]> = if positions.windows(2).all(|w| w[0] < w[1]) {
+            Cow::Borrowed(positions)
+        } else {
+            let mut v = positions.to_vec();
+            v.sort_unstable();
+            v.dedup();
+            Cow::Owned(v)
+        };
+        let sorted_slice = sorted.as_ref();
+
+        match &self.payload {
+            SegmentPayload::V1 {
+                player_hands_mmap, ..
+            } => {
+                let slice: &[PlayerHandRec] = bytemuck::cast_slice(player_hands_mmap.as_bytes());
+                let mut out = Vec::with_capacity(sorted_slice.len());
+                for &pos in sorted_slice {
+                    if let Some(&rec) = slice.get(pos as usize) {
+                        out.push(rec);
+                    }
+                }
+                Ok(out)
+            }
+            SegmentPayload::V2 {
+                player_blocks_mmap,
+                player_slice_slots,
+                all_player_hands_slot,
+                ..
+            } => {
+                if let Some(existing) = all_player_hands_slot.get() {
+                    let mut out = Vec::with_capacity(sorted_slice.len());
+                    for &pos in sorted_slice {
+                        if let Some(&rec) = existing.get(pos as usize) {
+                            out.push(rec);
+                        }
+                    }
+                    return Ok(out);
+                }
+                let blocks: &[PlayerBlockEntry] =
+                    bytemuck::cast_slice(player_blocks_mmap.as_bytes());
+                let n_blocks = blocks.len();
+                let mut out = Vec::with_capacity(sorted_slice.len());
+                let mut blk_buf: Vec<PlayerHandRec> = Vec::new();
+                let mut i = 0usize;
+                while i < sorted_slice.len() {
+                    let b = (sorted_slice[i] as usize) / PLAYER_BLOCK_RECS;
+                    if b >= n_blocks {
+                        break;
+                    }
+                    let base = b * PLAYER_BLOCK_RECS;
+                    let mut j = i + 1;
+                    while j < sorted_slice.len()
+                        && ((sorted_slice[j] as usize) / PLAYER_BLOCK_RECS) == b
+                    {
+                        j += 1;
+                    }
+                    let slice_ref: &[PlayerHandRec] =
+                        if let Some(cached) = player_slice_slots.get(b).and_then(|s| s.get()) {
+                            cached.as_ref()
+                        } else {
+                            let n = self.decompress_player_block_into(b, &mut blk_buf)?;
+                            &blk_buf[..n]
+                        };
+                    for &pos in &sorted_slice[i..j] {
+                        let rel = (pos as usize) - base;
+                        if let Some(&rec) = slice_ref.get(rel) {
+                            out.push(rec);
+                        }
+                    }
+                    i = j;
+                }
+                Ok(out)
             }
         }
     }
@@ -2451,6 +2930,8 @@ impl SegmentReader {
         let _ = self.has_tournament_hashes_cache.take();
         let _ = self.room_hand_ids_mmap.take();
         let _ = self.has_room_hand_ids_cache.take();
+        let _ = self.hand_seats_hot_mmap.take();
+        self.hand_seats_hot_missing.store(false, Ordering::Relaxed);
         if let Ok(mut rc) = self.raw_cache.lock() {
             rc.clear();
         }

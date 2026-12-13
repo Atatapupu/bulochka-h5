@@ -188,6 +188,210 @@ pub struct SegmentHeader {
 pub const SEGMENT_MAGIC: [u8; 8] = *b"PDDBSEG1";
 pub const SEGMENT_VERSION: u32 = 1;
 
+/// Standard 48-byte header shared by all per-segment columnar sidecar files (`seg_XXXXXX/*.bin`).
+/// Naturally 8-byte aligned so payload columns starting at byte 48 are `bytemuck::cast_slice`-ready.
+/// Validates magic, format version, segment identity, and exact record counts against `header.bin`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Pod, Zeroable)]
+pub struct SidecarHeader {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub segment_id: u32,
+    pub n_hands: u64,
+    pub n_events: u64,
+    pub n_player_hands: u64,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<SidecarHeader>() == 48);
+
+impl SidecarHeader {
+    #[inline]
+    pub fn from_segment_header(
+        seg: &SegmentHeader,
+        magic: [u8; 8],
+        version: u32,
+        flags: u32,
+    ) -> Self {
+        Self {
+            magic,
+            version,
+            segment_id: seg.segment_id,
+            n_hands: seg.n_hands,
+            n_events: seg.n_events,
+            n_player_hands: seg.n_player_hands,
+            flags,
+            reserved: 0,
+        }
+    }
+
+    #[inline]
+    pub fn matches_segment(
+        &self,
+        seg: &SegmentHeader,
+        expected_magic: [u8; 8],
+        expected_version: u32,
+    ) -> bool {
+        self.magic == expected_magic
+            && self.version == expected_version
+            && self.segment_id == seg.segment_id
+            && self.n_hands == seg.n_hands
+            && self.n_events == seg.n_events
+            && self.n_player_hands == seg.n_player_hands
+    }
+}
+
+/// Bitflags packed into the high byte of [`SeatPacked`] for O(1) hot-loop checks
+/// without touching `preflop_flags` or decompressing `player_hands.zst`.
+pub mod seat_hot_flags {
+    pub const SAW_FLOP: u8 = 1 << 0;
+    pub const HAS_HOLE: u8 = 1 << 1;
+    pub const WENT_TO_SD: u8 = 1 << 2;
+    pub const WON_ANY_POT: u8 = 1 << 3;
+    pub const WON_AT_SD: u8 = 1 << 4;
+    pub const VPIP: u8 = 1 << 5;
+    pub const PFR: u8 = 1 << 6;
+    pub const WWSF_WON: u8 = 1 << 7;
+}
+
+/// Compact 4-byte packed seat descriptor stored in Section A of `hand_seats_hot.bin`:
+/// - bits `0..8`: `seat_idx` (`u8`)
+/// - bits `8..16`: `position` (`u8`, preserving `STRADDLE_POS_BIT`)
+/// - bits `16..24`: `hole_len` (`u8`)
+/// - bits `24..32`: `flags` (`u8`, see [`seat_hot_flags`])
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Pod, Zeroable)]
+pub struct SeatPacked(pub u32);
+
+const _: () = assert!(std::mem::size_of::<SeatPacked>() == 4);
+
+impl SeatPacked {
+    #[inline]
+    pub const fn new(seat_idx: u8, position: u8, hole_len: u8, flags: u8) -> Self {
+        Self(
+            (seat_idx as u32)
+                | ((position as u32) << 8)
+                | ((hole_len as u32) << 16)
+                | ((flags as u32) << 24),
+        )
+    }
+
+    #[inline]
+    pub const fn from_player_hand(rec: &PlayerHandRec) -> Self {
+        let pf = rec.preflop_flags;
+        let mut flags = 0u8;
+        if (pf & crate::pf_flags::SAW_FLOP) != 0 {
+            flags |= seat_hot_flags::SAW_FLOP;
+        }
+        if rec.hole_len > 0 || (pf & crate::pf_flags::HAS_HOLE_CARDS) != 0 {
+            flags |= seat_hot_flags::HAS_HOLE;
+        }
+        if (pf & crate::pf_flags::WENT_TO_SD) != 0 {
+            flags |= seat_hot_flags::WENT_TO_SD;
+        }
+        if (pf & crate::pf_flags::WON_ANY_POT) != 0 {
+            flags |= seat_hot_flags::WON_ANY_POT;
+        }
+        if (pf & crate::pf_flags::WON_AT_SD) != 0 {
+            flags |= seat_hot_flags::WON_AT_SD;
+        }
+        if (pf & crate::pf_flags::VPIP) != 0 {
+            flags |= seat_hot_flags::VPIP;
+        }
+        if (pf & crate::pf_flags::PFR) != 0 {
+            flags |= seat_hot_flags::PFR;
+        }
+        if (pf & crate::pf_flags::WWSF_WON) != 0 {
+            flags |= seat_hot_flags::WWSF_WON;
+        }
+        Self::new(rec.seat_idx, rec.position, rec.hole_len, flags)
+    }
+
+    #[inline]
+    pub const fn seat_idx(self) -> u8 {
+        (self.0 & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn position(self) -> u8 {
+        ((self.0 >> 8) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn hole_len(self) -> u8 {
+        ((self.0 >> 16) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn flags(self) -> u8 {
+        ((self.0 >> 24) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub const fn saw_flop(self) -> bool {
+        (self.flags() & seat_hot_flags::SAW_FLOP) != 0
+    }
+
+    #[inline]
+    pub const fn has_hole(self) -> bool {
+        (self.flags() & seat_hot_flags::HAS_HOLE) != 0
+    }
+
+    #[inline]
+    pub const fn went_to_sd(self) -> bool {
+        (self.flags() & seat_hot_flags::WENT_TO_SD) != 0
+    }
+
+    #[inline]
+    pub const fn won_any_pot(self) -> bool {
+        (self.flags() & seat_hot_flags::WON_ANY_POT) != 0
+    }
+
+    #[inline]
+    pub const fn won_at_sd(self) -> bool {
+        (self.flags() & seat_hot_flags::WON_AT_SD) != 0
+    }
+
+    #[inline]
+    pub const fn vpip(self) -> bool {
+        (self.flags() & seat_hot_flags::VPIP) != 0
+    }
+
+    #[inline]
+    pub const fn pfr(self) -> bool {
+        (self.flags() & seat_hot_flags::PFR) != 0
+    }
+
+    #[inline]
+    pub const fn wwsf_won(self) -> bool {
+        (self.flags() & seat_hot_flags::WWSF_WON) != 0
+    }
+}
+
+/// 24-byte financial/stack seat record stored in Section B of `hand_seats_hot.bin`.
+/// Naturally 8-byte aligned; paged in only when queries inspect financial/graph/stack fields.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Pod, Zeroable)]
+pub struct SeatFinRec {
+    pub net_units: i64,
+    pub ev_net_units: i64,
+    pub starting_stack: i64,
+}
+
+const _: () = assert!(std::mem::size_of::<SeatFinRec>() == 24);
+
+impl SeatFinRec {
+    #[inline]
+    pub const fn from_player_hand(rec: &PlayerHandRec) -> Self {
+        Self {
+            net_units: rec.net_units,
+            ev_net_units: rec.ev_net_units,
+            starting_stack: rec.starting_stack,
+        }
+    }
+}
+
 impl SegmentHeader {
     #[inline]
     pub fn bloom_insert(&mut self, player_id: u64) {

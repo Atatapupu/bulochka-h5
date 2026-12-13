@@ -3285,6 +3285,17 @@ impl MetaStore {
         Ok(self.has_player_summary_table)
     }
 
+    /// Maximum `player_id` currently in `meta.sqlite::players` (O(1) PK index lookup).
+    pub fn max_player_id(&self) -> Result<u64> {
+        let conn = self.conn();
+        let max_id: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(player_id), 0) FROM players",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(max_id.max(0) as u64)
+    }
+
     pub fn count_player_summaries(&self) -> Result<u64> {
         if !self.has_player_summary_table {
             return Ok(0);
