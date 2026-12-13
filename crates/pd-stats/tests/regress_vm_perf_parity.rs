@@ -3,16 +3,17 @@ use pd_model::{
     canonicalize_and_verify, ActionKind, BoardSet, CanonicalHand, Card, Currency, GameFormat,
     GameType, HoleCards, Position, RawEvent, RawParsedHand, RawSeat, Room, Street, UNIT_SCALE,
 };
-use pd_stats::builtin_pack::canonical_pack;
+use pd_stats::builtin_pack::{canonical_pack, portrait_cubes_pack};
 use pd_stats::decisions_sidecar::{
-    ensure_decisions_sidecars, ensure_decisions_sidecars_cancellable, DECISIONS_EV_FILENAME,
-    DECISIONS_HOT_FILENAME, DECISIONS_NUM_FILENAME,
+    debug_classify_sidecar_mode, ensure_decisions_sidecars, ensure_decisions_sidecars_cancellable,
+    DECISIONS_EV_FILENAME, DECISIONS_HOT_FILENAME, DECISIONS_LINES_FILENAME,
+    DECISIONS_NUM_FILENAME,
 };
 use pd_stats::query::{AliasMember, AllInMode, QueryFilter, StackBasis, StackFilter, Subject};
 use pd_stats::vm::{
-    pos_bit, ActionMask, ArithExpr, CmpOp, ExpressionStatDef, LineAnchor, LinePattern,
-    MultiSubjectQuery, NumericField, PlainStatDef, Pred, StatEngine, StatRegistry,
-    StatResult, StatScope,
+    pos_bit, ActionMask, ArithExpr, CmpOp, ExpressionStatDef, LineAction, LineActor, LineAnchor,
+    LinePattern, LineStep, MultiSubjectQuery, NumericField, PlainStatDef, Pred, StatEngine,
+    StatRegistry, StatResult, StatScope,
 };
 use pd_storage::Database;
 use std::collections::HashMap;
@@ -887,13 +888,14 @@ fn vm2_and_decisions_sidecar_exact_parity_across_modes_and_subjects() {
 
     // 4a. Default `ensure_decisions_sidecars` builds lean `decisions_hot.bin` + `decisions_ev.bin` (`num_bytes == 0`)!
     // Verify `HotDecisionsOnly` popup & compact per-player work with ZERO `decisions_num.bin` on disk!
-    let lean_stats = ensure_decisions_sidecars(&db).expect("build lean hot+ev sidecars");
+    let lean_stats = ensure_decisions_sidecars(&db).expect("build lean hot+ev+lines sidecars");
     assert_eq!(lean_stats.segments_built, db.segments().len());
-    assert!(lean_stats.hot_bytes > 0 && lean_stats.ev_bytes > 0);
+    assert!(lean_stats.hot_bytes > 0 && lean_stats.ev_bytes > 0 && lean_stats.lines_bytes > 0);
     assert_eq!(lean_stats.num_bytes, 0, "default build must stay lean without decisions_num.bin");
     assert!(lean_stats.total_decisions > 0);
     for seg in db.segments() {
         assert!(seg.dir().join(DECISIONS_EV_FILENAME).exists());
+        assert!(seg.dir().join(DECISIONS_LINES_FILENAME).exists());
         assert!(!seg.dir().join(DECISIONS_NUM_FILENAME).exists());
     }
     let hot_ev_only_ids = [
@@ -1318,4 +1320,516 @@ fn ws2_bughunt_regressions_nonraising_raise_synthesized_fold_and_mixed_multi_sub
     ensure_decisions_sidecars_cancellable(&db, true, &|| false).expect("build sidecar");
     let idx_sf = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_plain, &sf_ids).unwrap();
     assert_stat_results_exact("synthesized_fold_sidecar_parity", &cold_sf, &idx_sf, true);
+}
+
+#[test]
+fn wave25_lean_ev_v2_and_lines_sidecar_exact_parity_and_mode_classification() {
+    let mut reg = portrait_cubes_pack().registry;
+    reg.merge_from(&canonical_pack());
+
+    // Add expression stats exercising `EVTotalNetBB(..., Flop/Turn/River)` (min_max_street > 0)
+    reg.register_expression(
+        ExpressionStatDef::parse("W25_EV_FROM_FLOP", "EVTotalNetBB(HANDS, Flop)").unwrap(),
+    );
+    reg.register_expression(
+        ExpressionStatDef::parse("W25_EV_FROM_TURN", "EVTotalNetBB(VPIP, Turn)").unwrap(),
+    );
+    reg.register_expression(
+        ExpressionStatDef::parse("W25_EV_FROM_RIVER", "EVTotalNetBB(WTSD, River)").unwrap(),
+    );
+
+    // Add F01-style `SizeToPotBp` sizing bins (must run on Lean `reconstruct_from_lines`!)
+    reg.register_plain(PlainStatDef::count(
+        "W25_FLOP_SZ_SMALL",
+        StatScope::Flop,
+        Pred::and(vec![
+            Pred::ActionIs(ActionMask::BET),
+            Pred::cmp_field(NumericField::SizeToPotBp, CmpOp::Ge, 0.0),
+            Pred::cmp_field(NumericField::SizeToPotBp, CmpOp::Lt, 4000.0),
+        ]),
+        "flop bet <40% pot",
+    ));
+    reg.register_plain(PlainStatDef::count(
+        "W25_FLOP_SZ_BIG",
+        StatScope::Flop,
+        Pred::and(vec![
+            Pred::ActionIs(ActionMask::BET),
+            Pred::cmp_field(NumericField::SizeToPotBp, CmpOp::Ge, 4000.0),
+        ]),
+        "flop bet >=40% pot",
+    ));
+    reg.register_plain(PlainStatDef::count(
+        "W25_CALL_SZ_BP",
+        StatScope::Flop,
+        Pred::and(vec![
+            Pred::ActionIs(ActionMask::CALL),
+            Pred::cmp_field(NumericField::SizeToPotBp, CmpOp::Ge, 2000.0),
+        ]),
+        "flop call size_to_pot_bp >= 2000",
+    ));
+
+    // Add H2N board texture masks + DecisionFullLine + Fold line step + Opener/Aggr/Opp pos (Lean!)
+    reg.register_plain(PlainStatDef::freq(
+        "W25_H2N_BOARD_CBET",
+        StatScope::Flop,
+        Pred::and(vec![
+            Pred::IsPfa,
+            Pred::H2nFlopBoardMask(0xFFFF_FFFF_FFFF_FFFF),
+            Pred::cmp_field(NumericField::ToCallBb, CmpOp::Eq, 0.0),
+        ]),
+        Pred::ActionIs(ActionMask::BET),
+        "H2N flop board mask cbet",
+    ));
+    reg.register_plain(PlainStatDef::freq(
+        "W25_H2N_TURN_RIVER_BOARD",
+        StatScope::River,
+        Pred::and(vec![
+            Pred::H2nTurnBoardMask(0xFFFF_FFFF_FFFF_FFFF),
+            Pred::H2nRiverBoardMask(0xFFFF_FFFF_FFFF_FFFF),
+        ]),
+        Pred::ActionIs(ActionMask(
+            ActionMask::BET.0 | ActionMask::CHECK.0 | ActionMask::CALL.0,
+        )),
+        "H2N turn+river board mask",
+    ));
+    reg.register_plain(PlainStatDef::freq(
+        "W25_DECISION_FULL_LINE",
+        StatScope::Flop,
+        Pred::LineMatch(LinePattern {
+            street: Some(Street::Flop),
+            cross_street: false,
+            anchor: LineAnchor::DecisionFullLine { hero_step_idx: 1 },
+            steps: vec![
+                LineStep::simple(LineActor::AnyOpp, LineAction::Check),
+                LineStep::simple(LineActor::Hero, LineAction::Bet),
+            ],
+        }),
+        Pred::ActionIs(ActionMask::BET),
+        "DecisionFullLine flop X-B",
+    ));
+    reg.register_plain(PlainStatDef::freq(
+        "W25_FOLD_LINE_STEP",
+        StatScope::Preflop,
+        Pred::LineMatch(LinePattern {
+            street: Some(Street::Preflop),
+            cross_street: false,
+            anchor: LineAnchor::Contains,
+            steps: vec![
+                LineStep::simple(LineActor::AnyOpp, LineAction::Fold),
+                LineStep::simple(LineActor::AnyOpp, LineAction::Raise),
+            ],
+        }),
+        Pred::ActionIs(ActionMask(ActionMask::CALL.0 | ActionMask::RAISE.0)),
+        "Preflop fold-then-raise line token",
+    ));
+    reg.register_plain(PlainStatDef::freq(
+        "W25_POS_AND_HERO_NICK",
+        StatScope::Flop,
+        Pred::and(vec![
+            Pred::OpenerPosIn(pos_bit(Position::Co) | pos_bit(Position::Btn) | pos_bit(Position::Hj)),
+            Pred::or(vec![
+                Pred::AggrPosIn(pos_bit(Position::Co) | pos_bit(Position::Btn)),
+                Pred::OppPosIn(pos_bit(Position::Bb) | pos_bit(Position::Sb)),
+            ]),
+            Pred::IsHeroByNickname,
+        ]),
+        Pred::ActionIs(ActionMask(ActionMask::BET.0 | ActionMask::CALL.0)),
+        "OpenerPos + Aggr/OppPos + IsHeroByNickname",
+    ));
+
+    // Add Full-numeric H2N3 stats (must run on `reconstruct_from_lines_plus_num`!)
+    reg.register_plain(PlainStatDef::freq(
+        "W25_FULL_H2N_NUM",
+        StatScope::Flop,
+        Pred::and(vec![
+            Pred::cmp_field(NumericField::OpenToBb, CmpOp::Ge, 2.0),
+            Pred::cmp_field(NumericField::FlopInitialPotBb, CmpOp::Ge, 4.0),
+            Pred::cmp_field(NumericField::MinRaiseToBb, CmpOp::Ge, 1.0),
+            Pred::or(vec![
+                Pred::cmp_field(NumericField::FacingSizeToPotBp, CmpOp::Ge, 0.0),
+                Pred::cmp_field(NumericField::SizePlPotPctBp, CmpOp::Ge, 0.0),
+            ]),
+            Pred::cmp_field(NumericField::RemainingAfterActionBb, CmpOp::Ge, 0.0),
+        ]),
+        Pred::ActionIs(ActionMask(
+            ActionMask::BET.0 | ActionMask::CALL.0 | ActionMask::RAISE.0,
+        )),
+        "Full H2N3 numeric fields",
+    ));
+    reg.register_plain(PlainStatDef::freq(
+        "W25_HOLE_CARD_ONLY",
+        StatScope::Flop,
+        Pred::H2nHandMask {
+            street: Street::Flop,
+            mask: 0xFFFF_FFFF_FFFF_FFFF,
+        },
+        Pred::ActionIs(ActionMask::BET),
+        "Hole-card predicate -> FullReplay",
+    ));
+
+    // 1. Assert exact sidecar mode classification (proves ZERO silent fallback to FullReplay!)
+    let q_empty = QueryFilter::default();
+    let core5 = ["HANDS", "VPIP", "PFR", "BB_PER_100", "EV_BB_PER_100"];
+    assert_eq!(
+        debug_classify_sidecar_mode(&reg, &q_empty, &core5, 0, true),
+        "hand_tags_only",
+        "Wave 2.5: core5 with StatAccumulator (extended=true) must use Lean hand_tags_only!"
+    );
+    assert_eq!(
+        debug_classify_sidecar_mode(&reg, &q_empty, &["HANDS"], 1, true),
+        "hand_tags_only",
+        "Wave 2.5: EvFromFlop(HANDS) with min_max_street=1 must use Lean hand_tags_only!"
+    );
+
+    let canon_reg = canonical_pack();
+    let canon_ids_owned: Vec<String> = canon_reg.all_ids().into_iter().map(String::from).collect();
+    let canon_ids: Vec<&str> = canon_ids_owned.iter().map(String::as_str).collect();
+    assert_eq!(
+        debug_classify_sidecar_mode(&reg, &q_empty, &canon_ids, 0, true),
+        "reconstruct_from_lines",
+        "Wave 2.5: ALL 145 canonical_pack() stats must run on Lean reconstruct_from_lines!"
+    );
+
+    let portrait_reg = portrait_cubes_pack().registry;
+    let portrait_ids_owned: Vec<String> = portrait_reg
+        .all_ids()
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let portrait_ids: Vec<&str> = portrait_ids_owned.iter().map(String::as_str).collect();
+    assert_eq!(
+        debug_classify_sidecar_mode(&reg, &q_empty, &portrait_ids, 0, true),
+        "reconstruct_from_lines",
+        "Wave 2.5: ALL 94 portrait_cubes_pack() stats must run on Lean reconstruct_from_lines!"
+    );
+
+    let b18_ids = [
+        "HANDS",
+        "VPIP",
+        "PFR",
+        "THREEBET",
+        "FOLD_TO_3BET",
+        "CBET_FLOP",
+        "FOLD_TO_CBET_FLOP",
+        "CBET_TURN",
+        "WTSD",
+        "WWSF",
+        "WSD",
+        "BB_PER_100",
+        "EV_BB_PER_100",
+        "RFI_BTN",
+        "RFI_CO",
+        "RFI_SB",
+        "AFQ",
+        "CHECK_RAISE_FLOP",
+        "DONK_FLOP",
+        "SQUEEZE",
+    ];
+    assert_eq!(
+        debug_classify_sidecar_mode(&reg, &q_empty, &b18_ids, 0, true),
+        "reconstruct_from_lines",
+        "Wave 2.5: B18 20 per-player stats must run on Lean reconstruct_from_lines!"
+    );
+
+    let lean_custom_ids = [
+        "W25_EV_FROM_FLOP",
+        "W25_EV_FROM_TURN",
+        "W25_EV_FROM_RIVER",
+        "W25_FLOP_SZ_SMALL",
+        "W25_FLOP_SZ_BIG",
+        "W25_CALL_SZ_BP",
+        "W25_H2N_BOARD_CBET",
+        "W25_H2N_TURN_RIVER_BOARD",
+        "W25_DECISION_FULL_LINE",
+        "W25_FOLD_LINE_STEP",
+        "W25_POS_AND_HERO_NICK",
+    ];
+    assert_eq!(
+        debug_classify_sidecar_mode(&reg, &q_empty, &lean_custom_ids, 3, true),
+        "reconstruct_from_lines",
+        "Wave 2.5: SizeToPotBp + H2nBoardMask + LineMatch + EvFromStreet must run on Lean reconstruct_from_lines!"
+    );
+    assert_eq!(
+        debug_classify_sidecar_mode(&reg, &q_empty, &["W25_FULL_H2N_NUM"], 0, true),
+        "reconstruct_from_lines_plus_num",
+        "Wave 2.5: Full H2N3 numeric stats must use reconstruct_from_lines_plus_num!"
+    );
+    assert_eq!(
+        debug_classify_sidecar_mode(&reg, &q_empty, &["W25_HOLE_CARD_ONLY"], 0, true),
+        "full_replay",
+        "Hole-card predicates must fall back to full_replay!"
+    );
+
+    // 2. Build rich 2-segment DB covering Cash, MTT, PKO, straddle, 3bet H2N15bb all-ins, BB walks, multi-dec XR
+    let tmp = TempDir::new("wave25_lean_lines");
+    let mut db = Database::open_or_create(&tmp.0).expect("open db");
+    let bb = UNIT_SCALE;
+    for seg_i in 0..2u64 {
+        let mut batch = Vec::new();
+        let base_ts = 1_710_000_000 + (seg_i as i64) * 100_000;
+        for k in 0..10u64 {
+            let id = seg_i * 100 + k;
+            let ts = base_ts + (k as i64) * 100;
+            let room = if k % 2 == 0 {
+                Room::PokerStars
+            } else {
+                Room::GGPoker
+            };
+            let fmt = match k % 3 {
+                0 => GameFormat::Cash,
+                1 => GameFormat::Mtt,
+                _ => GameFormat::Pko,
+            };
+            batch.push(build_hand_srp_cbet(id, ts, room, fmt, bb));
+            batch.push(build_hand_3bet_h2n15bb_allin(id, ts + 10, bb));
+            batch.push(build_hand_bb_walk(id, ts + 20, bb));
+            batch.push(build_hand_multi_dec_xr(id, ts + 30, bb));
+            batch.push(build_hand_straddle_and_br(id, ts + 40, bb));
+        }
+        db.ingest_hands(format!("w25_seg{seg_i}.txt"), batch, vec![])
+            .unwrap();
+    }
+
+    let hero_ps = db
+        .resolve_player_id(Room::PokerStars, "HeroA")
+        .unwrap()
+        .unwrap();
+    let hero_gg = db
+        .resolve_player_id(Room::GGPoker, "HeroA")
+        .unwrap()
+        .unwrap();
+    let vil_ps = db
+        .resolve_player_id(Room::PokerStars, "VillainSB")
+        .unwrap()
+        .unwrap();
+
+    let cohort_subj = Subject::cohort(Some("W25Cohort".into()), vec![hero_ps, vil_ps]);
+    let subjects: Vec<(&str, Subject)> = vec![
+        ("pool", Subject::AllPlayers),
+        ("hero", Subject::SinglePlayer(hero_ps)),
+        (
+            "alias",
+            Subject::alias(
+                "HeroAlias",
+                vec![
+                    AliasMember::unbounded(hero_ps),
+                    AliasMember::unbounded(hero_gg),
+                ],
+            ),
+        ),
+        ("cohort", cohort_subj.clone()),
+    ];
+    let q_strict = QueryFilter::default();
+    let q_h2n15 = QueryFilter::default().with_allin_mode(AllInMode::H2n15Bb);
+    let q_start_eff = QueryFilter::default().with_stack_filter(StackFilter::between(
+        StackBasis::StartingEffStack,
+        Some(15.0),
+        Some(100.0),
+    ));
+    let q_dec_eff = QueryFilter::default().with_stack_filter(StackFilter::between(
+        StackBasis::EffStackAtDecision,
+        Some(15.0),
+        Some(90.0),
+    ));
+
+    let mut all_lean_ids: Vec<&str> = Vec::new();
+    all_lean_ids.extend_from_slice(&canon_ids);
+    all_lean_ids.extend_from_slice(&portrait_ids);
+    all_lean_ids.extend_from_slice(&lean_custom_ids);
+
+    // 3. Phase A: Cold ground-truth baselines (ZERO sidecars!)
+    let mut cold_core5 = HashMap::new();
+    let mut cold_lean_all = HashMap::new();
+    let mut cold_full_num = HashMap::new();
+    for (sname, subj) in &subjects {
+        for (fname, qf) in [
+            ("strict", &q_strict),
+            ("h2n15", &q_h2n15),
+            ("start_eff", &q_start_eff),
+        ] {
+            cold_core5.insert(
+                ((*sname).to_string(), fname.to_string()),
+                StatEngine::compute(&db, &reg, subj, qf, &core5).unwrap(),
+            );
+            cold_lean_all.insert(
+                ((*sname).to_string(), fname.to_string()),
+                StatEngine::compute(&db, &reg, subj, qf, &all_lean_ids).unwrap(),
+            );
+        }
+        cold_full_num.insert(
+            (*sname).to_string(),
+            StatEngine::compute(&db, &reg, subj, &q_dec_eff, &["W25_FULL_H2N_NUM", "CBET_FLOP"])
+                .unwrap(),
+        );
+    }
+    let cold_b18_pp =
+        StatEngine::compute_per_player(&db, &reg, &q_strict, &b18_ids, 0, None).unwrap();
+    let cold_ms = StatEngine::compute_multi_subject_cancellable(
+        &db,
+        &reg,
+        &[
+            MultiSubjectQuery {
+                subject: &Subject::AllPlayers,
+                filter: &q_strict,
+            },
+            MultiSubjectQuery {
+                subject: &Subject::SinglePlayer(hero_ps),
+                filter: &q_h2n15,
+            },
+            MultiSubjectQuery {
+                subject: &cohort_subj,
+                filter: &q_start_eff,
+            },
+        ],
+        &all_lean_ids,
+        &|| false,
+    )
+    .unwrap();
+
+    // 4. Phase B: Build LEAN sidecars ONLY (NO decisions_num.bin!) and prove 0-diff bit-exact parity!
+    let lean = ensure_decisions_sidecars(&db).expect("build wave 2.5 lean sidecars");
+    assert_eq!(lean.segments_built, 2);
+    assert!(lean.hot_bytes > 0 && lean.ev_bytes > 0 && lean.lines_bytes > 0);
+    assert_eq!(lean.num_bytes, 0);
+    for seg in db.segments() {
+        assert!(seg.dir().join(DECISIONS_HOT_FILENAME).exists());
+        assert!(seg.dir().join(DECISIONS_EV_FILENAME).exists());
+        assert!(seg.dir().join(DECISIONS_LINES_FILENAME).exists());
+        assert!(!seg.dir().join(DECISIONS_NUM_FILENAME).exists());
+    }
+
+    for (sname, subj) in &subjects {
+        for (fname, qf) in [
+            ("strict", &q_strict),
+            ("h2n15", &q_h2n15),
+            ("start_eff", &q_start_eff),
+        ] {
+            let key = ((*sname).to_string(), fname.to_string());
+            let got_c5 = StatEngine::compute(&db, &reg, subj, qf, &core5).unwrap();
+            assert_stat_results_exact(
+                &format!("w25_lean_core5/{sname}/{fname}"),
+                &cold_core5[&key],
+                &got_c5,
+                true,
+            );
+            let got_all = StatEngine::compute(&db, &reg, subj, qf, &all_lean_ids).unwrap();
+            assert_stat_results_exact(
+                &format!("w25_lean_250stats/{sname}/{fname}"),
+                &cold_lean_all[&key],
+                &got_all,
+                true,
+            );
+            let got_popup = StatEngine::compute_popup_cancellable_with_cache(
+                &db,
+                &reg,
+                subj,
+                qf,
+                &all_lean_ids,
+                &|| false,
+                None,
+            )
+            .unwrap();
+            assert_stat_results_exact(
+                &format!("w25_lean_popup/{sname}/{fname}"),
+                &cold_lean_all[&key],
+                &got_popup,
+                false,
+            );
+        }
+    }
+    // Verify per-player (extended & compact) and multi-subject on Lean sidecars!
+    let lean_b18_pp =
+        StatEngine::compute_per_player(&db, &reg, &q_strict, &b18_ids, 0, None).unwrap();
+    assert_eq!(cold_b18_pp.len(), lean_b18_pp.len());
+    for (pid, cmap) in &cold_b18_pp {
+        assert_stat_results_exact(&format!("w25_lean_b18_pp/{pid}"), cmap, &lean_b18_pp[pid], true);
+    }
+    let compact_ids = ["HANDS", "VPIP", "PFR", "CBET_FLOP", "FOLD_TO_CBET_FLOP", "CHECK_RAISE_FLOP"];
+    let mut compact_pp = StatEngine::compute_per_player_compact_cancellable(
+        &db,
+        &reg,
+        &q_strict,
+        &compact_ids,
+        0,
+        None,
+        &|| false,
+    )
+    .unwrap()
+    .expect("compact per-player");
+    let mut cbuf = Vec::new();
+    for (pid, cmap) in &cold_b18_pp {
+        assert!(compact_pp.take_player_cells(*pid, &mut cbuf));
+        for (i, sid) in compact_ids.iter().enumerate() {
+            assert_eq!(cbuf[i].opps, cmap[*sid].opps, "compact opps mismatch {pid}/{sid}");
+            assert_eq!(cbuf[i].actions, cmap[*sid].actions, "compact actions mismatch {pid}/{sid}");
+        }
+    }
+    let lean_ms = StatEngine::compute_multi_subject_cancellable(
+        &db,
+        &reg,
+        &[
+            MultiSubjectQuery {
+                subject: &Subject::AllPlayers,
+                filter: &q_strict,
+            },
+            MultiSubjectQuery {
+                subject: &Subject::SinglePlayer(hero_ps),
+                filter: &q_h2n15,
+            },
+            MultiSubjectQuery {
+                subject: &cohort_subj,
+                filter: &q_start_eff,
+            },
+        ],
+        &all_lean_ids,
+        &|| false,
+    )
+    .unwrap();
+    for qi in 0..3 {
+        assert_stat_results_exact(&format!("w25_lean_ms/q{qi}"), &cold_ms[qi], &lean_ms[qi], true);
+    }
+
+    // 5. Phase C: Build FULL sidecar (+ decisions_num.bin v2) and assert 0-diff parity on H2N3 full numeric stats!
+    let full = ensure_decisions_sidecars_cancellable(&db, true, &|| false)
+        .expect("build wave 2.5 full sidecar");
+    assert!(full.num_bytes > 0);
+    for (sname, subj) in &subjects {
+        let got_num = StatEngine::compute(
+            &db,
+            &reg,
+            subj,
+            &q_dec_eff,
+            &["W25_FULL_H2N_NUM", "CBET_FLOP"],
+        )
+        .unwrap();
+        assert_stat_results_exact(
+            &format!("w25_full_h2n_num/{sname}"),
+            &cold_full_num[*sname],
+            &got_num,
+            true,
+        );
+    }
+
+    // 6. Phase D: Corrupt `decisions_lines.bin` on seg0 and `decisions_ev.bin` on seg1 -> clean exact fallback!
+    fs::write(
+        db.segments()[0].dir().join(DECISIONS_LINES_FILENAME),
+        b"TRUNCATED_BAD_LINES",
+    )
+    .unwrap();
+    fs::write(
+        db.segments()[1].dir().join(DECISIONS_EV_FILENAME),
+        b"TRUNCATED_BAD_EV",
+    )
+    .unwrap();
+    drop(db);
+    let reopened = Database::open_read_only(&tmp.0).expect("reopen after corruption");
+    let after_corrupt =
+        StatEngine::compute(&reopened, &reg, &Subject::AllPlayers, &q_strict, &all_lean_ids)
+            .unwrap();
+    assert_stat_results_exact(
+        "w25_corrupt_lines_ev_fallback",
+        &cold_lean_all[&("pool".into(), "strict".into())],
+        &after_corrupt,
+        true,
+    );
 }

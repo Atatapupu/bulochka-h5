@@ -5485,6 +5485,9 @@ pub(crate) struct DecisionCtx {
     pub actor_net_invested_before: Units,
     pub ev_from_node_units: Units,
     pub net_from_node_units: Units,
+    /// Precomputed 0-ULP `SizeToPotBp` fallback when `pot_before == 0` (Lean `decisions_lines.bin` hydration).
+    /// Always `f64::NAN` during full replay.
+    pub size_to_pot_bp_cached: f64,
 }
 
 const PREV_HAS_CHECK: u8 = 1 << 0;
@@ -6967,49 +6970,6 @@ impl MultiSeatScratch {
         out
     }
 
-    pub(crate) fn with_seat_scratch_mut<R, F: FnOnce(&mut HandScratch) -> R>(
-        &mut self,
-        seat_idx: u8,
-        need_after_hero_fold: bool,
-        f: F,
-    ) -> R {
-        let s = seat_idx as usize;
-        let slot = &mut self.seats[s];
-        std::mem::swap(&mut self.scratch.decisions, &mut slot.decisions);
-        self.scratch.hero_street_actions = slot.hero_street_actions;
-        self.scratch.hero_street_len = slot.hero_street_len;
-        self.scratch.hero_net_invested_at_street = slot.hero_net_invested_at_street;
-        self.scratch.acted_pre = slot.acted_pre;
-        self.scratch.acted_flop = slot.acted_flop;
-        self.scratch.vpip = slot.vpip;
-        self.scratch.pfr = slot.pfr;
-        self.scratch.saw_flop = slot.saw_flop;
-        self.scratch.saw_turn = slot.saw_turn;
-        self.scratch.saw_river = slot.saw_river;
-        self.scratch.went_to_sd = slot.went_to_sd;
-        self.scratch.is_walk = slot.is_walk;
-        self.scratch.hero_had_allin = slot.hero_had_allin;
-        self.scratch.hero_posted_straddle = slot.hero_posted_straddle;
-        self.scratch.starting_eff_stack = slot.starting_eff_stack;
-        self.scratch.first_dec_own_stack = slot.first_dec_own_stack;
-        self.scratch.first_dec_eff_stack = slot.first_dec_eff_stack;
-        self.scratch.first_dec_eff_vpip = slot.first_dec_eff_vpip;
-        self.scratch.first_dec_pairwise = slot.first_dec_pairwise;
-        let saved_opener = self.scratch.opener_seat;
-        let saved_pfa = self.scratch.pfa_seat;
-        if !need_after_hero_fold && slot.early_stopped_on_fold {
-            self.scratch.opener_seat = slot.fold_opener_seat;
-            self.scratch.pfa_seat = slot.fold_pfa_seat;
-        }
-
-        let out = f(&mut self.scratch);
-
-        self.scratch.opener_seat = saved_opener;
-        self.scratch.pfa_seat = saved_pfa;
-        std::mem::swap(&mut self.scratch.decisions, &mut self.seats[s].decisions);
-        out
-    }
-
     /// Ultra-fast single-pass hand-flags-only replay for batches containing ONLY exact `Hand`-scope
     /// flag stats (`HANDS`, `VPIP`, `PFR`, `WTSD`, `WWSF`, `WSD`, `BB/100`, `EV BB/100`).
     /// Skips all `DecisionCtx`, `LineToken`, sizing, and position calculations while matching
@@ -8179,6 +8139,7 @@ fn replay_events_core<S: ReplaySink>(
                 actor_net_invested_before: hero_net_inv_before,
                 ev_from_node_units,
                 net_from_node_units,
+                size_to_pot_bp_cached: f64::NAN,
             };
             sink.push_decision(
                 scratch,
@@ -8996,13 +8957,15 @@ impl<'a> EvalView<'a> {
                 }
             }),
             NumericField::SizeToPotBp => self.dec.map_or(0.0, |d| {
-                let num = if d.effective_amount > 0 {
-                    d.effective_amount
-                } else {
-                    d.amount
-                };
                 if d.pot_before > 0 {
+                    let num = if d.effective_amount > 0 {
+                        d.effective_amount
+                    } else {
+                        d.amount
+                    };
                     (num as f64) * 10_000.0 / (d.pot_before as f64)
+                } else if !d.size_to_pot_bp_cached.is_nan() {
+                    d.size_to_pot_bp_cached
                 } else {
                     0.0
                 }
@@ -11038,14 +11001,60 @@ fn arith_needs_after_hero_fold(expr: &ArithExpr) -> bool {
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum SidecarExecMode {
     /// Exact Hand-scope tag-only batch (`HANDS`, `VPIP`, `PFR`, `WTSD`, `WWSF`, `WSD`, `BB/100`, `EV BB/100`):
-    /// reads ONLY `seats_hot` (+ `seats_fin` when EV/winrate/stack filter needed).
+    /// reads ONLY `seats_hot` + `seats_fin` (+ `seats_ev` from `decisions_ev.bin` v2 when `A::NEEDS_EXTENDED` or `StartingEffStack` filter).
     HandTagsOnly,
-    /// Exact Hand + Decision tags-only batch (no LineMatch, no NumericBand/FastMulCmp, no EVFromNode/Street, no overlays).
+    /// Exact Hand + Decision tags-only batch (no LineMatch, no NumericBand/FastMulCmp, no decision-stack filter):
+    /// reads `decisions_hot.bin` (+ `decisions_ev.bin` v2 when `A::NEEDS_EV || A::NEEDS_EXTENDED`).
     HotDecisionsOnly,
-    /// Exact Hand + Decision tags + supported numeric bands / FastMulCmp / decision stack filters / EVFromNode via `decisions_num.bin`.
+    /// Exact Hand + Decision tags + supported numeric bands / FastMulCmp / decision stack filters via `decisions_num.bin`.
     HotDecisionsPlusNumeric,
-    /// Requires full event replay (LineMatch, H2nBoardMask, H2nHandMask, Mean, exotic ArithCmp, EVFromStreet, overlays).
+    /// Exact Lean `HandScratch` reconstruction from `decisions_hot.bin` + `decisions_ev.bin` v2 + `decisions_lines.bin` v1:
+    /// supports `LineMatch` (non-sizing), `HeroStreetLine`, `FirstBettorRole`, `Pred::Or`, `IsCash`/`IsTournament`/`IsPko`,
+    /// `VpipH2n`, `H2nFlop/Turn/RiverBoardMask`, `OpenerPosIn`/`AggrPosIn`/`OppPosIn`, `SizeToPotBp` (0-ULP),
+    /// `ToCallBb` vs `0.0`, `Mean`, `per_stat_filter` (without hole cards / decision-stack filters).
+    ReconstructFromLines,
+    /// Exact Full `HandScratch` reconstruction from `decisions_hot.bin` + `decisions_ev.bin` v2 + `decisions_lines.bin` v1 + `decisions_num.bin` v2:
+    /// supports ALL non-hole-card / non-token-sizing predicates, ALL H2N3 numeric fields, AND decision stack filters.
+    ReconstructFromLinesPlusNum,
+    /// Requires full event replay (hole-card predicates, token-sizing `LineStep`s, overlays, `TimeMs`/`BountyUnits`).
     FullReplay,
+}
+
+impl SidecarExecMode {
+    #[inline]
+    pub(crate) fn merge(self, other: Self) -> Self {
+        use SidecarExecMode::*;
+        match (self, other) {
+            (FullReplay, _) | (_, FullReplay) => FullReplay,
+            (ReconstructFromLinesPlusNum, _) | (_, ReconstructFromLinesPlusNum) => {
+                ReconstructFromLinesPlusNum
+            }
+            (ReconstructFromLines, HotDecisionsPlusNumeric)
+            | (HotDecisionsPlusNumeric, ReconstructFromLines) => ReconstructFromLinesPlusNum,
+            (ReconstructFromLines, _) | (_, ReconstructFromLines) => ReconstructFromLines,
+            (HotDecisionsPlusNumeric, _) | (_, HotDecisionsPlusNumeric) => HotDecisionsPlusNumeric,
+            (HotDecisionsOnly, _) | (_, HotDecisionsOnly) => HotDecisionsOnly,
+            (HandTagsOnly, HandTagsOnly) => HandTagsOnly,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_reconstruct(self) -> bool {
+        matches!(
+            self,
+            Self::ReconstructFromLines | Self::ReconstructFromLinesPlusNum
+        )
+    }
+}
+
+#[inline]
+pub(crate) fn filter_needs_dec_num_stacks(filter: &CompiledFilter) -> bool {
+    filter.all_stack_filters.iter().any(|sf| {
+        !matches!(
+            sf.basis,
+            StackBasis::StartingOwnStack | StackBasis::StartingEffStack
+        )
+    })
 }
 
 #[inline]
@@ -11086,6 +11095,201 @@ pub(crate) fn field_supported_by_dec_num_sidecar(field: NumericField) -> bool {
             | NumericField::NShortAllins
             | NumericField::HeroPreflopRaiseLevel
     )
+}
+
+#[inline]
+pub(crate) fn field_supported_by_reconstruct_lines(field: NumericField) -> bool {
+    matches!(
+        field,
+        NumericField::OneBb
+            | NumericField::BbUnits
+            | NumericField::SbBb
+            | NumericField::AnteBb
+            | NumericField::StraddleBb
+            | NumericField::NPlayers
+            | NumericField::TableMax
+            | NumericField::BuyinCents
+            | NumericField::StartingStackBb
+            | NumericField::StartingEffStackBb
+            | NumericField::NetBb
+            | NumericField::EvNetBb
+            | NumericField::EvFromNodeBb
+            | NumericField::NetCurrency
+            | NumericField::EvNetCurrency
+            | NumericField::ActionNumOnStreet
+            | NumericField::NBets
+            | NumericField::NCallers
+            | NumericField::NChecked
+            | NumericField::NShortAllins
+            | NumericField::NLimpers
+            | NumericField::PreflopRaises
+            | NumericField::HeroPreflopRaiseLevel
+            | NumericField::NStreet
+            | NumericField::NStreetActive
+            | NumericField::NActiveWithChips
+            | NumericField::NLeft
+            | NumericField::NFlop
+            | NumericField::NFlopActive
+            | NumericField::NTurn
+            | NumericField::NTurnActive
+            | NumericField::NRiver
+            | NumericField::NRiverActive
+            | NumericField::NbFlop
+            | NumericField::NbTurn
+            | NumericField::NbRiver
+            | NumericField::StreetIdx
+            | NumericField::SizeToPotBp
+    )
+}
+
+#[inline]
+pub(crate) fn field_supported_by_reconstruct_plus_num(field: NumericField) -> bool {
+    field_supported_by_reconstruct_lines(field)
+        || field_supported_by_dec_num_sidecar(field)
+        || matches!(
+            field,
+            NumericField::FlopInitialPotBb
+                | NumericField::TurnInitialPotBb
+                | NumericField::RiverInitialPotBb
+                | NumericField::TotalStreetBetBb
+                | NumericField::EffectiveTotalStreetBetBb
+                | NumericField::PrevBetIncrementBb
+                | NumericField::OpenToBb
+                | NumericField::MinRaiseToBb
+                | NumericField::MinRaiseAddBb
+                | NumericField::SizeToPotPct
+                | NumericField::SizeToPrevActionBp
+                | NumericField::SizePlPotPctBp
+                | NumericField::RaiseMultipleX
+                | NumericField::FacingSizeToPotBp
+                | NumericField::FacingSizeToInitialPotBp
+                | NumericField::FacingSizeToPrevActionBp
+                | NumericField::FacingEffectiveBetBb
+                | NumericField::RemainingAfterActionBb
+                | NumericField::HeroInvestedBeforeBb
+        )
+}
+
+fn arith_fields_ok(expr: &ArithExpr, allow_num: bool) -> bool {
+    match expr {
+        ArithExpr::Const(_) => true,
+        ArithExpr::Field(f) => {
+            if allow_num {
+                field_supported_by_reconstruct_plus_num(*f)
+            } else {
+                field_supported_by_reconstruct_lines(*f)
+            }
+        }
+        ArithExpr::Neg(a) | ArithExpr::Abs(a) => arith_fields_ok(a, allow_num),
+        ArithExpr::Add(a, b)
+        | ArithExpr::Sub(a, b)
+        | ArithExpr::Mul(a, b)
+        | ArithExpr::Div(a, b)
+        | ArithExpr::Min(a, b)
+        | ArithExpr::Max(a, b) => arith_fields_ok(a, allow_num) && arith_fields_ok(b, allow_num),
+    }
+}
+
+fn pred_ok_for_reconstruct(pred: &Pred, allow_num: bool) -> bool {
+    match pred {
+        Pred::True | Pred::False => true,
+        Pred::And(items) | Pred::Or(items) => {
+            items.iter().all(|p| pred_ok_for_reconstruct(p, allow_num))
+        }
+        Pred::Not(inner) => pred_ok_for_reconstruct(inner, allow_num),
+        Pred::ArithCmp { lhs, op: _, rhs } => {
+            if !allow_num
+                && matches!(
+                    (lhs, rhs),
+                    (ArithExpr::Field(NumericField::ToCallBb), ArithExpr::Const(v))
+                        | (ArithExpr::Const(v), ArithExpr::Field(NumericField::ToCallBb))
+                        if *v == 0.0
+                )
+            {
+                return true;
+            }
+            arith_fields_ok(lhs, allow_num) && arith_fields_ok(rhs, allow_num)
+        }
+        Pred::LineMatch(pat) => !pat.steps.iter().any(LineStep::needs_numeric_details),
+        Pred::PostflopCategoryIn(_)
+        | Pred::HandClassIn(_)
+        | Pred::Combo169In(_)
+        | Pred::HasFlushDraw
+        | Pred::HasOesd
+        | Pred::HasGutshot
+        | Pred::H2nHandMask { .. } => false,
+        Pred::ActionIs(_)
+        | Pred::StreetIs(_)
+        | Pred::IsStrictAllIn
+        | Pred::IsH2nAllIn
+        | Pred::IsEffectiveAllIn
+        | Pred::IsModeAllIn
+        | Pred::IsFullRaise
+        | Pred::IsIncompleteAllIn
+        | Pred::RaiseAvail
+        | Pred::NaiRaiseAvail
+        | Pred::FullRaiseAvail
+        | Pred::CallIsAllIn
+        | Pred::FacingAllIn
+        | Pred::FacingShortAllIn
+        | Pred::HeroPosIn(_)
+        | Pred::OpenerPosIn(_)
+        | Pred::AggrPosIn(_)
+        | Pred::OppPosIn(_)
+        | Pred::IsIpAll
+        | Pred::IsOopAll
+        | Pred::IsIpVpiped
+        | Pred::IsOopVpiped
+        | Pred::IsRelMid
+        | Pred::IsHuStreet
+        | Pred::IsHuActive
+        | Pred::IsHuTable
+        | Pred::IsSbOnBtn
+        | Pred::IsHeroByNickname
+        | Pred::Walk
+        | Pred::ActedPre
+        | Pred::Vpip
+        | Pred::Pfr
+        | Pred::VpipH2n
+        | Pred::SawFlop
+        | Pred::ActedFlop
+        | Pred::SawTurn
+        | Pred::SawRiver
+        | Pred::WentToSd
+        | Pred::Wtsd
+        | Pred::WonAnyPot
+        | Pred::WonAtSd
+        | Pred::LostAtSd
+        | Pred::WonNetPositive
+        | Pred::AllInHand
+        | Pred::HasHoleCards
+        | Pred::IsCash
+        | Pred::IsTournament
+        | Pred::IsPko
+        | Pred::Unopened
+        | Pred::OpenFirstIn
+        | Pred::PotTypeIs(_)
+        | Pred::IsPfa
+        | Pred::PfaIn
+        | Pred::PfaBefore
+        | Pred::PfaAllIn
+        | Pred::AggrIsPfa
+        | Pred::AggrIsAllIn
+        | Pred::HeroActedBeforeOnStreet
+        | Pred::HeroLastActionOnStreet
+        | Pred::LastNonFoldActionOnStreet
+        | Pred::NoRaiseBeforeOnStreet
+        | Pred::IsFirstRaiseOnStreet
+        | Pred::HeroPrevOnStreet(_)
+        | Pred::HeroStreetLine { .. }
+        | Pred::FirstBettorRole { .. }
+        | Pred::BoardTextureAll(_)
+        | Pred::BoardTextureAny(_)
+        | Pred::BoardTextureNone(_)
+        | Pred::H2nFlopBoardMask(_)
+        | Pred::H2nTurnBoardMask(_)
+        | Pred::H2nRiverBoardMask(_) => true,
+    }
 }
 
 pub(crate) struct CompiledPlainStat {
@@ -11235,6 +11439,9 @@ pub(crate) struct CompiledBatch {
     pub sidecar_all_hand_exact: bool,
     pub sidecar_all_dec_tag_exact: bool,
     pub sidecar_all_dec_num_supported: bool,
+    pub sidecar_reconstruct_lines_ok: bool,
+    pub sidecar_reconstruct_plus_num_ok: bool,
+    pub any_per_stat_num_stack_filter: bool,
     pub has_any_dec_stat: bool,
     #[allow(dead_code)]
     pub min_max_street: u8,
@@ -11322,9 +11529,12 @@ impl CompiledBatch {
         let mut only_acted_pre_vpip_pfr = min_max_street == 0 && !defs.is_empty();
         let mut acted_pre_needs_saw_flop = false;
         let mut acted_pre_needs_pfr = false;
-        let mut sidecar_all_hand_exact = min_max_street == 0;
-        let mut sidecar_all_dec_tag_exact = min_max_street == 0;
-        let mut sidecar_all_dec_num_supported = min_max_street == 0;
+        let mut sidecar_all_hand_exact = true;
+        let mut sidecar_all_dec_tag_exact = true;
+        let mut sidecar_all_dec_num_supported = true;
+        let mut sidecar_reconstruct_lines_ok = true;
+        let mut sidecar_reconstruct_plus_num_ok = true;
+        let mut any_per_stat_num_stack_filter = false;
 
         let mut dec_pf_intersection: u64 = u64::MAX;
         let mut min_board_intersection: u8 = u8::MAX;
@@ -11387,12 +11597,47 @@ impl CompiledBatch {
             let per_stat_dec_stack = per_stat_filter
                 .as_ref()
                 .is_some_and(CompiledFilter::has_decision_stack_filter);
+            if per_stat_filter
+                .as_ref()
+                .is_some_and(filter_needs_dec_num_stacks)
+            {
+                any_per_stat_num_stack_filter = true;
+            }
             if per_stat_dec_stack {
                 any_per_stat_dec_stack_filter = true;
                 replay_opts.max_street = 3;
                 replay_opts.need_after_hero_fold |= per_stat_filter
                     .as_ref()
                     .is_some_and(CompiledFilter::needs_starting_eff_stack);
+            }
+
+            if sidecar_reconstruct_lines_ok {
+                let mean_ok = match def.value_mode {
+                    StatValueMode::Mean { field, .. } => {
+                        field_supported_by_reconstruct_lines(field)
+                    }
+                    _ => true,
+                };
+                if !mean_ok
+                    || !pred_ok_for_reconstruct(&def.opp, false)
+                    || !pred_ok_for_reconstruct(&def.act, false)
+                {
+                    sidecar_reconstruct_lines_ok = false;
+                }
+            }
+            if sidecar_reconstruct_plus_num_ok {
+                let mean_ok = match def.value_mode {
+                    StatValueMode::Mean { field, .. } => {
+                        field_supported_by_reconstruct_plus_num(field)
+                    }
+                    _ => true,
+                };
+                if !mean_ok
+                    || !pred_ok_for_reconstruct(&def.opp, true)
+                    || !pred_ok_for_reconstruct(&def.act, true)
+                {
+                    sidecar_reconstruct_plus_num_ok = false;
+                }
             }
 
             scan_pred_replay_opts(&def.opp, def.scope, &mut replay_opts);
@@ -11943,6 +12188,11 @@ impl CompiledBatch {
             0
         };
 
+        if needs_hole_cards || (replay_opts.line_mask & (1u8 << 5)) != 0 {
+            sidecar_reconstruct_lines_ok = false;
+            sidecar_reconstruct_plus_num_ok = false;
+        }
+
         Self {
             stats,
             hand_hot,
@@ -11961,6 +12211,9 @@ impl CompiledBatch {
             sidecar_all_hand_exact,
             sidecar_all_dec_tag_exact,
             sidecar_all_dec_num_supported,
+            sidecar_reconstruct_lines_ok,
+            sidecar_reconstruct_plus_num_ok,
+            any_per_stat_num_stack_filter,
             has_any_dec_stat,
             min_max_street,
             replay_req_pf_flags,
@@ -11982,30 +12235,45 @@ impl CompiledBatch {
         global_filter: &CompiledFilter,
         apply_overlays: bool,
     ) -> SidecarExecMode {
-        if apply_overlays
-            || self.needs_hole_cards
-            || global_filter.only_with_hole_cards
-            || !self.sidecar_all_hand_exact
-        {
+        if apply_overlays || self.needs_hole_cards || global_filter.only_with_hole_cards {
             return SidecarExecMode::FullReplay;
         }
-        if !self.has_any_dec_stat {
-            if global_filter.has_decision_stack_filter() {
+        let needs_num_stacks = filter_needs_dec_num_stacks(global_filter);
+        // Tier 1 & 2 (Lean direct tag paths — fastest, zero HandScratch hydration):
+        if self.sidecar_all_hand_exact {
+            if !self.has_any_dec_stat {
+                if !needs_num_stacks && !global_filter.has_decision_stack_filter() {
+                    return SidecarExecMode::HandTagsOnly;
+                }
+                if !global_filter.has_decision_stack_filter() {
+                    return SidecarExecMode::HotDecisionsPlusNumeric;
+                }
+                if self.sidecar_reconstruct_plus_num_ok {
+                    return SidecarExecMode::ReconstructFromLinesPlusNum;
+                }
                 return SidecarExecMode::FullReplay;
             }
-            if A::NEEDS_EXTENDED {
-                return SidecarExecMode::HotDecisionsPlusNumeric;
+            if self.sidecar_all_dec_tag_exact
+                && !needs_num_stacks
+                && !global_filter.has_decision_stack_filter()
+            {
+                return SidecarExecMode::HotDecisionsOnly;
             }
-            return SidecarExecMode::HandTagsOnly;
         }
-        if self.sidecar_all_dec_tag_exact
-            && !global_filter.has_decision_stack_filter()
-            && !A::NEEDS_EXTENDED
+        // Tier 3 (Lean HandScratch reconstruction from decisions_lines.bin — works on Lean AND Full!):
+        if self.sidecar_reconstruct_lines_ok
+            && !needs_num_stacks
+            && !self.any_per_stat_num_stack_filter
         {
-            return SidecarExecMode::HotDecisionsOnly;
+            return SidecarExecMode::ReconstructFromLines;
         }
-        if self.sidecar_all_dec_num_supported {
+        // Tier 4 (Full direct tag + numeric band path — zero HandScratch hydration for wide7000 etc.):
+        if self.sidecar_all_hand_exact && self.sidecar_all_dec_num_supported {
             return SidecarExecMode::HotDecisionsPlusNumeric;
+        }
+        // Tier 5 (Full HandScratch reconstruction from decisions_lines.bin + decisions_num.bin v2):
+        if self.sidecar_reconstruct_plus_num_ok {
+            return SidecarExecMode::ReconstructFromLinesPlusNum;
         }
         SidecarExecMode::FullReplay
     }
@@ -13481,6 +13749,9 @@ where
                                         return Err(StatsError::Cancelled);
                                     }
                                     if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                                        continue;
+                                    }
+                                    if !global_filter.matches_hand_header(hand) {
                                         continue;
                                     }
                                     let range = hot.hand_seat_range(h_idx);
@@ -16088,6 +16359,9 @@ impl StatEngine {
                                         if has_tombstones && tombstoned.contains(&hand.upload_id) {
                                             continue;
                                         }
+                                        if !global_filter.matches_hand_header(hand) {
+                                            continue;
+                                        }
                                         let range = hot.hand_seat_range(h_idx);
                                         for s in range {
                                             let pid = hot_pids[s];
@@ -16720,19 +16994,7 @@ impl StatEngine {
         let mut sidecar_mode = SidecarExecMode::HandTagsOnly;
         for cf in &router.compiled_filters {
             let m = batch.sidecar_mode::<StatAccumulator>(cf, apply_overlays);
-            sidecar_mode = match (sidecar_mode, m) {
-                (SidecarExecMode::FullReplay, _) | (_, SidecarExecMode::FullReplay) => {
-                    SidecarExecMode::FullReplay
-                }
-                (SidecarExecMode::HotDecisionsPlusNumeric, _)
-                | (_, SidecarExecMode::HotDecisionsPlusNumeric) => {
-                    SidecarExecMode::HotDecisionsPlusNumeric
-                }
-                (SidecarExecMode::HotDecisionsOnly, _) | (_, SidecarExecMode::HotDecisionsOnly) => {
-                    SidecarExecMode::HotDecisionsOnly
-                }
-                _ => SidecarExecMode::HandTagsOnly,
-            };
+            sidecar_mode = sidecar_mode.merge(m);
         }
 
         let live_segs: Vec<&SegmentReader> = db
