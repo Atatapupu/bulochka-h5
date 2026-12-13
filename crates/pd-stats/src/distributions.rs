@@ -1,5 +1,7 @@
 use crate::decisions_sidecar::{
-    HotDecRec, SegmentDecisionsSidecar, DECISIONS_HOT_FILENAME, SEAT_FLAG_NEEDS_FULL_REPLAY,
+    CompactLineToken, HandLineMeta, HotDecNumRec, HotDecRec, SegmentDecisionsSidecar,
+    DECISIONS_HOT_FILENAME, DECISIONS_LINES_FILENAME, DECISIONS_NUM_FILENAME,
+    SEAT_FLAG_NEEDS_FULL_REPLAY,
 };
 use crate::drilldown::{DrilldownEntry, HandDrilldownResult, HandSet};
 use crate::error::{Result, StatsError};
@@ -12,15 +14,15 @@ use crate::vm::{
     EventSuperchunkCursor, HandScratch, MultiSeatScratch, PlainStatDef, Pred, ReplayOpts,
     StatAccumulator, StatDef, StatEngine, StatRegistry, StatResult, StatScope, StatValueMode,
     DTAG_HERO_PFR, DTAG_HERO_VPIP, DTAG_IS_MODE_ALLIN, DTAG_IS_PFA, HOT_EXACT_ACT, HOT_EXACT_OPP,
-    HTAG_SAW_FLOP, POOL_EVENT_SUPERCHUNK_BLOCKS, POOL_NORMAL_SEG_MAX_PH, ZERO_PLAYER_HAND_REC,
+    HTAG_SAW_FLOP, POOL_EVENT_SUPERCHUNK_BLOCKS, POOL_NORMAL_SEG_MAX_PH,
 };
 use pd_equity::classify::{
     classify_hand, unpack_draws, unpack_hand_class, unpack_postflop_category, HandClass,
     PostflopCategory,
 };
 use pd_model::{
-    pf_flags, ActionKind, Card, EventV2Rec, GameType, HandRec, PlayerHandRec, Position, Room,
-    Street, Units, UNIT_SCALE,
+    pf_flags, ratio_bp, ActionKind, Card, EventV2Rec, GameType, HandRec, PlayerHandRec, Position,
+    Room, Street, Units, UNIT_SCALE,
 };
 use pd_storage::segment::{EventCursor, PlayerEventCache};
 use pd_storage::{Database, SegmentReader};
@@ -1721,6 +1723,8 @@ struct DistFastCtx {
     track_facing: bool,
     hand_rule: Option<HandHotRule>,
     dec_rule: Option<SingleDecHotRule>,
+    dec_matched_need_lines: bool,
+    probe_num: bool,
     probe_sidecar: bool,
 }
 
@@ -1760,12 +1764,31 @@ impl DistFastCtx {
             && (hand_rule.is_some() || dec_rule.is_some())
             && db
                 .segments()
-                .first()
-                .is_some_and(|s| s.dir().join(DECISIONS_HOT_FILENAME).exists());
+                .iter()
+                .any(|s| s.dir().join(DECISIONS_HOT_FILENAME).exists());
+        let has_lines = probe_sidecar
+            && dec_rule.is_some()
+            && db
+                .segments()
+                .iter()
+                .any(|s| s.dir().join(DECISIONS_LINES_FILENAME).exists());
+        let probe_num = has_lines
+            && db
+                .segments()
+                .iter()
+                .any(|s| s.dir().join(DECISIONS_NUM_FILENAME).exists());
+        let lean_4basis_ok = !track_facing
+            && req.histograms.iter().all(|h| h.basis != SizingBasis::InBB)
+            && inline_dd.is_none_or(|d| {
+                d.sizing_basis != SizingBasis::InBB && d.is_facing_bet != Some(true)
+            });
+        let dec_matched_need_lines = has_lines && (probe_num || lean_4basis_ok);
         Self {
             track_facing,
             hand_rule,
             dec_rule,
+            dec_matched_need_lines,
+            probe_num,
             probe_sidecar,
         }
     }
@@ -1776,8 +1799,272 @@ impl DistFastCtx {
             return None;
         }
         let need_ev = self.dec_rule.is_some();
+        if self.dec_matched_need_lines {
+            if self.probe_num {
+                if let Some(sc) = SegmentDecisionsSidecar::open(seg, true, true, true) {
+                    return Some(sc);
+                }
+            }
+            if let Some(sc) = SegmentDecisionsSidecar::open(seg, true, true, false) {
+                return Some(sc);
+            }
+        }
         SegmentDecisionsSidecar::open(seg, need_ev, false, false)
     }
+}
+
+const DIST_DBOOL_FACING_ALLIN: u32 = 1 << 23;
+const DIST_DBOOL_FACING_AGGR_IS_RAISE: u32 = 1 << 27;
+
+/// Bit-exact integer `SizingBasis::measure_bp` directly from `HotDecNumRec` (`decisions_num.bin`),
+/// matching `DecisionCtx::size_*_bp` with ZERO `events.zst` decompression.
+#[inline]
+fn measure_bp_from_dec_num(
+    basis: SizingBasis,
+    dn: &HotDecNumRec,
+    street: Street,
+    act: ActionKind,
+    bb_units: Units,
+) -> Option<i64> {
+    let eff = if dn.effective_amount > 0 {
+        dn.effective_amount
+    } else {
+        dn.amount
+    };
+    match basis {
+        SizingBasis::AmountToPot => ratio_bp(eff, dn.pot_before),
+        SizingBasis::AmountToInitialPot => {
+            let denom = if dn.street_initial_pot > 0 {
+                dn.street_initial_pot
+            } else if street == Street::Preflop {
+                dn.pot_before
+            } else {
+                0
+            };
+            ratio_bp(eff, denom)
+        }
+        SizingBasis::AmountToPrevAction => {
+            if dn.facing_bet_before > 0 {
+                let denom = if street == Street::Preflop && dn.n_bets == 0 {
+                    dn.facing_bet_before.max(bb_units)
+                } else {
+                    dn.facing_bet_before
+                };
+                ratio_bp(dn.total_street_bet, denom)
+            } else if street == Street::Preflop {
+                ratio_bp(dn.total_street_bet, bb_units)
+            } else {
+                None
+            }
+        }
+        SizingBasis::PlPotPct => {
+            if matches!(act, ActionKind::Raise) && dn.facing_bet_before > 0 {
+                let hero_street_before = (dn.total_street_bet - dn.amount).max(0);
+                let eff_new_bet = hero_street_before + eff;
+                let raise_inc = (eff_new_bet - dn.facing_bet_before).max(0);
+                let pot_after_call = dn.pot_before + dn.to_call;
+                ratio_bp(raise_inc, pot_after_call)
+            } else {
+                ratio_bp(eff, dn.pot_before)
+            }
+        }
+        SizingBasis::InBB => {
+            let amt = if dn.total_street_bet > 0 {
+                dn.total_street_bet
+            } else {
+                eff
+            };
+            ratio_bp(amt, bb_units)
+        }
+    }
+}
+
+/// Bit-exact integer `SizingBasis::measure_facing_bp` directly from `HotDecNumRec`,
+/// matching `DecisionCtx::facing_size_*_bp` with ZERO `events.zst` decompression.
+#[inline]
+fn measure_facing_bp_from_dec_num(
+    basis: SizingBasis,
+    dn: &HotDecNumRec,
+    facing_aggr_is_raise: bool,
+    street: Street,
+    bb_units: Units,
+) -> Option<i64> {
+    match basis {
+        SizingBasis::AmountToPot => {
+            if dn.facing_aggr_bet_eff > 0 && dn.facing_aggr_pot_before > 0 {
+                ratio_bp(dn.facing_aggr_bet_eff, dn.facing_aggr_pot_before)
+            } else {
+                None
+            }
+        }
+        SizingBasis::AmountToInitialPot => {
+            let denom = if dn.street_initial_pot > 0 {
+                dn.street_initial_pot
+            } else if street == Street::Preflop {
+                dn.facing_aggr_pot_before
+            } else {
+                0
+            };
+            if dn.facing_aggr_bet_eff > 0 && denom > 0 {
+                ratio_bp(dn.facing_aggr_bet_eff, denom)
+            } else {
+                None
+            }
+        }
+        SizingBasis::AmountToPrevAction => {
+            let num = if dn.facing_aggr_total_bet > 0 {
+                dn.facing_aggr_total_bet
+            } else {
+                dn.facing_bet_before
+            };
+            if num <= 0 {
+                return None;
+            }
+            if dn.facing_aggr_prev_bet > 0 {
+                let denom = if street == Street::Preflop && dn.facing_aggr_prev_bet < bb_units {
+                    bb_units
+                } else {
+                    dn.facing_aggr_prev_bet
+                };
+                ratio_bp(num, denom)
+            } else if street == Street::Preflop {
+                ratio_bp(num, bb_units)
+            } else {
+                None
+            }
+        }
+        SizingBasis::PlPotPct => {
+            if dn.facing_aggr_bet_eff <= 0 || dn.facing_aggr_pot_before <= 0 {
+                return None;
+            }
+            if facing_aggr_is_raise && dn.facing_aggr_prev_bet > 0 {
+                let eff_new = if dn.facing_aggr_eff_new_bet > 0 {
+                    dn.facing_aggr_eff_new_bet
+                } else if dn.facing_aggr_total_bet > 0 {
+                    dn.facing_aggr_total_bet
+                } else {
+                    dn.facing_bet_before
+                };
+                let raise_inc = (eff_new - dn.facing_aggr_prev_bet).max(0);
+                let pot_after_call = dn.facing_aggr_pot_before + dn.facing_aggr_to_call;
+                ratio_bp(raise_inc, pot_after_call)
+            } else {
+                ratio_bp(dn.facing_aggr_bet_eff, dn.facing_aggr_pot_before)
+            }
+        }
+        SizingBasis::InBB => {
+            let num = if dn.facing_aggr_total_bet > 0 {
+                dn.facing_aggr_total_bet
+            } else {
+                dn.facing_bet_before
+            };
+            if num > 0 {
+                ratio_bp(num, bb_units)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Bit-exact `scan_next_actions` equivalent reading `CompactLineToken` slices from
+/// `decisions_lines.bin` v2 (which includes `TOK_IS_FOLD` tokens). Returns `None` if an
+/// uncanonicalized opponent `ActionKind::AllIn` requires `total_street_bet` comparison or
+/// if the token slice fails sanity validation (caller cleanly falls back to `events.zst`).
+#[inline]
+fn scan_next_actions_from_lines(
+    meta: &HandLineMeta,
+    line_tokens: &[CompactLineToken],
+    cur_st: usize,
+    tok_idx: usize,
+    hero_seat: u8,
+    hero_act: ActionKind,
+) -> Option<(Option<u8>, Option<u8>, Option<u8>)> {
+    if cur_st >= 4 {
+        return None;
+    }
+    let mut cur_off = meta.tok_start as usize;
+    for s in 0..cur_st {
+        cur_off = cur_off.checked_add(meta.st_tok_lens[s] as usize)?;
+    }
+    let cur_len = meta.st_tok_lens[cur_st] as usize;
+    let cur_end = cur_off.checked_add(cur_len)?;
+    let cur_toks = line_tokens.get(cur_off..cur_end)?;
+    let hero_tok = cur_toks.get(tok_idx)?;
+    if hero_tok.actor_seat != hero_seat || hero_tok.action != hero_act as u8 {
+        return None;
+    }
+
+    let hero_aggr = matches!(hero_act, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn);
+    let mut villain_resp: Option<u8> = None;
+    if hero_aggr {
+        for tok in &cur_toks[tok_idx + 1..] {
+            if tok.actor_seat == hero_seat {
+                continue;
+            }
+            match ActionKind::from_u8(tok.action) {
+                ActionKind::Raise => {
+                    villain_resp = Some(2);
+                }
+                ActionKind::AllIn => {
+                    if villain_resp != Some(2) {
+                        // Uncanonicalized `ActionKind::AllIn` requires `total_street_bet` check.
+                        return None;
+                    }
+                }
+                ActionKind::Call => {
+                    if villain_resp != Some(2) {
+                        villain_resp = Some(1);
+                    }
+                }
+                ActionKind::Fold => {
+                    if villain_resp.is_none() {
+                        villain_resp = Some(0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut hero_next_fcr: Option<u8> = None;
+    let mut hero_next_bx: Option<u8> = None;
+    let next_st = cur_st + 1;
+    if next_st <= 3 {
+        let next_len = meta.st_tok_lens[next_st] as usize;
+        if next_len > 0 {
+            let next_end = cur_end.checked_add(next_len)?;
+            let next_toks = line_tokens.get(cur_end..next_end)?;
+            let mut facing_bet_next = false;
+            for tok in next_toks {
+                let tact = ActionKind::from_u8(tok.action);
+                if !tact.is_decision() {
+                    continue;
+                }
+                if tok.actor_seat == hero_seat {
+                    if facing_bet_next {
+                        hero_next_fcr = match tact {
+                            ActionKind::Fold => Some(0),
+                            ActionKind::Call => Some(1),
+                            ActionKind::Raise | ActionKind::Bet | ActionKind::AllIn => Some(2),
+                            _ => None,
+                        };
+                    } else {
+                        hero_next_bx = match tact {
+                            ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn => Some(0),
+                            ActionKind::Check => Some(1),
+                            _ => None,
+                        };
+                    }
+                    break;
+                } else if matches!(tact, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn) {
+                    facing_bet_next = true;
+                }
+            }
+        }
+    }
+
+    Some((villain_resp, hero_next_fcr, hero_next_bx))
 }
 
 #[inline]
@@ -1813,14 +2100,18 @@ fn select_hot_hand_scope_decision<'a>(
 }
 
 /// Zero-replay / zero-Zstd pre-evaluation of a prechecked `(hand, player)` seat via
-/// `decisions_hot.bin` (+ `decisions_ev.bin`) or `exact_preflop_flags_without_replay`.
-/// Returns `true` if the seat is 100% handled (non-opp skipped or miss fully accumulated into `state`);
-/// returns `false` if full `events.zst` replay is required.
+/// `decisions_hot.bin` (+ `decisions_ev.bin` v2 + `decisions_lines.bin` v2) or
+/// `exact_preflop_flags_without_replay`.
+/// Returns `true` if the seat is 100% handled (non-opp skipped, miss or matched seat fully
+/// accumulated into `state`); returns `false` if full `events.zst` replay is required.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn try_eval_dist_without_replay(
+    seg_id: u32,
     hand: &HandRec,
     player: &PlayerHandRec,
+    def: &PlainStatDef,
+    replay_opts: ReplayOpts,
     fast: &DistFastCtx,
     sidecar: Option<&SegmentDecisionsSidecar>,
     allin_mode: AllInMode,
@@ -1850,8 +2141,12 @@ fn try_eval_dist_without_replay(
                             if (htags & hrule.req_act_tags) != hrule.req_act_tags {
                                 // Opp matched, action NOT matched (e.g. `!VPIP`): check saw_flop/turn/river!
                                 let saw_flop = (htags & HTAG_SAW_FLOP) != 0;
-                                let (exact_saw_turn, exact_saw_river) =
-                                    if player.hole_len >= 2 && saw_flop && hand.board_lens[0] >= 4 {
+                                let (exact_saw_turn, exact_saw_river) = if (player.hole_len >= 2
+                                    || player.turn_hand_class != 0
+                                    || player.river_hand_class != 0)
+                                    && saw_flop
+                                    && hand.board_lens[0] >= 4
+                                {
                                         if (player.preflop_flags & pf_flags::SAW_RIVER) != 0
                                             && hand.board_lens[0] >= 5
                                         {
@@ -2033,12 +2328,14 @@ fn try_eval_dist_without_replay(
         if s_end > seats.len() {
             return false;
         }
-        let Some(seat) = seats[s_start..s_end]
+        let Some((rel, seat)) = seats[s_start..s_end]
             .iter()
-            .find(|s| s.seat_idx == player.seat_idx)
+            .enumerate()
+            .find(|(_, s)| s.seat_idx == player.seat_idx)
         else {
             return false;
         };
+        let si = s_start + rel;
         if (seat.sidecar_flags & SEAT_FLAG_NEEDS_FULL_REPLAY) != 0 {
             return false;
         }
@@ -2063,51 +2360,277 @@ fn try_eval_dist_without_replay(
             return true; // Zero opportunities for this seat -> skip Zstd & replay completely!
         };
         if matched {
-            return false; // Matched action needs sizing/next-actions -> full replay
-        }
-        // Opportunity matched, action MISSED (e.g. checked flop on `CBET_FLOP`):
-        let dh = &decs[di];
-        let act = dh.action();
-        let should_size = !req.histogram_actions_only
-            && matches!(act, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn);
-        if should_size {
-            return false;
-        }
-        let facing_bet = dh.facing_bet();
-        if facing_bet && state.track_facing {
-            return false;
-        }
-        let dd_needs_entry = inline_dd.is_some_and(|dd_spec| {
-            let set_ok = matches!(dd_spec.set, HandSet::Miss | HandSet::Opportunity);
-            set_ok
-                && (!dd_spec.only_with_hole_cards || player.hole_len > 0)
-                && !state.can_skip_dd_entry(hand.timestamp_utc, hand.hand_uid)
-        });
-        if dd_needs_entry {
-            return false;
-        }
-        let ev_node_units = if let Some(de) = sc.decs_ev().and_then(|s| s.get(di)) {
-            de.ev_from_node_units
-        } else if let Some(dn) = sc.decs_num().and_then(|s| s.get(di)) {
-            dn.ev_from_node_units
-        } else {
-            return false;
-        };
-        if facing_bet {
-            state.skipped_facing_any = true;
-        }
-        let bb = hand.bb_units.max(1) as f64;
-        let ev_node_bb = ev_node_units as f64 / bb;
-        let net_bb = player.net_units as f64 / bb;
-        let is_ai = (dh.dec_tags(allin_mode) & DTAG_IS_MODE_ALLIN) != 0;
-        state.acc.opps += 1;
-        if player.hole_len == 2 {
-            if let Some(cidx) =
+            // Wave 4 zero-`events.zst` matched-seat path via `decisions_lines.bin` v2 + `decisions_ev.bin` v2
+            // (and full 5-`SizingBasis` + `facing_hists` when `decisions_num.bin` v2 is present)!
+            if !fast.dec_matched_need_lines {
+                return false;
+            }
+            let (Some(hands_meta), Some(decs_lines), Some(line_tokens)) = (
+                sc.hands_line_meta(),
+                sc.decs_lines(),
+                sc.line_tokens(),
+            ) else {
+                return false;
+            };
+            let Some(meta) = hands_meta.get(h_idx) else {
+                return false;
+            };
+            let Some(dl) = decs_lines.get(di) else {
+                return false;
+            };
+            let dn_opt = sc.decs_num().and_then(|s| s.get(di));
+            let dh = &decs[di];
+            let act = dh.action();
+            let st_u8 = dh.street_u8();
+            if st_u8 >= 4 {
+                return false;
+            }
+            let st_enum = Street::from_u8(st_u8);
+            let facing_bet = dh.facing_bet();
+            let dd_wants_seat = inline_dd.is_some_and(|dd_spec| {
+                matches!(dd_spec.set, HandSet::Action | HandSet::Opportunity)
+                    && (!dd_spec.only_with_hole_cards || player.hole_len > 0)
+            });
+            let dd_needs_entry = dd_wants_seat
+                && !state.can_skip_dd_entry(hand.timestamp_utc, hand.hand_uid);
+            let hero_aggr = matches!(act, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn);
+
+            // Validate sizing availability BEFORE mutating `state`:
+            // - With `decisions_num.bin` (`dn_opt.is_some()`): ALL 5 `SizingBasis` + `facing_hists` + `inline_dd` exact!
+            // - With Lean `decisions_lines.bin` only (`dn_opt.is_none()`): exact for `!track_facing`, no `InBB`,
+            //   no facing-bet `dd_needs_entry`, and postflop non-facing (`st_u8 >= 1 && !facing_bet && dl.n_bets == 0`)
+            //   for `AmountToInitialPot`/`AmountToPrevAction`/`PlPotPct` (or `AmountToPot`-only on any street).
+            let lean_own_bp: Option<i64> = if dn_opt.is_some() {
+                None
+            } else {
+                if state.track_facing
+                    || (facing_bet && dd_needs_entry)
+                    || req.histograms.iter().any(|h| h.basis == SizingBasis::InBB)
+                    || inline_dd.is_some_and(|d| {
+                        d.sizing_basis == SizingBasis::InBB || d.is_facing_bet == Some(true)
+                    })
+                {
+                    return false;
+                }
+                let needs_non_pot_basis = req
+                    .histograms
+                    .iter()
+                    .any(|h| h.basis != SizingBasis::AmountToPot)
+                    || (dd_needs_entry
+                        && inline_dd
+                            .is_some_and(|d| d.sizing_basis != SizingBasis::AmountToPot));
+                if hero_aggr && needs_non_pot_basis && (st_u8 == 0 || facing_bet || dl.n_bets != 0)
+                {
+                    return false;
+                }
+                if hero_aggr {
+                    if dl.bet_size_off == 0xFF {
+                        None
+                    } else {
+                        let Some(bet_sizes) = sc.bet_sizes() else {
+                            return false;
+                        };
+                        let Some(sz_idx) =
+                            (meta.bet_size_start as usize).checked_add(dl.bet_size_off as usize)
+                        else {
+                            return false;
+                        };
+                        let Some(&sz) = bet_sizes.get(sz_idx) else {
+                            return false;
+                        };
+                        // Guard against extreme-pot f64 truncation boundary so `sz as i64 == ratio_bp(...)` 100%.
+                        if !sz.is_finite()
+                            || sz < 0.0
+                            || sz > 1e9
+                            || hand.bb_units > 1_000_000_000
+                            || sz.fract() > 0.999_999_999
+                        {
+                            return false;
+                        }
+                        Some(sz as i64)
+                    }
+                } else {
+                    None
+                }
+            };
+
+            let (ev_node_units, net_node_units) = if let Some(dn) = dn_opt {
+                (dn.ev_from_node_units, dn.net_from_node_units)
+            } else if let Some(de) = sc.decs_ev().and_then(|s| s.get(di)) {
+                (de.ev_from_node_units, de.net_from_node_units)
+            } else {
+                return false;
+            };
+            let seat_ev_inv = if let Some(se) = sc.seats_ev().and_then(|s| s.get(si)) {
+                se.hero_net_invested_at_street()
+            } else if let Some(sn) = sc.seats_num().and_then(|s| s.get(si)) {
+                sn.hero_net_invested_at_street
+            } else {
+                return false;
+            };
+            let Some((next_v, next_hf, next_hb)) = scan_next_actions_from_lines(
+                meta,
+                line_tokens,
+                st_u8 as usize,
+                dl.street_tok_end as usize,
+                player.seat_idx,
+                act,
+            ) else {
+                return false;
+            };
+
+            // All checks passed without mutating `state` — now accumulate 100% bit-exactly!
+            let has_facing = if let Some(dn) = dn_opt {
+                dn.to_call > 0 && dn.facing_aggr_bet_eff > 0
+            } else {
+                facing_bet
+            };
+            let track_facing_now = has_facing && state.track_facing;
+            if has_facing && !state.track_facing {
+                state.skipped_facing_any = true;
+            }
+            let bb = hand.bb_units.max(1) as f64;
+            let net_bb = player.net_units as f64 / bb;
+            let ev_net_bb = player.ev_net_units as f64 / bb;
+            let ev_node_bb = ev_node_units as f64 / bb;
+            let net_node_bb = net_node_units as f64 / bb;
+            let net_cur = player.net_units as f64 / UNIT_SCALE as f64;
+            let ev_cur = player.ev_net_units as f64 / UNIT_SCALE as f64;
+            let is_ai = (dh.dec_tags(allin_mode) & DTAG_IS_MODE_ALLIN) != 0;
+
+            let mut h_inv = seat_ev_inv;
+            let max_ev_st = (seat.sidecar_flags >> 2) & 0x03;
+            let folded_st = (seat.sidecar_flags >> 4) & 0x07;
+            let mut stop_st = replay_opts.max_street;
+            let mut early_stopped = max_ev_st > replay_opts.max_street;
+            if !replay_opts.need_after_hero_fold && folded_st < 4 {
+                stop_st = stop_st.min(folded_st);
+                early_stopped = true;
+            }
+            if early_stopped {
+                for slot in &mut h_inv[(stop_st as usize + 1)..4] {
+                    *slot = 0;
+                }
+            }
+
+            state.acc.opps += 1;
+            state.acc.actions += 1;
+            state.acc.net_bb_total += net_bb;
+            state.acc.ev_net_bb_total += ev_net_bb;
+            state.acc.ev_from_node_bb_total += ev_node_bb;
+            state.acc.net_from_node_bb_total += net_node_bb;
+            for k in 0..4 {
+                state.acc.ev_from_street_bb_total[k] +=
+                    (player.ev_net_units + h_inv[k]) as f64 / bb;
+            }
+            state.acc.net_currency_total += net_cur;
+            state.acc.ev_currency_total += ev_cur;
+            let flags = player.preflop_flags;
+            state.extended.won_hand_cases += u64::from(flags & pf_flags::WON_ANY_POT != 0);
+            state.extended.went_to_sd_cases += u64::from(flags & pf_flags::WENT_TO_SD != 0);
+            state.extended.won_at_sd_cases += u64::from(flags & pf_flags::WON_AT_SD != 0);
+            state.acc.lost_at_sd_cases += u64::from(flags & pf_flags::LOST_AT_SD != 0);
+            if let Some(v) = next_v {
+                state.extended.next_villain_fcr.record(v);
+            }
+            if let Some(hf) = next_hf {
+                state.extended.next_hero_fcr.record(hf);
+            }
+            if let Some(hb) = next_hb {
+                state.extended.next_hero_bx.record(hb);
+            }
+
+            let strength_slot = if st_enum != Street::Preflop {
+                resolve_postflop_strength_slot(hand, player, st_enum)
+            } else {
+                None
+            };
+            if let Some(slot) = strength_slot {
+                let s = (slot as usize).min(H2N_STRENGTH_SLOTS - 1);
+                state.extended.known_strength_count += 1;
+                if is_weak_strength_slot(slot) {
+                    state.extended.weak_count += 1;
+                    state.extended.weak_ev_bb_sum += ev_node_bb;
+                }
+                state.extended.strength_counts[s] += 1;
+                state.postflop_diagram.classified_count += 1;
+                let cls_b = &mut state.postflop_diagram.classes[s];
+                cls_b.count += 1;
+                cls_b.ev_from_node_bb_sum += ev_node_bb;
+                cls_b.net_bb_sum += net_bb;
+                if req.max_sample_hands == 0 || cls_b.sample_hand_uids.len() < req.max_sample_hands {
+                    cls_b.sample_hand_uids.push(hand.hand_uid);
+                }
+            } else {
+                state.postflop_diagram.unclassified_count += 1;
+            }
+
+            if hero_aggr {
+                for h in &mut state.hists {
+                    let bp_opt = if let Some(dn) = dn_opt {
+                        measure_bp_from_dec_num(h.basis, dn, st_enum, act, hand.bb_units)
+                    } else {
+                        match h.basis {
+                            SizingBasis::AmountToPot
+                            | SizingBasis::AmountToInitialPot
+                            | SizingBasis::PlPotPct => lean_own_bp,
+                            SizingBasis::AmountToPrevAction => None,
+                            SizingBasis::InBB => unreachable!(),
+                        }
+                    };
+                    if let Some(bp) = bp_opt {
+                        h.record(
+                            bp,
+                            is_ai,
+                            ev_node_bb,
+                            net_bb,
+                            strength_slot,
+                            next_v,
+                            next_hf,
+                            next_hb,
+                            hand.hand_uid,
+                            req.max_sample_hands,
+                        );
+                    }
+                }
+            }
+            if track_facing_now {
+                let dn = dn_opt.unwrap();
+                let facing_allin = (dl.bool_flags & DIST_DBOOL_FACING_ALLIN) != 0;
+                let facing_aggr_is_raise = (dl.bool_flags & DIST_DBOOL_FACING_AGGR_IS_RAISE) != 0;
+                for fh in &mut state.facing_hists {
+                    if let Some(bp) = measure_facing_bp_from_dec_num(
+                        fh.basis,
+                        dn,
+                        facing_aggr_is_raise,
+                        st_enum,
+                        hand.bb_units,
+                    ) {
+                        fh.record_facing(
+                            bp,
+                            facing_allin,
+                            true,
+                            act,
+                            ev_node_bb,
+                            net_bb,
+                            strength_slot,
+                            hand.hand_uid,
+                            req.max_sample_hands,
+                        );
+                    }
+                }
+            }
+
+            let combo_opt = if player.hole_len == 2 {
                 Card::matrix_169_index(Card(player.hole_cards[0]), Card(player.hole_cards[1]))
-            {
+            } else {
+                None
+            };
+            if let Some(cidx) = combo_opt {
                 state.matrix.known_hands += 1;
                 let cell = &mut state.matrix.cells[cidx as usize];
                 cell.opps += 1;
+                cell.actions += 1;
                 bump_action_counters(
                     act,
                     is_ai,
@@ -2119,16 +2642,245 @@ fn try_eval_dist_without_replay(
                 );
                 cell.ev_bb_sum += ev_node_bb;
                 cell.net_bb_sum += net_bb;
+                cell.action_ev_bb_sum += ev_node_bb;
+                cell.action_net_bb_sum += net_bb;
                 if req.max_sample_hands == 0 || cell.hand_uids.len() < req.max_sample_hands {
                     cell.hand_uids.push(hand.hand_uid);
                 }
             } else {
                 state.matrix.unknown_hands += 1;
             }
+
+            let dec_cat = if st_enum == Street::Preflop {
+                None
+            } else {
+                resolve_postflop_category(hand, player, st_enum)
+            };
+            if let Some(cat) = dec_cat {
+                state.categories.classified_count += 1;
+                let cb = &mut state.categories.categories[cat as usize];
+                cb.count += 1;
+                cb.actions += 1;
+                bump_action_counters(
+                    act,
+                    is_ai,
+                    &mut cb.fold,
+                    &mut cb.check,
+                    &mut cb.call,
+                    &mut cb.bet_raise,
+                    &mut cb.allin,
+                );
+                cb.ev_bb_sum += ev_node_bb;
+                cb.net_bb_sum += net_bb;
+                cb.action_ev_bb_sum += ev_node_bb;
+                cb.action_net_bb_sum += net_bb;
+                if req.max_sample_hands == 0 || cb.sample_hand_uids.len() < req.max_sample_hands {
+                    cb.sample_hand_uids.push(hand.hand_uid);
+                }
+            } else {
+                state.categories.unclassified_count += 1;
+            }
+
+            if dd_wants_seat {
+                if !dd_needs_entry {
+                    state.dd_matched_total += 1;
+                } else {
+                    let dd_spec = inline_dd.unwrap();
+                    let dd_own_bp = if hero_aggr {
+                        if let Some(dn) = dn_opt {
+                            measure_bp_from_dec_num(
+                                dd_spec.sizing_basis,
+                                dn,
+                                st_enum,
+                                act,
+                                hand.bb_units,
+                            )
+                        } else {
+                            match dd_spec.sizing_basis {
+                                SizingBasis::AmountToPot
+                                | SizingBasis::AmountToInitialPot
+                                | SizingBasis::PlPotPct => lean_own_bp,
+                                SizingBasis::AmountToPrevAction => None,
+                                SizingBasis::InBB => unreachable!(),
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let dd_facing_bp = if has_facing {
+                        dn_opt.and_then(|dn| {
+                            let facing_aggr_is_raise =
+                                (dl.bool_flags & DIST_DBOOL_FACING_AGGR_IS_RAISE) != 0;
+                            measure_facing_bp_from_dec_num(
+                                dd_spec.sizing_basis,
+                                dn,
+                                facing_aggr_is_raise,
+                                st_enum,
+                                hand.bb_units,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    state.push_dd_candidate(
+                        DrilldownEntry {
+                            hand_uid: hand.hand_uid,
+                            player_id: player.player_id,
+                            segment_id: seg_id,
+                            hand_local_idx: player.hand_local_idx,
+                            seat_idx: player.seat_idx,
+                            timestamp_utc: hand.timestamp_utc,
+                            room: Room::from_u8(hand.room_id),
+                            position: Position::from_u8(canonical_table_position(hand, player)),
+                            hole_cards: player.hole_cards,
+                            hole_len: player.hole_len,
+                            combo_169: combo_opt,
+                            postflop_category: dec_cat,
+                            street: Some(st_enum),
+                            action: Some(act),
+                            sizing_bp: None,
+                            net_bb,
+                            ev_net_bb,
+                            ev_from_node_bb: ev_node_bb,
+                            is_action: true,
+                            matched_stat_id: def.id.clone(),
+                        },
+                        dd_own_bp,
+                        dd_facing_bp,
+                    );
+                }
+            }
+            return true;
+        }
+        // Opportunity matched, action MISSED (e.g. checked flop on `CBET_FLOP`, or called/raised on `FOLD_TO_CBET`):
+        let dh = &decs[di];
+        let act = dh.action();
+        let st_u8 = dh.street_u8();
+        if st_u8 >= 4 {
+            return false;
+        }
+        let st_enum = Street::from_u8(st_u8);
+        let dn_opt = sc.decs_num().and_then(|s| s.get(di));
+        let dl_opt = sc.decs_lines().and_then(|s| s.get(di));
+        let has_num_and_lines = dn_opt.is_some() && dl_opt.is_some();
+        let should_size = !req.histogram_actions_only
+            && matches!(act, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn);
+        if should_size && dn_opt.is_none() {
+            return false;
+        }
+        let facing_bet = dh.facing_bet();
+        let has_facing = if let Some(dn) = dn_opt {
+            dn.to_call > 0 && dn.facing_aggr_bet_eff > 0
+        } else {
+            facing_bet
+        };
+        let track_facing_now = has_facing && state.track_facing;
+        if track_facing_now && !has_num_and_lines {
+            return false;
+        }
+        let dd_wants_seat = inline_dd.is_some_and(|dd_spec| {
+            matches!(dd_spec.set, HandSet::Miss | HandSet::Opportunity)
+                && (!dd_spec.only_with_hole_cards || player.hole_len > 0)
+        });
+        let dd_needs_entry = dd_wants_seat
+            && !state.can_skip_dd_entry(hand.timestamp_utc, hand.hand_uid);
+        if dd_needs_entry && !has_num_and_lines {
+            return false;
+        }
+        let ev_node_units = if let Some(dn) = dn_opt {
+            dn.ev_from_node_units
+        } else if let Some(de) = sc.decs_ev().and_then(|s| s.get(di)) {
+            de.ev_from_node_units
+        } else {
+            return false;
+        };
+        if has_facing && !state.track_facing {
+            state.skipped_facing_any = true;
+        }
+        let bb = hand.bb_units.max(1) as f64;
+        let ev_node_bb = ev_node_units as f64 / bb;
+        let net_bb = player.net_units as f64 / bb;
+        let ev_net_bb = player.ev_net_units as f64 / bb;
+        let is_ai = (dh.dec_tags(allin_mode) & DTAG_IS_MODE_ALLIN) != 0;
+        let strength_slot = if (should_size || track_facing_now) && st_enum != Street::Preflop {
+            resolve_postflop_strength_slot(hand, player, st_enum)
+        } else {
+            None
+        };
+        state.acc.opps += 1;
+        if should_size {
+            let dn = dn_opt.unwrap();
+            for h in &mut state.hists {
+                if let Some(bp) = measure_bp_from_dec_num(h.basis, dn, st_enum, act, hand.bb_units)
+                {
+                    h.record(
+                        bp,
+                        is_ai,
+                        ev_node_bb,
+                        net_bb,
+                        strength_slot,
+                        None,
+                        None,
+                        None,
+                        hand.hand_uid,
+                        req.max_sample_hands,
+                    );
+                }
+            }
+        }
+        if track_facing_now {
+            let dn = dn_opt.unwrap();
+            let dl = dl_opt.unwrap();
+            let facing_allin = (dl.bool_flags & DIST_DBOOL_FACING_ALLIN) != 0;
+            let facing_aggr_is_raise = (dl.bool_flags & DIST_DBOOL_FACING_AGGR_IS_RAISE) != 0;
+            for fh in &mut state.facing_hists {
+                if let Some(bp) = measure_facing_bp_from_dec_num(
+                    fh.basis,
+                    dn,
+                    facing_aggr_is_raise,
+                    st_enum,
+                    hand.bb_units,
+                ) {
+                    fh.record_facing(
+                        bp,
+                        facing_allin,
+                        false,
+                        act,
+                        ev_node_bb,
+                        net_bb,
+                        strength_slot,
+                        hand.hand_uid,
+                        req.max_sample_hands,
+                    );
+                }
+            }
+        }
+        let combo_opt = if player.hole_len == 2 {
+            Card::matrix_169_index(Card(player.hole_cards[0]), Card(player.hole_cards[1]))
+        } else {
+            None
+        };
+        if let Some(cidx) = combo_opt {
+            state.matrix.known_hands += 1;
+            let cell = &mut state.matrix.cells[cidx as usize];
+            cell.opps += 1;
+            bump_action_counters(
+                act,
+                is_ai,
+                &mut cell.fold,
+                &mut cell.check,
+                &mut cell.call,
+                &mut cell.bet_raise,
+                &mut cell.allin,
+            );
+            cell.ev_bb_sum += ev_node_bb;
+            cell.net_bb_sum += net_bb;
+            if req.max_sample_hands == 0 || cell.hand_uids.len() < req.max_sample_hands {
+                cell.hand_uids.push(hand.hand_uid);
+            }
         } else {
             state.matrix.unknown_hands += 1;
         }
-        let st_enum = Street::from_u8(dh.street_u8());
         let dec_cat = if st_enum == Street::Preflop {
             None
         } else {
@@ -2155,10 +2907,57 @@ fn try_eval_dist_without_replay(
         } else {
             state.categories.unclassified_count += 1;
         }
-        if let Some(dd_spec) = inline_dd {
-            let set_ok = matches!(dd_spec.set, HandSet::Miss | HandSet::Opportunity);
-            if set_ok && (!dd_spec.only_with_hole_cards || player.hole_len > 0) {
+        if dd_wants_seat {
+            if !dd_needs_entry {
                 state.dd_matched_total += 1;
+            } else {
+                let dd_spec = inline_dd.unwrap();
+                let dn = dn_opt.unwrap();
+                let dl = dl_opt.unwrap();
+                let dd_own_bp = if matches!(act, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn) {
+                    measure_bp_from_dec_num(dd_spec.sizing_basis, dn, st_enum, act, hand.bb_units)
+                } else {
+                    None
+                };
+                let dd_facing_bp = if has_facing {
+                    let facing_aggr_is_raise =
+                        (dl.bool_flags & DIST_DBOOL_FACING_AGGR_IS_RAISE) != 0;
+                    measure_facing_bp_from_dec_num(
+                        dd_spec.sizing_basis,
+                        dn,
+                        facing_aggr_is_raise,
+                        st_enum,
+                        hand.bb_units,
+                    )
+                } else {
+                    None
+                };
+                state.push_dd_candidate(
+                    DrilldownEntry {
+                        hand_uid: hand.hand_uid,
+                        player_id: player.player_id,
+                        segment_id: seg_id,
+                        hand_local_idx: player.hand_local_idx,
+                        seat_idx: player.seat_idx,
+                        timestamp_utc: hand.timestamp_utc,
+                        room: Room::from_u8(hand.room_id),
+                        position: Position::from_u8(canonical_table_position(hand, player)),
+                        hole_cards: player.hole_cards,
+                        hole_len: player.hole_len,
+                        combo_169: combo_opt,
+                        postflop_category: dec_cat,
+                        street: Some(st_enum),
+                        action: Some(act),
+                        sizing_bp: None,
+                        net_bb,
+                        ev_net_bb,
+                        ev_from_node_bb: ev_node_bb,
+                        is_action: false,
+                        matched_stat_id: def.id.clone(),
+                    },
+                    dd_own_bp,
+                    dd_facing_bp,
+                );
             }
         }
         return true;
@@ -3325,7 +4124,7 @@ where
                                     return;
                                 }
                                 for (idx_b, &raw_rec) in blk.iter().enumerate() {
-                                    if (idx_b & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+                                    if (idx_b & 255) == 0 && poll_cancel(cancel_flag, is_cancelled) {
                                         cancelled = true;
                                         return;
                                     }
@@ -3370,8 +4169,11 @@ where
                                     }
                                     // Zero-replay sidecar / preflop-flag pre-eval: drops non-opps & evaluates misses without Zstd!
                                     if try_eval_dist_without_replay(
+                                        seg_id,
                                         hand,
                                         &rec,
+                                        def,
+                                        replay_opts,
                                         fast,
                                         sidecar.as_ref(),
                                         allin_mode,
@@ -3516,95 +4318,49 @@ where
     let mut normal_segs: Vec<&SegmentReader> = Vec::new();
     let mut fallback_segs: Vec<&SegmentReader> = Vec::new();
     for seg in live_segs {
-        if seg.hand_players_index().is_some()
-            && seg.header().n_player_hands <= POOL_NORMAL_SEG_MAX_PH
-        {
+        if seg.header().n_player_hands <= POOL_NORMAL_SEG_MAX_PH {
             normal_segs.push(seg);
         } else {
             fallback_segs.push(seg);
         }
     }
-    if normal_segs.len() == 1 {
+    if normal_segs.len() == 1
+        && !fast.probe_sidecar
+        && req_pf_flags == 0
+        && req_min_board == 0
+        && normal_segs[0].hand_players_index().is_some()
+    {
         fallback_segs.push(normal_segs.pop().unwrap());
     }
 
     let mut st = DistState::new(req, dd_cap, track_facing);
 
     if !normal_segs.is_empty() {
-        let part_st = stats_pool().install(|| {
-            normal_segs
-                .par_iter()
-                .try_fold(
-                    || {
-                        (
-                            DistState::new(req, dd_cap, track_facing),
-                            MultiSeatScratch::new(),
-                            Vec::<PlayerHandRec>::new(),
-                            Vec::<u8>::new(),
-                            Vec::<PlayerHandRec>::new(),
-                            Vec::<u8>::new(),
-                            Vec::<PlayerHandRec>::new(),
-                            Vec::<PlayerHandRec>::with_capacity(16),
-                            Vec::<u8>::new(),
-                            Vec::<EventV2Rec>::new(),
-                        )
-                    },
-                    |(
-                        mut local_st,
-                        mut multi,
-                        mut blk_buf,
-                        mut raw_chunk,
-                        mut hand_order_players,
-                        mut hand_counts,
-                        mut overflow_recs,
-                        mut eligible_buf,
-                        mut ev_raw_buf,
-                        mut ev_buf,
-                    ),
-                     &seg|
-                     -> Result<_> {
+        // Wave 4 2-stage flat-parallel Pool distribution scan:
+        // - Stage 1 (parallel per segment): stream `player_hands.zst` with ZERO 59 MB/seg dense
+        //   `hand_order_players` allocation, evaluate sidecar/cold fast paths inline, and collect
+        //   ONLY compact sorted `replay_recs` for seats that still require `events.zst`.
+        // - Stage 2 (flat multi-core Rayon worklist across ALL segments' `replay_recs`, aligned to
+        //   event-block boundaries): 0.00 ms when sidecars handled 100% of seats; otherwise full
+        //   core utilization with zero straggler tail and zero duplicate block decompression.
+        let stage1_results: Vec<(DistState, &SegmentReader, Vec<PlayerHandRec>)> =
+            stats_pool().install(|| {
+                normal_segs
+                    .par_iter()
+                    .map(|&seg| -> Result<(DistState, &SegmentReader, Vec<PlayerHandRec>)> {
                         if poll_cancel(cancel_flag, is_cancelled) {
                             return Err(StatsError::Cancelled);
                         }
+                        let mut local_st = DistState::new(req, dd_cap, track_facing);
                         let seg_id = seg.header().segment_id;
                         let hands = seg.hands();
-                        let sidecar = fast.open_sidecar(seg);
-                        let n_blocks = seg.event_block_count();
-                        let Some((hp_offsets, _)) = seg.hand_players_index() else {
-                            return Ok((
-                                local_st,
-                                multi,
-                                blk_buf,
-                                raw_chunk,
-                                hand_order_players,
-                                hand_counts,
-                                overflow_recs,
-                                eligible_buf,
-                                ev_raw_buf,
-                                ev_buf,
-                            ));
-                        };
-                        let n_hands = hands.len();
-                        if n_blocks == 0 || n_hands == 0 || hp_offsets.len() <= n_hands {
-                            return Ok((
-                                local_st,
-                                multi,
-                                blk_buf,
-                                raw_chunk,
-                                hand_order_players,
-                                hand_counts,
-                                overflow_recs,
-                                eligible_buf,
-                                ev_raw_buf,
-                                ev_buf,
-                            ));
+                        if hands.is_empty() {
+                            return Ok((local_st, seg, Vec::new()));
                         }
-                        let total_slots = hp_offsets[n_hands] as usize;
-                        hand_order_players.resize(total_slots, ZERO_PLAYER_HAND_REC);
-                        hand_counts.clear();
-                        hand_counts.resize(n_hands, 0);
-                        overflow_recs.clear();
-
+                        let sidecar = fast.open_sidecar(seg);
+                        let mut blk_buf: Vec<PlayerHandRec> = Vec::new();
+                        let mut raw_chunk: Vec<u8> = Vec::new();
+                        let mut replay_recs: Vec<PlayerHandRec> = Vec::new();
                         let mut cancelled = false;
                         seg.for_each_player_block_bulk_cancellable(
                             Some(cancel_flag),
@@ -3616,7 +4372,7 @@ where
                                     return;
                                 }
                                 for (idx_b, &raw_rec) in blk.iter().enumerate() {
-                                    if (idx_b & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+                                    if (idx_b & 255) == 0 && poll_cancel(cancel_flag, is_cancelled) {
                                         cancelled = true;
                                         return;
                                     }
@@ -3658,8 +4414,11 @@ where
                                         continue;
                                     }
                                     if try_eval_dist_without_replay(
+                                        seg_id,
                                         hand,
                                         &rec,
+                                        def,
+                                        replay_opts,
                                         fast,
                                         sidecar.as_ref(),
                                         allin_mode,
@@ -3669,211 +4428,123 @@ where
                                     ) {
                                         continue;
                                     }
-                                    let base = hp_offsets[h_local] as usize;
-                                    let cap = (hp_offsets[h_local + 1] as usize).saturating_sub(base);
-                                    let cur = hand_counts[h_local] as usize;
-                                    if cur < cap && cur < 255 {
-                                        if let Some(slot) = hand_order_players.get_mut(base + cur) {
-                                            *slot = rec;
-                                            hand_counts[h_local] = (cur + 1) as u8;
-                                            continue;
-                                        }
-                                    }
-                                    overflow_recs.push(rec);
+                                    replay_recs.push(rec);
                                 }
                             },
                         )?;
                         if cancelled {
                             return Err(StatsError::Cancelled);
                         }
-
-                        let is_v2 = seg.is_v2();
-                        let mut super_start = 0usize;
-                        while super_start < n_blocks {
-                            if poll_cancel(cancel_flag, is_cancelled) {
-                                return Err(StatsError::Cancelled);
-                            }
-                            let nominal_end =
-                                (super_start + POOL_EVENT_SUPERCHUNK_BLOCKS).min(n_blocks);
-                            let mut any_need = false;
-                            let mut any_events = false;
-                            for b_idx in super_start..nominal_end {
-                                if let Some((hs, he)) = seg.event_block_hand_range(b_idx) {
-                                    for h_idx in hs..he {
-                                        if hand_counts[h_idx] > 0 {
-                                            any_need = true;
-                                            if hands[h_idx].event_count > 0 {
-                                                any_events = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    if any_events {
-                                        break;
-                                    }
-                                }
-                            }
-                            if !any_need {
-                                super_start = nominal_end;
-                                continue;
-                            }
-
-                            let super_res = if is_v2 && any_events {
-                                seg.read_event_superchunk_raw(
-                                    super_start,
-                                    nominal_end - super_start,
-                                    &mut ev_raw_buf,
-                                )?
-                            } else {
-                                None
-                            };
-                            let (chunk_end, super_base_off, super_raw_len, use_super) =
-                                match super_res {
-                                    Some((actual_end, base_off, raw_len))
-                                        if actual_end > super_start =>
-                                    {
-                                        (actual_end.min(nominal_end), base_off, raw_len, true)
-                                    }
-                                    _ => (
-                                        if is_v2 && any_events {
-                                            super_start + 1
-                                        } else {
-                                            nominal_end
-                                        },
-                                        0,
-                                        0,
-                                        false,
-                                    ),
-                                };
-
-                            for blk_idx in super_start..chunk_end {
-                                if poll_cancel(cancel_flag, is_cancelled) {
-                                    return Err(StatsError::Cancelled);
-                                }
-                                let Some((h_start, h_end)) = seg.event_block_hand_range(blk_idx)
-                                else {
-                                    continue;
-                                };
-                                let mut blk_loaded = false;
-                                let mut base_ev_off = 0u64;
-                                let mut ev_len = 0usize;
-                                for h_idx in h_start..h_end {
-                                    if ((h_idx - h_start) & 63) == 0
-                                        && poll_cancel(cancel_flag, is_cancelled)
-                                    {
-                                        return Err(StatsError::Cancelled);
-                                    }
-                                    let cnt = hand_counts[h_idx] as usize;
-                                    if cnt == 0 {
-                                        continue;
-                                    }
-                                    let hand = &hands[h_idx];
-                                    let base = hp_offsets[h_idx] as usize;
-                                    let targets = &hand_order_players[base..base + cnt];
-                                    let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
-                                        &[]
-                                    } else if !is_v2 {
-                                        seg.hand_events(hand)
-                                    } else {
-                                        if !blk_loaded {
-                                            if poll_cancel(cancel_flag, is_cancelled) {
-                                                return Err(StatsError::Cancelled);
-                                            }
-                                            let loaded = if use_super {
-                                                seg.decompress_event_block_from_superchunk(
-                                                    blk_idx,
-                                                    super_base_off,
-                                                    &ev_raw_buf[..super_raw_len],
-                                                    &mut ev_buf,
-                                                )?
-                                            } else {
-                                                seg.read_event_block_into(blk_idx, &mut ev_buf)?
-                                            };
-                                            if let Some((_, _, boff, len)) = loaded {
-                                                base_ev_off = boff;
-                                                ev_len = len;
-                                            }
-                                            blk_loaded = true;
-                                        }
-                                        let rs =
-                                            hand.event_offset.saturating_sub(base_ev_off) as usize;
-                                        let re = rs.saturating_add(hand.event_count as usize);
-                                        ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
-                                    };
-                                    eval_dist_seats_multi_or_single(
-                                        seg_id,
-                                        hand,
-                                        targets,
-                                        ev_slice,
-                                        def,
-                                        batch,
-                                        global_filter,
-                                        replay_opts,
-                                        req,
-                                        inline_dd,
-                                        &mut multi,
-                                        &mut local_st,
-                                        &mut eligible_buf,
-                                    );
-                                }
-                            }
-                            super_start = chunk_end;
-                        }
-
-                        if !overflow_recs.is_empty() {
-                            overflow_recs
+                        if replay_recs.len() > 1 {
+                            replay_recs
                                 .sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
-                            let mut ov_cursor = EventCursor::new(seg, &mut ev_buf, None);
-                            for (idx_o, rec) in overflow_recs.iter().enumerate() {
-                                if (idx_o & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+                        }
+                        Ok((local_st, seg, replay_recs))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+
+        let mut pending_replays: Vec<(&SegmentReader, Vec<PlayerHandRec>)> = Vec::new();
+        let mut total_replay_recs = 0usize;
+        for (part_st, seg, recs) in stage1_results {
+            st.merge(&part_st, req.max_sample_hands);
+            if !recs.is_empty() {
+                total_replay_recs += recs.len();
+                pending_replays.push((seg, recs));
+            }
+        }
+
+        if !pending_replays.is_empty() {
+            let target_tasks = (stats_pool().current_num_threads() * 4).max(1);
+            let target_slice = (total_replay_recs / target_tasks).clamp(256, 4_096);
+            let mut replay_tasks: Vec<(usize, usize, usize)> = Vec::new();
+            for (p_idx, (seg, recs)) in pending_replays.iter().enumerate() {
+                let mut s = 0usize;
+                while s < recs.len() {
+                    let mut e = (s + target_slice).min(recs.len());
+                    if e < recs.len() {
+                        let b = seg.event_block_for_hand_idx(recs[e - 1].hand_local_idx);
+                        while e < recs.len()
+                            && seg.event_block_for_hand_idx(recs[e].hand_local_idx) == b
+                        {
+                            e += 1;
+                        }
+                    }
+                    replay_tasks.push((p_idx, s, e));
+                    s = e;
+                }
+            }
+
+            let stage2_st = stats_pool().install(|| {
+                replay_tasks
+                    .into_par_iter()
+                    .try_fold(
+                        || (DistState::new(req, dd_cap, track_facing), MultiSeatScratch::new()),
+                        |(mut local_st, mut multi), (p_idx, rs, re)| -> Result<_> {
+                            let (seg, ref recs) = pending_replays[p_idx];
+                            let slice = &recs[rs..re];
+                            if slice.is_empty() {
+                                return Ok((local_st, multi));
+                            }
+                            let seg_id = seg.header().segment_id;
+                            let hands = seg.hands();
+                            let mut super_cursor = EventSuperchunkCursor::new(seg);
+                            let last_b =
+                                seg.event_block_for_hand_idx(slice.last().unwrap().hand_local_idx);
+                            let total_len = slice.len();
+                            let mut idx_r = 0usize;
+                            while idx_r < total_len {
+                                if (idx_r & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
                                     return Err(StatsError::Cancelled);
                                 }
-                                let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                let h_local = slice[idx_r].hand_local_idx;
+                                let mut group_end = idx_r + 1;
+                                while group_end < total_len
+                                    && slice[group_end].hand_local_idx == h_local
+                                {
+                                    group_end += 1;
+                                }
+                                let Some(hand) = hands.get(h_local as usize) else {
+                                    idx_r = group_end;
                                     continue;
                                 };
-                                let ev_slice = ov_cursor.read(rec.hand_local_idx, || {
-                                    poll_cancel(cancel_flag, is_cancelled)
-                                })?;
-                                eval_dist_hand(
+                                let ev_slice = super_cursor.read_for_hand(
+                                    hand,
+                                    h_local,
+                                    total_len.saturating_sub(group_end),
+                                    last_b,
+                                    || poll_cancel(cancel_flag, is_cancelled),
+                                )?;
+                                eval_dist_prechecked_seats_multi_or_single(
                                     seg_id,
                                     hand,
-                                    rec,
+                                    &slice[idx_r..group_end],
                                     ev_slice,
                                     def,
                                     batch,
                                     global_filter,
+                                    replay_opts,
                                     req,
                                     inline_dd,
-                                    &mut multi.scratch,
+                                    &mut multi,
                                     &mut local_st,
                                 );
+                                idx_r = group_end;
                             }
-                        }
-
-                        Ok((
-                            local_st,
-                            multi,
-                            blk_buf,
-                            raw_chunk,
-                            hand_order_players,
-                            hand_counts,
-                            overflow_recs,
-                            eligible_buf,
-                            ev_raw_buf,
-                            ev_buf,
-                        ))
-                    },
-                )
-                .map(|res| res.map(|(s, _, _, _, _, _, _, _, _, _)| s))
-                .try_reduce(
-                    || DistState::new(req, dd_cap, track_facing),
-                    |mut a, b| {
-                        a.merge(&b, req.max_sample_hands);
-                        Ok(a)
-                    },
-                )
-        })?;
-        st.merge(&part_st, req.max_sample_hands);
+                            Ok((local_st, multi))
+                        },
+                    )
+                    .map(|res| res.map(|(s, _)| s))
+                    .try_reduce(
+                        || DistState::new(req, dd_cap, track_facing),
+                        |mut a, b| {
+                            a.merge(&b, req.max_sample_hands);
+                            Ok(a)
+                        },
+                    )
+            })?;
+            st.merge(&stage2_st, req.max_sample_hands);
+        }
     }
 
     let mut players_buf_reuse: Vec<PlayerHandRec> = Vec::new();
@@ -3975,8 +4646,11 @@ where
                             }
                             if dist_hand_precheck(hand, &rec, def, batch, global_filter)
                                 && !try_eval_dist_without_replay(
+                                    seg_id,
                                     hand,
                                     &rec,
+                                    def,
+                                    replay_opts,
                                     fast,
                                     sidecar.as_ref(),
                                     allin_mode,
@@ -4297,8 +4971,11 @@ where
                                 continue;
                             }
                             if try_eval_dist_without_replay(
+                                seg_id,
                                 hand,
                                 &rec,
+                                def,
+                                replay_opts,
                                 &fast,
                                 sidecar,
                                 allin_mode,
@@ -5266,106 +5943,190 @@ mod ws3_tests {
             "0-raise player VPIP must fall back to facing_hists with zero loss"
         );
 
-        // 2. Build Lean sidecars (`decisions_hot.bin` + `decisions_ev.bin`, NO `decisions_num.bin`)
+        // 2. Build Lean sidecars (`decisions_hot.bin` + `decisions_ev.bin` + `decisions_lines.bin`, NO `decisions_num.bin`)
         ensure_decisions_sidecars(&db).unwrap();
 
-        // 3. Lean sidecar pass must match Cold pass BIT-EXACT across every single field!
-        for ((subj, stat_id, set), (cold_dist, cold_dd)) in cases.iter().zip(cold_results) {
-            let dd = InlineDrilldownSpec {
-                set: *set,
+        let assert_dist_parity = |label: &str,
+                                  req_check: &CellDistributionRequest,
+                                  refs: &[(super::CellDistribution, Option<crate::HandDrilldownResult>)]| {
+            for ((subj, stat_id, set), (cold_dist, cold_dd)) in cases.iter().zip(refs.iter()) {
+                let dd = InlineDrilldownSpec {
+                    set: *set,
+                    offset: 0,
+                    limit: 50,
+                    only_with_hole_cards: false,
+                    sizing_basis: super::SizingBasis::AmountToPot,
+                    is_facing_bet: None,
+                };
+                let (got_dist, got_dd) = compute_cell_distribution_with_hands(
+                    &db,
+                    &reg,
+                    subj,
+                    &qf,
+                    stat_id,
+                    req_check,
+                    Some(&dd),
+                )
+                .unwrap();
+                assert_eq!(got_dist.stat.opps, cold_dist.stat.opps, "{label} {stat_id} {subj:?} opps");
+                assert_eq!(
+                    got_dist.stat.actions, cold_dist.stat.actions,
+                    "{label} {stat_id} {subj:?} actions"
+                );
+                assert!(
+                    (got_dist.stat.ev_from_node_bb_total - cold_dist.stat.ev_from_node_bb_total)
+                        .abs()
+                        < 1e-9,
+                    "{label} {stat_id} {subj:?} ev_from_node_bb_total"
+                );
+                assert!(
+                    (got_dist.stat.net_from_node_bb_total - cold_dist.stat.net_from_node_bb_total)
+                        .abs()
+                        < 1e-9,
+                    "{label} {stat_id} {subj:?} net_from_node_bb_total"
+                );
+                for st_k in 0..4 {
+                    assert!(
+                        (got_dist.stat.ev_from_street_bb_total[st_k]
+                            - cold_dist.stat.ev_from_street_bb_total[st_k])
+                            .abs()
+                            < 1e-9,
+                        "{label} {stat_id} {subj:?} ev_from_street_bb_total[{st_k}]"
+                    );
+                }
+                assert_eq!(got_dist.extended, cold_dist.extended, "{label} {stat_id} {subj:?} extended");
+                assert_eq!(
+                    got_dist.histograms.len(),
+                    cold_dist.histograms.len(),
+                    "{label} {stat_id} {subj:?} hists len"
+                );
+                for (lh, ch) in got_dist.histograms.iter().zip(&cold_dist.histograms) {
+                    assert_eq!(lh.basis, ch.basis, "{label} {stat_id} {subj:?}");
+                    assert_eq!(lh.is_facing_bet, ch.is_facing_bet, "{label} {stat_id} {subj:?}");
+                    assert_eq!(
+                        lh.total_sized_actions, ch.total_sized_actions,
+                        "{label} {stat_id} {subj:?} {:?}",
+                        lh.basis
+                    );
+                    assert_eq!(lh.total_opps, ch.total_opps, "{label} {stat_id} {subj:?}");
+                    assert_eq!(lh.allin_count, ch.allin_count, "{label} {stat_id} {subj:?}");
+                    assert_eq!(lh.min_size_bp, ch.min_size_bp, "{label} {stat_id} {subj:?}");
+                    assert_eq!(lh.max_size_bp, ch.max_size_bp, "{label} {stat_id} {subj:?}");
+                    for (lb, cb) in lh.buckets.iter().zip(&ch.buckets) {
+                        assert_eq!(lb.count, cb.count);
+                        assert_eq!(lb.opps, cb.opps);
+                        assert_eq!(lb.min_size_bp, cb.min_size_bp);
+                        assert_eq!(lb.max_size_bp, cb.max_size_bp);
+                        assert_eq!(lb.next_villain_fcr, cb.next_villain_fcr);
+                        assert_eq!(lb.next_hero_fcr, cb.next_hero_fcr);
+                        assert_eq!(lb.next_hero_bx, cb.next_hero_bx);
+                    }
+                }
+                assert_eq!(got_dist.matrix.known_hands, cold_dist.matrix.known_hands);
+                assert_eq!(got_dist.matrix.unknown_hands, cold_dist.matrix.unknown_hands);
+                for (lc, cc) in got_dist.matrix.cells.iter().zip(cold_dist.matrix.cells.iter()) {
+                    assert_eq!(lc.opps, cc.opps);
+                    assert_eq!(lc.actions, cc.actions);
+                    assert_eq!(lc.fold, cc.fold);
+                    assert_eq!(lc.check, cc.check);
+                    assert_eq!(lc.call, cc.call);
+                    assert_eq!(lc.bet_raise, cc.bet_raise);
+                    assert_eq!(lc.allin, cc.allin);
+                    assert!((lc.ev_bb_sum - cc.ev_bb_sum).abs() < 1e-9);
+                    assert!((lc.net_bb_sum - cc.net_bb_sum).abs() < 1e-9);
+                }
+                assert_eq!(
+                    got_dist.categories.classified_count,
+                    cold_dist.categories.classified_count
+                );
+                assert_eq!(
+                    got_dist.categories.unclassified_count,
+                    cold_dist.categories.unclassified_count
+                );
+                for (lc, cc) in got_dist
+                    .categories
+                    .categories
+                    .iter()
+                    .zip(&cold_dist.categories.categories)
+                {
+                    assert_eq!(lc.count, cc.count);
+                    assert_eq!(lc.actions, cc.actions);
+                    assert_eq!(lc.fold, cc.fold);
+                    assert_eq!(lc.check, cc.check);
+                    assert_eq!(lc.call, cc.call);
+                    assert_eq!(lc.bet_raise, cc.bet_raise);
+                    assert_eq!(lc.allin, cc.allin);
+                }
+                assert_eq!(
+                    got_dist.postflop_diagram.classified_count,
+                    cold_dist.postflop_diagram.classified_count
+                );
+                assert_eq!(
+                    got_dd.as_ref().unwrap().total_count,
+                    cold_dd.as_ref().unwrap().total_count,
+                    "{label} {stat_id} {subj:?} dd total"
+                );
+                assert_eq!(
+                    got_dd.as_ref().unwrap().hands,
+                    cold_dd.as_ref().unwrap().hands,
+                    "{label} {stat_id} {subj:?} dd hands"
+                );
+            }
+        };
+
+        // 3a. Lean sidecar pass (5-basis default req + 4-basis non-InBB zero-event CBET path)
+        assert_dist_parity("lean-5basis", &req, &cold_results);
+        let req_4basis = CellDistributionRequest {
+            histograms: req
+                .histograms
+                .iter()
+                .filter(|h| h.basis != super::SizingBasis::InBB)
+                .cloned()
+                .collect(),
+            ..req.clone()
+        };
+        let (lean_4b_dist, lean_4b_dd) = compute_cell_distribution_with_hands(
+            &db,
+            &reg,
+            &Subject::AllPlayers,
+            &qf,
+            "CBET_FLOP",
+            &req_4basis,
+            Some(&InlineDrilldownSpec {
+                set: HandSet::Action,
                 offset: 0,
                 limit: 50,
                 only_with_hole_cards: false,
                 sizing_basis: super::SizingBasis::AmountToPot,
                 is_facing_bet: None,
-            };
-            let (lean_dist, lean_dd) =
-                compute_cell_distribution_with_hands(&db, &reg, subj, &qf, stat_id, &req, Some(&dd))
-                    .unwrap();
-            assert_eq!(lean_dist.stat.opps, cold_dist.stat.opps, "{stat_id} {subj:?} opps");
-            assert_eq!(
-                lean_dist.stat.actions, cold_dist.stat.actions,
-                "{stat_id} {subj:?} actions"
-            );
-            assert!(
-                (lean_dist.stat.ev_from_node_bb_total - cold_dist.stat.ev_from_node_bb_total).abs()
-                    < 1e-9,
-                "{stat_id} {subj:?} ev_from_node_bb_total"
-            );
-            assert_eq!(lean_dist.extended, cold_dist.extended, "{stat_id} {subj:?} extended");
-            assert_eq!(
-                lean_dist.histograms.len(),
-                cold_dist.histograms.len(),
-                "{stat_id} {subj:?} hists len"
-            );
-            for (lh, ch) in lean_dist.histograms.iter().zip(&cold_dist.histograms) {
-                assert_eq!(lh.basis, ch.basis);
-                assert_eq!(lh.is_facing_bet, ch.is_facing_bet);
-                assert_eq!(lh.total_sized_actions, ch.total_sized_actions);
-                assert_eq!(lh.total_opps, ch.total_opps);
-                assert_eq!(lh.allin_count, ch.allin_count);
-                assert_eq!(lh.min_size_bp, ch.min_size_bp);
-                assert_eq!(lh.max_size_bp, ch.max_size_bp);
-                for (lb, cb) in lh.buckets.iter().zip(&ch.buckets) {
-                    assert_eq!(lb.count, cb.count);
-                    assert_eq!(lb.opps, cb.opps);
-                    assert_eq!(lb.min_size_bp, cb.min_size_bp);
-                    assert_eq!(lb.max_size_bp, cb.max_size_bp);
-                    assert_eq!(lb.next_villain_fcr, cb.next_villain_fcr);
-                    assert_eq!(lb.next_hero_fcr, cb.next_hero_fcr);
-                    assert_eq!(lb.next_hero_bx, cb.next_hero_bx);
-                }
+            }),
+        )
+        .unwrap();
+        let (cold_cbet_dist, cold_cbet_dd) = &cold_results[7];
+        assert_eq!(lean_4b_dist.stat.actions, cold_cbet_dist.stat.actions);
+        assert_eq!(lean_4b_dist.extended, cold_cbet_dist.extended);
+        assert_eq!(lean_4b_dist.histograms.len(), 4);
+        for (lh, ch) in lean_4b_dist.histograms.iter().zip(&cold_cbet_dist.histograms[..4]) {
+            assert_eq!(lh.basis, ch.basis);
+            assert_eq!(lh.total_sized_actions, ch.total_sized_actions);
+            assert_eq!(lh.min_size_bp, ch.min_size_bp);
+            assert_eq!(lh.max_size_bp, ch.max_size_bp);
+            for (lb, cb) in lh.buckets.iter().zip(&ch.buckets) {
+                assert_eq!(lb.count, cb.count);
+                assert_eq!(lb.next_villain_fcr, cb.next_villain_fcr);
+                assert_eq!(lb.next_hero_fcr, cb.next_hero_fcr);
+                assert_eq!(lb.next_hero_bx, cb.next_hero_bx);
             }
-            assert_eq!(lean_dist.matrix.known_hands, cold_dist.matrix.known_hands);
-            assert_eq!(lean_dist.matrix.unknown_hands, cold_dist.matrix.unknown_hands);
-            for (lc, cc) in lean_dist.matrix.cells.iter().zip(cold_dist.matrix.cells.iter()) {
-                assert_eq!(lc.opps, cc.opps);
-                assert_eq!(lc.actions, cc.actions);
-                assert_eq!(lc.fold, cc.fold);
-                assert_eq!(lc.check, cc.check);
-                assert_eq!(lc.call, cc.call);
-                assert_eq!(lc.bet_raise, cc.bet_raise);
-                assert_eq!(lc.allin, cc.allin);
-                assert!((lc.ev_bb_sum - cc.ev_bb_sum).abs() < 1e-9);
-                assert!((lc.net_bb_sum - cc.net_bb_sum).abs() < 1e-9);
-            }
-            assert_eq!(
-                lean_dist.categories.classified_count,
-                cold_dist.categories.classified_count
-            );
-            assert_eq!(
-                lean_dist.categories.unclassified_count,
-                cold_dist.categories.unclassified_count
-            );
-            for (lc, cc) in lean_dist
-                .categories
-                .categories
-                .iter()
-                .zip(&cold_dist.categories.categories)
-            {
-                assert_eq!(lc.count, cc.count);
-                assert_eq!(lc.actions, cc.actions);
-                assert_eq!(lc.fold, cc.fold);
-                assert_eq!(lc.check, cc.check);
-                assert_eq!(lc.call, cc.call);
-                assert_eq!(lc.bet_raise, cc.bet_raise);
-                assert_eq!(lc.allin, cc.allin);
-            }
-            assert_eq!(
-                lean_dist.postflop_diagram.classified_count,
-                cold_dist.postflop_diagram.classified_count
-            );
-            assert_eq!(
-                lean_dd.as_ref().unwrap().total_count,
-                cold_dd.as_ref().unwrap().total_count,
-                "{stat_id} {subj:?} dd total"
-            );
-            assert_eq!(
-                lean_dd.as_ref().unwrap().hands,
-                cold_dd.as_ref().unwrap().hands,
-                "{stat_id} {subj:?} dd hands"
-            );
         }
+        assert_eq!(
+            lean_4b_dd.as_ref().unwrap().hands,
+            cold_cbet_dd.as_ref().unwrap().hands
+        );
+
+        // 3b. Full numeric sidecar pass (`decisions_num.bin` v2: zero-`events.zst` across ALL 5 bases + `facing_hists`!)
+        crate::decisions_sidecar::ensure_decisions_sidecars_cancellable(&db, true, &|| false)
+            .unwrap();
+        assert_dist_parity("full-num-5basis", &req, &cold_results);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
