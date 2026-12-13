@@ -10,9 +10,11 @@
 //! - Human marks (`review` / `false` / `flagged`) come exclusively from `meta.sqlite::player_marks`.
 //! - Strictly NO medians anywhere (only `HonestSummary`: n, sum, mean, min..max, std_dev).
 
+use crate::behavioral::AntifraudSidecarView;
 use crate::error::{AntiFraudError, Result};
 use crate::stats_math::{antifraud_pool, HonestSummary};
 use pd_model::{pf_flags, ActionKind, EventV2Rec, PlayerHandRec, Room, Street};
+use pd_stats::decisions_sidecar::SEAT_FLAG_NEEDS_FULL_REPLAY;
 use pd_stats::{
     default_registry, is_identity_value_expr, portrait_cubes_pack, ActionMask, CmpOp,
     DrilldownFilter, ExpressionStatDef, HandSet, NumericField, PlainStatDef, PortraitCubesPack,
@@ -1491,11 +1493,13 @@ fn confirm_vpip_candidates_in_seg(
     }
 
     let hands = seg.hands();
+    let sidecar = AntifraudSidecarView::open(seg, false, false);
     let mut ev_cursor = crate::behavioral::EventSuperchunkCursor::new(seg);
     let mut batch: Vec<(u32, usize, i64, u64, u8)> = Vec::new();
 
-    // Normally 1 round verifies all top-`max_ev` hits in ascending `hand_local_idx` order;
-    // only loops if a corrupt/legacy hand fails event verification and needs a backfill candidate.
+    // Normally 1 round verifies all top-`max_ev` hits via zero-Zstd `decisions_hot.bin` (or
+    // ascending `EventSuperchunkCursor` fallback); only loops if a corrupt/legacy hand fails
+    // event verification and needs a backfill candidate.
     loop {
         batch.clear();
         for (c_idx, (pid, pos, cands)) in cursors.iter_mut().enumerate() {
@@ -1506,12 +1510,49 @@ fn confirm_vpip_candidates_in_seg(
             }
             let end = (*pos + need).min(cands.len());
             for &(ts, uid, h_idx, seat) in &cands[*pos..end] {
+                if let Some(ref sc) = sidecar {
+                    if let Some(s_pos) = sc.find_seat(h_idx as usize, seat) {
+                        let s_rec = sc.seats_hot()[s_pos];
+                        if (s_rec.sidecar_flags & SEAT_FLAG_NEEDS_FULL_REPLAY) == 0 {
+                            let d_start = s_rec.dec_start as usize;
+                            let d_end = d_start.saturating_add(s_rec.dec_count as usize);
+                            let decs = sc.decs_hot();
+                            if d_end <= decs.len() {
+                                let mut is_vpip = false;
+                                for dec in &decs[d_start..d_end] {
+                                    if dec.street_u8() != 0 {
+                                        break;
+                                    }
+                                    match dec.action() {
+                                        ActionKind::Call | ActionKind::Bet | ActionKind::Raise => {
+                                            is_vpip = true;
+                                            break;
+                                        }
+                                        ActionKind::Fold => break,
+                                        _ => {}
+                                    }
+                                }
+                                if is_vpip {
+                                    confirmed.entry(*pid).or_default().push((ts, uid, seat));
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
                 batch.push((h_idx, c_idx, ts, uid, seat));
             }
             *pos = end;
         }
         if batch.is_empty() {
-            break;
+            let any_unfinished = cursors.iter().any(|(pid, pos, cands)| {
+                let have = confirmed.get(pid).map_or(0, Vec::len);
+                have < max_ev && *pos < cands.len()
+            });
+            if !any_unfinished {
+                break;
+            }
+            continue;
         }
         batch.sort_unstable_by_key(|x| (x.0, x.4));
         let last_b_idx = batch
@@ -1590,10 +1631,13 @@ fn collect_profile_evidence_batch<F: Fn() -> bool + Sync>(
     let mut out: HashMap<u64, Vec<u64>> = HashMap::with_capacity(need_ev_pids.len());
 
     if let Some(fast_kind) = detect_fast_evidence_kind(reg, query, ev_stat) {
-        // Single-pass newest-first wave parallel scan over `player_hands.zst` (0 event decompression!).
+        // Single-pass newest-first wave parallel scan (zero-Zstd `decisions_hot.bin` mmap when
+        // available; seamless `player_hands.zst` + `EventSuperchunkCursor` fallback otherwise!).
         let compiled = query.compile(&Subject::AllPlayers);
         let overlays = db.card_overlay_view();
         let has_overlays = db.has_overlays();
+        let has_tombstones = db.has_tombstoned_uploads();
+        let sidecar_query_ok = !(has_overlays && compiled.only_with_hole_cards);
         let req_pf = fast_kind.req_pf_flags();
 
         let mut seg_refs: Vec<&SegmentReader> = db
@@ -1601,7 +1645,7 @@ fn collect_profile_evidence_batch<F: Fn() -> bool + Sync>(
             .iter()
             .filter(|seg| {
                 let hdr = seg.header();
-                if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
+                if has_tombstones && hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
                     return false;
                 }
                 compiled.segment_may_match(hdr)
@@ -1652,18 +1696,151 @@ fn collect_profile_evidence_batch<F: Fn() -> bool + Sync>(
                         if hands.is_empty() {
                             return Ok(local_all);
                         }
+
+                        // Zero-Zstd `decisions_hot.bin` fast-path (skips both `player_hands.zst` and `events.zst`!).
+                        if sidecar_query_ok && small_members.is_none() {
+                            if let Some(sc) = AntifraudSidecarView::open(seg, false, false)
+                                .filter(|sc| !has_tombstones || !sc.has_mixed_uploads())
+                            {
+                                let seats = sc.seats_hot();
+                                let fins = sc.seats_fin();
+                                let decs = sc.decs_hot();
+                                for (s_idx, seat) in seats.iter().enumerate() {
+                                    if (s_idx & 4095) == 0 && is_cancelled() {
+                                        return Err(AntiFraudError::Stats(
+                                            pd_stats::StatsError::Cancelled,
+                                        ));
+                                    }
+                                    if (seat.preflop_flags & req_pf) != req_pf {
+                                        continue;
+                                    }
+                                    let Some(&cutoff_opt) = remaining.get(&seat.player_id) else {
+                                        continue;
+                                    };
+                                    let Some(hand) = hands.get(seat.hand_local_idx as usize) else {
+                                        continue;
+                                    };
+                                    if has_tombstones && db.is_upload_tombstoned(hand.upload_id) {
+                                        continue;
+                                    }
+                                    if let Some(c_ts) = cutoff_opt {
+                                        if hand.timestamp_utc < c_ts {
+                                            continue;
+                                        }
+                                    }
+                                    let rec =
+                                        AntifraudSidecarView::make_player_rec(seat, &fins[s_idx], hand);
+                                    if !fast_kind.matches_rec(hand, &rec)
+                                        || !compiled.matches_hand(hand, &rec)
+                                    {
+                                        continue;
+                                    }
+                                    match fast_kind {
+                                        FastEvidenceKind::AllHands => {
+                                            let v = local_all.entry(seat.player_id).or_default();
+                                            v.push((
+                                                hand.timestamp_utc,
+                                                hand.hand_uid,
+                                                seat.seat_idx,
+                                            ));
+                                            if v.len() >= max_ev.saturating_mul(4).max(32) {
+                                                prune_top_k_evidence(v, max_ev);
+                                            }
+                                        }
+                                        FastEvidenceKind::Vpip => {
+                                            if (seat.sidecar_flags & SEAT_FLAG_NEEDS_FULL_REPLAY)
+                                                == 0
+                                            {
+                                                let d_start = seat.dec_start as usize;
+                                                let d_end =
+                                                    d_start.saturating_add(seat.dec_count as usize);
+                                                if d_end <= decs.len() {
+                                                    let mut is_vpip = false;
+                                                    for dec in &decs[d_start..d_end] {
+                                                        if dec.street_u8() != 0 {
+                                                            break;
+                                                        }
+                                                        match dec.action() {
+                                                            ActionKind::Call
+                                                            | ActionKind::Bet
+                                                            | ActionKind::Raise => {
+                                                                is_vpip = true;
+                                                                break;
+                                                            }
+                                                            ActionKind::Fold => break,
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                    if is_vpip {
+                                                        let v = local_all
+                                                            .entry(seat.player_id)
+                                                            .or_default();
+                                                        v.push((
+                                                            hand.timestamp_utc,
+                                                            hand.hand_uid,
+                                                            seat.seat_idx,
+                                                        ));
+                                                        if v.len()
+                                                            >= max_ev.saturating_mul(4).max(32)
+                                                        {
+                                                            prune_top_k_evidence(v, max_ev);
+                                                        }
+                                                    }
+                                                } else {
+                                                    local_vpip
+                                                        .entry(seat.player_id)
+                                                        .or_default()
+                                                        .push((
+                                                            hand.timestamp_utc,
+                                                            hand.hand_uid,
+                                                            seat.hand_local_idx,
+                                                            seat.seat_idx,
+                                                        ));
+                                                }
+                                            } else {
+                                                local_vpip
+                                                    .entry(seat.player_id)
+                                                    .or_default()
+                                                    .push((
+                                                        hand.timestamp_utc,
+                                                        hand.hand_uid,
+                                                        seat.hand_local_idx,
+                                                        seat.seat_idx,
+                                                    ));
+                                            }
+                                        }
+                                    }
+                                }
+                                if !local_vpip.is_empty() {
+                                    let fb = confirm_vpip_candidates_in_seg(
+                                        seg,
+                                        local_vpip,
+                                        max_ev,
+                                        is_cancelled,
+                                    )?;
+                                    for (pid, mut entries) in fb {
+                                        local_all.entry(pid).or_default().append(&mut entries);
+                                    }
+                                }
+                                for v in local_all.values_mut() {
+                                    prune_top_k_evidence(v, max_ev);
+                                }
+                                return Ok(local_all);
+                            }
+                        }
+
                         let cancel_flag = AtomicBool::new(false);
                         let mut push_match = |mut rec: PlayerHandRec| {
                             let Some(&cutoff_opt) = remaining.get(&rec.player_id) else {
                                 return;
                             };
-                            if db.is_upload_tombstoned(rec.upload_id) {
+                            if has_tombstones && db.is_upload_tombstoned(rec.upload_id) {
                                 return;
                             }
                             let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                                 return;
                             };
-                            if db.is_upload_tombstoned(hand.upload_id) {
+                            if has_tombstones && db.is_upload_tombstoned(hand.upload_id) {
                                 return;
                             }
                             if let Some(c_ts) = cutoff_opt {
@@ -1706,13 +1883,13 @@ fn collect_profile_evidence_batch<F: Fn() -> bool + Sync>(
                                 req_pf,
                                 is_cancelled,
                                 |rec, _, _| {
-                                    if db.is_upload_tombstoned(rec.upload_id) {
+                                    if has_tombstones && db.is_upload_tombstoned(rec.upload_id) {
                                         return false;
                                     }
                                     let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                                         return false;
                                     };
-                                    !db.is_upload_tombstoned(hand.upload_id)
+                                    !(has_tombstones && db.is_upload_tombstoned(hand.upload_id))
                                         && fast_kind.matches_rec(hand, rec)
                                 },
                             )?;
@@ -2388,7 +2565,78 @@ mod ws4_parity_tests {
             assert_eq!(vpip_got.get(&pid).cloned().unwrap_or_default(), exp);
         }
 
-        // 3. Any stack_filter (even StartingOwnStack) must disable zero-event fast-path so bb_units==0 semantics stay 100% exact.
+        // 3. Verify zero-Zstd `decisions_hot.bin` evidence path matches Cold 100% bit-for-bit
+        //    (both `small_members` <= 32 and bulk > 32 passed-player paths!).
+        let vpip_cold_all = collect_profile_evidence_batch(
+            &db,
+            &reg,
+            &q_empty,
+            Some("VPIP"),
+            &pids,
+            5,
+            &|| false,
+        )
+        .unwrap();
+        let hands_cold_all = collect_profile_evidence_batch(
+            &db,
+            &reg,
+            &q_empty,
+            Some("HANDS"),
+            &pids,
+            5,
+            &|| false,
+        )
+        .unwrap();
+        pd_stats::ensure_decisions_sidecars(&db).unwrap();
+        let vpip_hot_all = collect_profile_evidence_batch(
+            &db,
+            &reg,
+            &q_empty,
+            Some("VPIP"),
+            &pids,
+            5,
+            &|| false,
+        )
+        .unwrap();
+        let hands_hot_all = collect_profile_evidence_batch(
+            &db,
+            &reg,
+            &q_empty,
+            Some("HANDS"),
+            &pids,
+            5,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(vpip_hot_all, vpip_cold_all);
+        assert_eq!(hands_hot_all, hands_cold_all);
+        // Also exercise the bulk `small_members.is_none()` (`> 32` passed players) zero-Zstd path!
+        let mut bulk_pids: Vec<u64> = pids.to_vec();
+        bulk_pids.extend(990_000u64..990_040u64);
+        let vpip_hot_bulk = collect_profile_evidence_batch(
+            &db,
+            &reg,
+            &q_empty,
+            Some("VPIP"),
+            &bulk_pids,
+            5,
+            &|| false,
+        )
+        .unwrap();
+        let hands_hot_bulk = collect_profile_evidence_batch(
+            &db,
+            &reg,
+            &q_empty,
+            Some("HANDS"),
+            &bulk_pids,
+            5,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(vpip_hot_bulk, vpip_cold_all);
+        assert_eq!(hands_hot_bulk, hands_cold_all);
+
+        // 4. Any stack_filter (even StartingOwnStack) must disable zero-event fast-path so bb_units==0 semantics stay 100% exact.
         let mut q_stack = QueryFilter::new();
         q_stack.stack_filters.push(pd_stats::StackFilter {
             basis: pd_stats::StackBasis::StartingOwnStack,

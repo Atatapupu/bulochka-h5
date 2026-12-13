@@ -10,13 +10,15 @@
 //!
 //! Strictly NO medians anywhere (`HonestSummary`: `n`, `sum`, `mean`, `min`, `max`, `std_dev`).
 
+use crate::behavioral::{AntifraudSidecarView, DBOOL_STRICT_ALLIN};
 use crate::error::{AntiFraudError, Result};
 use crate::similarity::{for_each_hand_events_in_chunk, split_sorted_into_block_chunks};
 use crate::stats_math::{antifraud_pool, HonestSummary};
 use pd_model::{
-    ev_flags, pf_flags, ActionKind, Card, Currency, EventV2Rec, GameFormat, PlayerHandRec,
-    Position, Room, Street, UNIT_SCALE,
+    ev_flags, pf_flags, ActionKind, Card, Currency, EventV2Rec, GameFormat, HandRec,
+    PlayerHandRec, Position, Room, Street, UNIT_SCALE,
 };
+use pd_stats::decisions_sidecar::{SEAT_FLAG_HERO_HAD_ALLIN, SEAT_FLAG_NEEDS_FULL_REPLAY};
 use pd_stats::{QueryFilter, Subject};
 use pd_storage::{Database, EventSuperchunkScratch, SegmentReader, TournamentSummaryRecord};
 use rayon::prelude::*;
@@ -208,6 +210,157 @@ fn classify_spot(n_players: u8, pos: Position) -> Option<(&'static str, &'static
         },
         _ => None,
     }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum SidecarPreflopResult {
+    Bucket(u32, usize),
+    NoMatch,
+    NeedFallback,
+}
+
+/// Zero-Zstd sidecar resolution of [`first_preflop_decision_bucket`]:
+/// - Full (`decisions_hot` + `decisions_lines` + `decisions_num`): 100% bit-exact bucket in O(1) mmap.
+/// - Lean (`decisions_hot` + `decisions_lines`): skips 0-preflop-decision seats AND provably skips
+///   any deep hand whose `eff_stack_at_decision` is mathematically guaranteed `> hi_bb`
+///   (e.g. 99%+ of 100bb Cash hands when `max_stack_bb == 25`).
+#[inline]
+fn eval_first_preflop_decision_from_sidecar(
+    sidecar: &AntifraudSidecarView,
+    hand: &HandRec,
+    h_idx: usize,
+    seat_idx: u8,
+    bb: i64,
+    hi_bb_opt: Option<u32>,
+) -> SidecarPreflopResult {
+    let Some(s_pos) = sidecar.find_seat(h_idx, seat_idx) else {
+        return SidecarPreflopResult::NeedFallback;
+    };
+    let seats = sidecar.seats_hot();
+    let seat = seats[s_pos];
+    if (seat.sidecar_flags & SEAT_FLAG_NEEDS_FULL_REPLAY) != 0 {
+        return SidecarPreflopResult::NeedFallback;
+    }
+    if seat.dec_count == 0 {
+        return SidecarPreflopResult::NoMatch;
+    }
+    let d0 = seat.dec_start as usize;
+    let Some(&d_hot) = sidecar.decs_hot().get(d0) else {
+        return SidecarPreflopResult::NeedFallback;
+    };
+    if d_hot.street_u8() != 0 {
+        return SidecarPreflopResult::NoMatch;
+    }
+    let Some(decs_lines) = sidecar.decs_lines() else {
+        return SidecarPreflopResult::NeedFallback;
+    };
+    let Some(&d_line) = decs_lines.get(d0) else {
+        return SidecarPreflopResult::NeedFallback;
+    };
+
+    // Full mode (`decisions_num.bin` present): 100% bit-exact bucket from mmap!
+    if let Some(d_num) = sidecar.decs_num().and_then(|dn| dn.get(d0)) {
+        let eff_units = if d_num.eff_stack_at_decision > 0 {
+            d_num.eff_stack_at_decision
+        } else {
+            d_num.own_stack_before
+        };
+        if eff_units <= 0 || bb <= 0 {
+            return SidecarPreflopResult::NoMatch;
+        }
+        let bb_round = ((eff_units as i128 * 2 + bb as i128) / (2 * bb as i128)) as i64;
+        if bb_round <= 0 {
+            return SidecarPreflopResult::NoMatch;
+        }
+        let act = d_hot.action();
+        let is_jam = act == ActionKind::AllIn
+            || (d_line.bool_flags & DBOOL_STRICT_ALLIN) != 0
+            || (d_num.amount > 0 && d_num.amount >= eff_units);
+        let bucket = if act == ActionKind::Fold {
+            0
+        } else if is_jam {
+            3
+        } else if matches!(act, ActionKind::Bet | ActionKind::Raise) {
+            2
+        } else if act == ActionKind::Call || act == ActionKind::Check {
+            1
+        } else {
+            return SidecarPreflopResult::NoMatch;
+        };
+        return SidecarPreflopResult::Bucket(bb_round as u32, bucket);
+    }
+
+    // Lean mode exact upper-bound `hi_bb` skip:
+    // By preflop chip conservation, for any non-folded, non-sitting-out, non-allin opponent `j`,
+    // `rem_j + invested_street[j] - invested_street[hero] >= starting_stack[j] - ante[j] - max_post`.
+    // Thus if `hero.starting_stack >= threshold` AND at least one live non-folded opponent has
+    // `starting_stack >= threshold` where `threshold = (hi_bb + 1) * bb + max_post`, then
+    // `eff_stack_at_decision >= (hi_bb + 1) * bb` => `bb_round >= hi_bb + 1 > hi_bb` is 100% guaranteed!
+    if let Some(hi_bb) = hi_bb_opt {
+        if bb > 0
+            && (hand.flags & (pd_model::hand_flags::HAS_BOMB_POT | pd_model::hand_flags::HAS_STRADDLE)) == 0
+        {
+            let max_post = bb
+                .saturating_mul(3)
+                .saturating_add(hand.sb_units.max(0))
+                .saturating_add(hand.ante_units.max(0))
+                .saturating_add(hand.straddle_units.max(0));
+            let threshold = ((hi_bb as i64).saturating_add(1))
+                .saturating_mul(bb)
+                .saturating_add(max_post);
+            let fins = sidecar.seats_fin();
+            if fins[s_pos].starting_stack >= threshold {
+                if let (Some(h_metas), Some(tokens)) =
+                    (sidecar.hands_line_meta(), sidecar.line_tokens())
+                {
+                    if let Some(h_meta) = h_metas.get(h_idx) {
+                        if h_meta.st_tok_lens[0] < u8::MAX {
+                            let tok_start = h_meta.tok_start as usize;
+                            let tok_len = (d_line.street_tok_end as usize)
+                                .min(h_meta.st_tok_lens[0] as usize);
+                            let tok_end = tok_start.saturating_add(tok_len);
+                            if tok_end <= tokens.len() {
+                                let mut folded_mask = 0u16;
+                                for tok in &tokens[tok_start..tok_end] {
+                                    if tok.action == ActionKind::Fold as u8 && tok.actor_seat < 16 {
+                                        folded_mask |= 1u16 << tok.actor_seat;
+                                    }
+                                }
+                                let offsets = sidecar.hand_seat_offsets();
+                                let hs_start = offsets[h_idx] as usize;
+                                let hs_end = offsets[h_idx + 1] as usize;
+                                for o_pos in hs_start..hs_end {
+                                    if o_pos == s_pos {
+                                        continue;
+                                    }
+                                    let other = seats[o_pos];
+                                    if other.seat_idx >= 16
+                                        || other.position == 0
+                                        || (other.sidecar_flags & SEAT_FLAG_HERO_HAD_ALLIN) != 0
+                                        || (folded_mask & (1u16 << other.seat_idx)) != 0
+                                    {
+                                        continue;
+                                    }
+                                    // Confirmed non-sitting-out participant (`dec_count > 0` or preflop/flop flag).
+                                    let other_live = other.dec_count > 0
+                                        || (other.preflop_flags
+                                            & (pf_flags::VPIP
+                                                | pf_flags::SAW_FLOP
+                                                | pf_flags::BB_WALK))
+                                            != 0;
+                                    if other_live && fins[o_pos].starting_stack >= threshold {
+                                        return SidecarPreflopResult::NoMatch;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SidecarPreflopResult::NeedFallback
 }
 
 #[inline]
@@ -673,6 +826,7 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
         total_hands: u64,
         chain_samples: Vec<HandChainSample>,
         ev_candidates: Vec<SpinProfileCand>,
+        sidecar_acc: SpinBlastSegAcc,
     }
 
     let seg_preps: Vec<SpinProfileSegPrep> = antifraud_pool().install(|| {
@@ -686,6 +840,7 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
                     total_hands: 0,
                     chain_samples: Vec::new(),
                     ev_candidates: Vec::new(),
+                    sidecar_acc: SpinBlastSegAcc::default(),
                 };
                 let recs = seg.read_player_hands_ephemeral(player_id)?;
                 if recs.is_empty() {
@@ -693,8 +848,9 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
                 }
                 let hands = seg.hands();
                 let thashes = seg.tournament_hashes_slice();
+                let sidecar = AntifraudSidecarView::open(seg, true, true)
+                    .or_else(|| AntifraudSidecarView::open(seg, true, false));
                 prep.chain_samples.reserve(recs.len());
-                prep.ev_candidates.reserve(recs.len());
 
                 for (rec_idx, mut rec) in recs.into_iter().enumerate() {
                     if (rec_idx & 0xFF) == 0 && is_cancelled() {
@@ -754,15 +910,56 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
                             if let Some((tbl, pos_str, grp)) =
                                 classify_spot(hand.n_players, Position::from_u8(rec.position))
                             {
-                                prep.ev_candidates.push((
-                                    rec.hand_local_idx,
-                                    rec.seat_idx,
-                                    tbl,
-                                    pos_str,
-                                    grp,
-                                    rec.hole_len,
-                                    rec.hole_cards,
-                                ));
+                                let resolved = sidecar.as_ref().map_or(
+                                    SidecarPreflopResult::NeedFallback,
+                                    |sc| {
+                                        eval_first_preflop_decision_from_sidecar(
+                                            sc,
+                                            hand,
+                                            rec.hand_local_idx as usize,
+                                            rec.seat_idx,
+                                            bb,
+                                            Some(hi_bb),
+                                        )
+                                    },
+                                );
+                                match resolved {
+                                    SidecarPreflopResult::Bucket(stack_bb, act_bucket) => {
+                                        if stack_bb >= lo_bb && stack_bb <= hi_bb {
+                                            let slot = prep
+                                                .sidecar_acc
+                                                .spot_counts
+                                                .entry((tbl, pos_str, grp, stack_bb))
+                                                .or_insert([0; 4]);
+                                            slot[act_bucket] += 1;
+                                            if rec.hole_len == 2 {
+                                                if let Some(c169) = Card::matrix_169_index(
+                                                    Card(rec.hole_cards[0]),
+                                                    Card(rec.hole_cards[1]),
+                                                ) {
+                                                    let c_slot = prep
+                                                        .sidecar_acc
+                                                        .combo_counts
+                                                        .entry((grp, stack_bb, c169))
+                                                        .or_insert([0; 4]);
+                                                    c_slot[act_bucket] += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    SidecarPreflopResult::NoMatch => {}
+                                    SidecarPreflopResult::NeedFallback => {
+                                        prep.ev_candidates.push((
+                                            rec.hand_local_idx,
+                                            rec.seat_idx,
+                                            tbl,
+                                            pos_str,
+                                            grp,
+                                            rec.hole_len,
+                                            rec.hole_cards,
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -781,9 +978,24 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
     let mut chain_samples: Vec<HandChainSample> = Vec::with_capacity(total_chain_cap);
     let mut chunk_tasks: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut seg_cands: Vec<Vec<SpinProfileCand>> = Vec::with_capacity(seg_preps.len());
+    let mut spot_counts: HashMap<(&'static str, &'static str, &'static str, u32), [u64; 4]> =
+        HashMap::new();
+    let mut combo_counts: HashMap<(&'static str, u32, u8), [u64; 4]> = HashMap::new();
     for (seg_idx, prep) in seg_preps.into_iter().enumerate() {
         total_hands += prep.total_hands;
         chain_samples.extend(prep.chain_samples);
+        for (k, v) in prep.sidecar_acc.spot_counts {
+            let d = spot_counts.entry(k).or_insert([0; 4]);
+            for i in 0..4 {
+                d[i] += v[i];
+            }
+        }
+        for (k, v) in prep.sidecar_acc.combo_counts {
+            let d = combo_counts.entry(k).or_insert([0; 4]);
+            for i in 0..4 {
+                d[i] += v[i];
+            }
+        }
         if !prep.ev_candidates.is_empty() {
             for (s, e, last_b) in
                 split_sorted_into_block_chunks(candidate_segs[seg_idx], &prep.ev_candidates, |x| {
@@ -796,10 +1008,8 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
         seg_cands.push(prep.ev_candidates);
     }
 
-    let ev_acc: SpinBlastSegAcc = if chunk_tasks.is_empty() {
-        SpinBlastSegAcc::default()
-    } else {
-        antifraud_pool().install(|| {
+    if !chunk_tasks.is_empty() {
+        let ev_acc: SpinBlastSegAcc = antifraud_pool().install(|| {
             chunk_tasks
                 .par_iter()
                 .try_fold(
@@ -866,11 +1076,20 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
                     }
                     Ok(a)
                 })
-        })?
-    };
-
-    let spot_counts = ev_acc.spot_counts;
-    let combo_counts = ev_acc.combo_counts;
+        })?;
+        for (k, v) in ev_acc.spot_counts {
+            let d = spot_counts.entry(k).or_insert([0; 4]);
+            for i in 0..4 {
+                d[i] += v[i];
+            }
+        }
+        for (k, v) in ev_acc.combo_counts {
+            let d = combo_counts.entry(k).or_insert([0; 4]);
+            for i in 0..4 {
+                d[i] += v[i];
+            }
+        }
+    }
 
     let mut spot_buckets: Vec<SpinBlastSpotBucket> = Vec::with_capacity(spot_counts.len());
     let mut action_cells: BTreeMap<String, Vec<u64>> = BTreeMap::new();
@@ -1299,17 +1518,48 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
         .collect();
 
     type SpinAnCand = (u32, u8, &'static str, &'static str);
-    let partials: Vec<(SpinAnalyticsSegAcc, Vec<SpinAnCand>)> = antifraud_pool().install(|| {
-        candidate_segs
-            .par_iter()
-            .map(|seg| -> Result<(SpinAnalyticsSegAcc, Vec<SpinAnCand>)> {
-                if is_cancelled() {
-                    return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
-                }
-                let mut acc = SpinAnalyticsSegAcc::default();
-                let hands = seg.hands();
-                let thashes = seg.tournament_hashes_slice();
-                let mut ev_candidates: Vec<SpinAnCand> = Vec::new();
+    type BracketKey = (&'static str, &'static str, &'static str);
+    type BracketVal = ([u64; 4], Vec<(usize, u32, u64)>);
+
+    let merge_uids = |dst: &mut Vec<(usize, u32, u64)>, src: Vec<(usize, u32, u64)>| {
+        if src.is_empty() {
+            return;
+        }
+        dst.extend(src);
+        dst.sort_unstable_by_key(|&(si, hi, _)| (si, hi));
+        let mut deduped: Vec<(usize, u32, u64)> = Vec::with_capacity(dst.len().min(25));
+        for item in dst.drain(..) {
+            if deduped.len() >= 25 {
+                break;
+            }
+            if !deduped.iter().any(|x| x.2 == item.2) {
+                deduped.push(item);
+            }
+        }
+        *dst = deduped;
+    };
+
+    let partials: Vec<(SpinAnalyticsSegAcc, Vec<SpinAnCand>, HashMap<BracketKey, BracketVal>)> =
+        antifraud_pool().install(|| {
+            candidate_segs
+                .par_iter()
+                .enumerate()
+                .map(
+                    |(seg_idx, seg)| -> Result<(
+                        SpinAnalyticsSegAcc,
+                        Vec<SpinAnCand>,
+                        HashMap<BracketKey, BracketVal>,
+                    )> {
+                        if is_cancelled() {
+                            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                        }
+                        let mut acc = SpinAnalyticsSegAcc::default();
+                        let hands = seg.hands();
+                        let thashes = seg.tournament_hashes_slice();
+                        let sidecar = AntifraudSidecarView::open(seg, true, true)
+                            .or_else(|| AntifraudSidecarView::open(seg, true, false));
+                        let mut ev_candidates: Vec<SpinAnCand> = Vec::new();
+                        let mut sidecar_brackets: HashMap<BracketKey, BracketVal> = HashMap::new();
 
                 let mut process_rec = |mut rec: PlayerHandRec| {
                     if has_tombstones && db.is_upload_tombstoned(rec.upload_id) {
@@ -1425,7 +1675,57 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                             if let Some((tbl, pos_str, _)) =
                                 classify_spot(hand.n_players, Position::from_u8(rec.position))
                             {
-                                ev_candidates.push((rec.hand_local_idx, rec.seat_idx, tbl, pos_str));
+                                let resolved = sidecar.as_ref().map_or(
+                                    SidecarPreflopResult::NeedFallback,
+                                    |sc| {
+                                        eval_first_preflop_decision_from_sidecar(
+                                            sc,
+                                            hand,
+                                            rec.hand_local_idx as usize,
+                                            rec.seat_idx,
+                                            hand.bb_units.max(1),
+                                            None,
+                                        )
+                                    },
+                                );
+                                match resolved {
+                                    SidecarPreflopResult::Bucket(stack_bb, act_bucket) => {
+                                        let br = spin_stack_bracket(stack_bb);
+                                        let entry = sidecar_brackets
+                                            .entry((tbl, pos_str, br))
+                                            .or_insert_with(|| ([0; 4], Vec::new()));
+                                        entry.0[act_bucket] += 1;
+                                        if entry.1.len() < 25 {
+                                            entry.1.push((seg_idx, rec.hand_local_idx, hand.hand_uid));
+                                        } else {
+                                            // Keep bounded top-25 smallest `(seg_idx, h_idx)` even if CSR order isn't ascending.
+                                            let key = (seg_idx, rec.hand_local_idx);
+                                            if let Some((worst_pos, _)) = entry
+                                                .1
+                                                .iter()
+                                                .enumerate()
+                                                .max_by_key(|(_, x)| (x.0, x.1))
+                                            {
+                                                let worst = entry.1[worst_pos];
+                                                if key < (worst.0, worst.1)
+                                                    && !entry.1.iter().any(|x| x.2 == hand.hand_uid)
+                                                {
+                                                    entry.1[worst_pos] =
+                                                        (seg_idx, rec.hand_local_idx, hand.hand_uid);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    SidecarPreflopResult::NoMatch => {}
+                                    SidecarPreflopResult::NeedFallback => {
+                                        ev_candidates.push((
+                                            rec.hand_local_idx,
+                                            rec.seat_idx,
+                                            tbl,
+                                            pos_str,
+                                        ));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1513,7 +1813,7 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                 if !ev_candidates.is_empty() {
                     ev_candidates.sort_unstable_by_key(|x| (x.0, x.1));
                 }
-                Ok((acc, ev_candidates))
+                Ok((acc, ev_candidates, sidecar_brackets))
             })
             .collect::<Result<Vec<_>>>()
     })?;
@@ -1544,12 +1844,13 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
     let mut total_net_bb = 0.0f64;
     let mut total_ev_bb = 0.0f64;
     let mut pool_tournaments: HashSet<(u8, u64)> = HashSet::new();
-    let total_samples_cap: usize = partials.iter().map(|(p, _)| p.hand_samples.len()).sum();
+    let total_samples_cap: usize = partials.iter().map(|(p, _, _)| p.hand_samples.len()).sum();
     let mut all_samples: Vec<SpinRawHandSample> = Vec::with_capacity(total_samples_cap);
     let mut chunk_tasks: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut seg_cands: Vec<Vec<SpinAnCand>> = Vec::with_capacity(partials.len());
+    let mut brackets_raw: HashMap<BracketKey, BracketVal> = HashMap::new();
 
-    for (seg_idx, (p, cands)) in partials.into_iter().enumerate() {
+    for (seg_idx, (p, cands, sc_brackets)) in partials.into_iter().enumerate() {
         total_hands += p.total_hands;
         five_six_way_hands += p.five_six_way_hands;
         five_six_way_net_units += p.five_six_way_net_units;
@@ -1580,6 +1881,13 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
         } else {
             all_samples.extend(p.hand_samples);
         }
+        for (k, (cnt, uids)) in sc_brackets {
+            let e = brackets_raw.entry(k).or_insert_with(|| ([0; 4], Vec::new()));
+            for i in 0..4 {
+                e.0[i] += cnt[i];
+            }
+            merge_uids(&mut e.1, uids);
+        }
         if !cands.is_empty() {
             for (s, e, last_b) in
                 split_sorted_into_block_chunks(candidate_segs[seg_idx], &cands, |x| x.0)
@@ -1590,33 +1898,9 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
         seg_cands.push(cands);
     }
 
-    // Phase 2: fine-grained 32-block superchunk parallel event decoding (zero P/E-core wave tail).
-    // Preserves 100% bit-exact ascending `(seg_idx, hand_local_idx)` order for the 25 sample UIDs per bracket.
-    type BracketKey = (&'static str, &'static str, &'static str);
-    type BracketVal = ([u64; 4], Vec<(usize, u32, u64)>);
-
-    let brackets_raw: HashMap<BracketKey, BracketVal> = if chunk_tasks.is_empty() {
-        HashMap::new()
-    } else {
-        let merge_uids = |dst: &mut Vec<(usize, u32, u64)>, src: Vec<(usize, u32, u64)>| {
-            if src.is_empty() {
-                return;
-            }
-            dst.extend(src);
-            dst.sort_unstable_by_key(|&(si, hi, _)| (si, hi));
-            let mut deduped: Vec<(usize, u32, u64)> = Vec::with_capacity(dst.len().min(25));
-            for item in dst.drain(..) {
-                if deduped.len() >= 25 {
-                    break;
-                }
-                if !deduped.iter().any(|x| x.2 == item.2) {
-                    deduped.push(item);
-                }
-            }
-            *dst = deduped;
-        };
-
-        antifraud_pool().install(|| {
+    // Phase 2: fine-grained 32-block superchunk parallel event decoding for any remaining fallback hands.
+    if !chunk_tasks.is_empty() {
+        let fb_brackets = antifraud_pool().install(|| {
             chunk_tasks
                 .par_iter()
                 .try_fold(
@@ -1666,8 +1950,15 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                     }
                     Ok(a)
                 })
-        })?
-    };
+        })?;
+        for (k, (cnt, uids)) in fb_brackets {
+            let e = brackets_raw.entry(k).or_insert_with(|| ([0; 4], Vec::new()));
+            for i in 0..4 {
+                e.0[i] += cnt[i];
+            }
+            merge_uids(&mut e.1, uids);
+        }
+    }
 
     let brackets_agg: HashMap<BracketKey, ([u64; 4], Vec<u64>)> = brackets_raw
         .into_iter()
@@ -2730,5 +3021,222 @@ mod tests_v5078 {
         assert_eq!(got[0].hands, 3); // T1: 101, 104, 105
         assert_eq!(got[1].hands, 2); // T2: 102, 103 (busted)
         assert_eq!(got[2].hands, 2); // T3: 106, 107
+    }
+
+    #[test]
+    fn ws4_w4_spin_blast_lean_and_full_sidecar_exact_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_af_w4_spin_sidecar_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut db = Database::open_or_create(&dir).unwrap();
+
+        let mk_stack_hand = |hid: &str, ts: i64, hero_stack_bb: i64, opp_stack_bb: i64, jam: bool| {
+            let bb = 10_000i64;
+            let h_stack = hero_stack_bb * bb;
+            let o_stack = opp_stack_bb * bb;
+            let mut events = vec![
+                pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+            ];
+            if jam {
+                let eff = h_stack.min(o_stack);
+                events.push(pd_model::RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: h_stack,
+                    is_raise_to: true,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                });
+                events.push(pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0));
+                events.push(pd_model::RawEvent::simple(
+                    1,
+                    Street::Preflop,
+                    ActionKind::UncalledReturn,
+                    h_stack - bb,
+                ));
+                events.push(pd_model::RawEvent::simple(
+                    1,
+                    Street::Showdown,
+                    ActionKind::Collect,
+                    2 * bb,
+                ));
+                let _ = eff;
+            } else {
+                events.push(pd_model::RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: 2 * bb,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                });
+                events.push(pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0));
+                events.push(pd_model::RawEvent::simple(
+                    1,
+                    Street::Preflop,
+                    ActionKind::UncalledReturn,
+                    bb,
+                ));
+                events.push(pd_model::RawEvent::simple(
+                    1,
+                    Street::Showdown,
+                    ActionKind::Collect,
+                    2 * bb,
+                ));
+            }
+            let raw = pd_model::RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: hid.to_string(),
+                tournament_id: Some("9001".to_string()),
+                table_name: "T_W4".to_string(),
+                game_type: pd_model::GameType::Nlh,
+                format: GameFormat::BlastSpin,
+                currency: Currency::Chips,
+                table_max: 3,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 500,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    pd_model::RawSeat {
+                        seat_no: 1,
+                        player_name: "HeroSpinW4".to_string(),
+                        starting_stack: h_stack,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::from_slice(&[
+                            Card::parse("As").unwrap(),
+                            Card::parse("Kd").unwrap(),
+                        ]),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    pd_model::RawSeat {
+                        seat_no: 2,
+                        player_name: "OppSpinW4".to_string(),
+                        starting_stack: o_stack,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events,
+                boards: pd_model::BoardSet::EMPTY,
+                raw_text: format!("Hand #{hid}"),
+            };
+            pd_model::canonicalize_and_verify(raw, 1, 1).unwrap()
+        };
+
+        // Mix of deep 100bb hands (skipped on Lean via exact upper-bound!), hero-100bb-vs-short-12bb
+        // (MUST NOT be skipped!), and short 8bb jams + 15bb min-raises.
+        let mut hands = Vec::new();
+        for i in 0..6i64 {
+            hands.push(mk_stack_hand(&format!("d{i}"), 1_760_000_000 + i * 20, 100, 100, false));
+            hands.push(mk_stack_hand(&format!("s{i}"), 1_760_000_500 + i * 20, 100, 12, false));
+            hands.push(mk_stack_hand(&format!("j{i}"), 1_760_001_000 + i * 20, 8, 20, true));
+            hands.push(mk_stack_hand(&format!("m{i}"), 1_760_001_500 + i * 20, 15, 18, false));
+        }
+        db.ingest_hands("w4_spin.txt", hands, vec![]).unwrap();
+
+        let pid = db
+            .resolve_player_id(Room::GGPoker, "HeroSpinW4")
+            .unwrap()
+            .unwrap();
+        let cfg = SpinBlastConfig {
+            min_stack_bb: 1,
+            max_stack_bb: 25,
+            min_cell_n: 1,
+            only_blast_spin_format: false,
+            ..Default::default()
+        };
+
+        let prof_cold = build_spin_blast_profile(&db, pid, &cfg).unwrap();
+        let an_cold = build_spin_analytics_report_cancellable(
+            &db,
+            &Subject::player(pid),
+            "HeroSpinW4".into(),
+            &QueryFilter::new(),
+            50,
+            &|| false,
+        )
+        .unwrap();
+
+        // Lean sidecars (decisions_hot + decisions_ev + decisions_lines)
+        pd_stats::ensure_decisions_sidecars(&db).unwrap();
+        let prof_lean = build_spin_blast_profile(&db, pid, &cfg).unwrap();
+        let an_lean = build_spin_analytics_report_cancellable(
+            &db,
+            &Subject::player(pid),
+            "HeroSpinW4".into(),
+            &QueryFilter::new(),
+            50,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(prof_lean, prof_cold);
+        assert_eq!(an_lean.stack_brackets, an_cold.stack_brackets);
+        assert_eq!(an_lean.games, an_cold.games);
+
+        // Full sidecars (+ decisions_num.bin -> 0 events.zst!)
+        let cancel = AtomicBool::new(false);
+        for seg in db.segments() {
+            pd_stats::decisions_sidecar::build_segment_decisions_sidecar(
+                seg,
+                true,
+                &cancel,
+                &|| false,
+            )
+            .unwrap();
+        }
+        let prof_full = build_spin_blast_profile(&db, pid, &cfg).unwrap();
+        let an_full = build_spin_analytics_report_cancellable(
+            &db,
+            &Subject::player(pid),
+            "HeroSpinW4".into(),
+            &QueryFilter::new(),
+            50,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(prof_full, prof_cold);
+        assert_eq!(an_full.stack_brackets, an_cold.stack_brackets);
+        assert_eq!(an_full.games, an_cold.games);
+        // Must count the 18 qualified hands (6x 12bb + 6x 8bb + 6x 15bb), excluding the 6x 100bb hands!
+        assert_eq!(prof_full.qualified_spots, 18);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
