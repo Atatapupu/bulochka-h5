@@ -32,12 +32,15 @@ use rayon::prelude::*;
 use crate::error::{Result, StatsError};
 use crate::query::{canonical_hero_position, AllInMode, CompiledFilter};
 use crate::vm::{
-    action_to_idx, compute_dec_tags, compute_hand_tags, poll_cancel, slice_block_events,
-    stats_pool, ActionMask, CompiledBatch, DecisionCtx, EvalState, EventSuperchunkCursor,
+    action_to_idx, compute_dec_tags, compute_hand_tags, eval_cached_curr_line_by_end,
+    eval_cached_prior_line, field_supported_by_dec_num_sidecar,
+    field_supported_by_reconstruct_lines, poll_cancel, slice_block_events, stats_pool, ActionMask,
+    CompiledBatch, CompiledPred, DecisionCtx, EvalState, EvalView, EventSuperchunkCursor,
     FastMulCmp, HandScratch, HotDecisionSlot, LineToken, MultiSeatScratch, NumericBand,
-    NumericField, OppGroup, ReplayOpts, SidecarExecMode, StatAccSink, DTAG_CALL_IS_ALLIN,
-    DTAG_FACING_ALLIN, DTAG_IS_MODE_ALLIN, DTAG_NOT_CALL_IS_ALLIN, DTAG_NOT_FACING_ALLIN,
-    DTAG_NOT_MODE_ALLIN, HOT_EVERY, HTAG_ACTED_FLOP, HTAG_ACTED_PRE, HTAG_NOT_WALK, HTAG_PFR,
+    NumericField, OppGroup, ReplayOpts, SidecarExecMode, StatAccSink, StatValueMode,
+    DTAG_CALL_IS_ALLIN, DTAG_FACING_ALLIN, DTAG_IS_MODE_ALLIN, DTAG_NOT_CALL_IS_ALLIN,
+    DTAG_NOT_FACING_ALLIN, DTAG_NOT_MODE_ALLIN, HOT_EVERY, HOT_EXACT_ACT, HOT_EXACT_OPP,
+    HOT_HAS_FILTER, HOT_IS_MEAN, HTAG_ACTED_FLOP, HTAG_ACTED_PRE, HTAG_NOT_WALK, HTAG_PFR,
     HTAG_SAW_FLOP, HTAG_VPIP, HTAG_WENT_TO_SD, POOL_EVENT_SUPERCHUNK_BLOCKS, ZERO_PLAYER_HAND_REC,
 };
 
@@ -494,6 +497,126 @@ impl HotDecLineRec {
             _pad: 0,
         }
     }
+
+    /// 0-ULP exact direct field reader for all `field_supported_by_reconstruct_lines` fields without
+    /// constructing a 320-byte `DecisionCtx`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_field_lean(
+        &self,
+        field: NumericField,
+        hand: &HandRec,
+        fin: &SeatFinRec,
+        starting_eff_stack: i64,
+        meta: &HandLineMeta,
+        st_u8: u8,
+        ev_from_node_units: i64,
+        bet_sizes: &[f64],
+    ) -> f64 {
+        let bb = hand.bb_units.max(1) as f64;
+        match field {
+            NumericField::OneBb => 1.0,
+            NumericField::BbUnits => bb,
+            NumericField::SbBb => hand.sb_units as f64 / bb,
+            NumericField::AnteBb => hand.ante_units as f64 / bb,
+            NumericField::StraddleBb => hand.straddle_units as f64 / bb,
+            NumericField::NPlayers => hand.n_players as f64,
+            NumericField::TableMax => hand.table_max as f64,
+            NumericField::BuyinCents => {
+                if hand.buyin_is_known() {
+                    hand.buyin_usd_cents() as f64
+                } else {
+                    -1.0
+                }
+            }
+            NumericField::StartingStackBb => fin.starting_stack as f64 / bb,
+            NumericField::StartingEffStackBb => starting_eff_stack as f64 / bb,
+            NumericField::NetBb => fin.net_units as f64 / bb,
+            NumericField::EvNetBb => fin.ev_net_units as f64 / bb,
+            NumericField::EvFromNodeBb => ev_from_node_units as f64 / bb,
+            NumericField::NetCurrency => fin.net_units as f64 / UNIT_SCALE as f64,
+            NumericField::EvNetCurrency => fin.ev_net_units as f64 / UNIT_SCALE as f64,
+            NumericField::ActionNumOnStreet => self.nth as f64,
+            NumericField::NBets => self.n_bets as f64,
+            NumericField::NCallers => self.n_callers as f64,
+            NumericField::NChecked => self.n_checked as f64,
+            NumericField::NShortAllins => self.n_short as f64,
+            NumericField::NLimpers => self.n_limpers as f64,
+            NumericField::PreflopRaises => meta.pf_raises as f64,
+            NumericField::HeroPreflopRaiseLevel => self.hero_pf_raise_level as f64,
+            NumericField::NStreet => self.n_street as f64,
+            NumericField::NStreetActive => self.n_street_active as f64,
+            NumericField::NActiveWithChips => self.n_active_with_chips as f64,
+            NumericField::NLeft => self.n_left as f64,
+            NumericField::NFlop => meta.n_street_start[1] as f64,
+            NumericField::NFlopActive => meta.n_active_start[1] as f64,
+            NumericField::NTurn => meta.n_street_start[2] as f64,
+            NumericField::NTurnActive => meta.n_active_start[2] as f64,
+            NumericField::NRiver => meta.n_street_start[3] as f64,
+            NumericField::NRiverActive => meta.n_active_start[3] as f64,
+            NumericField::NbFlop => meta.nb_street[1] as f64,
+            NumericField::NbTurn => meta.nb_street[2] as f64,
+            NumericField::NbRiver => meta.nb_street[3] as f64,
+            NumericField::StreetIdx => st_u8 as f64,
+            NumericField::SizeToPotBp => {
+                if self.bet_size_off != 0xFF {
+                    (meta.bet_size_start as usize)
+                        .checked_add(self.bet_size_off as usize)
+                        .and_then(|idx| bet_sizes.get(idx))
+                        .copied()
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                }
+            }
+            _ => 0.0,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_band_expr_lean(
+        &self,
+        field: NumericField,
+        divisor: Option<NumericField>,
+        hand: &HandRec,
+        fin: &SeatFinRec,
+        starting_eff_stack: i64,
+        meta: &HandLineMeta,
+        st_u8: u8,
+        ev_from_node_units: i64,
+        bet_sizes: &[f64],
+    ) -> f64 {
+        let v = self.read_field_lean(
+            field,
+            hand,
+            fin,
+            starting_eff_stack,
+            meta,
+            st_u8,
+            ev_from_node_units,
+            bet_sizes,
+        );
+        if let Some(div) = divisor {
+            let d = self.read_field_lean(
+                div,
+                hand,
+                fin,
+                starting_eff_stack,
+                meta,
+                st_u8,
+                ev_from_node_units,
+                bet_sizes,
+            );
+            if d == 0.0 {
+                f64::NAN
+            } else {
+                v / d
+            }
+        } else {
+            v
+        }
+    }
 }
 
 #[repr(C)]
@@ -693,7 +816,7 @@ impl HotDecNumRec {
         let v = self.read_field(field, hand, starting_stack, starting_eff_stack, street_u8);
         if let Some(div) = divisor {
             let d = self.read_field(div, hand, starting_stack, starting_eff_stack, street_u8);
-            if d.abs() <= 1e-12 {
+            if d == 0.0 {
                 f64::NAN
             } else {
                 v / d
@@ -1252,8 +1375,12 @@ fn write_file_atomic<F: FnOnce(&mut BufWriter<File>) -> std::io::Result<()>>(
     let bytes = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     if let Err(e) = fs::rename(&tmp, &final_path) {
         let _ = fs::remove_file(&tmp);
-        if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem
-            || e.kind() == std::io::ErrorKind::PermissionDenied
+        if matches!(
+            e.kind(),
+            std::io::ErrorKind::ReadOnlyFilesystem
+                | std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::AlreadyExists
+        ) || e.raw_os_error() == Some(32)
         {
             return Ok(None);
         }
@@ -1587,6 +1714,83 @@ pub fn build_segment_decisions_sidecar(
             (meta, hnum)
         };
 
+    let mut next_hi = 0usize;
+    let process_empty_event_hand =
+        |hi: usize,
+         single: &mut HandScratch,
+         hands_meta: &mut [HandLineMeta],
+         hands_num: &mut [HandNumMeta],
+         tokens: &mut Vec<CompactLineToken>,
+         seats_hot: &mut Vec<SeatHotRec>,
+         seats_fin: &mut Vec<SeatFinRec>,
+         seats_ev: &mut Vec<SeatEvRec>,
+         seats_num: &mut Vec<SeatNumRec>,
+         decs_hot: &mut Vec<HotDecRec>,
+         decs_ev: &mut Vec<HotDecEvRec>,
+         decs_lines: &mut Vec<HotDecLineRec>,
+         decs_num: &mut Vec<HotDecNumRec>,
+         bet_sizes: &mut Vec<f64>| {
+            let s_start = hand_seat_offsets[hi] as usize;
+            let s_end = hand_seat_offsets[hi + 1] as usize;
+            if s_start == s_end {
+                return;
+            }
+            let hand = &hands[hi];
+            let targets = &hand_order_players[s_start..s_end];
+            let hand_seat_vec_start = seats_hot.len();
+            let hand_bet_size_start = bet_sizes.len();
+            let mut hand_overflow = false;
+            let mut saw_turn_mask = 0u16;
+            let mut saw_river_mask = 0u16;
+            for rec in targets {
+                single.replay_with_opts(hand, rec, &[], replay_opts);
+                if (rec.seat_idx as usize) < 16 {
+                    if single.saw_turn {
+                        saw_turn_mask |= 1u16 << rec.seat_idx;
+                    }
+                    if single.saw_river {
+                        saw_river_mask |= 1u16 << rec.seat_idx;
+                    }
+                }
+                push_seat_from_scratch(
+                    hand,
+                    rec,
+                    single,
+                    false,
+                    0,
+                    7,
+                    hand_bet_size_start,
+                    &mut hand_overflow,
+                    seats_hot,
+                    seats_fin,
+                    seats_ev,
+                    seats_num,
+                    decs_hot,
+                    decs_ev,
+                    decs_lines,
+                    decs_num,
+                    bet_sizes,
+                );
+            }
+            let (meta, hnum) = capture_hand_meta(
+                single,
+                hand_bet_size_start,
+                saw_turn_mask,
+                saw_river_mask,
+                tokens,
+                &mut hand_overflow,
+            );
+            hands_meta[hi] = meta;
+            if include_numeric {
+                hands_num[hi] = hnum;
+            }
+            if hand_overflow {
+                for sh in &mut seats_hot[hand_seat_vec_start..] {
+                    sh.sidecar_flags |= SEAT_FLAG_NEEDS_FULL_REPLAY;
+                }
+            }
+        };
+
     let mut super_start = 0usize;
     let total_blocks = if is_v2 { n_blocks } else { 1 };
     while super_start < total_blocks {
@@ -1616,11 +1820,34 @@ pub fn build_segment_decisions_sidecar(
             } else {
                 (0, n_hands)
             };
+            while next_hi < h_start.min(n_hands) {
+                process_empty_event_hand(
+                    next_hi,
+                    &mut single,
+                    &mut hands_meta,
+                    &mut hands_num,
+                    &mut tokens,
+                    &mut seats_hot,
+                    &mut seats_fin,
+                    &mut seats_ev,
+                    &mut seats_num,
+                    &mut decs_hot,
+                    &mut decs_ev,
+                    &mut decs_lines,
+                    &mut decs_num,
+                    &mut bet_sizes,
+                );
+                next_hi += 1;
+            }
             let mut blk_loaded = false;
             let mut base_ev_off = 0u64;
             let mut ev_len = 0usize;
 
-            for hi in h_start..h_end {
+            for hi in h_start..h_end.min(n_hands) {
+                if hi < next_hi {
+                    continue;
+                }
+                next_hi = hi + 1;
                 if (hi & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
                     return Err(StatsError::Cancelled);
                 }
@@ -1662,10 +1889,12 @@ pub fn build_segment_decisions_sidecar(
                     }
                 };
 
-                // Match `replay_events_core` exactly on `invalid_legacy_street` and ignore `SYNTHESIZED_FOLD`.
+                // Match `replay_events_core` (`vm.rs:7877-7884`) exactly on `invalid_legacy_street`
+                // and `SYNTHESIZED_FOLD` (non-stopping only when `allin[s] || ev.own_stack_before == 0`).
                 let mut cur_street = 0u8;
                 let mut max_ev_st = 0u8;
                 let mut seat_folded_st = [7u8; 16];
+                let mut allin_mask = 0u16;
                 for ev in ev_slice {
                     let st_u8 = ev.street;
                     if st_u8 == Street::Meta as u8 {
@@ -1682,12 +1911,23 @@ pub fn build_segment_decisions_sidecar(
                     if st_u8 > max_ev_st {
                         max_ev_st = st_u8;
                     }
-                    if ev.action == ActionKind::Fold as u8
-                        && (ev.flags & ev_flags::SYNTHESIZED_FOLD) == 0
-                        && (ev.actor_seat as usize) < 16
-                        && seat_folded_st[ev.actor_seat as usize] == 7
-                    {
-                        seat_folded_st[ev.actor_seat as usize] = st_u8;
+                    let seat_i = ev.actor_seat as usize;
+                    if seat_i < 16 {
+                        if ev.action == ActionKind::Fold as u8 {
+                            let is_synth_allin_fold = (ev.flags & ev_flags::SYNTHESIZED_FOLD) != 0
+                                && ((allin_mask & (1u16 << seat_i)) != 0
+                                    || ev.own_stack_before == 0);
+                            if !is_synth_allin_fold && seat_folded_st[seat_i] == 7 {
+                                seat_folded_st[seat_i] = st_u8;
+                            }
+                        } else if ev.action != ActionKind::UncalledReturn as u8 {
+                            if (ev.flags & (ev_flags::STRICT_ALLIN | ev_flags::ALLIN_ON_POST)) != 0
+                                || ev.action == ActionKind::AllIn as u8
+                                || ev.own_stack_before.saturating_sub(ev.amount) == 0
+                            {
+                                allin_mask |= 1u16 << seat_i;
+                            }
+                        }
                     }
                 }
 
@@ -1760,11 +2000,7 @@ pub fn build_segment_decisions_sidecar(
                         } else {
                             7
                         };
-                        if ev_slice.is_empty() {
-                            single.reset_for_no_replay(rec);
-                        } else {
-                            single.replay_with_opts(hand, rec, ev_slice, replay_opts);
-                        }
+                        single.replay_with_opts(hand, rec, ev_slice, replay_opts);
                         if (rec.seat_idx as usize) < 16 {
                             if single.saw_turn {
                                 saw_turn_mask |= 1u16 << rec.seat_idx;
@@ -1818,6 +2054,29 @@ pub fn build_segment_decisions_sidecar(
         }
         super_start = chunk_end;
     }
+    // Process any trailing 0-event hands beyond the last event block (incl. 0-block v2 segments).
+    while next_hi < n_hands {
+        process_empty_event_hand(
+            next_hi,
+            &mut single,
+            &mut hands_meta,
+            &mut hands_num,
+            &mut tokens,
+            &mut seats_hot,
+            &mut seats_fin,
+            &mut seats_ev,
+            &mut seats_num,
+            &mut decs_hot,
+            &mut decs_ev,
+            &mut decs_lines,
+            &mut decs_num,
+            &mut bet_sizes,
+        );
+        next_hi += 1;
+    }
+    if seats_hot.len() != n_seats || (n_seats as u64) != hdr.n_player_hands {
+        return Ok(None);
+    }
 
     let n_decisions = decs_hot.len() as u64;
     let mut num_bytes = 0u64;
@@ -1827,49 +2086,69 @@ pub fn build_segment_decisions_sidecar(
         0
     };
 
-    // 3a. Write `decisions_ev.bin` v2 (SeatEvRec 32B/seat + HotDecEvRec 16B/dec)
-    let ev_hdr = DecEvHeader {
-        magic: DEC_EV_MAGIC,
-        version: DEC_SIDECAR_VERSION,
-        segment_id: hdr.segment_id,
-        n_hands: hdr.n_hands,
-        n_events: hdr.n_events,
-        n_seats: n_seats as u64,
-        n_decisions,
-    };
-    let ev_written = write_file_atomic(seg.dir(), DECISIONS_EV_FILENAME, |bw| {
-        bw.write_all(bytemuck::bytes_of(&ev_hdr))?;
-        bw.write_all(bytemuck::cast_slice(&seats_ev))?;
-        bw.write_all(bytemuck::cast_slice(&decs_ev))?;
-        Ok(())
-    })?;
-    let Some(ev_bytes) = ev_written else {
-        return Ok(None);
+    // Reuse existing valid v2 Lean files (hot + ev + lines) when upgrading Lean -> Full or during
+    // concurrent builds so active Windows mmap handles are never overwritten (`ERROR_SHARING_VIOLATION`).
+    let existing_lean = SegmentDecisionsSidecar::open(seg, true, true, false).filter(|sc| {
+        sc.header.n_decisions == n_decisions
+            && (sc.header.flags & SIDECAR_HDR_MIXED_UPLOADS)
+                == (hdr_flags & SIDECAR_HDR_MIXED_UPLOADS)
+            && sc.ev_mmap.is_some()
+            && sc.lines_mmap.is_some()
+    });
+
+    // 3a. Write `decisions_ev.bin` v2 (SeatEvRec 32B/seat + HotDecEvRec 16B/dec) if not already valid
+    let ev_bytes = if let Some(ref sc) = existing_lean {
+        sc.ev_mmap.as_ref().map_or(0, |m| m.len() as u64)
+    } else {
+        let ev_hdr = DecEvHeader {
+            magic: DEC_EV_MAGIC,
+            version: DEC_SIDECAR_VERSION,
+            segment_id: hdr.segment_id,
+            n_hands: hdr.n_hands,
+            n_events: hdr.n_events,
+            n_seats: n_seats as u64,
+            n_decisions,
+        };
+        let ev_written = write_file_atomic(seg.dir(), DECISIONS_EV_FILENAME, |bw| {
+            bw.write_all(bytemuck::bytes_of(&ev_hdr))?;
+            bw.write_all(bytemuck::cast_slice(&seats_ev))?;
+            bw.write_all(bytemuck::cast_slice(&decs_ev))?;
+            Ok(())
+        })?;
+        let Some(eb) = ev_written else {
+            return Ok(None);
+        };
+        eb
     };
     hdr_flags |= SIDECAR_HDR_HAS_EV;
 
-    // 3b. Write `decisions_lines.bin` v2 (HandLineMeta + bet_sizes + CompactLineToken + HotDecLineRec)
-    let lines_hdr = DecLinesHeader {
-        magic: DEC_LINES_MAGIC,
-        version: DEC_SIDECAR_VERSION,
-        segment_id: hdr.segment_id,
-        n_hands: hdr.n_hands,
-        n_events: hdr.n_events,
-        n_seats: n_seats as u64,
-        n_decisions,
-        n_tokens: tokens.len() as u64,
-        n_bet_sizes: bet_sizes.len() as u64,
-    };
-    let lines_written = write_file_atomic(seg.dir(), DECISIONS_LINES_FILENAME, |bw| {
-        bw.write_all(bytemuck::bytes_of(&lines_hdr))?;
-        bw.write_all(bytemuck::cast_slice(&hands_meta))?;
-        bw.write_all(bytemuck::cast_slice(&bet_sizes))?;
-        bw.write_all(bytemuck::cast_slice(&tokens))?;
-        bw.write_all(bytemuck::cast_slice(&decs_lines))?;
-        Ok(())
-    })?;
-    let Some(lines_bytes) = lines_written else {
-        return Ok(None);
+    // 3b. Write `decisions_lines.bin` v2 if not already valid
+    let lines_bytes = if let Some(ref sc) = existing_lean {
+        sc.lines_mmap.as_ref().map_or(0, |m| m.len() as u64)
+    } else {
+        let lines_hdr = DecLinesHeader {
+            magic: DEC_LINES_MAGIC,
+            version: DEC_SIDECAR_VERSION,
+            segment_id: hdr.segment_id,
+            n_hands: hdr.n_hands,
+            n_events: hdr.n_events,
+            n_seats: n_seats as u64,
+            n_decisions,
+            n_tokens: tokens.len() as u64,
+            n_bet_sizes: bet_sizes.len() as u64,
+        };
+        let lines_written = write_file_atomic(seg.dir(), DECISIONS_LINES_FILENAME, |bw| {
+            bw.write_all(bytemuck::bytes_of(&lines_hdr))?;
+            bw.write_all(bytemuck::cast_slice(&hands_meta))?;
+            bw.write_all(bytemuck::cast_slice(&bet_sizes))?;
+            bw.write_all(bytemuck::cast_slice(&tokens))?;
+            bw.write_all(bytemuck::cast_slice(&decs_lines))?;
+            Ok(())
+        })?;
+        let Some(lb) = lines_written else {
+            return Ok(None);
+        };
+        lb
     };
     hdr_flags |= SIDECAR_HDR_HAS_LINES;
 
@@ -1898,45 +2177,50 @@ pub fn build_segment_decisions_sidecar(
         hdr_flags |= SIDECAR_HDR_HAS_NUM;
     }
 
-    // 3d. Write `decisions_hot.bin` v2 LAST so it commits atomically once companion files exist
-    let offsets_bytes = hand_seat_offsets.len() * std::mem::size_of::<u32>();
-    let pad_after_offsets = (8 - (offsets_bytes & 7)) & 7;
-    let seats_hot_offset =
-        (std::mem::size_of::<DecHotHeader>() + offsets_bytes + pad_after_offsets) as u64;
-    let seats_fin_offset =
-        seats_hot_offset + (seats_hot.len() * std::mem::size_of::<SeatHotRec>()) as u64;
-    let decs_hot_offset =
-        seats_fin_offset + (seats_fin.len() * std::mem::size_of::<SeatFinRec>()) as u64;
+    // 3d. Write `decisions_hot.bin` v2 LAST if not already valid
+    let hot_bytes = if let Some(ref sc) = existing_lean {
+        sc.hot_mmap.len() as u64
+    } else {
+        let offsets_bytes = hand_seat_offsets.len() * std::mem::size_of::<u32>();
+        let pad_after_offsets = (8 - (offsets_bytes & 7)) & 7;
+        let seats_hot_offset =
+            (std::mem::size_of::<DecHotHeader>() + offsets_bytes + pad_after_offsets) as u64;
+        let seats_fin_offset =
+            seats_hot_offset + (seats_hot.len() * std::mem::size_of::<SeatHotRec>()) as u64;
+        let decs_hot_offset =
+            seats_fin_offset + (seats_fin.len() * std::mem::size_of::<SeatFinRec>()) as u64;
 
-    let hot_hdr = DecHotHeader {
-        magic: DEC_HOT_MAGIC,
-        version: DEC_SIDECAR_VERSION,
-        segment_id: hdr.segment_id,
-        n_hands: hdr.n_hands,
-        n_events: hdr.n_events,
-        n_seats: n_seats as u64,
-        n_decisions,
-        flags: hdr_flags,
-        _pad: 0,
-        seats_hot_offset,
-        seats_fin_offset,
-        decs_hot_offset,
-    };
+        let hot_hdr = DecHotHeader {
+            magic: DEC_HOT_MAGIC,
+            version: DEC_SIDECAR_VERSION,
+            segment_id: hdr.segment_id,
+            n_hands: hdr.n_hands,
+            n_events: hdr.n_events,
+            n_seats: n_seats as u64,
+            n_decisions,
+            flags: hdr_flags,
+            _pad: 0,
+            seats_hot_offset,
+            seats_fin_offset,
+            decs_hot_offset,
+        };
 
-    let hot_written = write_file_atomic(seg.dir(), DECISIONS_HOT_FILENAME, |bw| {
-        bw.write_all(bytemuck::bytes_of(&hot_hdr))?;
-        bw.write_all(bytemuck::cast_slice(&hand_seat_offsets))?;
-        if pad_after_offsets > 0 {
-            let zeros = [0u8; 8];
-            bw.write_all(&zeros[..pad_after_offsets])?;
-        }
-        bw.write_all(bytemuck::cast_slice(&seats_hot))?;
-        bw.write_all(bytemuck::cast_slice(&seats_fin))?;
-        bw.write_all(bytemuck::cast_slice(&decs_hot))?;
-        Ok(())
-    })?;
-    let Some(hot_bytes) = hot_written else {
-        return Ok(None);
+        let hot_written = write_file_atomic(seg.dir(), DECISIONS_HOT_FILENAME, |bw| {
+            bw.write_all(bytemuck::bytes_of(&hot_hdr))?;
+            bw.write_all(bytemuck::cast_slice(&hand_seat_offsets))?;
+            if pad_after_offsets > 0 {
+                let zeros = [0u8; 8];
+                bw.write_all(&zeros[..pad_after_offsets])?;
+            }
+            bw.write_all(bytemuck::cast_slice(&seats_hot))?;
+            bw.write_all(bytemuck::cast_slice(&seats_fin))?;
+            bw.write_all(bytemuck::cast_slice(&decs_hot))?;
+            Ok(())
+        })?;
+        let Some(hb) = hot_written else {
+            return Ok(None);
+        };
+        hb
     };
 
     Ok(Some((
@@ -2285,22 +2569,26 @@ pub(crate) fn eval_seat_from_sidecar<A: StatAccSink>(
         let act_bit = ActionMask::from_action(act).0;
         let act_idx = action_to_idx(act);
         let single_dec = dh.single_dec_on_street();
-        let (ev_node_bb, net_node_bb) = if A::NEEDS_EV {
-            if let Some(ev) = decs_ev.and_then(|s| s.get(di)) {
-                (
-                    (ev.ev_from_node_units as f64) * inv_bb,
-                    (ev.net_from_node_units as f64) * inv_bb,
-                )
-            } else if let Some(dn) = dn_opt {
-                (
-                    (dn.ev_from_node_units as f64) * inv_bb,
-                    (dn.net_from_node_units as f64) * inv_bb,
-                )
-            } else {
-                (0.0, 0.0)
+        let mut node_ev_cached: Option<(f64, f64)> = None;
+        let get_node_ev = |cache: &mut Option<(f64, f64)>| -> (f64, f64) {
+            if !A::NEEDS_EV {
+                return (0.0, 0.0);
             }
-        } else {
-            (0.0, 0.0)
+            *cache.get_or_insert_with(|| {
+                if let Some(ev) = decs_ev.and_then(|s| s.get(di)) {
+                    (
+                        (ev.ev_from_node_units as f64) * inv_bb,
+                        (ev.net_from_node_units as f64) * inv_bb,
+                    )
+                } else if let Some(dn) = dn_opt {
+                    (
+                        (dn.ev_from_node_units as f64) * inv_bb,
+                        (dn.net_from_node_units as f64) * inv_bb,
+                    )
+                } else {
+                    (0.0, 0.0)
+                }
+            })
         };
 
         let mut eval_gf = |groups: &[OppGroup],
@@ -2382,6 +2670,7 @@ pub(crate) fn eval_seat_from_sidecar<A: StatAccSink>(
                         if !fast_single {
                             state.group_fired_act[gid] |= 1u32 << k;
                         }
+                        let (ev_node_bb, net_node_bb) = get_node_ev(&mut node_ev_cached);
                         accs[m.slot].record_action(
                             net_bb, ev_net_bb, ev_node_bb, net_node_bb, &st_ev, net_cur, ev_cur,
                             won_any, went_sd, won_sd, lost_sd,
@@ -2433,6 +2722,7 @@ pub(crate) fn eval_seat_from_sidecar<A: StatAccSink>(
                     if !is_every {
                         state.fired[slot] = act_mark;
                     }
+                    let (ev_node_bb, net_node_bb) = get_node_ev(&mut node_ev_cached);
                     acc.record_action(
                         net_bb, ev_net_bb, ev_node_bb, net_node_bb, &st_ev, net_cur, ev_cur,
                         won_any, went_sd, won_sd, lost_sd,
@@ -2443,6 +2733,9 @@ pub(crate) fn eval_seat_from_sidecar<A: StatAccSink>(
 
         if let Some(dn) = dn_opt {
             for fi in &bucket.field_indices {
+                if (dec_tags & fi.common_req_dec_tags) != fi.common_req_dec_tags {
+                    continue;
+                }
                 let val = dn.eval_band_expr(
                     fi.field,
                     fi.divisor,
@@ -2467,6 +2760,9 @@ pub(crate) fn eval_seat_from_sidecar<A: StatAccSink>(
                 }
             }
             for mi in &bucket.mul_cmp_indices {
+                if (dec_tags & mi.common_req_dec_tags) != mi.common_req_dec_tags {
+                    continue;
+                }
                 let lv = dn.read_field(mi.lhs, hand, fin.starting_stack, starting_eff, st_u8);
                 let rv = dn.read_field(mi.rhs, hand, fin.starting_stack, starting_eff, st_u8);
                 if lv.is_nan() || rv.is_nan() {
@@ -2489,186 +2785,285 @@ pub(crate) fn eval_seat_from_sidecar<A: StatAccSink>(
             }
         }
         for sg in &bucket.unbanded_lines {
+            if (dec_tags & sg.common_req_dec_tags) != sg.common_req_dec_tags
+                || tok_nf < sg.min_nonfold_toks
+                || tok_nf > sg.max_nonfold_toks
+            {
+                continue;
+            }
             eval_gf(&sg.groups, &sg.fallback, true, state);
         }
     }
 }
 
 // ============================================================================
-// Tier 3 / 5: Exact HandScratch Hydration from `decisions_lines.bin` (+ optional `num`)
+// Tier 3 / 5: Zero-Copy Lazy Reconstructor from `decisions_lines.bin` (+ optional `num`)
 // ============================================================================
 
-/// Hydrate shared hand-level fields on `scratch` ONCE per hand from `HandLineMeta` + `CompactLineToken`.
-/// Returns street prefix offsets into `all_tokens` (`[0, len0, len0+len1, len0+len1+len2]`).
-#[inline]
-fn hydrate_hand_level_from_lines(
-    scratch: &mut HandScratch,
-    meta: &HandLineMeta,
-    hand_num: Option<&HandNumMeta>,
-    tokens: &[CompactLineToken],
-    line_mask: u8,
-) -> [usize; 4] {
-    scratch.seat_positions = meta.seat_positions;
-    scratch.first_bettor = meta.first_bettor;
-    scratch.nb_street = meta.nb_street;
-    scratch.aggr_count_street = meta.aggr_count_street;
-    scratch.n_street_start = meta.n_street_start;
-    scratch.n_active_start = meta.n_active_start;
-    scratch.opener_seat = meta.opener_seat;
-    scratch.pfa_seat = meta.pfa_seat;
-    scratch.pf_raises = meta.pf_raises;
-    scratch.n_limpers_total = meta.n_limpers_total;
-    scratch.open_first_in = meta.open_first_in();
-    if let Some(hn) = hand_num {
-        scratch.open_to_units = hn.open_to_units;
-        scratch.street_initial_pot = hn.street_initial_pot;
-    } else {
-        scratch.open_to_units = 0;
-        scratch.street_initial_pot = [0; 4];
-    }
-
-    let l0 = meta.st_tok_lens[0] as usize;
-    let l1 = meta.st_tok_lens[1] as usize;
-    let l2 = meta.st_tok_lens[2] as usize;
-    let l3 = meta.st_tok_lens[3] as usize;
-    let prefixes = [0usize, l0, l0 + l1, l0 + l1 + l2];
-
-    if line_mask != 0 {
-        let base = meta.tok_start as usize;
-        let total = l0 + l1 + l2 + l3;
-        let hand_toks = tokens.get(base..base + total).unwrap_or(&[]);
-        let want_all = (line_mask & (1u8 << 4)) != 0;
-        if want_all {
-            scratch.all_tokens.clear();
-            scratch
-                .all_tokens
-                .extend(hand_toks.iter().map(|t| t.to_line_token()));
-        }
-        let mut cursor = 0usize;
-        for st in 0..4usize {
-            let len = meta.st_tok_lens[st] as usize;
-            if (line_mask & (1u8 << st)) != 0 {
-                scratch.street_tokens[st].clear();
-                if let Some(slice) = hand_toks.get(cursor..cursor + len) {
-                    scratch.street_tokens[st]
-                        .extend(slice.iter().map(|t| t.to_line_token()));
-                }
-            }
-            cursor += len;
-        }
-    }
-    prefixes
+/// Tracks per-hand lazy hydration state across seats of the same hand.
+/// Avoids unpacking `HandLineMeta` or `CompactLineToken` unless a seat actually enters
+/// a line-match or bytecode fallback predicate!
+struct HandHydrationState {
+    hi: usize,
+    meta_hydrated: bool,
+    tokens_hydrated: bool,
 }
 
-/// Hydrate per-seat fields + `scratch.decisions` from `decisions_hot` + `decisions_lines` + `decisions_ev`
-/// (+ optional `decisions_num`) and evaluate through `batch.eval_replayed_hand_into_fast` for 100% bit-exact parity.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn hydrate_seat_and_eval_reconstruct<A: StatAccSink>(
-    batch: &CompiledBatch,
-    hand: &HandRec,
-    synth: &PlayerHandRec,
-    seat: &SeatHotRec,
-    fin: &SeatFinRec,
-    meta: &HandLineMeta,
-    st_all_prefix: [usize; 4],
-    seat_ev: Option<&SeatEvRec>,
-    seat_num: Option<&SeatNumRec>,
-    decs_hot: &[HotDecRec],
-    decs_lines: &[HotDecLineRec],
-    decs_ev: Option<&[HotDecEvRec]>,
-    decs_num: Option<&[HotDecNumRec]>,
-    bet_sizes: &[f64],
-    global_filter: &CompiledFilter,
-    scratch: &mut HandScratch,
-    state: &mut EvalState,
-    accs: &mut [A],
-    use_group_opps: bool,
-) {
-    let ht = seat.hand_tags;
-    scratch.acted_pre = (ht & HTAG_ACTED_PRE) != 0;
-    scratch.acted_flop = (ht & HTAG_ACTED_FLOP) != 0;
-    scratch.vpip = (ht & HTAG_VPIP) != 0;
-    scratch.pfr = (ht & HTAG_PFR) != 0;
-    scratch.saw_flop = (ht & HTAG_SAW_FLOP) != 0;
-    scratch.went_to_sd = (ht & HTAG_WENT_TO_SD) != 0;
-    scratch.is_walk = (ht & HTAG_NOT_WALK) == 0;
-    let sbit = 1u16 << (seat.seat_idx & 15);
-    scratch.saw_turn = (meta.saw_turn_mask & sbit) != 0;
-    scratch.saw_river = (meta.saw_river_mask & sbit) != 0;
-    scratch.hero_posted_straddle = (seat.sidecar_flags & SEAT_FLAG_HERO_POSTED_STRADDLE) != 0;
-    scratch.hero_had_allin = (seat.sidecar_flags & SEAT_FLAG_HERO_HAD_ALLIN) != 0;
-    scratch.starting_eff_stack = seat_ev
-        .map(|se| se.starting_eff_stack)
-        .or_else(|| seat_num.map(|sn| sn.starting_eff_stack))
-        .unwrap_or(0);
-    scratch.hero_net_invested_at_street =
-        compute_masked_hero_inv_at_street(batch, hand, seat, global_filter, seat_ev, seat_num);
-
-    scratch.decisions.clear();
-    scratch.hero_street_len = [0; 4];
-
-    let d_start = (seat.dec_start as usize).min(decs_hot.len());
-    let d_end = d_start
-        .saturating_add(seat.dec_count as usize)
-        .min(decs_hot.len())
-        .min(decs_lines.len());
-
-    if d_start < d_end {
-        if let Some(dn0) = decs_num.and_then(|s| s.get(d_start)) {
-            scratch.first_dec_own_stack = dn0.own_stack_before;
-            scratch.first_dec_eff_stack = dn0.eff_stack_at_decision;
-            scratch.first_dec_eff_vpip = dn0.eff_stack_vpiped;
-            scratch.first_dec_pairwise = dn0.pairwise_eff_stack;
-        } else {
-            scratch.first_dec_own_stack = fin.starting_stack;
-            scratch.first_dec_eff_stack = fin.starting_stack;
-            scratch.first_dec_eff_vpip = fin.starting_stack;
-            scratch.first_dec_pairwise = fin.starting_stack;
+impl HandHydrationState {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            hi: usize::MAX,
+            meta_hydrated: false,
+            tokens_hydrated: false,
         }
-    } else {
-        scratch.first_dec_own_stack = fin.starting_stack;
-        scratch.first_dec_eff_stack = fin.starting_stack;
-        scratch.first_dec_eff_vpip = fin.starting_stack;
-        scratch.first_dec_pairwise = fin.starting_stack;
     }
 
-    let opts = batch.replay_opts_for_filter(global_filter);
-    let max_st = opts.max_street;
-    let bet_base = meta.bet_size_start as usize;
+    #[inline]
+    fn reset_for_hand(&mut self, hi: usize) {
+        if self.hi != hi {
+            self.hi = hi;
+            self.meta_hydrated = false;
+            self.tokens_hydrated = false;
+        }
+    }
+}
 
-    for di in d_start..d_end {
-        let dh = &decs_hot[di];
-        let st_u8 = dh.street_u8();
-        if st_u8 > max_st {
-            break;
+struct SeatLazy<'a> {
+    batch: &'a CompiledBatch,
+    hand: &'a HandRec,
+    explicit_rec: Option<&'a PlayerHandRec>,
+    synth_storage: Option<PlayerHandRec>,
+    seat: &'a SeatHotRec,
+    fin: &'a SeatFinRec,
+    meta: &'a HandLineMeta,
+    hand_num: Option<&'a HandNumMeta>,
+    seat_ev: Option<&'a SeatEvRec>,
+    seat_num: Option<&'a SeatNumRec>,
+    decs_hot: &'a [HotDecRec],
+    decs_ev: Option<&'a [HotDecEvRec]>,
+    decs_num: Option<&'a [HotDecNumRec]>,
+    line_tokens: &'a [CompactLineToken],
+    bet_sizes: &'a [f64],
+    line_mask: u8,
+    max_st: u8,
+    d_start: usize,
+    d_end: usize,
+    starting_eff: i64,
+    inv_bb: f64,
+    global_filter: &'a CompiledFilter,
+    h_state: &'a mut HandHydrationState,
+    scratch: &'a mut HandScratch,
+    seat_scratch_hydrated: bool,
+    seat_hero_lines_hydrated: bool,
+    st_ev_cached: Option<[f64; 4]>,
+}
+
+impl<'a> SeatLazy<'a> {
+    #[inline]
+    fn ensure_hand_meta(&mut self) {
+        if self.h_state.meta_hydrated {
+            return;
         }
-        let act = dh.action();
-        let st_i = st_u8 as usize;
-        let hl = scratch.hero_street_len[st_i] as usize;
-        if hl < 8 {
-            scratch.hero_street_actions[st_i][hl] = act as u8;
-            scratch.hero_street_len[st_i] = (hl + 1) as u8;
+        let meta = self.meta;
+        self.scratch.seat_positions = meta.seat_positions;
+        self.scratch.first_bettor = meta.first_bettor;
+        self.scratch.nb_street = meta.nb_street;
+        self.scratch.aggr_count_street = meta.aggr_count_street;
+        self.scratch.n_street_start = meta.n_street_start;
+        self.scratch.n_active_start = meta.n_active_start;
+        self.scratch.opener_seat = meta.opener_seat;
+        self.scratch.pfa_seat = meta.pfa_seat;
+        self.scratch.pf_raises = meta.pf_raises;
+        self.scratch.n_limpers_total = meta.n_limpers_total;
+        self.scratch.open_first_in = meta.open_first_in();
+        if let Some(hn) = self.hand_num {
+            self.scratch.open_to_units = hn.open_to_units;
+            self.scratch.street_initial_pot = hn.street_initial_pot;
+        } else {
+            self.scratch.open_to_units = 0;
+            self.scratch.street_initial_pot = [0; 4];
         }
-        let dl = &decs_lines[di];
-        let bf = dl.bool_flags;
-        let dn_opt = decs_num.and_then(|s| s.get(di));
-        let (ev_node, net_node) = if let Some(ev) = decs_ev.and_then(|s| s.get(di)) {
+        self.h_state.meta_hydrated = true;
+    }
+
+    #[inline]
+    fn ensure_hand_tokens(&mut self) {
+        self.ensure_hand_meta();
+        if self.h_state.tokens_hydrated {
+            return;
+        }
+        if self.line_mask != 0 {
+            let meta = self.meta;
+            let l0 = meta.st_tok_lens[0] as usize;
+            let l1 = meta.st_tok_lens[1] as usize;
+            let l2 = meta.st_tok_lens[2] as usize;
+            let l3 = meta.st_tok_lens[3] as usize;
+            let base = meta.tok_start as usize;
+            let total = l0 + l1 + l2 + l3;
+            let hand_toks = self
+                .line_tokens
+                .get(base..base.saturating_add(total))
+                .unwrap_or(&[]);
+            if (self.line_mask & (1u8 << 4)) != 0 {
+                self.scratch.all_tokens.clear();
+                self.scratch
+                    .all_tokens
+                    .extend(hand_toks.iter().map(|t| t.to_line_token()));
+            }
+            let mut cursor = 0usize;
+            for st in 0..4usize {
+                let len = meta.st_tok_lens[st] as usize;
+                if (self.line_mask & (1u8 << st)) != 0 {
+                    self.scratch.street_tokens[st].clear();
+                    if let Some(slice) = hand_toks.get(cursor..cursor + len) {
+                        self.scratch.street_tokens[st]
+                            .extend(slice.iter().map(|t| t.to_line_token()));
+                    }
+                }
+                cursor += len;
+            }
+        }
+        self.h_state.tokens_hydrated = true;
+    }
+
+    #[inline]
+    fn ensure_seat_scratch(&mut self) {
+        if self.seat_scratch_hydrated {
+            return;
+        }
+        let ht = self.seat.hand_tags;
+        self.scratch.acted_pre = (ht & HTAG_ACTED_PRE) != 0;
+        self.scratch.acted_flop = (ht & HTAG_ACTED_FLOP) != 0;
+        self.scratch.vpip = (ht & HTAG_VPIP) != 0;
+        self.scratch.pfr = (ht & HTAG_PFR) != 0;
+        self.scratch.saw_flop = (ht & HTAG_SAW_FLOP) != 0;
+        self.scratch.went_to_sd = (ht & HTAG_WENT_TO_SD) != 0;
+        self.scratch.is_walk = (ht & HTAG_NOT_WALK) == 0;
+        let sbit = 1u16 << (self.seat.seat_idx & 15);
+        self.scratch.saw_turn = (self.meta.saw_turn_mask & sbit) != 0;
+        self.scratch.saw_river = (self.meta.saw_river_mask & sbit) != 0;
+        self.scratch.hero_posted_straddle =
+            (self.seat.sidecar_flags & SEAT_FLAG_HERO_POSTED_STRADDLE) != 0;
+        self.scratch.hero_had_allin = (self.seat.sidecar_flags & SEAT_FLAG_HERO_HAD_ALLIN) != 0;
+        self.scratch.starting_eff_stack = self.starting_eff;
+        self.scratch.hero_net_invested_at_street = compute_masked_hero_inv_at_street(
+            self.batch,
+            self.hand,
+            self.seat,
+            self.global_filter,
+            self.seat_ev,
+            self.seat_num,
+        );
+        if self.d_start < self.d_end {
+            if let Some(dn0) = self.decs_num.and_then(|s| s.get(self.d_start)) {
+                self.scratch.first_dec_own_stack = dn0.own_stack_before;
+                self.scratch.first_dec_eff_stack = dn0.eff_stack_at_decision;
+                self.scratch.first_dec_eff_vpip = dn0.eff_stack_vpiped;
+                self.scratch.first_dec_pairwise = dn0.pairwise_eff_stack;
+            } else {
+                self.scratch.first_dec_own_stack = self.fin.starting_stack;
+                self.scratch.first_dec_eff_stack = self.fin.starting_stack;
+                self.scratch.first_dec_eff_vpip = self.fin.starting_stack;
+                self.scratch.first_dec_pairwise = self.fin.starting_stack;
+            }
+        } else {
+            self.scratch.first_dec_own_stack = self.fin.starting_stack;
+            self.scratch.first_dec_eff_stack = self.fin.starting_stack;
+            self.scratch.first_dec_eff_vpip = self.fin.starting_stack;
+            self.scratch.first_dec_pairwise = self.fin.starting_stack;
+        }
+        self.seat_scratch_hydrated = true;
+    }
+
+    #[inline]
+    fn ensure_seat_hero_lines(&mut self) {
+        if self.seat_hero_lines_hydrated {
+            return;
+        }
+        self.scratch.hero_street_len = [0; 4];
+        for di in self.d_start..self.d_end {
+            let dh = &self.decs_hot[di];
+            let st_u8 = dh.street_u8();
+            if st_u8 > self.max_st {
+                break;
+            }
+            let st_i = st_u8 as usize;
+            let hl = self.scratch.hero_street_len[st_i] as usize;
+            if hl < 8 {
+                self.scratch.hero_street_actions[st_i][hl] = dh.action() as u8;
+                self.scratch.hero_street_len[st_i] = (hl + 1) as u8;
+            }
+        }
+        self.seat_hero_lines_hydrated = true;
+    }
+
+    #[inline]
+    fn get_st_ev<A: StatAccSink>(&mut self) -> [f64; 4] {
+        if !A::NEEDS_EXTENDED {
+            return [0.0; 4];
+        }
+        if let Some(v) = self.st_ev_cached {
+            return v;
+        }
+        let h_inv = if self.seat_scratch_hydrated {
+            self.scratch.hero_net_invested_at_street
+        } else {
+            compute_masked_hero_inv_at_street(
+                self.batch,
+                self.hand,
+                self.seat,
+                self.global_filter,
+                self.seat_ev,
+                self.seat_num,
+            )
+        };
+        let ev_net = self.fin.ev_net_units;
+        let inv_bb = self.inv_bb;
+        let v = [
+            ((ev_net + h_inv[0]) as f64) * inv_bb,
+            ((ev_net + h_inv[1]) as f64) * inv_bb,
+            ((ev_net + h_inv[2]) as f64) * inv_bb,
+            ((ev_net + h_inv[3]) as f64) * inv_bb,
+        ];
+        self.st_ev_cached = Some(v);
+        v
+    }
+
+    #[inline]
+    fn node_ev_units(&self, di: usize, dn_opt: Option<&HotDecNumRec>) -> (i64, i64) {
+        if let Some(ev) = self.decs_ev.and_then(|s| s.get(di)) {
             (ev.ev_from_node_units, ev.net_from_node_units)
         } else if let Some(dn) = dn_opt {
             (dn.ev_from_node_units, dn.net_from_node_units)
         } else {
             (0, 0)
-        };
+        }
+    }
+
+    #[inline]
+    fn build_dec_ctx(
+        &self,
+        di: usize,
+        dh: &HotDecRec,
+        dl: &HotDecLineRec,
+        dn_opt: Option<&HotDecNumRec>,
+    ) -> DecisionCtx {
+        let st_u8 = dh.street_u8();
+        let st_i = st_u8 as usize;
+        let act = dh.action();
+        let bf = dl.bool_flags;
+        let (ev_node, net_node) = self.node_ev_units(di, dn_opt);
         let sz_cached = if dl.bet_size_off != 0xFF {
-            bet_sizes
-                .get(bet_base + dl.bet_size_off as usize)
+            (self.meta.bet_size_start as usize)
+                .checked_add(dl.bet_size_off as usize)
+                .and_then(|idx| self.bet_sizes.get(idx))
                 .copied()
                 .unwrap_or(0.0)
         } else {
             0.0
         };
-        let dec = if let Some(dn) = dn_opt {
+        if let Some(dn) = dn_opt {
             DecisionCtx {
                 event_idx: 0,
                 street: Street::from_u8(st_u8),
@@ -2720,7 +3115,18 @@ fn hydrate_seat_and_eval_reconstruct<A: StatAccSink>(
                 hero_prev_flags: dl.hero_prev_flags,
                 street_nonfold_tok_end: dh.tok_nf,
                 street_tok_end: dl.street_tok_end as usize,
-                all_tok_end: st_all_prefix[st_i] + dl.street_tok_end as usize,
+                all_tok_end: {
+                    let l0 = self.meta.st_tok_lens[0] as usize;
+                    let l1 = self.meta.st_tok_lens[1] as usize;
+                    let l2 = self.meta.st_tok_lens[2] as usize;
+                    let prefix = match st_i {
+                        0 => 0,
+                        1 => l0,
+                        2 => l0 + l1,
+                        _ => l0 + l1 + l2,
+                    };
+                    prefix + dl.street_tok_end as usize
+                },
                 time_ms: 0,
                 own_stack_before: dn.own_stack_before,
                 eff_stack_at_decision: dn.eff_stack_at_decision,
@@ -2805,7 +3211,18 @@ fn hydrate_seat_and_eval_reconstruct<A: StatAccSink>(
                 hero_prev_flags: dl.hero_prev_flags,
                 street_nonfold_tok_end: dh.tok_nf,
                 street_tok_end: dl.street_tok_end as usize,
-                all_tok_end: st_all_prefix[st_i] + dl.street_tok_end as usize,
+                all_tok_end: {
+                    let l0 = self.meta.st_tok_lens[0] as usize;
+                    let l1 = self.meta.st_tok_lens[1] as usize;
+                    let l2 = self.meta.st_tok_lens[2] as usize;
+                    let prefix = match st_i {
+                        0 => 0,
+                        1 => l0,
+                        2 => l0 + l1,
+                        _ => l0 + l1 + l2,
+                    };
+                    prefix + dl.street_tok_end as usize
+                },
                 time_ms: 0,
                 own_stack_before: 0,
                 eff_stack_at_decision: 0,
@@ -2838,19 +3255,1076 @@ fn hydrate_seat_and_eval_reconstruct<A: StatAccSink>(
                 net_from_node_units: net_node,
                 size_to_pot_bp_cached: sz_cached,
             }
-        };
-        scratch.decisions.push(dec);
+        }
     }
 
-    batch.eval_replayed_hand_into_fast(
+    #[inline]
+    fn eval_hand_per_stat_filter(&mut self, pf: &CompiledFilter, bb: f64) -> bool {
+        let player = if let Some(r) = self.explicit_rec {
+            r
+        } else {
+            self.synth_storage
+                .get_or_insert_with(|| SegmentDecisionsSidecar::make_filter_player_rec(self.seat, self.fin, self.hand))
+        };
+        if !pf.matches_hand(self.hand, player) {
+            return false;
+        }
+        if !pf.has_any_stack_filter {
+            return true;
+        }
+        let (f_own, f_eff, f_vpip, f_pw) = if self.d_start < self.d_end {
+            if let Some(dn0) = self.decs_num.and_then(|s| s.get(self.d_start)) {
+                (
+                    dn0.own_stack_before,
+                    dn0.eff_stack_at_decision,
+                    dn0.eff_stack_vpiped,
+                    dn0.pairwise_eff_stack,
+                )
+            } else {
+                (
+                    self.fin.starting_stack,
+                    self.fin.starting_stack,
+                    self.fin.starting_stack,
+                    self.fin.starting_stack,
+                )
+            }
+        } else {
+            (
+                self.fin.starting_stack,
+                self.fin.starting_stack,
+                self.fin.starting_stack,
+                self.fin.starting_stack,
+            )
+        };
+        pf.matches_hand_level_stacks(
+            f_own as f64 / bb,
+            f_eff as f64 / bb,
+            f_vpip as f64 / bb,
+            f_pw as f64 / bb,
+            self.fin.starting_stack as f64 / bb,
+            self.starting_eff as f64 / bb,
+        )
+    }
+
+    #[inline]
+    fn eval_hand_pred(
+        &mut self,
+        pred: &CompiledPred,
+        state: &mut EvalState,
+        fired_epoch: u32,
+    ) -> bool {
+        self.ensure_hand_meta();
+        self.ensure_seat_scratch();
+        if self.batch.uses_hero_street_line {
+            self.ensure_seat_hero_lines();
+        }
+        if pred.uses_lines {
+            self.ensure_hand_tokens();
+        }
+        let player = if let Some(r) = self.explicit_rec {
+            r
+        } else {
+            self.synth_storage
+                .get_or_insert_with(|| SegmentDecisionsSidecar::make_filter_player_rec(self.seat, self.fin, self.hand))
+        };
+        let view = EvalView {
+            hand: self.hand,
+            player,
+            scratch: self.scratch,
+            dec: None,
+            allin_mode: self.global_filter.allin_mode,
+        };
+        pred.eval_with_cache(
+            &view,
+            self.batch.cached_lines.as_slice(),
+            &mut state.line_cache,
+            fired_epoch,
+        )
+    }
+
+    #[inline]
+    fn read_hand_field(&mut self, field: NumericField) -> f64 {
+        self.ensure_hand_meta();
+        self.ensure_seat_scratch();
+        let player = if let Some(r) = self.explicit_rec {
+            r
+        } else {
+            self.synth_storage
+                .get_or_insert_with(|| SegmentDecisionsSidecar::make_filter_player_rec(self.seat, self.fin, self.hand))
+        };
+        let view = EvalView {
+            hand: self.hand,
+            player,
+            scratch: self.scratch,
+            dec: None,
+            allin_mode: self.global_filter.allin_mode,
+        };
+        view.read_field(field)
+    }
+
+    #[inline]
+    fn eval_prior_line(&mut self, line_id: u16, state: &mut EvalState, fired_epoch: u32) -> bool {
+        self.ensure_hand_tokens();
+        eval_cached_prior_line(
+            line_id,
+            self.batch.cached_lines.as_slice(),
+            &mut state.line_cache,
+            fired_epoch,
+            self.scratch,
+            self.seat.seat_idx,
+            self.global_filter.allin_mode,
+        )
+    }
+
+    #[inline]
+    fn eval_curr_line(
+        &mut self,
+        line_id: u16,
+        st_u8: u8,
+        street_tok_end: usize,
+        state: &mut EvalState,
+        dec_epoch: u32,
+    ) -> bool {
+        self.ensure_hand_tokens();
+        eval_cached_curr_line_by_end(
+            line_id,
+            self.batch.cached_curr_lines.as_slice(),
+            &mut state.curr_line_cache,
+            dec_epoch,
+            st_u8,
+            street_tok_end,
+            self.scratch,
+            self.seat.seat_idx,
+            self.global_filter.allin_mode,
+        )
+    }
+
+    #[inline]
+    fn eval_dec_per_stat_filter(
+        &mut self,
+        pf: &CompiledFilter,
+        dn_opt: Option<&HotDecNumRec>,
+        bb: f64,
+    ) -> bool {
+        let player = if let Some(r) = self.explicit_rec {
+            r
+        } else {
+            self.synth_storage
+                .get_or_insert_with(|| SegmentDecisionsSidecar::make_filter_player_rec(self.seat, self.fin, self.hand))
+        };
+        if !pf.matches_hand(self.hand, player) {
+            return false;
+        }
+        if !pf.has_decision_stack_filter() {
+            return true;
+        }
+        let (own_s, eff_s, vpip_s, pw_s) = if let Some(dn) = dn_opt {
+            (
+                dn.own_stack_before,
+                dn.eff_stack_at_decision,
+                dn.eff_stack_vpiped,
+                dn.pairwise_eff_stack,
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        pf.matches_decision_stacks(
+            own_s as f64 / bb,
+            eff_s as f64 / bb,
+            vpip_s as f64 / bb,
+            pw_s as f64 / bb,
+            self.fin.starting_stack as f64 / bb,
+            self.starting_eff as f64 / bb,
+        )
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_dec_band_expr(
+        &mut self,
+        di: usize,
+        dh: &HotDecRec,
+        dl: &HotDecLineRec,
+        dn_opt: Option<&HotDecNumRec>,
+        dec_slot: &mut Option<DecisionCtx>,
+        field: NumericField,
+        divisor: Option<NumericField>,
+        sup_num: bool,
+        sup_lines: bool,
+    ) -> f64 {
+        let st_u8 = dh.street_u8();
+        if sup_num {
+            if let Some(dn) = dn_opt {
+                return dn.eval_band_expr(
+                    field,
+                    divisor,
+                    self.hand,
+                    self.fin.starting_stack,
+                    self.starting_eff,
+                    st_u8,
+                );
+            }
+        }
+        if sup_lines {
+            let ev_units = if field == NumericField::EvFromNodeBb
+                || divisor == Some(NumericField::EvFromNodeBb)
+            {
+                self.node_ev_units(di, dn_opt).0
+            } else {
+                0
+            };
+            return dl.eval_band_expr_lean(
+                field,
+                divisor,
+                self.hand,
+                self.fin,
+                self.starting_eff,
+                self.meta,
+                st_u8,
+                ev_units,
+                self.bet_sizes,
+            );
+        }
+        self.ensure_hand_meta();
+        self.ensure_seat_scratch();
+        if dec_slot.is_none() {
+            *dec_slot = Some(self.build_dec_ctx(di, dh, dl, dn_opt));
+        }
+        let player = if let Some(r) = self.explicit_rec {
+            r
+        } else {
+            self.synth_storage
+                .get_or_insert_with(|| SegmentDecisionsSidecar::make_filter_player_rec(self.seat, self.fin, self.hand))
+        };
+        let view = EvalView {
+            hand: self.hand,
+            player,
+            scratch: self.scratch,
+            dec: dec_slot.as_ref(),
+            allin_mode: self.global_filter.allin_mode,
+        };
+        NumericBand::eval_expr(field, divisor, &view)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_dec_field(
+        &mut self,
+        di: usize,
+        dh: &HotDecRec,
+        dl: &HotDecLineRec,
+        dn_opt: Option<&HotDecNumRec>,
+        dec_slot: &mut Option<DecisionCtx>,
+        field: NumericField,
+    ) -> f64 {
+        let st_u8 = dh.street_u8();
+        if let Some(dn) = dn_opt {
+            if field_supported_by_dec_num_sidecar(field) {
+                return dn.read_field(
+                    field,
+                    self.hand,
+                    self.fin.starting_stack,
+                    self.starting_eff,
+                    st_u8,
+                );
+            }
+        }
+        if field_supported_by_reconstruct_lines(field) {
+            let ev_units = if field == NumericField::EvFromNodeBb {
+                self.node_ev_units(di, dn_opt).0
+            } else {
+                0
+            };
+            return dl.read_field_lean(
+                field,
+                self.hand,
+                self.fin,
+                self.starting_eff,
+                self.meta,
+                st_u8,
+                ev_units,
+                self.bet_sizes,
+            );
+        }
+        self.ensure_hand_meta();
+        self.ensure_seat_scratch();
+        if dec_slot.is_none() {
+            *dec_slot = Some(self.build_dec_ctx(di, dh, dl, dn_opt));
+        }
+        let player = if let Some(r) = self.explicit_rec {
+            r
+        } else {
+            self.synth_storage
+                .get_or_insert_with(|| SegmentDecisionsSidecar::make_filter_player_rec(self.seat, self.fin, self.hand))
+        };
+        let view = EvalView {
+            hand: self.hand,
+            player,
+            scratch: self.scratch,
+            dec: dec_slot.as_ref(),
+            allin_mode: self.global_filter.allin_mode,
+        };
+        view.read_field(field)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn matches_dec_band(
+        &mut self,
+        di: usize,
+        dh: &HotDecRec,
+        dl: &HotDecLineRec,
+        dn_opt: Option<&HotDecNumRec>,
+        dec_slot: &mut Option<DecisionCtx>,
+        band: NumericBand,
+    ) -> bool {
+        let sup_num = field_supported_by_dec_num_sidecar(band.field)
+            && band
+                .divisor
+                .map_or(true, field_supported_by_dec_num_sidecar);
+        let sup_lines = field_supported_by_reconstruct_lines(band.field)
+            && band
+                .divisor
+                .map_or(true, field_supported_by_reconstruct_lines);
+        let v = self.eval_dec_band_expr(
+            di, dh, dl, dn_opt, dec_slot, band.field, band.divisor, sup_num, sup_lines,
+        );
+        v >= f64::from_bits(band.low_bits) && v <= f64::from_bits(band.high_bits)
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn matches_dec_fast_cmp(
+        &mut self,
+        di: usize,
+        dh: &HotDecRec,
+        dl: &HotDecLineRec,
+        dn_opt: Option<&HotDecNumRec>,
+        dec_slot: &mut Option<DecisionCtx>,
+        fc: FastMulCmp,
+    ) -> bool {
+        let lv = self.eval_dec_field(di, dh, dl, dn_opt, dec_slot, fc.lhs);
+        let rv = self.eval_dec_field(di, dh, dl, dn_opt, dec_slot, fc.rhs);
+        if lv.is_nan() || rv.is_nan() {
+            return false;
+        }
+        let factor = f64::from_bits(fc.factor_bits);
+        if fc.strict_gt {
+            lv > factor * rv
+        } else {
+            lv >= factor * rv
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_dec_pred(
+        &mut self,
+        di: usize,
+        dh: &HotDecRec,
+        dl: &HotDecLineRec,
+        dn_opt: Option<&HotDecNumRec>,
+        dec_slot: &mut Option<DecisionCtx>,
+        pred: &CompiledPred,
+        state: &mut EvalState,
+        fired_epoch: u32,
+    ) -> bool {
+        self.ensure_hand_meta();
+        self.ensure_seat_scratch();
+        if self.batch.uses_hero_street_line {
+            self.ensure_seat_hero_lines();
+        }
+        if pred.uses_lines {
+            self.ensure_hand_tokens();
+        }
+        if dec_slot.is_none() {
+            *dec_slot = Some(self.build_dec_ctx(di, dh, dl, dn_opt));
+        }
+        let player = if let Some(r) = self.explicit_rec {
+            r
+        } else {
+            self.synth_storage
+                .get_or_insert_with(|| SegmentDecisionsSidecar::make_filter_player_rec(self.seat, self.fin, self.hand))
+        };
+        let view = EvalView {
+            hand: self.hand,
+            player,
+            scratch: self.scratch,
+            dec: dec_slot.as_ref(),
+            allin_mode: self.global_filter.allin_mode,
+        };
+        pred.eval_with_cache(
+            &view,
+            self.batch.cached_lines.as_slice(),
+            &mut state.line_cache,
+            fired_epoch,
+        )
+    }
+}
+
+/// Zero-copy lazy Tier 3 / Tier 5 evaluator directly over `decisions_hot` + `decisions_lines` + `decisions_ev`
+/// (+ optional `decisions_num`).
+///
+/// Key breakthroughs vs eager `hydrate_seat_and_eval_reconstruct`:
+/// - **Zero `Vec<DecisionCtx>` allocation/writes**: dispatches directly on `HotDecRec::dec_tags`, `HotDecLineRec`,
+///   and `HotDecNumRec`, lazily constructing at most one stack `DecisionCtx` only when an unindexed bytecode
+///   predicate or non-direct numeric field actually fires.
+/// - **Zero `compute_hand_tags` / `compute_dec_tags` recomputation**: reads precomputed tags directly.
+/// - **Lazy `HandLineMeta`, lazy `CompactLineToken` unpacking** (ONLY when a decision reaches a `LineMatch`
+///   or bytecode pred with `uses_lines == true`), lazy `hero_street_actions`, lazy `st_ev` / `node_ev`,
+///   and lazy `PlayerHandRec` synthesis!
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_seat_reconstruct_fast<A: StatAccSink>(
+    batch: &CompiledBatch,
+    hand: &HandRec,
+    explicit_rec: Option<&PlayerHandRec>,
+    seat: &SeatHotRec,
+    fin: &SeatFinRec,
+    meta: &HandLineMeta,
+    hand_num: Option<&HandNumMeta>,
+    seat_ev: Option<&SeatEvRec>,
+    seat_num: Option<&SeatNumRec>,
+    decs_hot: &[HotDecRec],
+    decs_lines: &[HotDecLineRec],
+    decs_ev: Option<&[HotDecEvRec]>,
+    decs_num: Option<&[HotDecNumRec]>,
+    line_tokens: &[CompactLineToken],
+    bet_sizes: &[f64],
+    line_mask: u8,
+    max_st: u8,
+    global_filter: &CompiledFilter,
+    h_state: &mut HandHydrationState,
+    scratch: &mut HandScratch,
+    state: &mut EvalState,
+    accs: &mut [A],
+    use_group_opps: bool,
+) {
+    let d_start = (seat.dec_start as usize).min(decs_hot.len());
+    let d_end = d_start
+        .saturating_add(seat.dec_count as usize)
+        .min(decs_hot.len())
+        .min(decs_lines.len());
+
+    let has_dec_to_eval = batch.has_any_dec_stat
+        && d_start < d_end
+        && (global_filter.has_decision_stack_filter()
+            || batch.any_per_stat_dec_stack_filter
+            || (batch.needs_replay
+                && hand.board_lens[0] >= batch.replay_min_board_len
+                && (seat.preflop_flags & batch.replay_req_pf_flags) == batch.replay_req_pf_flags
+                && (batch.replay_pos_mask == u16::MAX
+                    || (batch.replay_pos_mask & (1u16 << (decs_hot[d_start].hero_pos & 15)))
+                        != 0)));
+
+    if batch.hand_hot.is_empty() && !has_dec_to_eval {
+        return;
+    }
+
+    let fired_epoch = state.next_hand_epoch();
+    let bb = hand.bb_units.max(1) as f64;
+    let inv_bb = if A::NEEDS_EV || A::NEEDS_EXTENDED {
+        1.0 / bb
+    } else {
+        0.0
+    };
+    let net_bb = if A::NEEDS_EV {
+        (fin.net_units as f64) * inv_bb
+    } else {
+        0.0
+    };
+    let ev_net_bb = if A::NEEDS_EV {
+        (fin.ev_net_units as f64) * inv_bb
+    } else {
+        0.0
+    };
+    let (net_cur, ev_cur, won_any, went_sd, won_sd, lost_sd) = if A::NEEDS_EXTENDED {
+        (
+            (fin.net_units as f64) * (1.0 / UNIT_SCALE as f64),
+            (fin.ev_net_units as f64) * (1.0 / UNIT_SCALE as f64),
+            u64::from((seat.preflop_flags & pf_flags::WON_ANY_POT) != 0),
+            u64::from((seat.preflop_flags & pf_flags::WENT_TO_SD) != 0),
+            u64::from((seat.preflop_flags & pf_flags::WON_AT_SD) != 0),
+            u64::from((seat.preflop_flags & pf_flags::LOST_AT_SD) != 0),
+        )
+    } else {
+        (0.0, 0.0, 0, 0, 0, 0)
+    };
+    let starting_eff = seat_ev
+        .map(|se| se.starting_eff_stack)
+        .or_else(|| seat_num.map(|sn| sn.starting_eff_stack))
+        .unwrap_or(0);
+
+    let mut lazy = SeatLazy {
+        batch,
         hand,
-        synth,
+        explicit_rec,
+        synth_storage: None,
+        seat,
+        fin,
+        meta,
+        hand_num,
+        seat_ev,
+        seat_num,
+        decs_hot,
+        decs_ev,
+        decs_num,
+        line_tokens,
+        bet_sizes,
+        line_mask,
+        max_st,
+        d_start,
+        d_end,
+        starting_eff,
+        inv_bb,
         global_filter,
+        h_state,
         scratch,
-        state,
-        accs,
-        use_group_opps,
-    );
+        seat_scratch_hydrated: false,
+        seat_hero_lines_hydrated: false,
+        st_ev_cached: None,
+    };
+
+    // 1. Hand-scope stats (direct on `seat.hand_tags` when exact; lazy EvalView only on bytecode/filter/mean)
+    if !batch.hand_hot.is_empty() {
+        let stack_ok = !global_filter.has_any_stack_filter || {
+            let (f_own, f_eff, f_vpip, f_pw) = if d_start < d_end {
+                if let Some(dn0) = decs_num.and_then(|s| s.get(d_start)) {
+                    (
+                        dn0.own_stack_before,
+                        dn0.eff_stack_at_decision,
+                        dn0.eff_stack_vpiped,
+                        dn0.pairwise_eff_stack,
+                    )
+                } else {
+                    (
+                        fin.starting_stack,
+                        fin.starting_stack,
+                        fin.starting_stack,
+                        fin.starting_stack,
+                    )
+                }
+            } else {
+                (
+                    fin.starting_stack,
+                    fin.starting_stack,
+                    fin.starting_stack,
+                    fin.starting_stack,
+                )
+            };
+            global_filter.matches_hand_level_stacks(
+                f_own as f64 / bb,
+                f_eff as f64 / bb,
+                f_vpip as f64 / bb,
+                f_pw as f64 / bb,
+                fin.starting_stack as f64 / bb,
+                starting_eff as f64 / bb,
+            )
+        };
+        if stack_ok {
+            let htags = seat.hand_tags;
+            for &hh in &batch.hand_hot {
+                if (htags & hh.req_opp_tags) != hh.req_opp_tags {
+                    continue;
+                }
+                let slot = hh.slot;
+                if (hh.flags & (1 << 2)) != 0 {
+                    if let Some(pf) = &batch.stats[slot].per_stat_filter {
+                        if !lazy.eval_hand_per_stat_filter(pf, bb) {
+                            continue;
+                        }
+                    }
+                }
+                if (hh.flags & (1 << 0)) == 0
+                    && !lazy.eval_hand_pred(&batch.stats[slot].opp, state, fired_epoch)
+                {
+                    continue;
+                }
+                accs[slot].add_opps(1);
+                let matched = if (hh.flags & (1 << 3)) != 0 {
+                    let v = if (hh.flags & (1 << 4)) != 0 {
+                        (fin.net_units as f64) / bb
+                    } else if (hh.flags & (1 << 5)) != 0 {
+                        (fin.ev_net_units as f64) / bb
+                    } else if let StatValueMode::Mean { field, .. } = batch.stats[slot].def.value_mode
+                    {
+                        lazy.read_hand_field(field)
+                    } else {
+                        0.0
+                    };
+                    accs[slot].add_value(v);
+                    true
+                } else if (hh.flags & (1 << 1)) != 0 {
+                    (htags & hh.req_act_tags) == hh.req_act_tags
+                } else {
+                    lazy.eval_hand_pred(&batch.stats[slot].act, state, fired_epoch)
+                };
+                if matched {
+                    let st_ev = lazy.get_st_ev::<A>();
+                    accs[slot].record_action(
+                        net_bb, ev_net_bb, ev_net_bb, net_bb, &st_ev, net_cur, ev_cur, won_any,
+                        went_sd, won_sd, lost_sd,
+                    );
+                }
+            }
+        }
+    }
+
+    if !has_dec_to_eval {
+        return;
+    }
+
+    // 2. Decision-scope stats via 3D [street][facing][hero_pos] + FieldBandIndex + MulCmpIndex + OppGroup!
+    let opp_mark = fired_epoch.wrapping_mul(2);
+    let act_mark = opp_mark | 1;
+    let members_arena = batch.group_members_arena.as_slice();
+    let allin_mode = global_filter.allin_mode;
+    let has_dec_stack_filter = global_filter.has_decision_stack_filter();
+
+    for di in d_start..d_end {
+        let dh = &decs_hot[di];
+        let st_u8 = dh.street_u8();
+        if st_u8 > max_st {
+            break;
+        }
+        let bucket = &batch.street_pos_hot[st_u8 as usize][usize::from(dh.facing_bet())]
+            [(dh.hero_pos & 15) as usize];
+        if bucket.is_empty {
+            continue;
+        }
+        let dn_opt = decs_num.and_then(|s| s.get(di));
+        if has_dec_stack_filter {
+            let (own_s, eff_s, vpip_s, pw_s) = if let Some(dn) = dn_opt {
+                (
+                    dn.own_stack_before,
+                    dn.eff_stack_at_decision,
+                    dn.eff_stack_vpiped,
+                    dn.pairwise_eff_stack,
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
+            if !global_filter.matches_decision_stacks(
+                own_s as f64 / bb,
+                eff_s as f64 / bb,
+                vpip_s as f64 / bb,
+                pw_s as f64 / bb,
+                fin.starting_stack as f64 / bb,
+                starting_eff as f64 / bb,
+            ) {
+                continue;
+            }
+        }
+
+        let dec_epoch = state.next_dec_epoch();
+        let dec_tags = dh.dec_tags(allin_mode);
+        let tok_nf = dh.tok_nf;
+        let act = dh.action();
+        let act_bit = ActionMask::from_action(act).0;
+        let act_idx = action_to_idx(act);
+        let single_dec = dh.single_dec_on_street();
+        let dl = &decs_lines[di];
+        let mut dec_slot: Option<DecisionCtx> = None;
+        let mut node_ev_cached: Option<(f64, f64)> = None;
+
+        let mut eval_gf = |groups: &[OppGroup],
+                           fallback: &[HotDecisionSlot],
+                           skip_lines: bool,
+                           skip_fast_cmp: bool,
+                           lazy: &mut SeatLazy<'_>,
+                           dec_slot: &mut Option<DecisionCtx>,
+                           node_ev_cached: &mut Option<(f64, f64)>,
+                           state: &mut EvalState| {
+            for g in groups {
+                if (dec_tags & g.req_dec_tags) != g.req_dec_tags
+                    || tok_nf < g.min_nonfold_toks
+                    || tok_nf > g.max_nonfold_toks
+                {
+                    continue;
+                }
+                let gid = g.group_id as usize;
+                let fast_single = single_dec && g.is_single_street;
+                let already_opp = if fast_single {
+                    false
+                } else {
+                    let ao = state.group_fired_opp[gid] == fired_epoch;
+                    if ao {
+                        if let Some(ai) = act_idx {
+                            if (g.act_to_member_mask[ai] & !state.group_fired_act[gid]) == 0 {
+                                continue;
+                            }
+                        } else {
+                            continue;
+                        }
+                    }
+                    ao
+                };
+                if !skip_lines {
+                    if g.req_line_id != u16::MAX
+                        && !lazy.eval_prior_line(g.req_line_id, state, fired_epoch)
+                    {
+                        continue;
+                    }
+                    if g.req_curr_line_id != u16::MAX
+                        && !lazy.eval_curr_line(
+                            g.req_curr_line_id,
+                            st_u8,
+                            dl.street_tok_end as usize,
+                            state,
+                            dec_epoch,
+                        )
+                    {
+                        continue;
+                    }
+                }
+                if !skip_fast_cmp {
+                    if let Some(fc) = g.fast_cmp {
+                        if !lazy.matches_dec_fast_cmp(di, dh, dl, dn_opt, dec_slot, fc) {
+                            continue;
+                        }
+                    }
+                }
+                let m_start = g.members_start as usize;
+                let g_members = &members_arena[m_start..m_start + g.members_len as usize];
+                if fast_single {
+                    if use_group_opps {
+                        state.group_opps[gid] += 1;
+                    } else {
+                        for m in g_members {
+                            accs[m.slot].add_opps(1);
+                        }
+                    }
+                } else if !already_opp {
+                    state.group_fired_opp[gid] = fired_epoch;
+                    state.group_fired_act[gid] = 0;
+                    if use_group_opps {
+                        state.group_opps[gid] += 1;
+                    } else {
+                        for m in g_members {
+                            accs[m.slot].add_opps(1);
+                        }
+                    }
+                }
+                if let Some(ai) = act_idx {
+                    let mut cand = if fast_single {
+                        g.act_to_member_mask[ai]
+                    } else {
+                        g.act_to_member_mask[ai] & !state.group_fired_act[gid]
+                    };
+                    while cand != 0 {
+                        let k = cand.trailing_zeros() as usize;
+                        cand &= cand - 1;
+                        let m = &g_members[k];
+                        if (dec_tags & m.req_act_tags) != m.req_act_tags {
+                            continue;
+                        }
+                        if let Some(ab) = m.act_band {
+                            if !lazy.matches_dec_band(di, dh, dl, dn_opt, dec_slot, ab) {
+                                continue;
+                            }
+                        }
+                        if !m.exact_act
+                            && !lazy.eval_dec_pred(
+                                di,
+                                dh,
+                                dl,
+                                dn_opt,
+                                dec_slot,
+                                &batch.stats[m.slot].act,
+                                state,
+                                fired_epoch,
+                            )
+                        {
+                            continue;
+                        }
+                        if !fast_single {
+                            state.group_fired_act[gid] |= 1u32 << k;
+                        }
+                        let st_ev = lazy.get_st_ev::<A>();
+                        let (ev_node_bb, net_node_bb) = if A::NEEDS_EV {
+                            *node_ev_cached.get_or_insert_with(|| {
+                                let (ev_u, net_u) = lazy.node_ev_units(di, dn_opt);
+                                ((ev_u as f64) * inv_bb, (net_u as f64) * inv_bb)
+                            })
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        accs[m.slot].record_action(
+                            net_bb, ev_net_bb, ev_node_bb, net_node_bb, &st_ev, net_cur, ev_cur,
+                            won_any, went_sd, won_sd, lost_sd,
+                        );
+                    }
+                }
+            }
+
+            for h in fallback {
+                if (dec_tags & h.req_dec_tags) != h.req_dec_tags
+                    || tok_nf < h.min_nonfold_toks
+                    || tok_nf > h.max_nonfold_toks
+                {
+                    continue;
+                }
+                let slot = h.slot;
+                let is_every = (h.flags & HOT_EVERY) != 0;
+                if !is_every && state.fired[slot] == act_mark {
+                    continue;
+                }
+                if !skip_lines {
+                    if h.req_line_id != u16::MAX
+                        && !lazy.eval_prior_line(h.req_line_id, state, fired_epoch)
+                    {
+                        continue;
+                    }
+                    if h.req_curr_line_id != u16::MAX
+                        && !lazy.eval_curr_line(
+                            h.req_curr_line_id,
+                            st_u8,
+                            dl.street_tok_end as usize,
+                            state,
+                            dec_epoch,
+                        )
+                    {
+                        continue;
+                    }
+                }
+                if !skip_fast_cmp {
+                    if let Some(fc) = h.fast_cmp {
+                        if !lazy.matches_dec_fast_cmp(di, dh, dl, dn_opt, dec_slot, fc) {
+                            continue;
+                        }
+                    }
+                }
+                if (h.flags & HOT_HAS_FILTER) != 0 {
+                    if let Some(pf) = &batch.stats[slot].per_stat_filter {
+                        if !lazy.eval_dec_per_stat_filter(pf, dn_opt, bb) {
+                            continue;
+                        }
+                    }
+                }
+                if (h.flags & HOT_EXACT_OPP) == 0
+                    && !lazy.eval_dec_pred(
+                        di,
+                        dh,
+                        dl,
+                        dn_opt,
+                        dec_slot,
+                        &batch.stats[slot].opp,
+                        state,
+                        fired_epoch,
+                    )
+                {
+                    continue;
+                }
+                let already_opp = !is_every && state.fired[slot] == opp_mark;
+                if !already_opp {
+                    accs[slot].add_opps(1);
+                    if !is_every {
+                        state.fired[slot] = opp_mark;
+                    }
+                }
+                let matched_action = if (h.flags & HOT_IS_MEAN) != 0 {
+                    if !already_opp {
+                        if let StatValueMode::Mean { field, .. } = batch.stats[slot].def.value_mode
+                        {
+                            let v = lazy.eval_dec_field(di, dh, dl, dn_opt, dec_slot, field);
+                            accs[slot].add_value(v);
+                        }
+                    }
+                    true
+                } else if h.req_act_mask != 0 && (h.req_act_mask & act_bit) == 0 {
+                    false
+                } else if (dec_tags & h.req_act_tags) != h.req_act_tags {
+                    false
+                } else if let Some(ab) = h.act_band {
+                    if !lazy.matches_dec_band(di, dh, dl, dn_opt, dec_slot, ab) {
+                        false
+                    } else if (h.flags & HOT_EXACT_ACT) != 0 {
+                        true
+                    } else {
+                        lazy.eval_dec_pred(
+                            di,
+                            dh,
+                            dl,
+                            dn_opt,
+                            dec_slot,
+                            &batch.stats[slot].act,
+                            state,
+                            fired_epoch,
+                        )
+                    }
+                } else if (h.flags & HOT_EXACT_ACT) != 0 {
+                    true
+                } else {
+                    lazy.eval_dec_pred(
+                        di,
+                        dh,
+                        dl,
+                        dn_opt,
+                        dec_slot,
+                        &batch.stats[slot].act,
+                        state,
+                        fired_epoch,
+                    )
+                };
+                if matched_action {
+                    if !is_every {
+                        state.fired[slot] = act_mark;
+                    }
+                    let st_ev = lazy.get_st_ev::<A>();
+                    let (ev_node_bb, net_node_bb) = if A::NEEDS_EV {
+                        *node_ev_cached.get_or_insert_with(|| {
+                            let (ev_u, net_u) = lazy.node_ev_units(di, dn_opt);
+                            ((ev_u as f64) * inv_bb, (net_u as f64) * inv_bb)
+                        })
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    accs[slot].record_action(
+                        net_bb, ev_net_bb, ev_node_bb, net_node_bb, &st_ev, net_cur, ev_cur,
+                        won_any, went_sd, won_sd, lost_sd,
+                    );
+                }
+            }
+        };
+
+        // 2a. O(log B + K) FieldBandIndex dispatch with common_req_dec_tags guard & direct field reads!
+        for fi in &bucket.field_indices {
+            if (dec_tags & fi.common_req_dec_tags) != fi.common_req_dec_tags {
+                continue;
+            }
+            let val = lazy.eval_dec_band_expr(
+                di,
+                dh,
+                dl,
+                dn_opt,
+                &mut dec_slot,
+                fi.field,
+                fi.divisor,
+                fi.supported_by_dec_num,
+                fi.supported_by_dec_lines,
+            );
+            if val.is_nan() {
+                continue;
+            }
+            let mut idx = fi.bands.partition_point(|b| b.low <= val);
+            while idx > 0 {
+                idx -= 1;
+                let b = &fi.bands[idx];
+                if b.prefix_max_high < val {
+                    break;
+                }
+                if val <= b.high {
+                    eval_gf(
+                        &b.groups,
+                        &b.fallback,
+                        false,
+                        false,
+                        &mut lazy,
+                        &mut dec_slot,
+                        &mut node_ev_cached,
+                        state,
+                    );
+                }
+            }
+        }
+
+        // 2b. Monotone MulCmpIndex dispatch with common_req_dec_tags guard & direct field reads!
+        for mi in &bucket.mul_cmp_indices {
+            if (dec_tags & mi.common_req_dec_tags) != mi.common_req_dec_tags {
+                continue;
+            }
+            let (lv, rv) = if mi.supported_by_dec_num && dn_opt.is_some() {
+                let dn = dn_opt.unwrap();
+                (
+                    dn.read_field(mi.lhs, hand, fin.starting_stack, starting_eff, st_u8),
+                    dn.read_field(mi.rhs, hand, fin.starting_stack, starting_eff, st_u8),
+                )
+            } else if mi.supported_by_dec_lines {
+                let ev_units = if mi.lhs == NumericField::EvFromNodeBb
+                    || mi.rhs == NumericField::EvFromNodeBb
+                {
+                    lazy.node_ev_units(di, dn_opt).0
+                } else {
+                    0
+                };
+                (
+                    dl.read_field_lean(
+                        mi.lhs, hand, fin, starting_eff, meta, st_u8, ev_units, bet_sizes,
+                    ),
+                    dl.read_field_lean(
+                        mi.rhs, hand, fin, starting_eff, meta, st_u8, ev_units, bet_sizes,
+                    ),
+                )
+            } else {
+                (
+                    lazy.eval_dec_field(di, dh, dl, dn_opt, &mut dec_slot, mi.lhs),
+                    lazy.eval_dec_field(di, dh, dl, dn_opt, &mut dec_slot, mi.rhs),
+                )
+            };
+            if lv.is_nan() || rv.is_nan() {
+                continue;
+            }
+            for e in &mi.entries {
+                let ok = if e.strict_gt {
+                    lv > e.factor * rv
+                } else {
+                    lv >= e.factor * rv
+                };
+                if !ok {
+                    if rv > 0.0 {
+                        break;
+                    }
+                    continue;
+                }
+                eval_gf(
+                    &e.groups,
+                    &e.fallback,
+                    false,
+                    true,
+                    &mut lazy,
+                    &mut dec_slot,
+                    &mut node_ev_cached,
+                    state,
+                );
+            }
+        }
+
+        // 2c. Unbanded stats grouped by `(req_line_id, req_curr_line_id)` with common_req_dec_tags + tok_nf pre-check!
+        for sg in &bucket.unbanded_lines {
+            if (dec_tags & sg.common_req_dec_tags) != sg.common_req_dec_tags
+                || tok_nf < sg.min_nonfold_toks
+                || tok_nf > sg.max_nonfold_toks
+            {
+                continue;
+            }
+            if sg.req_line_id != u16::MAX
+                && !lazy.eval_prior_line(sg.req_line_id, state, fired_epoch)
+            {
+                continue;
+            }
+            if sg.req_curr_line_id != u16::MAX
+                && !lazy.eval_curr_line(
+                    sg.req_curr_line_id,
+                    st_u8,
+                    dl.street_tok_end as usize,
+                    state,
+                    dec_epoch,
+                )
+            {
+                continue;
+            }
+            eval_gf(
+                &sg.groups,
+                &sg.fallback,
+                true,
+                true,
+                &mut lazy,
+                &mut dec_slot,
+                &mut node_ev_cached,
+                state,
+            );
+        }
+    }
 }
 
 #[inline]
@@ -2875,11 +4349,29 @@ fn open_sidecar_for_mode<A: StatAccSink>(
     SegmentDecisionsSidecar::open(seg, need_ev, need_lines, need_num)
 }
 
-/// Evaluate a full segment in Pool mode directly from sidecars (`hot` + `ev` + optional `lines`/`num`).
-/// Returns `Ok(true)` if the segment was evaluated via sidecar, `Ok(false)` if sidecar absent/ineligible.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn try_eval_pool_segment_from_sidecar<A: StatAccSink, F: Fn() -> bool + Sync>(
+/// Open a segment's sidecar once (including tombstone safety check) so callers in `vm.rs`
+/// can fan out sub-segment hand/record chunks across Rayon workers without reopening mmaps.
+#[inline]
+pub(crate) fn open_sidecar_for_segment<A: StatAccSink>(
     seg: &SegmentReader,
+    mode: SidecarExecMode,
+    any_stack_filter: bool,
+    has_tombstones: bool,
+) -> Option<SegmentDecisionsSidecar> {
+    let sc = open_sidecar_for_mode::<A>(seg, mode, any_stack_filter)?;
+    if has_tombstones && (sc.header.flags & SIDECAR_HDR_MIXED_UPLOADS) != 0 {
+        return None;
+    }
+    Some(sc)
+}
+
+/// Evaluate a `[h_start..h_end)` hand range of a segment in Pool mode using an already-opened sidecar.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_pool_segment_range_with_sidecar<A: StatAccSink, F: Fn() -> bool + Sync>(
+    seg: &SegmentReader,
+    sc: &SegmentDecisionsSidecar,
+    h_start: usize,
+    h_end: usize,
     batch: &CompiledBatch,
     mode: SidecarExecMode,
     global_filter: &CompiledFilter,
@@ -2890,15 +4382,15 @@ pub(crate) fn try_eval_pool_segment_from_sidecar<A: StatAccSink, F: Fn() -> bool
     cancel_flag: &AtomicBool,
     is_cancelled: &F,
     state: &mut EvalState,
+    hand_scratch: &mut HandScratch,
+    fallback_scratch: &mut HandScratch,
     accs: &mut [A],
-) -> Result<bool> {
-    let Some(sc) = open_sidecar_for_mode::<A>(seg, mode, global_filter.has_any_stack_filter) else {
-        return Ok(false);
-    };
-    if has_tombstones && (sc.header.flags & SIDECAR_HDR_MIXED_UPLOADS) != 0 {
-        return Ok(false);
-    }
+) -> Result<()> {
     let hands = seg.hands();
+    let hi_end = h_end.min(hands.len());
+    if h_start >= hi_end {
+        return Ok(());
+    }
     let offsets = sc.hand_seat_offsets();
     let seats_hot = sc.seats_hot();
     let seats_fin = sc.seats_fin();
@@ -2913,21 +4405,19 @@ pub(crate) fn try_eval_pool_segment_from_sidecar<A: StatAccSink, F: Fn() -> bool
     let line_tokens = sc.line_tokens();
     let bet_sizes = sc.bet_sizes();
     let decs_lines = sc.decs_lines();
-    let line_mask = batch.replay_opts_for_filter(global_filter).line_mask;
+    let opts = batch.replay_opts_for_filter(global_filter);
+    let line_mask = opts.line_mask;
+    let max_st = opts.max_street;
+    let has_player_filters = global_filter.has_player_level_filters();
 
-    let mut hand_scratch = if is_reconstruct {
-        Some(HandScratch::new())
-    } else {
-        None
-    };
-    let mut no_replay_scratch: Option<HandScratch> = None;
+    let mut h_state = HandHydrationState::new();
     let mut fallback_cursor: Option<EventSuperchunkCursor<'_>> = None;
-    let mut fallback_scratch: Option<HandScratch> = None;
 
-    for (hi, hand) in hands.iter().enumerate() {
+    for hi in h_start..hi_end {
         if (hi & 255) == 0 && poll_cancel(cancel_flag, is_cancelled) {
             return Err(StatsError::Cancelled);
         }
+        let hand = &hands[hi];
         if has_tombstones && tombstoned.contains(&hand.upload_id) {
             continue;
         }
@@ -2939,8 +4429,9 @@ pub(crate) fn try_eval_pool_segment_from_sidecar<A: StatAccSink, F: Fn() -> bool
         }
         let s_start = offsets[hi] as usize;
         let s_end = offsets[hi + 1] as usize;
-        let mut hand_hydrated = false;
-        let mut st_all_prefix = [0usize; 4];
+        if is_reconstruct {
+            h_state.reset_for_hand(hi);
+        }
 
         for si in s_start..s_end {
             let seat = &seats_hot[si];
@@ -2948,81 +4439,61 @@ pub(crate) fn try_eval_pool_segment_from_sidecar<A: StatAccSink, F: Fn() -> bool
                 continue;
             }
             let fin = &seats_fin[si];
-            let synth_opt = if is_reconstruct
-                || global_filter.has_player_level_filters()
-                || (seat.sidecar_flags & SEAT_FLAG_NEEDS_FULL_REPLAY) != 0
-            {
-                Some(SegmentDecisionsSidecar::make_filter_player_rec(seat, fin, hand))
+            let needs_fallback = (seat.sidecar_flags & SEAT_FLAG_NEEDS_FULL_REPLAY) != 0;
+            let synth_opt = if has_player_filters || needs_fallback {
+                Some(SegmentDecisionsSidecar::make_filter_player_rec(
+                    seat, fin, hand,
+                ))
             } else {
                 None
             };
-            if global_filter.has_player_level_filters() {
+            if has_player_filters {
                 let synth = synth_opt.as_ref().unwrap();
                 if !global_filter.matches_hand_non_card(hand, synth) {
                     continue;
                 }
             }
-            if (seat.sidecar_flags & SEAT_FLAG_NEEDS_FULL_REPLAY) != 0 {
+            if needs_fallback {
                 let synth = synth_opt.as_ref().unwrap();
                 let cur = fallback_cursor.get_or_insert_with(|| EventSuperchunkCursor::new(seg));
-                let sc_buf = fallback_scratch.get_or_insert_with(HandScratch::new);
                 let ev_slice = cur.read_hand(hand, hi as u32, || {
                     poll_cancel(cancel_flag, is_cancelled)
                 })?;
-                batch.eval_hand_into_fast(hand, synth, ev_slice, global_filter, sc_buf, state, accs);
+                batch.eval_hand_into_fast(
+                    hand,
+                    synth,
+                    ev_slice,
+                    global_filter,
+                    fallback_scratch,
+                    state,
+                    accs,
+                );
                 continue;
             }
             let sev = seats_ev.map(|s| &s[si]);
             let snum = seats_num.map(|s| &s[si]);
             if is_reconstruct {
-                let synth = synth_opt.as_ref().unwrap();
-                let need_replay = batch.hand_needs_replay_for_hand(hand, synth, global_filter);
-                if !need_replay {
-                    if batch.hand_hot.is_empty() {
-                        continue;
-                    }
-                    let nr = no_replay_scratch.get_or_insert_with(HandScratch::new);
-                    nr.reset_for_no_replay(synth);
-                    batch.eval_replayed_hand_into_fast(
-                        hand,
-                        synth,
-                        global_filter,
-                        nr,
-                        state,
-                        accs,
-                        true,
-                    );
-                    continue;
-                }
-                let meta = &hands_meta.unwrap()[hi];
-                let scratch = hand_scratch.as_mut().unwrap();
-                if !hand_hydrated {
-                    st_all_prefix = hydrate_hand_level_from_lines(
-                        scratch,
-                        meta,
-                        hands_num.map(|h| &h[hi]),
-                        line_tokens.unwrap(),
-                        line_mask,
-                    );
-                    hand_hydrated = true;
-                }
-                hydrate_seat_and_eval_reconstruct(
+                eval_seat_reconstruct_fast(
                     batch,
                     hand,
-                    synth,
+                    synth_opt.as_ref(),
                     seat,
                     fin,
-                    meta,
-                    st_all_prefix,
+                    &hands_meta.unwrap()[hi],
+                    hands_num.map(|h| &h[hi]),
                     sev,
                     snum,
                     decs_hot,
                     decs_lines.unwrap(),
                     decs_ev,
                     decs_num,
+                    line_tokens.unwrap(),
                     bet_sizes.unwrap(),
+                    line_mask,
+                    max_st,
                     global_filter,
-                    scratch,
+                    &mut h_state,
+                    hand_scratch,
                     state,
                     accs,
                     true,
@@ -3047,14 +4518,63 @@ pub(crate) fn try_eval_pool_segment_from_sidecar<A: StatAccSink, F: Fn() -> bool
             }
         }
     }
+    Ok(())
+}
+
+/// Evaluate a full segment in Pool mode directly from sidecars (`hot` + `ev` + optional `lines`/`num`).
+/// Returns `Ok(true)` if the segment was evaluated via sidecar, `Ok(false)` if sidecar absent/ineligible.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_eval_pool_segment_from_sidecar<A: StatAccSink, F: Fn() -> bool + Sync>(
+    seg: &SegmentReader,
+    batch: &CompiledBatch,
+    mode: SidecarExecMode,
+    global_filter: &CompiledFilter,
+    has_tombstones: bool,
+    tombstoned: &HashSet<u32>,
+    pre_pf: u64,
+    pre_board: u8,
+    cancel_flag: &AtomicBool,
+    is_cancelled: &F,
+    state: &mut EvalState,
+    accs: &mut [A],
+) -> Result<bool> {
+    let Some(sc) = open_sidecar_for_segment::<A>(
+        seg,
+        mode,
+        global_filter.has_any_stack_filter,
+        has_tombstones,
+    ) else {
+        return Ok(false);
+    };
+    let mut hand_scratch = HandScratch::new();
+    let mut fallback_scratch = HandScratch::new();
+    eval_pool_segment_range_with_sidecar(
+        seg,
+        &sc,
+        0,
+        seg.hands().len(),
+        batch,
+        mode,
+        global_filter,
+        has_tombstones,
+        tombstoned,
+        pre_pf,
+        pre_board,
+        cancel_flag,
+        is_cancelled,
+        state,
+        &mut hand_scratch,
+        &mut fallback_scratch,
+        accs,
+    )?;
     Ok(true)
 }
 
-/// Evaluate explicit player/alias/cohort records in a segment using sidecars, looking up each matched
-/// `rec` directly in `hand_seat_offsets[rec.hand_local_idx]` in O(1) without touching `events.zst`!
+/// Evaluate a slice of explicit player/alias/cohort records in a segment using an already-opened sidecar.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_eval_explicit_recs_from_sidecar<A: StatAccSink, F: Fn() -> bool + Sync>(
+pub(crate) fn eval_explicit_recs_slice_with_sidecar<A: StatAccSink, F: Fn() -> bool + Sync>(
     seg: &SegmentReader,
+    sc: &SegmentDecisionsSidecar,
     recs: &[PlayerHandRec],
     batch: &CompiledBatch,
     mode: SidecarExecMode,
@@ -3062,11 +4582,10 @@ pub(crate) fn try_eval_explicit_recs_from_sidecar<A: StatAccSink, F: Fn() -> boo
     cancel_flag: &AtomicBool,
     is_cancelled: &F,
     state: &mut EvalState,
+    hand_scratch: &mut HandScratch,
+    fallback_scratch: &mut HandScratch,
     accs: &mut [A],
-) -> Result<bool> {
-    let Some(sc) = open_sidecar_for_mode::<A>(seg, mode, global_filter.has_any_stack_filter) else {
-        return Ok(false);
-    };
+) -> Result<()> {
     let hands = seg.hands();
     let offsets = sc.hand_seat_offsets();
     let seats_hot = sc.seats_hot();
@@ -3082,18 +4601,12 @@ pub(crate) fn try_eval_explicit_recs_from_sidecar<A: StatAccSink, F: Fn() -> boo
     let line_tokens = sc.line_tokens();
     let bet_sizes = sc.bet_sizes();
     let decs_lines = sc.decs_lines();
-    let line_mask = batch.replay_opts_for_filter(global_filter).line_mask;
+    let opts = batch.replay_opts_for_filter(global_filter);
+    let line_mask = opts.line_mask;
+    let max_st = opts.max_street;
 
-    let mut hand_scratch = if is_reconstruct {
-        Some(HandScratch::new())
-    } else {
-        None
-    };
-    let mut no_replay_scratch: Option<HandScratch> = None;
-    let mut last_hydrated_hi = usize::MAX;
-    let mut st_all_prefix = [0usize; 4];
+    let mut h_state = HandHydrationState::new();
     let mut fallback_cursor: Option<EventSuperchunkCursor<'_>> = None;
-    let mut fallback_scratch: Option<HandScratch> = None;
 
     for (idx_r, rec) in recs.iter().enumerate() {
         if (idx_r & 255) == 0 && poll_cancel(cancel_flag, is_cancelled) {
@@ -3115,72 +4628,62 @@ pub(crate) fn try_eval_explicit_recs_from_sidecar<A: StatAccSink, F: Fn() -> boo
         }
         let Some(si) = found_si else {
             let cur = fallback_cursor.get_or_insert_with(|| EventSuperchunkCursor::new(seg));
-            let sc_buf = fallback_scratch.get_or_insert_with(HandScratch::new);
             let ev_slice =
                 cur.read_hand(hand, rec.hand_local_idx, || poll_cancel(cancel_flag, is_cancelled))?;
-            batch.eval_hand_into_fast(hand, rec, ev_slice, global_filter, sc_buf, state, accs);
+            batch.eval_hand_into_fast(
+                hand,
+                rec,
+                ev_slice,
+                global_filter,
+                fallback_scratch,
+                state,
+                accs,
+            );
             continue;
         };
         let seat = &seats_hot[si];
         if (seat.sidecar_flags & SEAT_FLAG_NEEDS_FULL_REPLAY) != 0 {
             let cur = fallback_cursor.get_or_insert_with(|| EventSuperchunkCursor::new(seg));
-            let sc_buf = fallback_scratch.get_or_insert_with(HandScratch::new);
             let ev_slice =
                 cur.read_hand(hand, rec.hand_local_idx, || poll_cancel(cancel_flag, is_cancelled))?;
-            batch.eval_hand_into_fast(hand, rec, ev_slice, global_filter, sc_buf, state, accs);
+            batch.eval_hand_into_fast(
+                hand,
+                rec,
+                ev_slice,
+                global_filter,
+                fallback_scratch,
+                state,
+                accs,
+            );
             continue;
         }
         let fin = &seats_fin[si];
         let sev = seats_ev.map(|s| &s[si]);
         let snum = seats_num.map(|s| &s[si]);
         if is_reconstruct {
-            let need_replay = batch.hand_needs_replay_for_hand(hand, rec, global_filter);
-            if !need_replay {
-                if batch.hand_hot.is_empty() {
-                    continue;
-                }
-                let nr = no_replay_scratch.get_or_insert_with(HandScratch::new);
-                nr.reset_for_no_replay(rec);
-                batch.eval_replayed_hand_into_fast(
-                    hand,
-                    rec,
-                    global_filter,
-                    nr,
-                    state,
-                    accs,
-                    true,
-                );
-                continue;
-            }
             let meta = &hands_meta.unwrap()[hi];
-            let scratch = hand_scratch.as_mut().unwrap();
-            if last_hydrated_hi != hi {
-                st_all_prefix = hydrate_hand_level_from_lines(
-                    scratch,
-                    meta,
-                    hands_num.map(|h| &h[hi]),
-                    line_tokens.unwrap(),
-                    line_mask,
-                );
-                last_hydrated_hi = hi;
-            }
-            hydrate_seat_and_eval_reconstruct(
+            h_state.reset_for_hand(hi);
+            eval_seat_reconstruct_fast(
                 batch,
                 hand,
-                rec,
+                Some(rec),
                 seat,
                 fin,
                 meta,
-                st_all_prefix,
+                hands_num.map(|h| &h[hi]),
                 sev,
                 snum,
                 decs_hot,
                 decs_lines.unwrap(),
                 decs_ev,
                 decs_num,
+                line_tokens.unwrap(),
                 bet_sizes.unwrap(),
+                line_mask,
+                max_st,
                 global_filter,
-                scratch,
+                &mut h_state,
+                hand_scratch,
                 state,
                 accs,
                 true,
@@ -3204,7 +4707,218 @@ pub(crate) fn try_eval_explicit_recs_from_sidecar<A: StatAccSink, F: Fn() -> boo
             );
         }
     }
+    Ok(())
+}
+
+/// Evaluate explicit player/alias/cohort records in a segment using sidecars, looking up each matched
+/// `rec` directly in `hand_seat_offsets[rec.hand_local_idx]` in O(1) without touching `events.zst`!
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_eval_explicit_recs_from_sidecar<A: StatAccSink, F: Fn() -> bool + Sync>(
+    seg: &SegmentReader,
+    recs: &[PlayerHandRec],
+    batch: &CompiledBatch,
+    mode: SidecarExecMode,
+    global_filter: &CompiledFilter,
+    cancel_flag: &AtomicBool,
+    is_cancelled: &F,
+    state: &mut EvalState,
+    accs: &mut [A],
+) -> Result<bool> {
+    let Some(sc) =
+        open_sidecar_for_segment::<A>(seg, mode, global_filter.has_any_stack_filter, false)
+    else {
+        return Ok(false);
+    };
+    let mut hand_scratch = HandScratch::new();
+    let mut fallback_scratch = HandScratch::new();
+    eval_explicit_recs_slice_with_sidecar(
+        seg,
+        &sc,
+        recs,
+        batch,
+        mode,
+        global_filter,
+        cancel_flag,
+        is_cancelled,
+        state,
+        &mut hand_scratch,
+        &mut fallback_scratch,
+        accs,
+    )?;
     Ok(true)
+}
+
+/// Evaluate a `[h_start..h_end)` hand range in per-player mode (`compute_per_player` / `compute_per_player_compact`)
+/// using an already-opened sidecar.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_per_player_segment_range_with_sidecar<A, S, F>(
+    seg: &SegmentReader,
+    sc: &SegmentDecisionsSidecar,
+    h_start: usize,
+    h_end: usize,
+    batch: &CompiledBatch,
+    mode: SidecarExecMode,
+    global_filter: &CompiledFilter,
+    eligible: &crate::vm_index::EligibleFilter,
+    has_tombstones: bool,
+    tombstoned: &HashSet<u32>,
+    pre_pf: u64,
+    pre_board: u8,
+    cancel_flag: &AtomicBool,
+    is_cancelled: &F,
+    state: &mut EvalState,
+    hand_scratch: &mut HandScratch,
+    fallback_scratch: &mut HandScratch,
+    sink: &mut S,
+) -> Result<()>
+where
+    A: StatAccSink,
+    S: crate::vm_index::PerPlayerAccProvider<A>,
+    F: Fn() -> bool + Sync,
+{
+    let hands = seg.hands();
+    let hi_end = h_end.min(hands.len());
+    if h_start >= hi_end {
+        return Ok(());
+    }
+    let offsets = sc.hand_seat_offsets();
+    let seats_hot = sc.seats_hot();
+    let seats_fin = sc.seats_fin();
+    let seats_ev = sc.seats_ev();
+    let seats_num = sc.seats_num();
+    let decs_hot = sc.decs_hot();
+    let decs_ev = sc.decs_ev();
+    let decs_num = sc.decs_num();
+    let is_reconstruct = mode.is_reconstruct();
+    let hands_meta = sc.hands_line_meta();
+    let hands_num = sc.hands_num();
+    let line_tokens = sc.line_tokens();
+    let bet_sizes = sc.bet_sizes();
+    let decs_lines = sc.decs_lines();
+    let opts = batch.replay_opts_for_filter(global_filter);
+    let line_mask = opts.line_mask;
+    let max_st = opts.max_street;
+    let has_player_filters = global_filter.has_player_level_filters();
+
+    let mut h_state = HandHydrationState::new();
+    let mut fallback_cursor: Option<EventSuperchunkCursor<'_>> = None;
+
+    for hi in h_start..hi_end {
+        if (hi & 255) == 0 && poll_cancel(cancel_flag, is_cancelled) {
+            return Err(StatsError::Cancelled);
+        }
+        let hand = &hands[hi];
+        if has_tombstones && tombstoned.contains(&hand.upload_id) {
+            continue;
+        }
+        if hand.board_lens[0] < pre_board {
+            continue;
+        }
+        if !global_filter.matches_hand_header(hand) {
+            continue;
+        }
+        let s_start = offsets[hi] as usize;
+        let s_end = offsets[hi + 1] as usize;
+        if is_reconstruct {
+            h_state.reset_for_hand(hi);
+        }
+
+        for si in s_start..s_end {
+            let seat = &seats_hot[si];
+            if !eligible.contains(seat.player_id) {
+                continue;
+            }
+            if pre_pf != 0 && (seat.preflop_flags & pre_pf) != pre_pf {
+                continue;
+            }
+            let fin = &seats_fin[si];
+            let needs_fallback = (seat.sidecar_flags & SEAT_FLAG_NEEDS_FULL_REPLAY) != 0;
+            let synth_opt = if has_player_filters || needs_fallback {
+                Some(SegmentDecisionsSidecar::make_filter_player_rec(
+                    seat, fin, hand,
+                ))
+            } else {
+                None
+            };
+            if has_player_filters {
+                let synth = synth_opt.as_ref().unwrap();
+                if !global_filter.matches_hand_non_card(hand, synth) {
+                    continue;
+                }
+            }
+            if needs_fallback {
+                let synth = synth_opt.as_ref().unwrap();
+                let cur = fallback_cursor.get_or_insert_with(|| EventSuperchunkCursor::new(seg));
+                let ev_slice = cur.read_hand(hand, hi as u32, || {
+                    poll_cancel(cancel_flag, is_cancelled)
+                })?;
+                let accs = sink.get_or_insert_mut(seat.player_id);
+                if batch.hand_needs_replay_for_hand(hand, synth, global_filter) {
+                    fallback_scratch.replay_with_opts(hand, synth, ev_slice, opts);
+                } else {
+                    fallback_scratch.reset_for_no_replay(synth);
+                }
+                batch.eval_replayed_hand_into_fast(
+                    hand,
+                    synth,
+                    global_filter,
+                    fallback_scratch,
+                    state,
+                    accs,
+                    false,
+                );
+                continue;
+            }
+            let sev = seats_ev.map(|s| &s[si]);
+            let snum = seats_num.map(|s| &s[si]);
+            let accs = sink.get_or_insert_mut(seat.player_id);
+            if is_reconstruct {
+                eval_seat_reconstruct_fast(
+                    batch,
+                    hand,
+                    synth_opt.as_ref(),
+                    seat,
+                    fin,
+                    &hands_meta.unwrap()[hi],
+                    hands_num.map(|h| &h[hi]),
+                    sev,
+                    snum,
+                    decs_hot,
+                    decs_lines.unwrap(),
+                    decs_ev,
+                    decs_num,
+                    line_tokens.unwrap(),
+                    bet_sizes.unwrap(),
+                    line_mask,
+                    max_st,
+                    global_filter,
+                    &mut h_state,
+                    hand_scratch,
+                    state,
+                    accs,
+                    false,
+                );
+            } else {
+                eval_seat_from_sidecar(
+                    batch,
+                    mode,
+                    hand,
+                    seat,
+                    fin,
+                    sev,
+                    snum,
+                    decs_hot,
+                    decs_ev,
+                    decs_num,
+                    global_filter,
+                    state,
+                    accs,
+                    false,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Evaluate a full segment in per-player mode (`compute_per_player` / `compute_per_player_compact`)
@@ -3230,180 +4944,36 @@ where
     S: crate::vm_index::PerPlayerAccProvider<A>,
     F: Fn() -> bool + Sync,
 {
-    let Some(sc) = open_sidecar_for_mode::<A>(seg, mode, global_filter.has_any_stack_filter) else {
+    let Some(sc) = open_sidecar_for_segment::<A>(
+        seg,
+        mode,
+        global_filter.has_any_stack_filter,
+        has_tombstones,
+    ) else {
         return Ok(false);
     };
-    if has_tombstones && (sc.header.flags & SIDECAR_HDR_MIXED_UPLOADS) != 0 {
-        return Ok(false);
-    }
-    let hands = seg.hands();
-    let offsets = sc.hand_seat_offsets();
-    let seats_hot = sc.seats_hot();
-    let seats_fin = sc.seats_fin();
-    let seats_ev = sc.seats_ev();
-    let seats_num = sc.seats_num();
-    let decs_hot = sc.decs_hot();
-    let decs_ev = sc.decs_ev();
-    let decs_num = sc.decs_num();
-    let is_reconstruct = mode.is_reconstruct();
-    let hands_meta = sc.hands_line_meta();
-    let hands_num = sc.hands_num();
-    let line_tokens = sc.line_tokens();
-    let bet_sizes = sc.bet_sizes();
-    let decs_lines = sc.decs_lines();
-    let line_mask = batch.replay_opts_for_filter(global_filter).line_mask;
-
-    let mut hand_scratch = if is_reconstruct {
-        Some(HandScratch::new())
-    } else {
-        None
-    };
-    let mut no_replay_scratch: Option<HandScratch> = None;
-    let mut fallback_cursor: Option<EventSuperchunkCursor<'_>> = None;
-    let mut fallback_scratch: Option<HandScratch> = None;
-
-    for (hi, hand) in hands.iter().enumerate() {
-        if (hi & 255) == 0 && poll_cancel(cancel_flag, is_cancelled) {
-            return Err(StatsError::Cancelled);
-        }
-        if has_tombstones && tombstoned.contains(&hand.upload_id) {
-            continue;
-        }
-        if hand.board_lens[0] < pre_board {
-            continue;
-        }
-        if !global_filter.matches_hand_header(hand) {
-            continue;
-        }
-        let s_start = offsets[hi] as usize;
-        let s_end = offsets[hi + 1] as usize;
-        let mut hand_hydrated = false;
-        let mut st_all_prefix = [0usize; 4];
-
-        for si in s_start..s_end {
-            let seat = &seats_hot[si];
-            if !eligible.contains(seat.player_id) {
-                continue;
-            }
-            if pre_pf != 0 && (seat.preflop_flags & pre_pf) != pre_pf {
-                continue;
-            }
-            let fin = &seats_fin[si];
-            let synth_opt = if is_reconstruct
-                || global_filter.has_player_level_filters()
-                || (seat.sidecar_flags & SEAT_FLAG_NEEDS_FULL_REPLAY) != 0
-            {
-                Some(SegmentDecisionsSidecar::make_filter_player_rec(seat, fin, hand))
-            } else {
-                None
-            };
-            if global_filter.has_player_level_filters() {
-                let synth = synth_opt.as_ref().unwrap();
-                if !global_filter.matches_hand_non_card(hand, synth) {
-                    continue;
-                }
-            }
-            if (seat.sidecar_flags & SEAT_FLAG_NEEDS_FULL_REPLAY) != 0 {
-                let synth = synth_opt.as_ref().unwrap();
-                let cur = fallback_cursor.get_or_insert_with(|| EventSuperchunkCursor::new(seg));
-                let sc_buf = fallback_scratch.get_or_insert_with(HandScratch::new);
-                let ev_slice = cur.read_hand(hand, hi as u32, || {
-                    poll_cancel(cancel_flag, is_cancelled)
-                })?;
-                let accs = sink.get_or_insert_mut(seat.player_id);
-                let opts = batch.replay_opts_for_filter(global_filter);
-                if batch.hand_needs_replay_for_hand(hand, synth, global_filter) {
-                    sc_buf.replay_with_opts(hand, synth, ev_slice, opts);
-                } else {
-                    sc_buf.reset_for_no_replay(synth);
-                }
-                batch.eval_replayed_hand_into_fast(
-                    hand,
-                    synth,
-                    global_filter,
-                    sc_buf,
-                    state,
-                    accs,
-                    false,
-                );
-                continue;
-            }
-            let sev = seats_ev.map(|s| &s[si]);
-            let snum = seats_num.map(|s| &s[si]);
-            let accs = sink.get_or_insert_mut(seat.player_id);
-            if is_reconstruct {
-                let synth = synth_opt.as_ref().unwrap();
-                let need_replay = batch.hand_needs_replay_for_hand(hand, synth, global_filter);
-                if !need_replay {
-                    if batch.hand_hot.is_empty() {
-                        continue;
-                    }
-                    let nr = no_replay_scratch.get_or_insert_with(HandScratch::new);
-                    nr.reset_for_no_replay(synth);
-                    batch.eval_replayed_hand_into_fast(
-                        hand,
-                        synth,
-                        global_filter,
-                        nr,
-                        state,
-                        accs,
-                        false,
-                    );
-                    continue;
-                }
-                let meta = &hands_meta.unwrap()[hi];
-                let scratch = hand_scratch.as_mut().unwrap();
-                if !hand_hydrated {
-                    st_all_prefix = hydrate_hand_level_from_lines(
-                        scratch,
-                        meta,
-                        hands_num.map(|h| &h[hi]),
-                        line_tokens.unwrap(),
-                        line_mask,
-                    );
-                    hand_hydrated = true;
-                }
-                hydrate_seat_and_eval_reconstruct(
-                    batch,
-                    hand,
-                    synth,
-                    seat,
-                    fin,
-                    meta,
-                    st_all_prefix,
-                    sev,
-                    snum,
-                    decs_hot,
-                    decs_lines.unwrap(),
-                    decs_ev,
-                    decs_num,
-                    bet_sizes.unwrap(),
-                    global_filter,
-                    scratch,
-                    state,
-                    accs,
-                    false,
-                );
-            } else {
-                eval_seat_from_sidecar(
-                    batch,
-                    mode,
-                    hand,
-                    seat,
-                    fin,
-                    sev,
-                    snum,
-                    decs_hot,
-                    decs_ev,
-                    decs_num,
-                    global_filter,
-                    state,
-                    accs,
-                    false,
-                );
-            }
-        }
-    }
+    let mut hand_scratch = HandScratch::new();
+    let mut fallback_scratch = HandScratch::new();
+    eval_per_player_segment_range_with_sidecar(
+        seg,
+        &sc,
+        0,
+        seg.hands().len(),
+        batch,
+        mode,
+        global_filter,
+        eligible,
+        has_tombstones,
+        tombstoned,
+        pre_pf,
+        pre_board,
+        cancel_flag,
+        is_cancelled,
+        state,
+        &mut hand_scratch,
+        &mut fallback_scratch,
+        sink,
+    )?;
     Ok(true)
 }
 
@@ -3424,12 +4994,9 @@ pub(crate) fn try_eval_multi_subject_segment_from_sidecar<A: StatAccSink, F: Fn(
     accs_by_query: &mut [Vec<A>],
 ) -> Result<bool> {
     let any_stack = router.compiled_filters.iter().any(|cf| cf.has_any_stack_filter);
-    let Some(sc) = open_sidecar_for_mode::<A>(seg, mode, any_stack) else {
+    let Some(sc) = open_sidecar_for_segment::<A>(seg, mode, any_stack, has_tombstones) else {
         return Ok(false);
     };
-    if has_tombstones && (sc.header.flags & SIDECAR_HDR_MIXED_UPLOADS) != 0 {
-        return Ok(false);
-    }
     let hands = seg.hands();
     let offsets = sc.hand_seat_offsets();
     let seats_hot = sc.seats_hot();
@@ -3447,12 +5014,8 @@ pub(crate) fn try_eval_multi_subject_segment_from_sidecar<A: StatAccSink, F: Fn(
     let decs_lines = sc.decs_lines();
     let line_mask = batch.replay_opts.line_mask;
 
-    let mut hand_scratch = if is_reconstruct {
-        Some(HandScratch::new())
-    } else {
-        None
-    };
-    let mut no_replay_scratch: Option<HandScratch> = None;
+    let mut h_state = HandHydrationState::new();
+    let mut hand_scratch = HandScratch::new();
     let mut fallback_cursor: Option<EventSuperchunkCursor<'_>> = None;
     let mut fallback_scratch: Option<HandScratch> = None;
 
@@ -3465,8 +5028,9 @@ pub(crate) fn try_eval_multi_subject_segment_from_sidecar<A: StatAccSink, F: Fn(
         }
         let s_start = offsets[hi] as usize;
         let s_end = offsets[hi + 1] as usize;
-        let mut hand_hydrated = false;
-        let mut st_all_prefix = [0usize; 4];
+        if is_reconstruct {
+            h_state.reset_for_hand(hi);
+        }
 
         for si in s_start..s_end {
             let seat = &seats_hot[si];
@@ -3511,52 +5075,28 @@ pub(crate) fn try_eval_multi_subject_segment_from_sidecar<A: StatAccSink, F: Fn(
                 let meta = &hands_meta.unwrap()[hi];
                 for &qi in matched_q.iter() {
                     let cf = &router.compiled_filters[qi as usize];
-                    let need_replay = batch.hand_needs_replay_for_hand(hand, &synth, cf);
-                    if !need_replay {
-                        if batch.hand_hot.is_empty() {
-                            continue;
-                        }
-                        let nr = no_replay_scratch.get_or_insert_with(HandScratch::new);
-                        nr.reset_for_no_replay(&synth);
-                        batch.eval_replayed_hand_into_fast(
-                            hand,
-                            &synth,
-                            cf,
-                            nr,
-                            state,
-                            &mut accs_by_query[qi as usize],
-                            false,
-                        );
-                        continue;
-                    }
-                    let scratch = hand_scratch.as_mut().unwrap();
-                    if !hand_hydrated {
-                        st_all_prefix = hydrate_hand_level_from_lines(
-                            scratch,
-                            meta,
-                            hands_num.map(|h| &h[hi]),
-                            line_tokens.unwrap(),
-                            line_mask,
-                        );
-                        hand_hydrated = true;
-                    }
-                    hydrate_seat_and_eval_reconstruct(
+                    let max_st = batch.replay_opts_for_filter(cf).max_street;
+                    eval_seat_reconstruct_fast(
                         batch,
                         hand,
-                        &synth,
+                        Some(&synth),
                         seat,
                         fin,
                         meta,
-                        st_all_prefix,
+                        hands_num.map(|h| &h[hi]),
                         sev,
                         snum,
                         decs_hot,
                         decs_lines.unwrap(),
                         decs_ev,
                         decs_num,
+                        line_tokens.unwrap(),
                         bet_sizes.unwrap(),
+                        line_mask,
+                        max_st,
                         cf,
-                        scratch,
+                        &mut h_state,
+                        &mut hand_scratch,
                         state,
                         &mut accs_by_query[qi as usize],
                         false,

@@ -1833,3 +1833,202 @@ fn wave25_lean_ev_v2_and_lines_sidecar_exact_parity_and_mode_classification() {
         true,
     );
 }
+
+#[test]
+fn wave4_zero_event_segment_synth_fold_non_allin_and_lean_upgrade_parity() {
+    let mut reg = portrait_cubes_pack().registry;
+    reg.merge_from(&canonical_pack());
+
+    let tmp = TempDir::new("w4_regressions");
+    let mut db = Database::open_or_create(&tmp.0).expect("open db");
+    let bb = UNIT_SCALE;
+    let sb = bb / 2;
+
+    // Helper: 0-event hand (no events in events.zst -> tests 0-event-block & trailing-0-event-hand v2 segments!).
+    let make_empty_event_hand = |id: u64, ts: i64| -> CanonicalHand {
+        let mut h = build_hand_srp_cbet(id, ts, Room::PokerStars, GameFormat::Cash, bb);
+        h.events.clear();
+        h
+    };
+
+    // Segment 0: ONLY 0-event hands (0 event blocks in events.zst — #96 #2 regression!).
+    db.ingest_hands(
+        "w4_seg0_zero_events.txt",
+        vec![
+            make_empty_event_hand(1, 1_700_600_000),
+            make_empty_event_hand(2, 1_700_600_100),
+        ],
+        vec![],
+    )
+    .expect("ingest zero-event seg0");
+
+    // Hand with SYNTHESIZED_FOLD on a NON-all-in stack (#96 #4 regression!):
+    // Seat 1 (HeroSF) raises preflop with 100bb, calls flop bet, gets a synthesized Fold on flop
+    // while still having chips behind (not all-in!), and Seats 2 & 3 continue to turn/river!
+    let synth_fold_non_allin = verify(RawParsedHand {
+        room: Room::PokerStars,
+        room_hand_id: "W4_SF_NON_ALLIN".into(),
+        timestamp_utc: 1_700_600_200,
+        game_type: GameType::Nlh,
+        format: GameFormat::Cash,
+        currency: Currency::Usd,
+        table_name: "TW4".into(),
+        table_max: 6,
+        button_seat: 1,
+        sb_units: sb,
+        bb_units: bb,
+        ante_units: 0,
+        straddle_units: 0,
+        rake_units: 0,
+        splash_fee_units: 0,
+        splash_dropped_units: 0,
+        jackpot_units: 0,
+        cashout_fee_units: 0,
+        total_pot_reported: None,
+        is_rit: false,
+        is_two_boards: false,
+        fixed_short_bb: false,
+        buyin_cents: 0,
+        buyin_currency: Currency::Usd,
+        bounty_pool_cents: 0,
+        tournament_level: 0,
+        tournament_id: None,
+        seats: vec![
+            seat(1, "HeroA", bb * 100, "Ac Kc"),
+            seat(2, "VillainSB", bb * 100, "Qd Qc"),
+            seat(3, "VillainBB", bb * 100, "Jd Td"),
+        ],
+        events: vec![
+            ev(2, Street::Preflop, ActionKind::PostSb, sb),
+            ev(3, Street::Preflop, ActionKind::PostBb, bb),
+            raise_to(1, Street::Preflop, bb * 3),
+            ev(2, Street::Preflop, ActionKind::Call, bb * 5 / 2),
+            ev(3, Street::Preflop, ActionKind::Call, bb * 2),
+            ev(2, Street::Flop, ActionKind::Bet, bb * 5),
+            ev(3, Street::Flop, ActionKind::Call, bb * 5),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Flop,
+                action: ActionKind::Fold,
+                amount: 0,
+                is_raise_to: false,
+                is_allin_marked: false,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: true,
+            },
+            ev(2, Street::Turn, ActionKind::Bet, bb * 10),
+            ev(3, Street::Turn, ActionKind::Call, bb * 10),
+            ev(2, Street::River, ActionKind::Check, 0),
+            ev(3, Street::River, ActionKind::Check, 0),
+            ev(2, Street::Showdown, ActionKind::Collect, bb * 39),
+        ],
+        boards: {
+            let mut bs = BoardSet::EMPTY;
+            bs.set_board(0, &parse_cards("Qh 7s 2d 5c 9s"));
+            bs
+        },
+        raw_text: String::new(),
+        is_bomb_pot: false,
+        buyin_known: false,
+    });
+
+    // Segment 1: Mixed normal hands + SYNTHESIZED_FOLD non-all-in + trailing 0-event hand!
+    db.ingest_hands(
+        "w4_seg1_mixed_and_trailing_zero.txt",
+        vec![
+            build_hand_srp_cbet(10, 1_700_600_150, Room::PokerStars, GameFormat::Cash, bb),
+            synth_fold_non_allin,
+            build_hand_multi_dec_xr(11, 1_700_600_250, bb),
+            build_hand_3bet_h2n15bb_allin(12, 1_700_600_300, bb),
+            make_empty_event_hand(13, 1_700_600_350),
+        ],
+        vec![],
+    )
+    .expect("ingest mixed seg1");
+
+    let hero_a = db.resolve_player_id(Room::PokerStars, "HeroA").unwrap().unwrap();
+    let canon_ids_owned: Vec<String> = canonical_pack().all_ids().into_iter().map(String::from).collect();
+    let canon_ids: Vec<&str> = canon_ids_owned.iter().map(String::as_str).collect();
+    let q_strict = QueryFilter::new().with_allin_mode(AllInMode::Strict);
+    let q_h2n15 = QueryFilter::new().with_allin_mode(AllInMode::H2n15Bb);
+    let q_dec_eff = QueryFilter::new().with_stack_filter(StackFilter::between(
+        StackBasis::EffStackAtDecision,
+        Some(10.0),
+        Some(120.0),
+    ));
+
+    // Cold baselines before any sidecar exists
+    let cold_pool = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_strict, &canon_ids).unwrap();
+    let cold_pool_h2n = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_h2n15, &canon_ids).unwrap();
+    let cold_hero = StatEngine::compute(&db, &reg, &Subject::SinglePlayer(hero_a), &q_strict, &canon_ids).unwrap();
+    let cold_hero_eff = StatEngine::compute(&db, &reg, &Subject::SinglePlayer(hero_a), &q_dec_eff, &canon_ids).unwrap();
+    let cold_pp = StatEngine::compute_per_player(&db, &reg, &q_strict, &canon_ids, 0, None).unwrap();
+
+    // 1. Build Lean sidecars — MUST succeed on BOTH 0-event-block seg0 AND trailing-0-event seg1!
+    let lean = ensure_decisions_sidecars(&db).expect("build wave4 lean sidecar");
+    assert_eq!(lean.segments_built, 2, "both seg0 (0-event) and seg1 (mixed+trailing 0-event) must build");
+    for seg in db.segments() {
+        assert!(seg.dir().join(DECISIONS_HOT_FILENAME).exists());
+        assert!(seg.dir().join(DECISIONS_EV_FILENAME).exists());
+        assert!(seg.dir().join(DECISIONS_LINES_FILENAME).exists());
+        assert!(!seg.dir().join(DECISIONS_NUM_FILENAME).exists());
+    }
+
+    // 2. Run Lean queries (populates SegmentReader cached sidecar mmaps AND tests zero-copy lazy reconstructor!)
+    let lean_pool = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_strict, &canon_ids).unwrap();
+    let lean_pool_h2n = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_h2n15, &canon_ids).unwrap();
+    let lean_hero = StatEngine::compute(&db, &reg, &Subject::SinglePlayer(hero_a), &q_strict, &canon_ids).unwrap();
+    let lean_pp = StatEngine::compute_per_player(&db, &reg, &q_strict, &canon_ids, 0, None).unwrap();
+
+    assert_stat_results_exact("w4_lean_pool_strict", &cold_pool, &lean_pool, true);
+    assert_stat_results_exact("w4_lean_pool_h2n15", &cold_pool_h2n, &lean_pool_h2n, true);
+    assert_stat_results_exact("w4_lean_hero_strict", &cold_hero, &lean_hero, true);
+    assert_eq!(cold_pp.len(), lean_pp.len());
+    for (pid, cmap) in &cold_pp {
+        assert_stat_results_exact(&format!("w4_lean_pp/{pid}"), cmap, &lean_pp[pid], true);
+    }
+
+    // 3. Upgrade Lean -> Full while Lean mmaps are ALREADY open in SegmentReader (#96 #1 regression!):
+    // Existing valid lean files (`hot`/`ev`/`lines`) must be reused without destructive overwrite, and `num` added!
+    let lean_mtimes: Vec<_> = db
+        .segments()
+        .iter()
+        .map(|seg| {
+            (
+                fs::metadata(seg.dir().join(DECISIONS_HOT_FILENAME)).unwrap().modified().unwrap(),
+                fs::metadata(seg.dir().join(DECISIONS_EV_FILENAME)).unwrap().modified().unwrap(),
+                fs::metadata(seg.dir().join(DECISIONS_LINES_FILENAME)).unwrap().modified().unwrap(),
+            )
+        })
+        .collect();
+
+    let full = ensure_decisions_sidecars_cancellable(&db, true, &|| false)
+        .expect("upgrade lean -> full while lean mmaps open");
+    assert_eq!(full.segments_built, 2);
+    assert!(full.num_bytes > 0);
+    for (i, seg) in db.segments().iter().enumerate() {
+        assert!(seg.dir().join(DECISIONS_NUM_FILENAME).exists());
+        assert_eq!(
+            fs::metadata(seg.dir().join(DECISIONS_HOT_FILENAME)).unwrap().modified().unwrap(),
+            lean_mtimes[i].0,
+            "decisions_hot.bin should not be rewritten on Lean->Full upgrade"
+        );
+        assert_eq!(
+            fs::metadata(seg.dir().join(DECISIONS_EV_FILENAME)).unwrap().modified().unwrap(),
+            lean_mtimes[i].1,
+            "decisions_ev.bin should not be rewritten on Lean->Full upgrade"
+        );
+        assert_eq!(
+            fs::metadata(seg.dir().join(DECISIONS_LINES_FILENAME)).unwrap().modified().unwrap(),
+            lean_mtimes[i].2,
+            "decisions_lines.bin should not be rewritten on Lean->Full upgrade"
+        );
+    }
+
+    // 4. Verify Full Tier 5 (`ReconstructFromLinesPlusNum`) parity on `q_dec_eff` AND strict pool!
+    let full_hero_eff = StatEngine::compute(&db, &reg, &Subject::SinglePlayer(hero_a), &q_dec_eff, &canon_ids).unwrap();
+    let full_pool = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_strict, &canon_ids).unwrap();
+    assert_stat_results_exact("w4_full_hero_eff", &cold_hero_eff, &full_hero_eff, true);
+    assert_stat_results_exact("w4_full_pool_strict", &cold_pool, &full_pool, true);
+}
