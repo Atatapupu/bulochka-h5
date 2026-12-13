@@ -4,7 +4,10 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ApiResult};
 use crate::handlers_players::{consolidate_h2n_alias_entries, get_or_scan_h2n_catalog};
-use crate::state::{sanitize_imported_popup, AppState, CachedPopup, CachedPopupListMeta, CancelOnDrop};
+use crate::state::{
+    sanitize_imported_popup, AppState, CachedPopup, CachedPopupBatch, CachedPopupListMeta,
+    CancelOnDrop, PopupBatchKey,
+};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -3975,6 +3978,34 @@ fn exact_subject_hands_o1(db: &pd_storage::Database, subject: &pd_stats::Subject
     }
 }
 
+fn query_filter_min_max_street(qf: &pd_stats::QueryFilter) -> u8 {
+    if qf.board_texture_all != 0 || qf.board_texture_any != 0 || qf.board_texture_none != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn popup_batch_key(
+    cached: &CachedPopup,
+    sorted_pages: Vec<String>,
+    include_hands_stat: bool,
+    qf: &pd_stats::QueryFilter,
+) -> PopupBatchKey {
+    let allin_mode = match qf.allin_mode {
+        pd_stats::AllInMode::Strict => 0,
+        pd_stats::AllInMode::H2n15Bb => 1,
+    };
+    PopupBatchKey {
+        popup_id: cached.popup_id,
+        updated_at: cached.updated_at,
+        sorted_pages,
+        include_hands_stat,
+        min_max_street: query_filter_min_max_street(qf),
+        allin_mode,
+    }
+}
+
 pub async fn evaluate_popup(
     State(state): State<Arc<AppState>>,
     AxumPath(popup_id): AxumPath<i64>,
@@ -4141,7 +4172,7 @@ pub async fn evaluate_popup(
         let page_filter: Option<HashSet<String>> = if sorted_pages.is_empty() {
             None
         } else {
-            Some(sorted_pages.into_iter().collect())
+            Some(sorted_pages.iter().cloned().collect())
         };
 
         let o1_total_hands = if qf.is_unfiltered_for_summary() {
@@ -4150,18 +4181,30 @@ pub async fn evaluate_popup(
             None
         };
 
-        let mut stat_ids = collect_popup_stat_ids(&cached, page_filter.as_ref());
-        if o1_total_hands.is_none()
-            && cached.registry.get("HANDS").is_some()
-            && !stat_ids.iter().any(|s| s.eq_ignore_ascii_case("HANDS"))
-        {
-            stat_ids.push("HANDS".to_string());
-        }
+        let include_hands_stat = o1_total_hands.is_none();
+        let batch_key = popup_batch_key(&cached, sorted_pages, include_hands_stat, &qf);
+        let prepared = cached.get_or_prepare_batch(batch_key, || {
+            let mut stat_ids = collect_popup_stat_ids(&cached, page_filter.as_ref());
+            if include_hands_stat
+                && cached.registry.get("HANDS").is_some()
+                && !stat_ids.iter().any(|s| s.eq_ignore_ascii_case("HANDS"))
+            {
+                stat_ids.push("HANDS".to_string());
+            }
+            CachedPopupBatch {
+                stat_ids: Arc::from(stat_ids.into_boxed_slice()),
+                // STAGE-B HOOK (WS2): precompile `Arc<pd_stats::CompiledBatch>` here once WS2
+                // exports `CompiledBatch` so player/filter switches skip batch compilation.
+                compiled_batch: None,
+            }
+        });
 
-        let results = if stat_ids.is_empty() {
+        let results = if prepared.stat_ids.is_empty() {
             HashMap::new()
         } else {
-            let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
+            let stat_refs: Vec<&str> = prepared.stat_ids.iter().map(String::as_str).collect();
+            // STAGE-B HOOK (WS2): swap to `StatEngine::compute_popup_cancellable_with_cache`
+            // (passing `prepared.compiled_batch` + 56B `CoreStatAcc` fast path) once WS2 merges.
             StatEngine::compute_cancellable_with_cache(
                 &db,
                 &cached.registry,
@@ -4269,18 +4312,27 @@ async fn do_export_popup_xlsx(
         let (subject, _label) = resolve_subject_global(&state_cl, &db, &subject_spec)?;
         let qf = build_query_filter(filter_spec.as_ref())?;
 
-        let stat_ids = collect_popup_stat_ids(&cached, None);
-        let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
+        let batch_key = popup_batch_key(&cached, Vec::new(), false, &qf);
+        let prepared = cached.get_or_prepare_batch(batch_key, || {
+            let stat_ids = collect_popup_stat_ids(&cached, None);
+            CachedPopupBatch {
+                stat_ids: Arc::from(stat_ids.into_boxed_slice()),
+                compiled_batch: None,
+            }
+        });
+        let stat_refs: Vec<&str> = prepared.stat_ids.iter().map(String::as_str).collect();
         let results = if stat_refs.is_empty() {
             HashMap::new()
         } else {
-            StatEngine::compute_cancellable(
+            // STAGE-B HOOK (WS2): swap to `StatEngine::compute_popup_cancellable_with_cache` once WS2 merges.
+            StatEngine::compute_cancellable_with_cache(
                 &db,
                 &cached.registry,
                 &subject,
                 &qf,
                 &stat_refs,
                 &|| client_cancelled.load(Ordering::Relaxed),
+                Some(&state_cl.popup_events),
             )?
         };
 

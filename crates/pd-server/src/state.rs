@@ -148,6 +148,74 @@ impl SizingBucketsConfig {
     }
 }
 
+/// Key for per-popup prepared stat-evaluation batches cached inside [`CachedPopup`].
+///
+/// Keyed by popup identity + `updated_at` + sorted requested pages + `include_hands_stat`
+/// + `min_max_street` + `allin_mode` so different page subsets, street requirements, or
+/// all-in modes never collide. Invalidated automatically on popup edit, custom-stat edit,
+/// external config updates (`invalidate_popup_caches()`), and DB switch (`invalidate_db_caches()`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PopupBatchKey {
+    pub popup_id: i64,
+    pub updated_at: i64,
+    pub sorted_pages: Vec<String>,
+    pub include_hands_stat: bool,
+    pub min_max_street: u8,
+    pub allin_mode: u8,
+}
+
+/// Cached prepared stat-evaluation batch for a `(CachedPopup, PopupBatchKey)` pair.
+pub struct CachedPopupBatch {
+    pub stat_ids: Arc<[String]>,
+    /// Stage-B slot for `Arc<pd_stats::CompiledBatch>` once WS2 exports `CompiledBatch`
+    /// and `StatEngine::compute_popup_cancellable_with_cache` / `with_batch`.
+    pub compiled_batch: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+pub const POPUP_BATCH_CACHE_CAP: usize = 32;
+
+/// Bounded LRU cache of prepared evaluation batches inside [`CachedPopup`].
+#[derive(Default)]
+pub struct PopupBatchCache {
+    map: HashMap<PopupBatchKey, Arc<CachedPopupBatch>>,
+    order: VecDeque<PopupBatchKey>,
+}
+
+impl PopupBatchCache {
+    pub fn get(&mut self, key: &PopupBatchKey) -> Option<Arc<CachedPopupBatch>> {
+        let val = self.map.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
+            }
+        }
+        Some(val)
+    }
+
+    pub fn insert(&mut self, key: PopupBatchKey, val: Arc<CachedPopupBatch>) {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        } else if self.map.len() >= POPUP_BATCH_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
 pub struct CachedPopup {
     pub popup_id: i64,
     pub updated_at: i64,
@@ -157,6 +225,38 @@ pub struct CachedPopup {
     pub theme_json: String,
     pub compiled_h2n: Option<CompiledPopupBundle>,
     pub registry: StatRegistry,
+    pub batch_cache: Mutex<PopupBatchCache>,
+}
+
+impl CachedPopup {
+    pub fn get_or_prepare_batch<F>(&self, key: PopupBatchKey, build: F) -> Arc<CachedPopupBatch>
+    where
+        F: FnOnce() -> CachedPopupBatch,
+    {
+        if let Ok(mut cache) = self.batch_cache.lock() {
+            if let Some(hit) = cache.get(&key) {
+                return hit;
+            }
+        }
+        let built = Arc::new(build());
+        if let Ok(mut cache) = self.batch_cache.lock() {
+            if let Some(existing) = cache.get(&key) {
+                return existing;
+            }
+            cache.insert(key, built.clone());
+        }
+        built
+    }
+
+    pub fn clear_batch_cache(&self) {
+        if let Ok(mut cache) = self.batch_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    pub fn batch_cache_len(&self) -> usize {
+        self.batch_cache.lock().map(|c| c.len()).unwrap_or(0)
+    }
 }
 
 pub const POPUP_CACHE_CAP: usize = 16;
@@ -2128,6 +2228,11 @@ impl AppState {
 
     pub fn invalidate_db_caches(&self, db_path_str: &str) {
         self.popup_events.clear();
+        if let Ok(popups) = self.popup_cache.lock() {
+            for cached in popups.values() {
+                cached.clear_batch_cache();
+            }
+        }
         let clean = strip_windows_unc_prefix_str(db_path_str);
         if let Ok(mut c) = self.popup_eval_cache.lock() {
             c.invalidate_db(&clean);
@@ -2456,6 +2561,7 @@ impl AppState {
             theme_json: strip_nul(&rec.theme_json),
             compiled_h2n,
             registry,
+            batch_cache: Mutex::new(PopupBatchCache::default()),
         });
 
         if insert_into_lru && self.cache_epoch.load(Ordering::Acquire) == start_epoch {
@@ -3095,5 +3201,118 @@ fn cleanup_orphaned_deleting_dirs(parent_dirs: &[PathBuf]) {
                 purge_trash_dir_parallel(&entry.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ws5_popup_batch_cache_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn ws5_cached_popup_batch_keying_lru_and_invalidation() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_ws5_popup_cache_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.sqlite");
+        let state = AppState::new_with_config_path(ServerConfig::default(), cfg_path).unwrap();
+
+        let popup = pd_h2n::new_empty_custom_popup("WS5 Cache Test");
+        let layout_json = serde_json::to_string(&popup).unwrap();
+        let popup_id = {
+            let mut cfg = state.global_config.lock().unwrap();
+            cfg.upsert_popup("WS5 Cache Test", "custom", &layout_json, "{}")
+                .unwrap()
+                .popup_id
+        };
+
+        let cached = state.load_cached_popup(popup_id).unwrap();
+        assert_eq!(cached.batch_cache_len(), 0);
+
+        let builds = AtomicUsize::new(0);
+        let key_a = PopupBatchKey {
+            popup_id: cached.popup_id,
+            updated_at: cached.updated_at,
+            sorted_pages: vec!["p0".to_string()],
+            include_hands_stat: false,
+            min_max_street: 0,
+            allin_mode: 0,
+        };
+        let b1 = cached.get_or_prepare_batch(key_a.clone(), || {
+            builds.fetch_add(1, Ordering::Relaxed);
+            CachedPopupBatch {
+                stat_ids: Arc::from(vec!["VPIP".to_string()].into_boxed_slice()),
+                compiled_batch: Some(Arc::new(42u64)),
+            }
+        });
+        let b2 = cached.get_or_prepare_batch(key_a.clone(), || {
+            builds.fetch_add(1, Ordering::Relaxed);
+            CachedPopupBatch {
+                stat_ids: Arc::from(vec!["PFR".to_string()].into_boxed_slice()),
+                compiled_batch: None,
+            }
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 1, "identical key must reuse cached batch");
+        assert!(Arc::ptr_eq(&b1, &b2));
+
+        // Different compilation parameters (min_max_street / allin_mode / pages) must NOT collide.
+        let key_b = PopupBatchKey {
+            min_max_street: 1,
+            ..key_a.clone()
+        };
+        let key_c = PopupBatchKey {
+            allin_mode: 1,
+            ..key_a.clone()
+        };
+        let b3 = cached.get_or_prepare_batch(key_b, || {
+            builds.fetch_add(1, Ordering::Relaxed);
+            CachedPopupBatch {
+                stat_ids: Arc::from(vec!["VPIP".to_string()].into_boxed_slice()),
+                compiled_batch: None,
+            }
+        });
+        let b4 = cached.get_or_prepare_batch(key_c, || {
+            builds.fetch_add(1, Ordering::Relaxed);
+            CachedPopupBatch {
+                stat_ids: Arc::from(vec!["VPIP".to_string()].into_boxed_slice()),
+                compiled_batch: None,
+            }
+        });
+        assert_eq!(builds.load(Ordering::Relaxed), 3);
+        assert!(!Arc::ptr_eq(&b1, &b3));
+        assert!(!Arc::ptr_eq(&b1, &b4));
+        assert_eq!(cached.batch_cache_len(), 3);
+
+        // DB switch invalidation clears per-popup batch_cache without losing CachedPopup definition.
+        state.invalidate_db_caches("/tmp/other.pddb");
+        assert_eq!(cached.batch_cache_len(), 0);
+
+        // LRU cap enforcement (POPUP_BATCH_CACHE_CAP = 32).
+        for i in 0..(POPUP_BATCH_CACHE_CAP + 5) {
+            let k = PopupBatchKey {
+                sorted_pages: vec![format!("page_{i}")],
+                ..key_a.clone()
+            };
+            cached.get_or_prepare_batch(k, || CachedPopupBatch {
+                stat_ids: Arc::from(Vec::<String>::new().into_boxed_slice()),
+                compiled_batch: None,
+            });
+        }
+        assert_eq!(cached.batch_cache_len(), POPUP_BATCH_CACHE_CAP);
+
+        // Popup/stat edit invalidation drops CachedPopup from popup_cache and forces fresh reload.
+        state.invalidate_popup_caches();
+        let reloaded = state.load_cached_popup(popup_id).unwrap();
+        assert!(!Arc::ptr_eq(&cached, &reloaded));
+        assert_eq!(reloaded.batch_cache_len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
