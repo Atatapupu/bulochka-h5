@@ -1385,7 +1385,7 @@ fn accumulate_hand_into_fingerprint_acc(
                 }
                 hero_pre_acted = true;
                 if act == ActionKind::Fold
-                    || (!saw_postflop && (!hero_opened_pre || pre_raises >= 2))
+                    || (!saw_postflop && (!hero_opened_pre || pre_raises > 2))
                 {
                     break;
                 }

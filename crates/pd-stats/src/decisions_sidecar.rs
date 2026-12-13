@@ -1594,10 +1594,11 @@ pub fn build_segment_decisions_sidecar(
             return Err(StatsError::Cancelled);
         }
         let (chunk_end, super_base_off, super_raw_len) = if is_v2 {
-            let max_end = (super_start + POOL_EVENT_SUPERCHUNK_BLOCKS).min(n_blocks);
-            if let Some((ce, base, raw_len)) =
-                seg.read_event_superchunk_raw(super_start, max_end, &mut ev_raw_buf)?
-            {
+            if let Some((ce, base, raw_len)) = seg.read_event_superchunk_raw(
+                super_start,
+                POOL_EVENT_SUPERCHUNK_BLOCKS,
+                &mut ev_raw_buf,
+            )? {
                 (ce, base, raw_len)
             } else {
                 ((super_start + 1).min(n_blocks), 0, 0)
@@ -2071,18 +2072,24 @@ where
 #[inline]
 fn compute_masked_hero_inv_at_street(
     batch: &CompiledBatch,
+    hand: &HandRec,
     seat: &SeatHotRec,
     global_filter: &CompiledFilter,
     seat_ev: Option<&SeatEvRec>,
     seat_num: Option<&SeatNumRec>,
 ) -> [i64; 4] {
+    let probe_rec = PlayerHandRec {
+        position: seat.position,
+        preflop_flags: seat.preflop_flags,
+        ..ZERO_PLAYER_HAND_REC
+    };
+    if !batch.hand_needs_replay_for_hand(hand, &probe_rec, global_filter) {
+        return [0i64; 4];
+    }
     let mut h_inv = seat_ev
         .map(SeatEvRec::hero_net_invested_at_street)
         .or_else(|| seat_num.map(|sn| sn.hero_net_invested_at_street))
         .unwrap_or([0i64; 4]);
-    if !batch.needs_replay && !global_filter.has_decision_stack_filter() {
-        return [0i64; 4];
-    }
     let opts = batch.replay_opts_for_filter(global_filter);
     let max_ev_st = (seat.sidecar_flags >> 2) & 0x03;
     let folded_st = (seat.sidecar_flags >> 4) & 0x07;
@@ -2137,7 +2144,14 @@ pub(crate) fn eval_seat_from_sidecar<A: StatAccSink>(
         0.0
     };
     let (net_cur, ev_cur, won_any, went_sd, won_sd, lost_sd, st_ev) = if A::NEEDS_EXTENDED {
-        let h_inv = compute_masked_hero_inv_at_street(batch, seat, global_filter, seat_ev, seat_num);
+        let h_inv = compute_masked_hero_inv_at_street(
+            batch,
+            hand,
+            seat,
+            global_filter,
+            seat_ev,
+            seat_num,
+        );
         (
             (fin.net_units as f64) * (1.0 / UNIT_SCALE as f64),
             (fin.ev_net_units as f64) * (1.0 / UNIT_SCALE as f64),
@@ -2589,7 +2603,7 @@ fn hydrate_seat_and_eval_reconstruct<A: StatAccSink>(
         .or_else(|| seat_num.map(|sn| sn.starting_eff_stack))
         .unwrap_or(0);
     scratch.hero_net_invested_at_street =
-        compute_masked_hero_inv_at_street(batch, seat, global_filter, seat_ev, seat_num);
+        compute_masked_hero_inv_at_street(batch, hand, seat, global_filter, seat_ev, seat_num);
 
     scratch.decisions.clear();
     scratch.hero_street_len = [0; 4];

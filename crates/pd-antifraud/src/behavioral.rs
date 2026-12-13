@@ -1180,14 +1180,23 @@ pub fn detect_coseat_cancellable(
                     let f_ids = focus_ids.as_ref().unwrap();
                     let f_members = focus_members.as_ref().unwrap();
                     let fset = focus_set.as_ref().unwrap();
-                    if f_ids.len() <= 256
-                        && !f_ids.iter().any(|&pid| seg.player_csr_entry(pid).is_some())
-                    {
-                        return Ok(acc);
+                    let mut use_hot_focus = true;
+                    if f_ids.len() <= 256 {
+                        let mut est_seats = 0u64;
+                        for &pid in f_ids {
+                            if let Some(e) = seg.player_csr_entry(pid) {
+                                est_seats = est_seats.saturating_add(e.count as u64);
+                            }
+                        }
+                        if est_seats == 0 {
+                            return Ok(acc);
+                        }
+                        use_hot_focus =
+                            est_seats.saturating_mul(16) >= seg.header().n_player_hands;
                     }
                     let mut focus_entries: Vec<(u32, u64)> = Vec::new();
                     let cancel_flag = AtomicBool::new(false);
-                    if let Some(hot) = seg.hand_seats_hot() {
+                    if let Some(hot) = seg.hand_seats_hot().filter(|_| use_hot_focus) {
                         let player_ids = hot.player_ids();
                         let upload_ids_col = hot.upload_ids_col();
                         for (h_idx, hand) in hands.iter().enumerate() {
@@ -1626,19 +1635,24 @@ pub fn detect_coseat_cancellable(
                     if hands_len == 0 {
                         continue;
                     }
-                    let (present_opt, use_csr_multi) = if n_qual <= 256 {
-                        let present = qualifying_opps
-                            .iter()
-                            .filter(|&&opp| seg.player_csr_entry(opp).is_some())
-                            .count();
+                    let (use_hot_p2, use_csr_multi) = if n_qual <= 256 {
+                        let mut present = 0usize;
+                        let mut est_seats = 0u64;
+                        for &opp in &qualifying_opps {
+                            if let Some(e) = seg.player_csr_entry(opp) {
+                                present += 1;
+                                est_seats = est_seats.saturating_add(e.count as u64);
+                            }
+                        }
                         if present == 0 {
                             continue;
                         }
-                        (Some(present), n_qual <= 32 || present <= 24)
+                        let dense = est_seats.saturating_mul(16) >= seg.header().n_player_hands;
+                        (present >= 4 && dense, n_qual <= 32 || present <= 24 || !dense)
                     } else {
-                        (None, false)
+                        (true, false)
                     };
-                    if seg.hand_seats_hot().is_some() && present_opt.is_none_or(|p| p >= 4) {
+                    if use_hot_p2 && seg.hand_seats_hot().is_some() {
                         if chunk_hot_p2 && hands_len > COSEAT_HOT_CHUNK_HANDS {
                             let mut h_start = 0usize;
                             while h_start < hands_len {
