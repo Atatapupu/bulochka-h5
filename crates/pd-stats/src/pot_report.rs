@@ -37,7 +37,7 @@ pub fn ensure_pot_meta_sidecars(db: &Database) -> usize {
     stats_pool().install(|| {
         segs.par_iter()
             .filter(|seg| {
-                pot_meta_sidecar::build_pot_meta_in_memory(seg)
+                pot_meta_sidecar::build_pot_meta_in_memory(seg, None)
                     .is_some_and(|m| pot_meta_sidecar::write_pot_meta_atomic(seg, &m))
             })
             .count()
@@ -3513,10 +3513,17 @@ fn compute_pot_report_inner(
                     let pot_meta = if can_use_pot_meta {
                         let should_build = allow_build_meta
                             && recs.len().saturating_mul(4) >= hands.len();
-                        pot_meta_sidecar::load_or_build_pot_meta(seg, should_build)
+                        pot_meta_sidecar::load_or_build_pot_meta(
+                            seg,
+                            should_build,
+                            Some(&cancel_flag),
+                        )
                     } else {
                         None
                     };
+                    if pot_poll_cancel(&cancel_flag, cancel) {
+                        return Err(crate::error::StatsError::Cancelled);
+                    }
                     if recs.len() >= 512 {
                         let target = (recs.len() / 64).clamp(128, 2_048);
                         let mut ranges = Vec::new();
@@ -3697,10 +3704,17 @@ fn compute_pot_report_inner(
                                 let pot_meta = if can_use_pot_meta {
                                     let should_build = allow_build_meta
                                         && recs.len().saturating_mul(4) >= hands.len();
-                                    pot_meta_sidecar::load_or_build_pot_meta(seg, should_build)
+                                    pot_meta_sidecar::load_or_build_pot_meta(
+                                        seg,
+                                        should_build,
+                                        Some(&cancel_flag),
+                                    )
                                 } else {
                                     None
                                 };
+                                if pot_poll_cancel(&cancel_flag, cancel) {
+                                    return Err(crate::error::StatsError::Cancelled);
+                                }
                                 eval_explicit_slice(
                                     seg_idx,
                                     seg,
@@ -3754,13 +3768,93 @@ fn compute_pot_report_inner(
                 })
                 .map(|(i, s)| (i as u32, s))
                 .collect();
+
+            // Pre-disable `CachedPotHand` collection when an unfiltered Pool/Room scan is
+            // mathematically guaranteed to exceed `MAX_CACHED_POT_HANDS`: avoids decompressing
+            // `player_hands.zst` and allocating ~112 MiB for the first 1M seats only to discard
+            // them on overflow, letting 100% of segments hit zero-Zstd `hand_seats_hot` from hand #0.
+            let pool_unfiltered = matches!(subject, Subject::AllPlayers | Subject::RoomFilter(_))
+                && req_pf_flags == 0
+                && compiled_filter.game_mask == 0
+                && compiled_filter.format_mask == 0
+                && compiled_filter.pos_mask == 0
+                && !compiled_filter.exclude_walks
+                && !compiled_filter.only_with_hole_cards
+                && compiled_filter.min_bb_units.is_none()
+                && compiled_filter.max_bb_units.is_none()
+                && !compiled_filter.has_buyin_filter
+                && !compiled_filter.has_level_filter
+                && compiled_filter.min_timestamp_utc.is_none()
+                && compiled_filter.max_timestamp_utc.is_none()
+                && compiled_filter.min_table_max.is_none()
+                && compiled_filter.max_table_max.is_none()
+                && compiled_filter.min_players.is_none()
+                && compiled_filter.max_players.is_none()
+                && compiled_filter.board_texture_all == 0
+                && compiled_filter.board_texture_any == 0
+                && compiled_filter.board_texture_none == 0
+                && compiled_filter.hand_flags_all == 0
+                && compiled_filter.hand_flags_none == 0
+                && compiled_filter.br_stage_mask == 0
+                && !compiled_filter.has_any_stack_filter
+                && !need_dec_stacks
+                && spec.min_stack_bb.is_none()
+                && spec.max_stack_bb.is_none()
+                && spec.min_stage_x.is_none()
+                && spec.max_stage_x.is_none()
+                && spec.min_pot_bb.is_none()
+                && spec.max_pot_bb.is_none()
+                && spec.min_won_bb.is_none()
+                && spec.min_lost_bb.is_none()
+                && spec.min_abs_net_bb.is_none()
+                && spec.min_invested_bb.is_none()
+                && spec.max_invested_bb.is_none()
+                && spec.pot_types.is_empty()
+                && spec.flop_players == FlopPlayersFilter::Any
+                && spec.allin_preflop == TriFilter::Any
+                && spec.saw_flop == TriFilter::Any
+                && spec.went_to_sd == TriFilter::Any
+                && !spec.vpip_only
+                && !spec.busted_only
+                && spec.stas_tags.is_empty()
+                && spec.spot_stat_spec.is_none();
+            let guaranteed_live_pool_seats: u64 = if collect_index && pool_unfiltered {
+                matching_segs
+                    .iter()
+                    .filter_map(|&(_, seg)| {
+                        let hdr = seg.header();
+                        if has_tombstones && hdr.upload_id == 0 {
+                            return None;
+                        }
+                        if compiled_filter.room_mask != 0
+                            && (hdr.room_mask == 0
+                                || (hdr.room_mask & !compiled_filter.room_mask) != 0)
+                        {
+                            return None;
+                        }
+                        Some(hdr.n_player_hands)
+                    })
+                    .sum()
+            } else {
+                0
+            };
+            let pool_collect_index =
+                collect_index && guaranteed_live_pool_seats <= MAX_CACHED_POT_HANDS as u64;
+            if collect_index && !pool_collect_index {
+                total_cached_hands.store(MAX_CACHED_POT_HANDS, AtomicOrdering::Relaxed);
+            }
+
             stats_pool().install(|| {
                 matching_segs
                     .into_par_iter()
                     .try_fold(
                         || {
                             (
-                                ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index),
+                                ReportState::new_boxed(
+                                    n_stack_buckets,
+                                    n_pot_buckets,
+                                    pool_collect_index,
+                                ),
                                 Vec::<PlayerHandRec>::with_capacity(4096),
                                 Vec::<u8>::new(),
                                 Vec::<PlayerHandRec>::new(),
@@ -3790,19 +3884,25 @@ fn compute_pot_report_inner(
                             // When no overlays/hand-strength/cached-index hole cards are needed AND
                             // `hand_seats_hot.bin` is available, scans ZERO `events.zst` AND ZERO `player_hands.zst`!
                             if can_use_pot_meta {
-                                if let Some(meta) =
-                                    pot_meta_sidecar::load_or_build_pot_meta(seg, allow_build_meta)
-                                {
+                                let meta_opt = pot_meta_sidecar::load_or_build_pot_meta(
+                                    seg,
+                                    allow_build_meta,
+                                    Some(&cancel_flag),
+                                );
+                                if pot_poll_cancel(&cancel_flag, cancel) {
+                                    return Err(crate::error::StatsError::Cancelled);
+                                }
+                                if let Some(meta) = meta_opt {
                                     let mut ev_cursor = EventSuperchunkCursor::new(seg);
                                     let can_use_hot_seats = !has_overlays
                                         && strength_street_opt.is_none()
-                                        && (!collect_index
+                                        && (!pool_collect_index
                                             || total_cached_hands.load(AtomicOrdering::Relaxed)
                                                 >= MAX_CACHED_POT_HANDS);
                                     if can_use_hot_seats {
                                         if let Some(hot) = seg.hand_seats_hot() {
                                             used_hand_seats_hot.store(true, AtomicOrdering::Relaxed);
-                                            if collect_index {
+                                            if pool_collect_index {
                                                 st.index_overflowed = true;
                                                 st.cached_hands.clear();
                                             }
@@ -3816,7 +3916,6 @@ fn compute_pot_report_inner(
                                                     return Err(crate::error::StatsError::Cancelled);
                                                 }
                                                 if has_tombstones
-                                                    && upload_ids_col.is_none()
                                                     && tombstoned.contains(&hand.upload_id)
                                                 {
                                                     continue;
@@ -7083,7 +7182,7 @@ fn rank_pot_report_hands_cancellable<F>(
     keep_target: RankTarget,
     only_with_hole_cards: bool,
     is_cancelled: &F,
-) -> Result<(Vec<RankedHandRef>, u64)>
+) -> Result<(Vec<RankedHandRef>, u64, bool)>
 where
     F: Fn() -> bool + Sync,
 {
@@ -7091,6 +7190,7 @@ where
         return Err(crate::error::StatsError::Cancelled);
     }
     let cancel_flag = AtomicBool::new(false);
+    let used_hot_seats = AtomicBool::new(false);
     let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(is_cancelled);
     let mut required_stas_mask = 0u8;
     for &t in &spec.stas_tags {
@@ -7113,7 +7213,7 @@ where
         _ => None,
     };
     if compiled_filter.impossible {
-        return Ok((Vec::new(), 0));
+        return Ok((Vec::new(), 0, false));
     }
 
     let tombstoned = load_tombstoned_set(db)?;
@@ -7525,8 +7625,102 @@ where
                             let hands = seg.hands();
                             let is_v2 = seg.is_v2();
 
-                            // Path 0: Zero-event ranking fast path (64-block bulk player stream, ZERO events!).
+                            // Path 0: Zero-event ranking fast path (zero-Zstd `hand_seats_hot` when available,
+                            // falling back to 64-block bulk player stream; ZERO events!).
                             if !ranking_needs_events {
+                                if !has_overlays && strength_street_opt.is_none() {
+                                    if let Some(hot) = seg.hand_seats_hot() {
+                                        used_hot_seats.store(true, AtomicOrdering::Relaxed);
+                                        let upload_ids_col = hot.upload_ids_col();
+                                        let player_ids = hot.player_ids();
+                                        let preflop_flags = hot.preflop_flags();
+                                        for (h_idx, hand) in hands.iter().enumerate() {
+                                            if (h_idx & 255) == 0
+                                                && pot_poll_cancel(&cancel_flag, cancel)
+                                            {
+                                                return Err(crate::error::StatsError::Cancelled);
+                                            }
+                                            if has_tombstones
+                                                && tombstoned.contains(&hand.upload_id)
+                                            {
+                                                continue;
+                                            }
+                                            if !compiled_filter.matches_hand_header(hand) {
+                                                continue;
+                                            }
+                                            for slot in hot.hand_seat_range(h_idx) {
+                                                let pid = player_ids[slot];
+                                                if let Some(ref m) = large_matcher {
+                                                    if !m.matches(pid, hand.timestamp_utc) {
+                                                        continue;
+                                                    }
+                                                }
+                                                if req_pf_flags != 0
+                                                    && (preflop_flags[slot] & req_pf_flags)
+                                                        != req_pf_flags
+                                                {
+                                                    continue;
+                                                }
+                                                if has_tombstones
+                                                    && upload_ids_col.is_some_and(|c| {
+                                                        tombstoned.contains(&c[slot])
+                                                    })
+                                                {
+                                                    continue;
+                                                }
+                                                let rec = hot.reconstruct_player_hand_rec(
+                                                    h_idx as u32,
+                                                    slot,
+                                                    hand,
+                                                );
+                                                if !compiled_filter
+                                                    .matches_hand_non_card(hand, &rec)
+                                                {
+                                                    continue;
+                                                }
+                                                if need_hole_cards && rec.hole_len < 2 {
+                                                    continue;
+                                                }
+                                                if let Some(pos_str) = drill_pos_filter {
+                                                    if !Position::from_u8(canonical_hero_position(
+                                                        hand, &rec,
+                                                    ))
+                                                    .as_str()
+                                                    .eq_ignore_ascii_case(pos_str)
+                                                    {
+                                                        continue;
+                                                    }
+                                                }
+                                                if !passes_cheap_prefilter(hand, &rec, spec) {
+                                                    continue;
+                                                }
+                                                let Some(score) = rank_hand_without_events(
+                                                    hand, &rec, spec, drill, sort,
+                                                ) else {
+                                                    continue;
+                                                };
+                                                cnt += 1;
+                                                acc.push(RankedHandRef {
+                                                    score,
+                                                    hand_uid: hand.hand_uid,
+                                                    seg_idx,
+                                                    rec,
+                                                });
+                                                trim_ranked_keep(&mut acc, keep_target);
+                                            }
+                                        }
+                                        return Ok((
+                                            acc,
+                                            cnt,
+                                            blk_buf,
+                                            ph_raw_buf,
+                                            pending,
+                                            ev_buf,
+                                            ev_comp_buf,
+                                            spot_scratch,
+                                        ));
+                                    }
+                                }
                                 let mut stream_err: Option<crate::error::StatsError> = None;
                                 seg.for_each_player_block_bulk_cancellable(
                                     Some(&cancel_flag),
@@ -7636,10 +7830,151 @@ where
                                 ));
                             }
 
-                            // Path 1: Zero-event `pot_meta.bin` sidecar path.
+                            // Path 1: Zero-event `pot_meta.bin` sidecar path (uses zero-Zstd `hand_seats_hot`
+                            // when `!has_overlays && strength_street_opt.is_none()`!).
                             if can_use_pot_meta {
                                 if let Some(meta) = pot_meta_sidecar::load_pot_meta(seg) {
                                     let mut ev_cursor = EventSuperchunkCursor::new(seg);
+                                    if !has_overlays && strength_street_opt.is_none() {
+                                        if let Some(hot) = seg.hand_seats_hot() {
+                                            used_hot_seats.store(true, AtomicOrdering::Relaxed);
+                                            let upload_ids_col = hot.upload_ids_col();
+                                            let player_ids = hot.player_ids();
+                                            let preflop_flags = hot.preflop_flags();
+                                            for (h_idx, hand) in hands.iter().enumerate() {
+                                                if (h_idx & 255) == 0
+                                                    && pot_poll_cancel(&cancel_flag, cancel)
+                                                {
+                                                    return Err(crate::error::StatsError::Cancelled);
+                                                }
+                                                if has_tombstones
+                                                    && tombstoned.contains(&hand.upload_id)
+                                                {
+                                                    continue;
+                                                }
+                                                if !compiled_filter.matches_hand_header(hand) {
+                                                    continue;
+                                                }
+                                                for slot in hot.hand_seat_range(h_idx) {
+                                                    let pid = player_ids[slot];
+                                                    if let Some(ref m) = large_matcher {
+                                                        if !m.matches(pid, hand.timestamp_utc) {
+                                                            continue;
+                                                        }
+                                                    }
+                                                    if req_pf_flags != 0
+                                                        && (preflop_flags[slot] & req_pf_flags)
+                                                            != req_pf_flags
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if has_tombstones
+                                                        && upload_ids_col.is_some_and(|c| {
+                                                            tombstoned.contains(&c[slot])
+                                                        })
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let rec = hot.reconstruct_player_hand_rec(
+                                                        h_idx as u32,
+                                                        slot,
+                                                        hand,
+                                                    );
+                                                    if !compiled_filter
+                                                        .matches_hand_non_card(hand, &rec)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if need_hole_cards && rec.hole_len < 2 {
+                                                        continue;
+                                                    }
+                                                    if let Some(pos_str) = drill_pos_filter {
+                                                        if !Position::from_u8(
+                                                            canonical_hero_position(hand, &rec),
+                                                        )
+                                                        .as_str()
+                                                        .eq_ignore_ascii_case(pos_str)
+                                                        {
+                                                            continue;
+                                                        }
+                                                    }
+                                                    if !passes_cheap_prefilter(hand, &rec, spec) {
+                                                        continue;
+                                                    }
+                                                    let a = if let Some(a_fast) =
+                                                        analyze_seat_from_pot_meta(
+                                                            hand,
+                                                            &rec,
+                                                            &meta,
+                                                            h_idx,
+                                                            spec.stack_basis,
+                                                            None,
+                                                        )
+                                                    {
+                                                        a_fast
+                                                    } else {
+                                                        let events = ev_cursor.read_for_hand(
+                                                            hand,
+                                                            rec.hand_local_idx,
+                                                            0,
+                                                            0,
+                                                            || pot_poll_cancel(&cancel_flag, cancel),
+                                                        )?;
+                                                        analyze_hand(
+                                                            hand,
+                                                            &rec,
+                                                            events,
+                                                            spec.stack_basis,
+                                                            allin_mode,
+                                                            None,
+                                                        )
+                                                    };
+                                                    if !passes_full_spec(
+                                                        &a,
+                                                        spec,
+                                                        required_stas_mask,
+                                                    ) || !passes_stage_x_filter(
+                                                        stage_base.as_ref(),
+                                                        seg,
+                                                        hand,
+                                                        &rec,
+                                                        &a,
+                                                        spec,
+                                                    ) {
+                                                        continue;
+                                                    }
+                                                    if let Some(d) = drill {
+                                                        if !matches_drill(&a, d) {
+                                                            continue;
+                                                        }
+                                                    }
+                                                    let score = sort_key_for_hand(
+                                                        &a,
+                                                        hand.timestamp_utc,
+                                                        sort,
+                                                    );
+                                                    cnt += 1;
+                                                    acc.push(RankedHandRef {
+                                                        score,
+                                                        hand_uid: hand.hand_uid,
+                                                        seg_idx,
+                                                        rec,
+                                                    });
+                                                    trim_ranked_keep(&mut acc, keep_target);
+                                                }
+                                            }
+                                            return Ok((
+                                                acc,
+                                                cnt,
+                                                blk_buf,
+                                                ph_raw_buf,
+                                                pending,
+                                                ev_buf,
+                                                ev_comp_buf,
+                                                spot_scratch,
+                                            ));
+                                        }
+                                    }
                                     let mut stream_err: Option<crate::error::StatsError> = None;
                                     seg.for_each_player_block_bulk_cancellable(
                                         Some(&cancel_flag),
@@ -8325,7 +8660,11 @@ where
     ranked.dedup_by_key(|r| (r.hand_uid, r.rec.player_id, r.rec.seat_idx));
 
     let total_count = exact_all_count.map_or(ranked.len() as u64, |c| c.max(ranked.len() as u64));
-    Ok((ranked, total_count))
+    Ok((
+        ranked,
+        total_count,
+        used_hot_seats.load(AtomicOrdering::Relaxed),
+    ))
 }
 
 /// Cooperatively cancellable variant of [`query_pot_report_hands`].
@@ -8347,7 +8686,7 @@ where
     let offset = offset.min(100_000);
     let limit = limit.clamp(1, 500);
     let keep_target = offset.saturating_add(limit).saturating_add(1).max(2_000);
-    let (ranked, total_count) = rank_pot_report_hands_cancellable(
+    let (ranked, total_count, used_hot_seats) = rank_pot_report_hands_cancellable(
         db,
         subject,
         spec,
@@ -8371,6 +8710,7 @@ where
         let mut slots: Vec<Option<PotTopHand>> = vec![None; page_slice.len()];
         let mut ev_buf = Vec::<EventV2Rec>::new();
         let mut cur_blk_seg: Option<(u32, usize, u64, usize)> = None;
+        let mut card_cache: HashMap<u64, Vec<PlayerHandRec>> = HashMap::new();
         for orig_i in order {
             let r = &page_slice[orig_i];
             let Some(seg) = segs.get(r.seg_idx as usize) else {
@@ -8397,8 +8737,23 @@ where
                 &mut ev_buf,
             )?;
             cur_blk_seg = blk_opt.map(|(b, off, len)| (r.seg_idx, b, off, len));
-            let a = analyze_hand(hand, &r.rec, events, spec.stack_basis, allin_mode, None);
-            slots[orig_i] = Some(make_top_hand(hand, &r.rec, &a));
+            let mut rec = r.rec;
+            if used_hot_seats && rec.hole_len > 0 {
+                let ps = card_cache.entry(r.hand_uid).or_insert_with(|| {
+                    db.get_hand_summary_by_uid(r.hand_uid)
+                        .ok()
+                        .flatten()
+                        .map(|(_, ps)| ps)
+                        .unwrap_or_default()
+                });
+                if let Some(full) = ps.iter().find(|p| p.seat_idx == rec.seat_idx) {
+                    rec.hole_cards = full.hole_cards;
+                    rec.hole_len = full.hole_len;
+                    rec.seat_no = full.seat_no;
+                }
+            }
+            let a = analyze_hand(hand, &rec, events, spec.stack_basis, allin_mode, None);
+            slots[orig_i] = Some(make_top_hand(hand, &rec, &a));
         }
         items.extend(slots.into_iter().flatten());
     }
@@ -8430,7 +8785,7 @@ where
     F: Fn() -> bool + Sync,
 {
     let limit = limit.clamp(1, 50_000);
-    let (ranked, total_count) = rank_pot_report_hands_cancellable(
+    let (ranked, total_count, _) = rank_pot_report_hands_cancellable(
         db,
         subject,
         spec,
@@ -11744,6 +12099,230 @@ mod tests {
         let t_hands =
             collect_tournament_hands(&ro_db, &alias, Room::GGPoker as u8, thash, 50).unwrap();
         assert_eq!(t_hands.len(), 2);
+
+        drop(ro_db);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave1_audit_pot_report_hot_seats_tombstone_and_ranking_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_pots_hot_tomb_parity_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+
+        let bb: i64 = 10_000;
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(
+            0,
+            &["As", "Kd", "7c", "2h", "9s"]
+                .iter()
+                .map(|t| Card::parse(t).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let mk_hand = |id: &str, ts: i64, bet_mult: i64, hero_cards: &str| {
+            let bet = bet_mult * bb;
+            let pot = 6 * bb + 2 * bet;
+            canonicalize_and_verify(
+                RawParsedHand {
+                    room: Room::PokerStars,
+                    room_hand_id: id.into(),
+                    tournament_id: None,
+                    table_name: "HotT".into(),
+                    game_type: GameType::Nlh,
+                    format: GameFormat::Cash,
+                    currency: Currency::Usd,
+                    table_max: 6,
+                    button_seat: 1,
+                    timestamp_utc: ts,
+                    sb_units: 5_000,
+                    bb_units: bb,
+                    ante_units: 0,
+                    straddle_units: 0,
+                    buyin_cents: 0,
+                    bounty_pool_cents: 0,
+                    buyin_currency: Currency::Chips,
+                    buyin_known: false,
+                    tournament_level: 0,
+                    rake_units: 0,
+                    splash_fee_units: 0,
+                    splash_dropped_units: 0,
+                    jackpot_units: 0,
+                    cashout_fee_units: 0,
+                    total_pot_reported: None,
+                    is_rit: false,
+                    is_two_boards: false,
+                    is_bomb_pot: false,
+                    fixed_short_bb: false,
+                    seats: vec![
+                        RawSeat {
+                            seat_no: 1,
+                            player_name: "Hero".into(),
+                            starting_stack: 100 * bb,
+                            bounty: 0,
+                            hole_cards: HoleCards::parse_tokens(hero_cards),
+                            is_hero: true,
+                            is_sitting_out: false,
+                            showed_hand: true,
+                            mucked_hand: false,
+                        },
+                        RawSeat {
+                            seat_no: 2,
+                            player_name: "Vill1".into(),
+                            starting_stack: 100 * bb,
+                            bounty: 0,
+                            hole_cards: HoleCards::parse_tokens("Ks Js"),
+                            is_hero: false,
+                            is_sitting_out: false,
+                            showed_hand: true,
+                            mucked_hand: false,
+                        },
+                        RawSeat {
+                            seat_no: 3,
+                            player_name: "Vill2".into(),
+                            starting_stack: 100 * bb,
+                            bounty: 0,
+                            hole_cards: HoleCards::EMPTY,
+                            is_hero: false,
+                            is_sitting_out: false,
+                            showed_hand: false,
+                            mucked_hand: false,
+                        },
+                    ],
+                    events: vec![
+                        RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                        RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                        RawEvent {
+                            actor_seat: 1,
+                            street: Street::Preflop,
+                            action: ActionKind::Raise,
+                            amount: 3 * bb,
+                            is_raise_to: true,
+                            is_allin_marked: false,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent::simple(2, Street::Preflop, ActionKind::Call, 25_000),
+                        RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                        RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                        RawEvent::simple(1, Street::Flop, ActionKind::Bet, bet),
+                        RawEvent::simple(2, Street::Flop, ActionKind::Call, bet),
+                        RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                        RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                        RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                        RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                        RawEvent::simple(1, Street::Showdown, ActionKind::Collect, pot + bb),
+                    ],
+                    boards: bs,
+                    raw_text: format!("Hand {id}"),
+                },
+                0,
+                0,
+            )
+            .expect("valid 3-seat hand")
+        };
+
+        let r1 = db
+            .ingest_hands(
+                "u1",
+                vec![
+                    mk_hand("ht_1", 1_760_000_001, 10, "Ah Kh"),
+                    mk_hand("ht_2", 1_760_000_002, 20, "Qc Qd"),
+                ],
+                vec![],
+            )
+            .unwrap();
+        let _r2 = db
+            .ingest_hands("u2", vec![mk_hand("ht_3", 1_760_000_003, 30, "Ac Ad")], vec![])
+            .unwrap();
+        // Compact into 1 multi-upload segment (`header.upload_id == 0`), then tombstone upload 1!
+        db.compact_segments().unwrap();
+        assert!(db.rollback_upload(r1.upload_id).unwrap());
+        assert_eq!(ensure_pot_meta_sidecars(&db), 1);
+        assert!(db.segments()[0].has_hand_seats_hot());
+
+        let mut spec = PotReportSpec::default();
+        spec.sections.by_hand_strength = false;
+
+        // 1. With both `hand_seats_hot.bin` AND `pot_meta.bin` (zero-Zstd Path A + Path 0/1)
+        let rep_hot = compute_pot_report(&db, &Subject::AllPlayers, "Pool", &spec).unwrap();
+        let page_won_hot = query_pot_report_hands(
+            &db,
+            &Subject::AllPlayers,
+            &spec,
+            None,
+            PotHandsSort::WonDesc,
+            0,
+            20,
+        )
+        .unwrap();
+        let page_pot_hot = query_pot_report_hands(
+            &db,
+            &Subject::AllPlayers,
+            &spec,
+            None,
+            PotHandsSort::PotDesc,
+            0,
+            20,
+        )
+        .unwrap();
+        assert_eq!(rep_hot.summary.hands, 3, "only 1 live 3-seat hand remains");
+        assert_eq!(page_won_hot.total_count, 3);
+        assert_eq!(page_pot_hot.total_count, 3);
+
+        // 2. Remove `hand_seats_hot.bin` & reopen read-only -> Zstd fallback must match bit-exact!
+        std::fs::remove_file(
+            db.segments()[0].sidecar_path(pd_storage::HAND_SEATS_HOT_FILENAME),
+        )
+        .unwrap();
+        let ro_db = Database::open_read_only(&dir).unwrap();
+        assert!(!ro_db.segments()[0].has_hand_seats_hot());
+        let rep_ref = compute_pot_report(&ro_db, &Subject::AllPlayers, "Pool", &spec).unwrap();
+        let page_won_ref = query_pot_report_hands(
+            &ro_db,
+            &Subject::AllPlayers,
+            &spec,
+            None,
+            PotHandsSort::WonDesc,
+            0,
+            20,
+        )
+        .unwrap();
+        let page_pot_ref = query_pot_report_hands(
+            &ro_db,
+            &Subject::AllPlayers,
+            &spec,
+            None,
+            PotHandsSort::PotDesc,
+            0,
+            20,
+        )
+        .unwrap();
+
+        assert_eq!(
+            serde_json::to_value(&rep_hot.summary).unwrap(),
+            serde_json::to_value(&rep_ref.summary).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&rep_hot.top_won).unwrap(),
+            serde_json::to_value(&rep_ref.top_won).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&page_won_hot.items).unwrap(),
+            serde_json::to_value(&page_won_ref.items).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&page_pot_hot.items).unwrap(),
+            serde_json::to_value(&page_pot_ref.items).unwrap()
+        );
 
         drop(ro_db);
         drop(db);

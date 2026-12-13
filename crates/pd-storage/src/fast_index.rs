@@ -150,33 +150,49 @@ where
     };
 
     let hdr = SidecarHeader::from_segment_header(seg_header, magic, version, flags);
-    let write_res: Result<()> = (|| {
+    let write_res: Result<u64> = (|| {
         let mut writer = BufWriter::with_capacity(1 << 20, file);
         writer.write_all(bytemuck::bytes_of(&hdr))?;
         payload_writer(&mut writer)?;
         let inner = writer.into_inner().map_err(|e| e.into_error())?;
         inner.sync_all()?;
-        Ok(())
+        Ok(inner.metadata()?.len())
     })();
 
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        if let StorageError::Io(ref io_err) = err {
-            if is_readonly_io_error(io_err) {
-                return Ok(false);
+    let expected_len = match write_res {
+        Ok(len) => len,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            if let StorageError::Io(ref io_err) = err {
+                if is_readonly_io_error(io_err) {
+                    return Ok(false);
+                }
             }
+            return Err(err);
         }
-        return Err(err);
-    }
+    };
 
     match fs::rename(&tmp_path, &final_path) {
         Ok(()) => Ok(true),
         Err(e) => {
             let _ = fs::remove_file(&tmp_path);
-            // Concurrent builder race (especially on Windows where renaming over a mapped file fails)
-            if open_validated_sidecar_mmap(seg_dir, seg_header, filename, magic, version).is_some()
+            // Concurrent builder race (especially on Windows where renaming over a mapped file fails):
+            // verify header, flags, exact byte length, and (for hand_seats_hot) full payload validity
+            // so a corrupt/truncated existing file is never falsely reported as healed.
+            if let Some(mm) =
+                open_validated_sidecar_mmap(seg_dir, seg_header, filename, magic, version)
             {
-                return Ok(true);
+                let header_flags_ok = read_sidecar_header(&mm)
+                    .is_some_and(|existing| existing.flags == flags);
+                let len_ok = (mm.len() as u64) == expected_len;
+                let payload_ok = if filename == HAND_SEATS_HOT_FILENAME {
+                    HandSeatsHotView::parse(&mm, seg_header).is_some()
+                } else {
+                    true
+                };
+                if header_flags_ok && len_ok && payload_ok {
+                    return Ok(true);
+                }
             }
             if is_readonly_io_error(&e) {
                 return Ok(false);
@@ -1518,6 +1534,6 @@ mod tests {
 
         // Sanity check LRU constants
         assert_eq!(BLOCK_LRU_SLOTS, 16);
-        assert_eq!(BLOCK_LRU_MAX_BYTES, 8 * 1024 * 1024);
+        assert_eq!(BLOCK_LRU_MAX_BYTES, 4 * 1024 * 1024);
     }
 }

@@ -2394,7 +2394,7 @@ fn eval_dist_replayed_hand(
             state.matrix.unknown_hands += 1;
         }
 
-        let dec_cat = if dec.street == Street::Preflop || player.hole_len < 2 {
+        let dec_cat = if dec.street == Street::Preflop {
             None
         } else {
             resolve_postflop_category(hand, player, dec.street)

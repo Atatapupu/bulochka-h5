@@ -80,23 +80,32 @@ impl<'a> RevEventSuperchunkCursor<'a> {
                     &mut self.ev_buf,
                 )?
             } else {
-                let win_start = b_idx.saturating_sub(POOL_EVENT_SUPERCHUNK_BLOCKS - 1);
-                let max_blocks = (b_idx - win_start) + 1;
-                if let Some((actual_end, base_off, raw_len)) =
-                    self.seg
-                        .read_event_superchunk_raw(win_start, max_blocks, &mut self.ev_raw_buf)?
-                {
-                    self.super_window = Some((win_start, actual_end, base_off, raw_len));
-                    if b_idx >= win_start && b_idx < actual_end {
-                        self.seg.decompress_event_block_from_superchunk(
-                            b_idx,
-                            base_off,
-                            &self.ev_raw_buf[..raw_len],
-                            &mut self.ev_buf,
-                        )?
-                    } else {
-                        self.seg.read_event_block_into(b_idx, &mut self.ev_buf)?
+                // Anchor super-chunk window so `b_idx` is always inside `(win_start..actual_end)`
+                // even on wide legacy v2 segments hitting `EVENT_SUPERCHUNK_MAX_BYTES`.
+                let mut span = (b_idx + 1).min(POOL_EVENT_SUPERCHUNK_BLOCKS);
+                let mut found_window = None;
+                while span > 1 {
+                    let win_start = (b_idx + 1) - span;
+                    if let Some((actual_end, base_off, raw_len)) = self.seg.read_event_superchunk_raw(
+                        win_start,
+                        span,
+                        &mut self.ev_raw_buf,
+                    )? {
+                        if b_idx >= win_start && b_idx < actual_end {
+                            found_window = Some((win_start, actual_end, base_off, raw_len));
+                            break;
+                        }
                     }
+                    span /= 2;
+                }
+                if let Some((win_start, actual_end, base_off, raw_len)) = found_window {
+                    self.super_window = Some((win_start, actual_end, base_off, raw_len));
+                    self.seg.decompress_event_block_from_superchunk(
+                        b_idx,
+                        base_off,
+                        &self.ev_raw_buf[..raw_len],
+                        &mut self.ev_buf,
+                    )?
                 } else {
                     self.super_window = None;
                     self.seg.read_event_block_into(b_idx, &mut self.ev_buf)?
@@ -105,12 +114,22 @@ impl<'a> RevEventSuperchunkCursor<'a> {
             self.cur_blk = loaded.map(|(_, _, boff, len)| (b_idx, boff, len));
         }
         if let Some((_, boff, ev_len)) = self.cur_blk {
-            let rs = hand.event_offset.saturating_sub(boff) as usize;
-            let re = rs.saturating_add(hand.event_count as usize);
-            Ok(self.ev_buf[..ev_len].get(rs..re).unwrap_or(&[]))
-        } else {
-            Ok(&[])
+            if let Some(rs_u64) = hand.event_offset.checked_sub(boff) {
+                if let Ok(rs) = usize::try_from(rs_u64) {
+                    if let Some(re) = rs.checked_add(hand.event_count as usize) {
+                        if re <= ev_len {
+                            return Ok(&self.ev_buf[rs..re]);
+                        }
+                    }
+                }
+            }
         }
+        // Fallback on any offset mismatch (never clamp underflow to slice another hand's events).
+        self.cur_blk = None;
+        let exact = self.seg.read_hand_events(hand)?;
+        self.ev_buf.clear();
+        self.ev_buf.extend_from_slice(&exact);
+        Ok(&self.ev_buf)
     }
 }
 
@@ -1653,6 +1672,7 @@ where
                                                     if seat_recs.is_empty() {
                                                         continue;
                                                     }
+                                                    let fallback_evs: Vec<EventV2Rec>;
                                                     let ev_slice: &[EventV2Rec] = if hand
                                                         .event_count
                                                         == 0
@@ -1684,14 +1704,23 @@ where
                                                             }
                                                             blk_loaded = true;
                                                         }
-                                                        let rs = hand
+                                                        let exact_opt = hand
                                                             .event_offset
-                                                            .saturating_sub(base_ev_off)
-                                                            as usize;
-                                                        let re = rs.saturating_add(
-                                                            hand.event_count as usize,
-                                                        );
-                                                        ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
+                                                            .checked_sub(base_ev_off)
+                                                            .and_then(|r| usize::try_from(r).ok())
+                                                            .and_then(|rs| {
+                                                                let re = rs.checked_add(
+                                                                    hand.event_count as usize,
+                                                                )?;
+                                                                ev_buf[..ev_len].get(rs..re)
+                                                            });
+                                                        if let Some(s) = exact_opt {
+                                                            s
+                                                        } else {
+                                                            fallback_evs =
+                                                                seg.read_hand_events(hand)?;
+                                                            &fallback_evs
+                                                        }
                                                     };
                                                     eval_multi_seat_entries(
                                                         seg_id,
@@ -1978,6 +2007,7 @@ where
                                                         if seat_recs.is_empty() {
                                                             continue;
                                                         }
+                                                        let fallback_evs: Vec<EventV2Rec>;
                                                         let ev_slice: &[EventV2Rec] =
                                                             if hand.event_count == 0 {
                                                                 &[]
@@ -2006,16 +2036,27 @@ where
                                                                     }
                                                                     blk_loaded = true;
                                                                 }
-                                                                let rs = hand
+                                                                let exact_opt = hand
                                                                     .event_offset
-                                                                    .saturating_sub(base_ev_off)
-                                                                    as usize;
-                                                                let re = rs.saturating_add(
-                                                                    hand.event_count as usize,
-                                                                );
-                                                                ev_buf[..ev_len]
-                                                                    .get(rs..re)
-                                                                    .unwrap_or(&[])
+                                                                    .checked_sub(base_ev_off)
+                                                                    .and_then(|r| {
+                                                                        usize::try_from(r).ok()
+                                                                    })
+                                                                    .and_then(|rs| {
+                                                                        let re = rs.checked_add(
+                                                                            hand.event_count
+                                                                                as usize,
+                                                                        )?;
+                                                                        ev_buf[..ev_len]
+                                                                            .get(rs..re)
+                                                                    });
+                                                                if let Some(s) = exact_opt {
+                                                                    s
+                                                                } else {
+                                                                    fallback_evs =
+                                                                        seg.read_hand_events(hand)?;
+                                                                    &fallback_evs
+                                                                }
                                                             };
                                                         eval_multi_seat_entries(
                                                             seg_id,
@@ -2580,6 +2621,9 @@ where
             let mut seat_recs: Vec<PlayerHandRec> = Vec::with_capacity(16);
             let mut replay_targets: Vec<PlayerHandRec> = Vec::with_capacity(16);
             let mut seat_needs_replay: Vec<bool> = Vec::with_capacity(16);
+            // Separate scratch for non-multi-seat evaluations so `reset_for_no_replay` NEVER
+            // clobbers shared hand-level state on `multi.scratch` mid-hand!
+            let mut no_replay_scratch = HandScratch::new();
             'pool: for seg in db.segments().iter().rev() {
                 if done || inspected >= max_hands_inspected {
                     break;
@@ -2700,7 +2744,7 @@ where
                                             rec,
                                             seat_ev,
                                             &global_filter,
-                                            &mut multi.scratch,
+                                            &mut no_replay_scratch,
                                             &mut fired,
                                             &mut line_cache,
                                             ep,
@@ -3260,6 +3304,163 @@ mod tests {
             assert_eq!(samples["VPIP"].len(), 5, "{label} VPIP samples");
             assert_eq!(samples["CBET_FLOP"].len(), 5, "{label} CBET samples");
         }
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave1_audit_p0_pool_sample_batch_mixed_hand_and_postflop_does_not_clobber_multi_scratch() {
+        use super::collect_stat_sample_uids_batch;
+        use crate::{canonical_pack, QueryFilter, Subject};
+        use pd_model::{
+            canonicalize_and_verify, ActionKind, BoardSet, Card, Currency, GameFormat, GameType,
+            HoleCards, RawEvent, RawParsedHand, RawSeat, Room, Street,
+        };
+        use pd_storage::Database;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd_drilldown_p0_multiscratch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+
+        // 3-handed hand where Seat 0 (BTN / seat_no=1) folds preflop (`seat_needs_replay[0] == false`
+        // for `CBET_FLOP` while `HANDS` matches), and Seats 1 & 2 (SB/BB) see the flop where SB c-bets
+        // (`used_multi == true`). Before Fix #1, seat 0's `reset_for_no_replay` wiped `multi.scratch`
+        // so seat 1's `CBET_FLOP` sample was silently lost!
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(
+            0,
+            &[
+                Card::parse("Ac").unwrap(),
+                Card::parse("7d").unwrap(),
+                Card::parse("2s").unwrap(),
+            ],
+        );
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "p0_mix_1".into(),
+            tournament_id: None,
+            table_name: "T_P0".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_760_000_000,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(60_000),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            buyin_currency: Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "FolderBtn".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "CbetSb".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ks"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "CallerBb".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent {
+                    actor_seat: 2,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: 30_000,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 500,
+                    synthesized: false,
+                },
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 20_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Flop, ActionKind::UncalledReturn, 20_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Collect, 60_000),
+            ],
+            boards: bs,
+            raw_text: "p0_mix_1".into(),
+        };
+        let ch = canonicalize_and_verify(raw, 0, 0).expect("valid 3-way hand");
+        db.ingest_hands("u_p0", vec![ch], vec![]).unwrap();
+
+        let reg = canonical_pack();
+        let qf = QueryFilter::default();
+        let mixed = collect_stat_sample_uids_batch(
+            &db,
+            &reg,
+            &Subject::AllPlayers,
+            &qf,
+            &["HANDS", "CBET_FLOP"],
+            5,
+        )
+        .unwrap();
+        let solo = collect_stat_sample_uids_batch(
+            &db,
+            &reg,
+            &Subject::AllPlayers,
+            &qf,
+            &["CBET_FLOP"],
+            5,
+        )
+        .unwrap();
+        assert_eq!(mixed["HANDS"].len(), 1);
+        assert_eq!(
+            mixed["CBET_FLOP"], solo["CBET_FLOP"],
+            "mixing HANDS with CBET_FLOP in pool batch must not clobber multi.scratch"
+        );
+        assert_eq!(mixed["CBET_FLOP"].len(), 1);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

@@ -17,7 +17,7 @@ use std::fs::{self, File};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod cursor;
@@ -183,12 +183,18 @@ pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 /// Number of decompressed blocks cached in each v2/v3 segment's LRU block cache.
 /// 16 slots holds an entire 6-to-9-max table's player blocks hot without thrashing on consecutive
-/// `hand_players()` lookups, bounded by [`BLOCK_LRU_MAX_BYTES`] to keep RSS capped on large DBs.
+/// `hand_players()` lookups, bounded by [`BLOCK_LRU_MAX_BYTES`] per LRU and
+/// [`BLOCK_LRU_GLOBAL_MAX_BYTES`] process-wide so 500M-hand DBs stay strictly RSS-capped.
 pub const BLOCK_LRU_SLOTS: usize = 16;
 
-/// Hard byte ceiling per segment LRU (`event_lru` / `player_lru`) so RSS stays strictly bounded
-/// even on wide legacy v2 blocks (16 × 393 KiB player blocks = 6.29 MiB fits comfortably under 8 MiB).
-pub const BLOCK_LRU_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Hard byte ceiling per segment LRU (`event_lru` / `player_lru`) so RSS stays tightly bounded.
+pub const BLOCK_LRU_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Process-wide hard byte ceiling across all segment block LRUs combined (prevents multi-thousand-segment
+/// DBs from accumulating unbounded LRU memory across segments).
+pub const BLOCK_LRU_GLOBAL_MAX_BYTES: usize = 128 * 1024 * 1024;
+
+static BLOCK_LRU_GLOBAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 const HAND_PLAYERS_MAGIC: [u8; 8] = *b"PDDBHPI1";
 const RAW_BLOCK_CACHE_SLOTS: usize = 4;
@@ -1261,7 +1267,9 @@ impl<T> TypedBlockLru<T> {
         let new_bytes = std::mem::size_of_val(&*data);
         if let Some(pos) = self.slots.iter().position(|(idx, _)| *idx == block_idx) {
             let old = self.slots.remove(pos);
-            self.bytes = self.bytes.saturating_sub(std::mem::size_of_val(&*old.1));
+            let old_bytes = std::mem::size_of_val(&*old.1);
+            self.bytes = self.bytes.saturating_sub(old_bytes);
+            sub_global_lru_bytes(old_bytes);
         }
         if new_bytes > BLOCK_LRU_MAX_BYTES {
             return;
@@ -1270,18 +1278,52 @@ impl<T> TypedBlockLru<T> {
             || (!self.slots.is_empty() && self.bytes.saturating_add(new_bytes) > BLOCK_LRU_MAX_BYTES)
         {
             let evicted = self.slots.remove(0);
-            self.bytes = self
-                .bytes
-                .saturating_sub(std::mem::size_of_val(&*evicted.1));
+            let ev_bytes = std::mem::size_of_val(&*evicted.1);
+            self.bytes = self.bytes.saturating_sub(ev_bytes);
+            sub_global_lru_bytes(ev_bytes);
+        }
+        // Enforce process-wide global LRU RSS ceiling across all segments (500M-hand DB safety).
+        let cur_global = BLOCK_LRU_GLOBAL_BYTES.load(Ordering::Relaxed);
+        if cur_global.saturating_add(new_bytes) > BLOCK_LRU_GLOBAL_MAX_BYTES {
+            if !self.slots.is_empty() {
+                let evicted = self.slots.remove(0);
+                let ev_bytes = std::mem::size_of_val(&*evicted.1);
+                self.bytes = self.bytes.saturating_sub(ev_bytes);
+                sub_global_lru_bytes(ev_bytes);
+            }
+            if BLOCK_LRU_GLOBAL_BYTES
+                .load(Ordering::Relaxed)
+                .saturating_add(new_bytes)
+                > BLOCK_LRU_GLOBAL_MAX_BYTES
+            {
+                return;
+            }
         }
         self.bytes = self.bytes.saturating_add(new_bytes);
+        BLOCK_LRU_GLOBAL_BYTES.fetch_add(new_bytes, Ordering::Relaxed);
         self.slots.push((block_idx, data));
     }
 
     fn clear(&mut self) {
+        if self.bytes > 0 {
+            sub_global_lru_bytes(self.bytes);
+            self.bytes = 0;
+        }
         self.slots.clear();
-        self.bytes = 0;
     }
+}
+
+impl<T> Drop for TypedBlockLru<T> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+#[inline]
+fn sub_global_lru_bytes(n: usize) {
+    let _ = BLOCK_LRU_GLOBAL_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        Some(cur.saturating_sub(n))
+    });
 }
 
 enum SegmentPayload {

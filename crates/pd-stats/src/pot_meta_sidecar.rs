@@ -21,6 +21,7 @@ use pd_model::{EventV2Rec, HandRec, Units};
 use pd_storage::{read_sidecar_header, Mmap, SegmentReader};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const POT_META_FILENAME: &str = "pot_meta.bin";
 const POT_META_MAGIC: [u8; 8] = *b"PDPOTM01";
@@ -357,7 +358,14 @@ pub(super) fn load_pot_meta(seg: &SegmentReader) -> Option<PotMetaSegment> {
 
 /// Build `PotMetaSegment` in memory by streaming all event blocks of `seg` once using
 /// 64-block v2 event superchunks (`read_event_superchunk_raw` + `decompress_event_block_from_superchunk`).
-pub(super) fn build_pot_meta_in_memory(seg: &SegmentReader) -> Option<PotMetaSegment> {
+/// Cooperatively aborts and returns `None` when `cancel` is signalled.
+pub(super) fn build_pot_meta_in_memory(
+    seg: &SegmentReader,
+    cancel: Option<&AtomicBool>,
+) -> Option<PotMetaSegment> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return None;
+    }
     let hdr = seg.header();
     let hands: &[HandRec] = seg.hands();
     let n_hands = hands.len();
@@ -368,7 +376,10 @@ pub(super) fn build_pot_meta_in_memory(seg: &SegmentReader) -> Option<PotMetaSeg
     let mut vals: Vec<i64> = Vec::with_capacity(n_hands.saturating_mul(6));
 
     if !seg.is_v2() {
-        for hand in hands {
+        for (i, hand) in hands.iter().enumerate() {
+            if (i & 63) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
             let events = seg.hand_events(hand);
             let had_ge_16 = events.iter().any(|ev| ev.actor_seat >= 16);
             let shared = analyze_hand_shared(hand, events);
@@ -387,6 +398,9 @@ pub(super) fn build_pot_meta_in_memory(seg: &SegmentReader) -> Option<PotMetaSeg
     let mut next_expected_hand = 0usize;
 
     while blk_idx < n_blocks {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
         let super_opt = seg
             .read_event_superchunk_raw(blk_idx, crate::vm::POOL_EVENT_SUPERCHUNK_BLOCKS, &mut comp_buf)
             .ok()?;
@@ -396,6 +410,9 @@ pub(super) fn build_pot_meta_in_memory(seg: &SegmentReader) -> Option<PotMetaSeg
         };
         let comp_slice = &comp_buf[..comp_len];
         for b in blk_idx..end_blk {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return None;
+            }
             let loaded = if comp_len > 0 {
                 seg.decompress_event_block_from_superchunk(b, base_file_off, comp_slice, &mut ev_buf)
                     .ok()?
@@ -411,12 +428,27 @@ pub(super) fn build_pot_meta_in_memory(seg: &SegmentReader) -> Option<PotMetaSeg
             let block_evs = &ev_buf[..ev_len];
             for h_idx in h_start..h_end {
                 let hand = &hands[h_idx];
+                let fallback_evs: Vec<EventV2Rec>;
                 let events: &[EventV2Rec] = if hand.event_count == 0 {
                     &[]
                 } else {
-                    let rs = hand.event_offset.saturating_sub(base_ev_off) as usize;
-                    let re = rs.saturating_add(hand.event_count as usize);
-                    block_evs.get(rs..re).unwrap_or(&[])
+                    let exact = hand
+                        .event_offset
+                        .checked_sub(base_ev_off)
+                        .and_then(|r| usize::try_from(r).ok())
+                        .and_then(|rs| {
+                            let re = rs.checked_add(hand.event_count as usize)?;
+                            block_evs.get(rs..re)
+                        });
+                    if let Some(s) = exact {
+                        s
+                    } else {
+                        fallback_evs = seg.read_hand_events(hand).ok()?;
+                        if fallback_evs.len() != hand.event_count as usize {
+                            return None;
+                        }
+                        &fallback_evs
+                    }
                 };
                 let had_ge_16 = events.iter().any(|ev| ev.actor_seat >= 16);
                 let shared = analyze_hand_shared(hand, events);
@@ -429,6 +461,9 @@ pub(super) fn build_pot_meta_in_memory(seg: &SegmentReader) -> Option<PotMetaSeg
 
     // Handle trailing empty hands if segment had zero-event tail beyond last event block.
     for hand in &hands[next_expected_hand..] {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return None;
+        }
         let shared = analyze_hand_shared(hand, &[]);
         out_hands.push(PotHandMeta::from_shared(&shared, false, &mut vals)?);
     }
@@ -473,17 +508,25 @@ pub(super) fn write_pot_meta_atomic(seg: &SegmentReader, meta: &PotMetaSegment) 
 }
 
 /// Load existing `pot_meta.bin` or (if `allow_build` is true) build and atomically persist it.
+/// Cooperatively aborts when `cancel` is signalled without writing a partial sidecar.
 pub(super) fn load_or_build_pot_meta(
     seg: &SegmentReader,
     allow_build: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Option<PotMetaSegment> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return None;
+    }
     if let Some(existing) = load_pot_meta(seg) {
         return Some(existing);
     }
     if !allow_build {
         return None;
     }
-    let built = build_pot_meta_in_memory(seg)?;
+    let built = build_pot_meta_in_memory(seg, cancel)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return None;
+    }
     let _ = write_pot_meta_atomic(seg, &built);
     Some(built)
 }
