@@ -1533,6 +1533,7 @@ struct DistState {
     dd_matched_total: u64,
     dd_top: Vec<(DrilldownEntry, Option<i64>, Option<i64>)>,
     dd_cap: usize,
+    dd_cutoff: Option<(Reverse<i64>, Reverse<u64>, u64, u8)>,
 }
 
 impl DistState {
@@ -1548,6 +1549,7 @@ impl DistState {
             dd_matched_total: 0,
             dd_top: Vec::new(),
             dd_cap,
+            dd_cutoff: None,
         }
     }
 
@@ -1558,8 +1560,20 @@ impl DistState {
         self.dd_top.sort_unstable_by_key(|(e, _, _)| dd_sort_key(e));
         self.dd_top
             .dedup_by_key(|(e, _, _)| (e.hand_uid, e.player_id, e.seat_idx));
-        if self.dd_cap > 0 && self.dd_top.len() > self.dd_cap {
+        if self.dd_cap > 0 && self.dd_top.len() >= self.dd_cap {
             self.dd_top.truncate(self.dd_cap);
+            self.dd_cutoff = self.dd_top.last().map(|(e, _, _)| dd_sort_key(e));
+        }
+    }
+
+    #[inline]
+    fn should_keep_dd(&self, ts: i64, hand_uid: u64, player_id: u64, seat_idx: u8) -> bool {
+        if self.dd_cap == 0 {
+            return true;
+        }
+        match self.dd_cutoff {
+            Some(cut) => (Reverse(ts), Reverse(hand_uid), player_id, seat_idx) < cut,
+            None => true,
         }
     }
 
@@ -1571,6 +1585,14 @@ impl DistState {
         facing_sizing_bp: Option<i64>,
     ) {
         self.dd_matched_total += 1;
+        if !self.should_keep_dd(
+            entry.timestamp_utc,
+            entry.hand_uid,
+            entry.player_id,
+            entry.seat_idx,
+        ) {
+            return;
+        }
         self.dd_top.push((entry, own_sizing_bp, facing_sizing_bp));
         if self.dd_cap > 0 && self.dd_top.len() >= self.dd_cap.saturating_mul(2).max(64) {
             self.compact_dd_top();
@@ -1972,37 +1994,46 @@ fn eval_dist_hand(
                 } else {
                     (None, None)
                 };
-                let dd_cat = match rep_dec {
-                    Some(d) => resolve_postflop_category(hand, player, d.street),
-                    None => cat_opt,
-                };
-                let ev_from_node_bb = rep_dec.map_or(ev_net_bb, |d| d.ev_from_node_units as f64 / bb);
-                state.push_dd_candidate(
-                    DrilldownEntry {
-                        hand_uid: hand.hand_uid,
-                        player_id: player.player_id,
-                        segment_id: seg_id,
-                        hand_local_idx: player.hand_local_idx,
-                        seat_idx: player.seat_idx,
-                        timestamp_utc: hand.timestamp_utc,
-                        room: Room::from_u8(hand.room_id),
-                        position: Position::from_u8(canonical_table_position(hand, player)),
-                        hole_cards: player.hole_cards,
-                        hole_len: player.hole_len,
-                        combo_169: combo_opt,
-                        postflop_category: dd_cat,
-                        street: rep_dec.map(|d| d.street),
-                        action: rep_dec.map(|d| d.action),
-                        sizing_bp: None,
-                        net_bb,
-                        ev_net_bb,
-                        ev_from_node_bb,
-                        is_action: matched,
-                        matched_stat_id: def.id.clone(),
-                    },
-                    own_bp,
-                    facing_bp,
-                );
+                if !state.should_keep_dd(
+                    hand.timestamp_utc,
+                    hand.hand_uid,
+                    player.player_id,
+                    player.seat_idx,
+                ) {
+                    state.dd_matched_total += 1;
+                } else {
+                    let dd_cat = match rep_dec {
+                        Some(d) => resolve_postflop_category(hand, player, d.street),
+                        None => cat_opt,
+                    };
+                    let ev_from_node_bb = rep_dec.map_or(ev_net_bb, |d| d.ev_from_node_units as f64 / bb);
+                    state.push_dd_candidate(
+                        DrilldownEntry {
+                            hand_uid: hand.hand_uid,
+                            player_id: player.player_id,
+                            segment_id: seg_id,
+                            hand_local_idx: player.hand_local_idx,
+                            seat_idx: player.seat_idx,
+                            timestamp_utc: hand.timestamp_utc,
+                            room: Room::from_u8(hand.room_id),
+                            position: Position::from_u8(canonical_table_position(hand, player)),
+                            hole_cards: player.hole_cards,
+                            hole_len: player.hole_len,
+                            combo_169: combo_opt,
+                            postflop_category: dd_cat,
+                            street: rep_dec.map(|d| d.street),
+                            action: rep_dec.map(|d| d.action),
+                            sizing_bp: None,
+                            net_bb,
+                            ev_net_bb,
+                            ev_from_node_bb,
+                            is_action: matched,
+                            matched_stat_id: def.id.clone(),
+                        },
+                        own_bp,
+                        facing_bp,
+                    );
+                }
             }
         }
         return;
@@ -2283,42 +2314,51 @@ fn eval_dist_hand(
                     HandSet::Opportunity => true,
                 };
                 if set_ok && (!dd_spec.only_with_hole_cards || player.hole_len > 0) {
-                    let own_bp = if matches!(dec.action, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn) {
-                        dd_spec.sizing_basis.measure_bp(dec, hand.bb_units)
+                    if !state.should_keep_dd(
+                        hand.timestamp_utc,
+                        hand.hand_uid,
+                        player.player_id,
+                        player.seat_idx,
+                    ) {
+                        state.dd_matched_total += 1;
                     } else {
-                        None
-                    };
-                    let facing_bp = if dec.to_call > 0 && dec.facing_aggr_bet_eff > 0 {
-                        dd_spec.sizing_basis.measure_facing_bp(dec, hand.bb_units)
-                    } else {
-                        None
-                    };
-                    state.push_dd_candidate(
-                        DrilldownEntry {
-                            hand_uid: hand.hand_uid,
-                            player_id: player.player_id,
-                            segment_id: seg_id,
-                            hand_local_idx: player.hand_local_idx,
-                            seat_idx: player.seat_idx,
-                            timestamp_utc: hand.timestamp_utc,
-                            room: Room::from_u8(hand.room_id),
-                            position: Position::from_u8(canonical_table_position(hand, player)),
-                            hole_cards: player.hole_cards,
-                            hole_len: player.hole_len,
-                            combo_169: combo_opt,
-                            postflop_category: dec_cat,
-                            street: Some(dec.street),
-                            action: Some(dec.action),
-                            sizing_bp: None,
-                            net_bb,
-                            ev_net_bb,
-                            ev_from_node_bb: ev_node_bb,
-                            is_action: matched,
-                            matched_stat_id: def.id.clone(),
-                        },
-                        own_bp,
-                        facing_bp,
-                    );
+                        let own_bp = if matches!(dec.action, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn) {
+                            dd_spec.sizing_basis.measure_bp(dec, hand.bb_units)
+                        } else {
+                            None
+                        };
+                        let facing_bp = if dec.to_call > 0 && dec.facing_aggr_bet_eff > 0 {
+                            dd_spec.sizing_basis.measure_facing_bp(dec, hand.bb_units)
+                        } else {
+                            None
+                        };
+                        state.push_dd_candidate(
+                            DrilldownEntry {
+                                hand_uid: hand.hand_uid,
+                                player_id: player.player_id,
+                                segment_id: seg_id,
+                                hand_local_idx: player.hand_local_idx,
+                                seat_idx: player.seat_idx,
+                                timestamp_utc: hand.timestamp_utc,
+                                room: Room::from_u8(hand.room_id),
+                                position: Position::from_u8(canonical_table_position(hand, player)),
+                                hole_cards: player.hole_cards,
+                                hole_len: player.hole_len,
+                                combo_169: combo_opt,
+                                postflop_category: dec_cat,
+                                street: Some(dec.street),
+                                action: Some(dec.action),
+                                sizing_bp: None,
+                                net_bb,
+                                ev_net_bb,
+                                ev_from_node_bb: ev_node_bb,
+                                is_action: matched,
+                                matched_stat_id: def.id.clone(),
+                            },
+                            own_bp,
+                            facing_bp,
+                        );
+                    }
                     dd_emitted_for_hand = true;
                 }
             }
