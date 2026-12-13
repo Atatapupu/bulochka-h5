@@ -5,7 +5,8 @@ use pd_model::{
 };
 use pd_stats::builtin_pack::canonical_pack;
 use pd_stats::decisions_sidecar::{
-    ensure_decisions_sidecars, DECISIONS_HOT_FILENAME, DECISIONS_NUM_FILENAME,
+    ensure_decisions_sidecars, ensure_decisions_sidecars_cancellable, DECISIONS_EV_FILENAME,
+    DECISIONS_HOT_FILENAME, DECISIONS_NUM_FILENAME,
 };
 use pd_stats::query::{AliasMember, AllInMode, QueryFilter, StackBasis, StackFilter, Subject};
 use pd_stats::vm::{
@@ -884,10 +885,53 @@ fn vm2_and_decisions_sidecar_exact_parity_across_modes_and_subjects() {
         true,
     );
 
-    // 4. Build `decisions_hot.bin` + `decisions_num.bin` sidecars and assert 100% BIT-EXACT parity!
-    let sc_stats = ensure_decisions_sidecars(&db).expect("build sidecars");
+    // 4a. Default `ensure_decisions_sidecars` builds lean `decisions_hot.bin` + `decisions_ev.bin` (`num_bytes == 0`)!
+    // Verify `HotDecisionsOnly` popup & compact per-player work with ZERO `decisions_num.bin` on disk!
+    let lean_stats = ensure_decisions_sidecars(&db).expect("build lean hot+ev sidecars");
+    assert_eq!(lean_stats.segments_built, db.segments().len());
+    assert!(lean_stats.hot_bytes > 0 && lean_stats.ev_bytes > 0);
+    assert_eq!(lean_stats.num_bytes, 0, "default build must stay lean without decisions_num.bin");
+    assert!(lean_stats.total_decisions > 0);
+    for seg in db.segments() {
+        assert!(seg.dir().join(DECISIONS_EV_FILENAME).exists());
+        assert!(!seg.dir().join(DECISIONS_NUM_FILENAME).exists());
+    }
+    let hot_ev_only_ids = [
+        "HANDS",
+        "VPIP",
+        "PFR",
+        "BB_PER_100",
+        "EV_BB_PER_100",
+        "TEST_FLOP_EVERY",
+        "TEST_FACING_AI_CALL",
+    ];
+    for (sname, subj) in &subjects {
+        for (fname, qf) in &filters[..2] {
+            let cold_ref = StatEngine::compute(&db, &reg, subj, qf, &hot_ev_only_ids).unwrap();
+            let lean_popup = StatEngine::compute_popup_cancellable_with_cache(
+                &db,
+                &reg,
+                subj,
+                qf,
+                &hot_ev_only_ids,
+                &|| false,
+                None,
+            )
+            .unwrap();
+            assert_stat_results_exact(
+                &format!("lean_hot_ev_popup/{sname}/{fname}"),
+                &cold_ref,
+                &lean_popup,
+                false,
+            );
+        }
+    }
+
+    // 4b. Now also build optional `decisions_num.bin` and assert 100% BIT-EXACT parity!
+    let sc_stats = ensure_decisions_sidecars_cancellable(&db, true, &|| false)
+        .expect("build sidecars with numeric");
     assert_eq!(sc_stats.segments_built, db.segments().len());
-    assert!(sc_stats.hot_bytes > 0 && sc_stats.num_bytes > 0);
+    assert!(sc_stats.hot_bytes > 0 && sc_stats.ev_bytes > 0 && sc_stats.num_bytes > 0);
     assert!(sc_stats.total_decisions > 0);
 
     for (sname, subj) in &subjects {
@@ -1033,8 +1077,9 @@ fn vm2_sidecar_tombstone_and_only_with_hole_cards_parity() {
     let cold_hole = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_hole, &ids).unwrap();
     let cold_pp = StatEngine::compute_per_player(&db, &reg, &q_all, &ids, 0, None).unwrap();
 
-    // Now build sidecars and verify identical results with tombstones + only_with_hole_cards!
-    let sc_stats = ensure_decisions_sidecars(&db).expect("build sidecars");
+    // Now build sidecars (including numeric) and verify identical results with tombstones + only_with_hole_cards!
+    let sc_stats =
+        ensure_decisions_sidecars_cancellable(&db, true, &|| false).expect("build sidecars");
     assert!(sc_stats.segments_built >= 1);
     let idx_all = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_all, &ids).unwrap();
     let idx_hole = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_hole, &ids).unwrap();
@@ -1046,4 +1091,231 @@ fn vm2_sidecar_tombstone_and_only_with_hole_cards_parity() {
     for (pid, cmap) in &cold_pp {
         assert_stat_results_exact(&format!("tombstone_pp/{pid}"), cmap, &idx_pp[pid], true);
     }
+}
+
+#[test]
+fn ws2_bughunt_regressions_nonraising_raise_synthesized_fold_and_mixed_multi_subject() {
+    let tmp = TempDir::new("ws2_bughunt_regs");
+    let mut db = Database::open_or_create(&tmp.0).expect("open db");
+    let bb = UNIT_SCALE;
+    let sb = bb / 2;
+
+    // Hand A: non-raising preflop `ActionKind::Raise` (short raise below current bet -> VPIP=1, pf_flags::PFR=0, VM PFR=1!)
+    let mut non_raising_raise = verify(RawParsedHand {
+        room: Room::PokerStars,
+        room_hand_id: "NR_RAISE_1".into(),
+        timestamp_utc: 1_700_500_000,
+        game_type: GameType::Nlh,
+        format: GameFormat::Cash,
+        currency: Currency::Usd,
+        table_name: "TNR".into(),
+        table_max: 6,
+        button_seat: 1,
+        sb_units: sb,
+        bb_units: bb,
+        ante_units: 0,
+        straddle_units: 0,
+        rake_units: 0,
+        splash_fee_units: 0,
+        splash_dropped_units: 0,
+        jackpot_units: 0,
+        cashout_fee_units: 0,
+        total_pot_reported: None,
+        is_rit: false,
+        is_two_boards: false,
+        fixed_short_bb: false,
+        buyin_cents: 0,
+        buyin_currency: Currency::Usd,
+        bounty_pool_cents: 0,
+        tournament_level: 0,
+        tournament_id: None,
+        seats: vec![
+            seat(1, "HeroNR", bb * 100, "As Ks"),
+            seat(2, "ShortRaiser", bb * 2, "Qd Qh"),
+            seat(3, "BigBlind", bb * 100, "7c 7d"),
+        ],
+        events: vec![
+            ev(2, Street::Preflop, ActionKind::PostSb, sb),
+            ev(3, Street::Preflop, ActionKind::PostBb, bb),
+            raise_to(1, Street::Preflop, bb * 3),
+            // ShortRaiser raises to 2bb (< 3bb current bet) -> non-raising ActionKind::Raise!
+            RawEvent {
+                actor_seat: 2,
+                street: Street::Preflop,
+                action: ActionKind::Raise,
+                amount: bb * 2,
+                is_raise_to: true,
+                is_allin_marked: false,
+                board_idx: 0,
+                time_ms: 500,
+                synthesized: false,
+            },
+            ev(3, Street::Preflop, ActionKind::Fold, 0),
+            ev(1, Street::Preflop, ActionKind::UncalledReturn, bb),
+            ev(1, Street::Showdown, ActionKind::Collect, bb * 5),
+        ],
+        boards: {
+            let mut bs = BoardSet::EMPTY;
+            bs.set_board(0, &parse_cards("Ah 9c 2d 5s 8h"));
+            bs
+        },
+        raw_text: String::new(),
+        is_bomb_pot: false,
+        buyin_known: false,
+    });
+    // Ensure a hand with `SYNTHESIZED_FOLD` on 0-stack forced all-in BB post + board runout
+    let synth_fold_hand = verify(RawParsedHand {
+        room: Room::PokerStars,
+        room_hand_id: "SYNTH_FOLD_1".into(),
+        timestamp_utc: 1_700_500_100,
+        game_type: GameType::Nlh,
+        format: GameFormat::Mtt,
+        currency: Currency::Chips,
+        table_name: "TSF".into(),
+        table_max: 6,
+        button_seat: 1,
+        sb_units: sb,
+        bb_units: bb,
+        ante_units: 0,
+        straddle_units: 0,
+        rake_units: 0,
+        splash_fee_units: 0,
+        splash_dropped_units: 0,
+        jackpot_units: 0,
+        cashout_fee_units: 0,
+        total_pot_reported: None,
+        is_rit: false,
+        is_two_boards: false,
+        fixed_short_bb: false,
+        buyin_cents: 1100,
+        buyin_currency: Currency::Usd,
+        bounty_pool_cents: 0,
+        tournament_level: 4,
+        tournament_id: Some("SF_T1".into()),
+        seats: vec![
+            seat(1, "HeroNR", bb * 50, "Ac Kc"),
+            seat(2, "ShortRaiser", bb * 50, "Jd Js"),
+            seat(3, "AllInBB", bb, "8s 7s"),
+        ],
+        events: vec![
+            ev(2, Street::Preflop, ActionKind::PostSb, sb),
+            ev(3, Street::Preflop, ActionKind::PostBb, bb),
+            raise_to(1, Street::Preflop, bb * 3),
+            ev(2, Street::Preflop, ActionKind::Call, bb * 5 / 2),
+            RawEvent {
+                actor_seat: 3,
+                street: Street::Preflop,
+                action: ActionKind::Fold,
+                amount: 0,
+                is_raise_to: false,
+                is_allin_marked: false,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: true,
+            },
+            ev(2, Street::Flop, ActionKind::Check, 0),
+            ev(1, Street::Flop, ActionKind::Bet, bb * 4),
+            ev(2, Street::Flop, ActionKind::Fold, 0),
+            ev(1, Street::Flop, ActionKind::UncalledReturn, bb * 4),
+            ev(1, Street::Showdown, ActionKind::Collect, bb * 7),
+        ],
+        boards: {
+            let mut bs = BoardSet::EMPTY;
+            bs.set_board(0, &parse_cards("Ad 6c 2h Ts 4d"));
+            bs
+        },
+        raw_text: String::new(),
+        is_bomb_pot: false,
+        buyin_known: true,
+    });
+    // Also a normal SRP hand + preflop all-in runout hand for mixed multi-subject test
+    let h_srp = build_hand_srp_cbet(901, 1_700_500_200, Room::PokerStars, GameFormat::Cash, bb);
+    let h_ai = build_hand_3bet_h2n15bb_allin(902, 1_700_500_300, bb);
+    // Keep clippy/compiler happy if mut not needed
+    let _ = &mut non_raising_raise;
+
+    db.ingest_hands(
+        "regs.txt",
+        vec![non_raising_raise, synth_fold_hand, h_srp, h_ai],
+        vec![],
+    )
+    .expect("ingest");
+
+    let reg = canonical_pack();
+    let short_pid = db
+        .resolve_player_id(Room::PokerStars, "ShortRaiser")
+        .unwrap()
+        .unwrap();
+    let q_plain = QueryFilter::new();
+    let q_start_eff = QueryFilter::new().with_stack_filter(StackFilter::between(
+        StackBasis::StartingEffStack,
+        Some(1.0),
+        Some(200.0),
+    ));
+
+    // 1. Non-raising preflop Raise: `CoreStatAcc` (popup) & `CompactFreqAcc` MUST match full `StatEngine::compute` on PFR!
+    let pfr_ids = ["HANDS", "VPIP", "PFR"];
+    let full_short =
+        StatEngine::compute(&db, &reg, &Subject::SinglePlayer(short_pid), &q_plain, &pfr_ids)
+            .unwrap();
+    let popup_short = StatEngine::compute_popup_cancellable_with_cache(
+        &db,
+        &reg,
+        &Subject::SinglePlayer(short_pid),
+        &q_plain,
+        &pfr_ids,
+        &|| false,
+        None,
+    )
+    .unwrap();
+    assert_stat_results_exact("non_raising_raise_popup", &full_short, &popup_short, false);
+    let mut compact_pp = StatEngine::compute_per_player_compact_cancellable(
+        &db,
+        &reg,
+        &q_plain,
+        &pfr_ids,
+        0,
+        None,
+        &|| false,
+    )
+    .unwrap()
+    .expect("compact");
+    let mut cbuf = Vec::new();
+    assert!(compact_pp.take_player_cells(short_pid, &mut cbuf));
+    assert_eq!(cbuf[2].actions, full_short["PFR"].actions, "compact PFR must match VM");
+    assert_eq!(cbuf[2].opps, full_short["PFR"].opps, "compact PFR opps must match VM");
+
+    // 2. Mixed `compute_multi_subject_cancellable`: Query 0 (no stack filter) + Query 1 (`StartingEffStack`)
+    // Test BOTH `HANDS`-only (`batch.needs_replay == false`) AND `HANDS + VPIP + PFR` (`max_street == 0`)!
+    for stat_set in [&["HANDS"][..], &["HANDS", "VPIP", "PFR"][..]] {
+        let ref0 = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_plain, stat_set).unwrap();
+        let ref1 =
+            StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_start_eff, stat_set).unwrap();
+        let ms = StatEngine::compute_multi_subject_cancellable(
+            &db,
+            &reg,
+            &[
+                MultiSubjectQuery {
+                    subject: &Subject::AllPlayers,
+                    filter: &q_plain,
+                },
+                MultiSubjectQuery {
+                    subject: &Subject::AllPlayers,
+                    filter: &q_start_eff,
+                },
+            ],
+            stat_set,
+            &|| false,
+        )
+        .unwrap();
+        assert_stat_results_exact(&format!("mixed_ms_q0/{stat_set:?}"), &ref0, &ms[0], true);
+        assert_stat_results_exact(&format!("mixed_ms_q1/{stat_set:?}"), &ref1, &ms[1], true);
+    }
+
+    // 3. `SYNTHESIZED_FOLD` + sidecar (`decisions_hot.bin + decisions_num.bin`) exact `ev_from_street[0..4]` parity!
+    let sf_ids = ["HANDS", "VPIP", "PFR", "WTSD", "WWSF"];
+    let cold_sf = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_plain, &sf_ids).unwrap();
+    ensure_decisions_sidecars_cancellable(&db, true, &|| false).expect("build sidecar");
+    let idx_sf = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_plain, &sf_ids).unwrap();
+    assert_stat_results_exact("synthesized_fold_sidecar_parity", &cold_sf, &idx_sf, true);
 }

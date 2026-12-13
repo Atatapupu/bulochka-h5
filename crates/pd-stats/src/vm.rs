@@ -7334,6 +7334,18 @@ pub(crate) fn next_fired_epoch(epoch: &mut u32, fired: &mut [u32], line_cache: &
     *epoch
 }
 
+#[inline]
+pub(crate) fn slice_block_events<'a>(
+    ev_buf: &'a [EventV2Rec],
+    ev_len: usize,
+    base_ev_off: u64,
+    hand: &HandRec,
+) -> Option<&'a [EventV2Rec]> {
+    let rs = hand.event_offset.checked_sub(base_ev_off)? as usize;
+    let re = rs.checked_add(hand.event_count as usize)?;
+    ev_buf.get(..ev_len)?.get(rs..re)
+}
+
 /// Reusable sparse-to-dense event block reader with 64-block v2 super-chunk caching.
 pub(crate) struct EventSuperchunkCursor<'a> {
     seg: &'a SegmentReader,
@@ -7342,6 +7354,7 @@ pub(crate) struct EventSuperchunkCursor<'a> {
     super_window: Option<(usize, usize, u64, usize)>,
     ev_raw_buf: Vec<u8>,
     ev_buf: Vec<EventV2Rec>,
+    fallback_evs: Vec<EventV2Rec>,
 }
 
 impl<'a> EventSuperchunkCursor<'a> {
@@ -7354,6 +7367,7 @@ impl<'a> EventSuperchunkCursor<'a> {
             super_window: None,
             ev_raw_buf: Vec::new(),
             ev_buf: Vec::new(),
+            fallback_evs: Vec::new(),
         }
     }
 
@@ -7419,9 +7433,11 @@ impl<'a> EventSuperchunkCursor<'a> {
             self.cur_blk = loaded.map(|(_, _, boff, len)| (b_idx, boff, len));
         }
         if let Some((_, boff, elen)) = self.cur_blk {
-            let rs = hand.event_offset.saturating_sub(boff) as usize;
-            let re = rs.saturating_add(hand.event_count as usize);
-            Ok(self.ev_buf[..elen].get(rs..re).unwrap_or(&[]))
+            if let Some(slice) = slice_block_events(&self.ev_buf, elen, boff, hand) {
+                return Ok(slice);
+            }
+            self.fallback_evs = self.seg.read_hand_events(hand)?;
+            Ok(&self.fallback_evs)
         } else {
             Ok(&[])
         }
@@ -10820,7 +10836,12 @@ pub(crate) fn exact_preflop_flags_without_replay(
     hand: &HandRec,
     player: &PlayerHandRec,
     needs_saw_flop: bool,
+    needs_pfr: bool,
 ) -> Option<(bool, bool, bool, bool)> {
+    // `replay_events_core` skips seat_idx >= 16 completely (`acted_pre = vpip = pfr = false`).
+    if player.seat_idx >= 16 {
+        return None;
+    }
     let pf = player.preflop_flags;
     let saw_flop = if (pf & pf_flags::SAW_FLOP) != 0 {
         true
@@ -10831,24 +10852,32 @@ pub(crate) fn exact_preflop_flags_without_replay(
         // `replay_events_core` sets `saw_flop = true` for non-folded seats. Fall back to replay.
         return None;
     };
+    if hand.event_count == 0 {
+        return Some((false, false, false, saw_flop));
+    }
     let vpip = (pf & pf_flags::VPIP) != 0;
     let pfr = (pf & pf_flags::PFR) != 0;
+    // A non-raising preflop `ActionKind::Raise` (`new_street_bet <= current_bet`) leaves `pf_flags::PFR`
+    // unset in canonicalization while `replay_events_core` sets `scratch.pfr = true`. Fall back to
+    // event replay whenever a batch queries `PFR` and `vpip && !pfr`!
+    if needs_pfr && vpip && !pfr {
+        return None;
+    }
     if (pf & PF_ACTED_PRE_VPIP_CERTAIN) != 0 {
         return Some((true, vpip, pfr, saw_flop));
     }
     if (pf & pf_flags::BB_WALK) != 0 {
         return Some((false, false, false, saw_flop));
     }
-    if hand.event_count == 0 {
-        return Some((false, false, false, saw_flop));
-    }
     if (pf & PF_ACTED_PRE_OPP_CERTAIN) != 0
         && (pf & pf_flags::HAD_ALLIN) == 0
+        && (pf & pf_flags::DEAD_SB_HAND) == 0
         && player.starting_stack
             > hand
                 .bb_units
-                .saturating_add(hand.ante_units)
-                .saturating_add(hand.straddle_units)
+                .saturating_mul(3)
+                .saturating_add(hand.ante_units.saturating_mul(2))
+                .saturating_add(hand.straddle_units.saturating_mul(2))
                 .max(0)
     {
         return Some((true, vpip, pfr, saw_flop));
@@ -11078,7 +11107,25 @@ pub(crate) struct EvalState {
     pub dec_epoch: u32,
 }
 
+thread_local! {
+    static LEGACY_EVAL_STATE: std::cell::RefCell<EvalState> =
+        std::cell::RefCell::new(EvalState::empty());
+}
+
 impl EvalState {
+    pub fn empty() -> Self {
+        Self {
+            fired: Vec::new(),
+            line_cache: Vec::new(),
+            curr_line_cache: Vec::new(),
+            group_fired_opp: Vec::new(),
+            group_fired_act: Vec::new(),
+            group_opps: Vec::new(),
+            epoch: 0,
+            dec_epoch: 0,
+        }
+    }
+
     pub fn new(batch: &CompiledBatch) -> Self {
         let n_groups = batch.opp_group_spans.len();
         Self {
@@ -11090,6 +11137,29 @@ impl EvalState {
             group_opps: vec![0u64; n_groups],
             epoch: 0,
             dec_epoch: 0,
+        }
+    }
+
+    /// Resize internal scratch vectors to fit `batch` with zero allocations once warmed.
+    #[inline]
+    pub fn ensure_for(&mut self, batch: &CompiledBatch) {
+        let n_stats = batch.stats.len();
+        if self.fired.len() < n_stats {
+            self.fired.resize(n_stats, 0);
+        }
+        let n_lines = batch.cached_lines.len();
+        if self.line_cache.len() < n_lines {
+            self.line_cache.resize(n_lines, 0);
+        }
+        let n_curr = batch.cached_curr_lines.len();
+        if self.curr_line_cache.len() < n_curr {
+            self.curr_line_cache.resize(n_curr, 0);
+        }
+        let n_groups = batch.opp_group_spans.len();
+        if self.group_fired_opp.len() < n_groups {
+            self.group_fired_opp.resize(n_groups, 0);
+            self.group_fired_act.resize(n_groups, 0);
+            self.group_opps.resize(n_groups, 0);
         }
     }
 
@@ -11159,6 +11229,8 @@ pub(crate) struct CompiledBatch {
     pub only_acted_pre_vpip_pfr: bool,
     /// True when `only_acted_pre_vpip_pfr` AND some stat checks `HTAG_SAW_FLOP` / `HTAG_WTSD`.
     pub acted_pre_needs_saw_flop: bool,
+    /// True when `only_acted_pre_vpip_pfr` AND some stat checks `HTAG_PFR`.
+    pub acted_pre_needs_pfr: bool,
     /// Sidecar compatibility flags computed at compile time.
     pub sidecar_all_hand_exact: bool,
     pub sidecar_all_dec_tag_exact: bool,
@@ -11249,6 +11321,7 @@ impl CompiledBatch {
         let mut all_hand_exact_flags = min_max_street == 0 && !defs.is_empty();
         let mut only_acted_pre_vpip_pfr = min_max_street == 0 && !defs.is_empty();
         let mut acted_pre_needs_saw_flop = false;
+        let mut acted_pre_needs_pfr = false;
         let mut sidecar_all_hand_exact = min_max_street == 0;
         let mut sidecar_all_dec_tag_exact = min_max_street == 0;
         let mut sidecar_all_dec_num_supported = min_max_street == 0;
@@ -11503,6 +11576,9 @@ impl CompiledBatch {
                     }
                     if (all_htags & (HTAG_SAW_FLOP | HTAG_WTSD)) != 0 {
                         acted_pre_needs_saw_flop = true;
+                    }
+                    if (all_htags & HTAG_PFR) != 0 {
+                        acted_pre_needs_pfr = true;
                     }
                 }
                 let h_st = hand_pred_max_street(&def.opp)
@@ -11881,6 +11957,7 @@ impl CompiledBatch {
             simple_hand_flags_only: all_hand_exact_flags && !has_any_dec_stat,
             only_acted_pre_vpip_pfr: only_acted_pre_vpip_pfr && !has_any_dec_stat,
             acted_pre_needs_saw_flop,
+            acted_pre_needs_pfr,
             sidecar_all_hand_exact,
             sidecar_all_dec_tag_exact,
             sidecar_all_dec_num_supported,
@@ -11923,7 +12000,6 @@ impl CompiledBatch {
         }
         if self.sidecar_all_dec_tag_exact
             && !global_filter.has_decision_stack_filter()
-            && !A::NEEDS_EV
             && !A::NEEDS_EXTENDED
         {
             return SidecarExecMode::HotDecisionsOnly;
@@ -11991,8 +12067,13 @@ impl CompiledBatch {
         if !A::NEEDS_EXTENDED
             && self.only_acted_pre_vpip_pfr
             && !global_filter.has_any_stack_filter
-            && exact_preflop_flags_without_replay(hand, player, self.acted_pre_needs_saw_flop)
-                .is_some()
+            && exact_preflop_flags_without_replay(
+                hand,
+                player,
+                self.acted_pre_needs_saw_flop,
+                self.acted_pre_needs_pfr,
+            )
+            .is_some()
         {
             return false;
         }
@@ -12003,6 +12084,7 @@ impl CompiledBatch {
     }
 
     /// Evaluate a single hand for `player` using legacy scratch/slice buffers (used by `pot_report.rs`, `drilldown.rs` & unit tests).
+    /// Reuses a thread-local `EvalState` so WS3 callers incur ZERO per-hand heap allocations.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     pub fn eval_hand_into(
@@ -12016,9 +12098,32 @@ impl CompiledBatch {
         _fired_epoch: u32,
         accs: &mut [StatAccumulator],
     ) {
-        let mut state = EvalState::new(self);
-        self.eval_hand_into_fast(hand, player, events, global_filter, scratch, &mut state, accs);
-        state.flush_group_opps_into(self, accs);
+        if !global_filter.matches_hand(hand, player) {
+            return;
+        }
+        let need_replay = self.hand_needs_replay_for_hand(hand, player, global_filter);
+        if !need_replay && self.hand_hot.is_empty() {
+            return;
+        }
+        if need_replay {
+            let opts = self.replay_opts_for_filter(global_filter);
+            scratch.replay_with_opts(hand, player, events, opts);
+        } else {
+            scratch.reset_for_no_replay(player);
+        }
+        LEGACY_EVAL_STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.ensure_for(self);
+            self.eval_replayed_hand_into_fast(
+                hand,
+                player,
+                global_filter,
+                scratch,
+                &mut state,
+                accs,
+                false,
+            );
+        });
     }
 
     #[inline]
@@ -12035,9 +12140,32 @@ impl CompiledBatch {
         _fired_epoch: u32,
         accs: &mut [StatAccumulator],
     ) {
-        let mut state = EvalState::new(self);
-        self.eval_hand_into_fast(hand, player, events, global_filter, scratch, &mut state, accs);
-        state.flush_group_opps_into(self, accs);
+        if !global_filter.matches_hand(hand, player) {
+            return;
+        }
+        let need_replay = self.hand_needs_replay_for_hand(hand, player, global_filter);
+        if !need_replay && self.hand_hot.is_empty() {
+            return;
+        }
+        if need_replay {
+            let opts = self.replay_opts_for_filter(global_filter);
+            scratch.replay_with_opts(hand, player, events, opts);
+        } else {
+            scratch.reset_for_no_replay(player);
+        }
+        LEGACY_EVAL_STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.ensure_for(self);
+            self.eval_replayed_hand_into_fast(
+                hand,
+                player,
+                global_filter,
+                scratch,
+                &mut state,
+                accs,
+                false,
+            );
+        });
     }
 
     #[inline]
@@ -12053,16 +12181,19 @@ impl CompiledBatch {
         _fired_epoch: u32,
         accs: &mut [StatAccumulator],
     ) {
-        let mut state = EvalState::new(self);
-        self.eval_replayed_hand_into_fast(
-            hand,
-            player,
-            global_filter,
-            scratch,
-            &mut state,
-            accs,
-            false,
-        );
+        LEGACY_EVAL_STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            state.ensure_for(self);
+            self.eval_replayed_hand_into_fast(
+                hand,
+                player,
+                global_filter,
+                scratch,
+                &mut state,
+                accs,
+                false,
+            );
+        });
     }
 
     /// Fast-path evaluation for a single seat using a pre-allocated worker `EvalState`
@@ -12083,9 +12214,12 @@ impl CompiledBatch {
             return;
         }
         if !A::NEEDS_EXTENDED && self.only_acted_pre_vpip_pfr && !global_filter.has_any_stack_filter {
-            if let Some((acted_pre, vpip, pfr, saw_flop)) =
-                exact_preflop_flags_without_replay(hand, player, self.acted_pre_needs_saw_flop)
-            {
+            if let Some((acted_pre, vpip, pfr, saw_flop)) = exact_preflop_flags_without_replay(
+                hand,
+                player,
+                self.acted_pre_needs_saw_flop,
+                self.acted_pre_needs_pfr,
+            ) {
                 scratch.reset_for_no_replay(player);
                 scratch.acted_pre = acted_pre;
                 scratch.vpip = vpip;
@@ -13088,6 +13222,7 @@ fn scan_one_pool_segment_superchunk<A: StatAccSink, F: Fn() -> bool + Sync>(
                     }
                     continue;
                 }
+                let fallback_evs: Vec<EventV2Rec>;
                 let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                     &[]
                 } else if !is_v2 {
@@ -13110,9 +13245,12 @@ fn scan_one_pool_segment_superchunk<A: StatAccSink, F: Fn() -> bool + Sync>(
                         }
                         blk_loaded = true;
                     }
-                    let rs = hand.event_offset.saturating_sub(base_ev_off) as usize;
-                    let re = rs.saturating_add(hand.event_count as usize);
-                    ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
+                    if let Some(s) = slice_block_events(ev_buf, ev_len, base_ev_off, hand) {
+                        s
+                    } else {
+                        fallback_evs = seg.read_hand_events(hand)?;
+                        &fallback_evs
+                    }
                 };
                 eval_hand_targets_into_fast(
                     batch,
@@ -13205,95 +13343,89 @@ where
         || pre_board != 0
         || (pre_pos_mask != 0 && pre_pos_mask.count_ones() <= 2);
 
-    // Path 0: Zero-copy pre-replayed sidecar fast-path when all segments have valid sidecars
-    // (or per-segment hybrid inside Path 1 / 2 / 3A below).
-    if sidecar_mode != SidecarExecMode::FullReplay && live_segs.len() >= 2 {
-        let all_have_sidecar = live_segs.iter().all(|s| {
-            crate::decisions_sidecar::SegmentDecisionsSidecar::open(
-                s,
-                sidecar_mode == SidecarExecMode::HotDecisionsPlusNumeric,
-            )
-            .is_some()
-        });
-        if all_have_sidecar {
-            return stats_pool().install(|| {
-                live_segs
-                    .par_iter()
-                    .try_fold(
-                        || (vec![A::default(); n_stats], EvalState::new(batch)),
-                        |(mut accs, mut state), &seg| -> Result<_> {
-                            if poll_cancel(cancel_flag, is_cancelled) {
-                                return Err(StatsError::Cancelled);
-                            }
-                            let used = crate::decisions_sidecar::try_eval_pool_segment_from_sidecar(
+    // Path 0: Zero-copy pre-replayed sidecar fast-path (single cheap stat probe on live_segs[0],
+    // zero double open/mmap/munmap; per-segment fallback inside par_iter if any segment lacks sidecar).
+    if sidecar_mode != SidecarExecMode::FullReplay
+        && live_segs.len() >= 2
+        && crate::decisions_sidecar::has_sidecar_files_for_mode::<A>(live_segs[0], sidecar_mode)
+    {
+        return stats_pool().install(|| {
+            live_segs
+                .par_iter()
+                .try_fold(
+                    || (vec![A::default(); n_stats], EvalState::new(batch)),
+                    |(mut accs, mut state), &seg| -> Result<_> {
+                        if poll_cancel(cancel_flag, is_cancelled) {
+                            return Err(StatsError::Cancelled);
+                        }
+                        let used = crate::decisions_sidecar::try_eval_pool_segment_from_sidecar(
+                            seg,
+                            batch,
+                            sidecar_mode,
+                            global_filter,
+                            has_tombstones,
+                            tombstoned,
+                            pre_pf,
+                            pre_board,
+                            cancel_flag,
+                            is_cancelled,
+                            &mut state,
+                            &mut accs,
+                        )?;
+                        if !used {
+                            let mut multi = MultiSeatScratch::new();
+                            let mut blk_buf = Vec::new();
+                            let mut raw_chunk = Vec::new();
+                            let mut hop = Vec::new();
+                            let mut hc = Vec::new();
+                            let mut ov = Vec::new();
+                            let mut er = Vec::new();
+                            let mut eb = Vec::new();
+                            scan_one_pool_segment_superchunk(
                                 seg,
                                 batch,
-                                sidecar_mode,
                                 global_filter,
+                                &overlays,
                                 has_tombstones,
                                 tombstoned,
+                                apply_overlays,
                                 pre_pf,
                                 pre_board,
+                                pre_pos_mask,
+                                replay_opts,
                                 cancel_flag,
                                 is_cancelled,
+                                &mut multi,
                                 &mut state,
+                                &mut blk_buf,
+                                &mut raw_chunk,
+                                &mut hop,
+                                &mut hc,
+                                &mut ov,
+                                &mut er,
+                                &mut eb,
                                 &mut accs,
                             )?;
-                            if !used {
-                                let mut multi = MultiSeatScratch::new();
-                                let mut blk_buf = Vec::new();
-                                let mut raw_chunk = Vec::new();
-                                let mut hop = Vec::new();
-                                let mut hc = Vec::new();
-                                let mut ov = Vec::new();
-                                let mut er = Vec::new();
-                                let mut eb = Vec::new();
-                                scan_one_pool_segment_superchunk(
-                                    seg,
-                                    batch,
-                                    global_filter,
-                                    &overlays,
-                                    has_tombstones,
-                                    tombstoned,
-                                    apply_overlays,
-                                    pre_pf,
-                                    pre_board,
-                                    pre_pos_mask,
-                                    replay_opts,
-                                    cancel_flag,
-                                    is_cancelled,
-                                    &mut multi,
-                                    &mut state,
-                                    &mut blk_buf,
-                                    &mut raw_chunk,
-                                    &mut hop,
-                                    &mut hc,
-                                    &mut ov,
-                                    &mut er,
-                                    &mut eb,
-                                    &mut accs,
-                                )?;
-                            }
-                            Ok((accs, state))
-                        },
-                    )
-                    .map(|res| {
-                        res.map(|(mut accs, mut state)| {
-                            state.flush_group_opps_into(batch, &mut accs);
-                            accs
-                        })
+                        }
+                        Ok((accs, state))
+                    },
+                )
+                .map(|res| {
+                    res.map(|(mut accs, mut state)| {
+                        state.flush_group_opps_into(batch, &mut accs);
+                        accs
                     })
-                    .try_reduce(
-                        || vec![A::default(); n_stats],
-                        |mut a, b| {
-                            for (dst, src) in a.iter_mut().zip(b.iter()) {
-                                dst.merge_from(src);
-                            }
-                            Ok(a)
-                        },
-                    )
-            });
-        }
+                })
+                .try_reduce(
+                    || vec![A::default(); n_stats],
+                    |mut a, b| {
+                        for (dst, src) in a.iter_mut().zip(b.iter()) {
+                            dst.merge_from(src);
+                        }
+                        Ok(a)
+                    },
+                )
+        });
     }
 
     // Path 1: Zero-replay queries (e.g. HANDS / BB_PER_100 / EV_BB_PER_100) using 64-block bulk reader.
@@ -13950,6 +14082,7 @@ where
                                                     global_filter,
                                                 )
                                             });
+                                            let fallback_evs: Vec<EventV2Rec>;
                                             let ev_slice: &[EventV2Rec] =
                                                 if !any_needs_replay || hand.event_count == 0 {
                                                     &[]
@@ -13976,13 +14109,17 @@ where
                                                         }
                                                         blk_loaded = true;
                                                     }
-                                                    let rs = hand
-                                                        .event_offset
-                                                        .saturating_sub(base_ev_off)
-                                                        as usize;
-                                                    let re =
-                                                        rs.saturating_add(hand.event_count as usize);
-                                                    ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
+                                                    if let Some(s) = slice_block_events(
+                                                        &ev_buf,
+                                                        ev_len,
+                                                        base_ev_off,
+                                                        hand,
+                                                    ) {
+                                                        s
+                                                    } else {
+                                                        fallback_evs = seg.read_hand_events(hand)?;
+                                                        &fallback_evs
+                                                    }
                                                 };
                                             eval_hand_targets_into_fast(
                                                 batch,
@@ -14654,7 +14791,7 @@ impl StatEngine {
                                                         }
                                                     }
                                                     let ev_slice = if batch
-                                                        .hand_needs_replay_for_hand(
+                                                        .hand_needs_replay_for_sink::<A>(
                                                             hand,
                                                             &rec,
                                                             &global_filter,
@@ -14733,7 +14870,7 @@ impl StatEngine {
                                                 continue;
                                             }
                                         }
-                                        let ev_slice = if batch.hand_needs_replay_for_hand(
+                                        let ev_slice = if batch.hand_needs_replay_for_sink::<A>(
                                             hand,
                                             &rec,
                                             &global_filter,
@@ -15384,6 +15521,7 @@ impl StatEngine {
                                                     &global_filter,
                                                 )
                                             });
+                                            let fallback_evs: Vec<EventV2Rec>;
                                             let ev_slice: &[EventV2Rec] =
                                                 if !any_needs_replay || hand.event_count == 0 {
                                                     &[]
@@ -15410,13 +15548,17 @@ impl StatEngine {
                                                         }
                                                         blk_loaded = true;
                                                     }
-                                                    let rs = hand
-                                                        .event_offset
-                                                        .saturating_sub(base_ev_off)
-                                                        as usize;
-                                                    let re =
-                                                        rs.saturating_add(hand.event_count as usize);
-                                                    ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
+                                                    if let Some(s) = slice_block_events(
+                                                        &ev_buf,
+                                                        ev_len,
+                                                        base_ev_off,
+                                                        hand,
+                                                    ) {
+                                                        s
+                                                    } else {
+                                                        fallback_evs = seg.read_hand_events(hand)?;
+                                                        &fallback_evs
+                                                    }
                                                 };
 
                                             if targets.len() >= 2
@@ -16064,6 +16206,7 @@ impl StatEngine {
                                                 &global_filter,
                                             )
                                         });
+                                        let fallback_evs: Vec<EventV2Rec>;
                                         let ev_slice: &[EventV2Rec] =
                                             if !any_needs_replay || hand.event_count == 0 {
                                                 &[]
@@ -16090,13 +16233,17 @@ impl StatEngine {
                                                     }
                                                     blk_loaded = true;
                                                 }
-                                                let rs = hand
-                                                    .event_offset
-                                                    .saturating_sub(base_ev_off)
-                                                    as usize;
-                                                let re =
-                                                    rs.saturating_add(hand.event_count as usize);
-                                                ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
+                                                if let Some(s) = slice_block_events(
+                                                    &ev_buf,
+                                                    ev_len,
+                                                    base_ev_off,
+                                                    hand,
+                                                ) {
+                                                    s
+                                                } else {
+                                                    fallback_evs = seg.read_hand_events(hand)?;
+                                                    &fallback_evs
+                                                }
                                             };
 
                                         if batch.simple_hand_flags_only
@@ -16154,6 +16301,7 @@ impl StatEngine {
                                                             hand,
                                                             rec,
                                                             batch.acted_pre_needs_saw_flop,
+                                                            batch.acted_pre_needs_pfr,
                                                         )
                                                     {
                                                         multi.scratch.reset_for_no_replay(rec);
@@ -16731,6 +16879,7 @@ impl StatEngine {
                                         let hand = &hands[hi];
                                         let any_needs_replay = batch.needs_replay
                                             || router.any_decision_stack_filter;
+                                        let fallback_evs: Vec<EventV2Rec>;
                                         let ev_slice: &[EventV2Rec] =
                                             if !any_needs_replay || hand.event_count == 0 {
                                                 &[]
@@ -16757,13 +16906,17 @@ impl StatEngine {
                                                     }
                                                     blk_loaded = true;
                                                 }
-                                                let rs = hand
-                                                    .event_offset
-                                                    .saturating_sub(base_ev_off)
-                                                    as usize;
-                                                let re =
-                                                    rs.saturating_add(hand.event_count as usize);
-                                                ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
+                                                if let Some(s) = slice_block_events(
+                                                    &ev_buf,
+                                                    ev_len,
+                                                    base_ev_off,
+                                                    hand,
+                                                ) {
+                                                    s
+                                                } else {
+                                                    fallback_evs = seg.read_hand_events(hand)?;
+                                                    &fallback_evs
+                                                }
                                             };
 
                                         if targets.len() >= 2
@@ -16774,6 +16927,7 @@ impl StatEngine {
                                                 replay_opts,
                                             )
                                         {
+                                            let mut aux_scratch: Option<HandScratch> = None;
                                             for rec in targets {
                                                 router.match_queries(
                                                     hand,
@@ -16783,31 +16937,41 @@ impl StatEngine {
                                                 );
                                                 for &qi in &matched_q {
                                                     let cf = &router.compiled_filters[qi as usize];
-                                                    let need_st_mask = !cf.has_decision_stack_filter()
-                                                        && replay_opts.max_street > batch.replay_opts.max_street
-                                                        && ev_slice
-                                                            .iter()
-                                                            .any(|e| e.street <= 3 && e.street > batch.replay_opts.max_street);
-                                                    if need_st_mask {
-                                                        multi.with_seat_scratch_mut(
-                                                            rec.seat_idx,
-                                                            replay_opts.need_after_hero_fold,
-                                                            |sc| {
-                                                                let saved = sc.hero_net_invested_at_street;
-                                                                for k in (batch.replay_opts.max_street as usize + 1)..4 {
-                                                                    sc.hero_net_invested_at_street[k] = 0;
-                                                                }
-                                                                batch.eval_replayed_hand_into_fast(
-                                                                    hand,
-                                                                    rec,
-                                                                    cf,
-                                                                    sc,
-                                                                    &mut state,
-                                                                    &mut accs_q[qi as usize],
-                                                                    false,
-                                                                );
-                                                                sc.hero_net_invested_at_street = saved;
-                                                            },
+                                                    let q_opts = batch.replay_opts_for_filter(cf);
+                                                    let q_nr = batch.hand_needs_replay_for_hand(
+                                                        hand, rec, cf,
+                                                    );
+                                                    if !q_nr {
+                                                        let sc = aux_scratch
+                                                            .get_or_insert_with(HandScratch::new);
+                                                        sc.reset_for_no_replay(rec);
+                                                        batch.eval_replayed_hand_into_fast(
+                                                            hand,
+                                                            rec,
+                                                            cf,
+                                                            sc,
+                                                            &mut state,
+                                                            &mut accs_q[qi as usize],
+                                                            false,
+                                                        );
+                                                    } else if replay_opts.max_street
+                                                        != q_opts.max_street
+                                                        || replay_opts.need_after_hero_fold
+                                                            != q_opts.need_after_hero_fold
+                                                    {
+                                                        let sc = aux_scratch
+                                                            .get_or_insert_with(HandScratch::new);
+                                                        sc.replay_with_opts(
+                                                            hand, rec, ev_slice, q_opts,
+                                                        );
+                                                        batch.eval_replayed_hand_into_fast(
+                                                            hand,
+                                                            rec,
+                                                            cf,
+                                                            sc,
+                                                            &mut state,
+                                                            &mut accs_q[qi as usize],
+                                                            false,
                                                         );
                                                     } else {
                                                         multi.eval_seat_into_fast(
@@ -16815,7 +16979,7 @@ impl StatEngine {
                                                             hand,
                                                             rec,
                                                             cf,
-                                                            replay_opts.need_after_hero_fold,
+                                                            q_opts.need_after_hero_fold,
                                                             &mut state,
                                                             &mut accs_q[qi as usize],
                                                             false,
@@ -16824,6 +16988,7 @@ impl StatEngine {
                                                 }
                                             }
                                         } else {
+                                            let mut aux_scratch: Option<HandScratch> = None;
                                             for rec in targets {
                                                 router.match_queries(
                                                     hand,
@@ -16852,15 +17017,55 @@ impl StatEngine {
                                                     multi.scratch.reset_for_no_replay(rec);
                                                 }
                                                 for &qi in &matched_q {
-                                                    batch.eval_replayed_hand_into_fast(
-                                                        hand,
-                                                        rec,
-                                                        &router.compiled_filters[qi as usize],
-                                                        &multi.scratch,
-                                                        &mut state,
-                                                        &mut accs_q[qi as usize],
-                                                        false,
+                                                    let cf = &router.compiled_filters[qi as usize];
+                                                    let q_opts = batch.replay_opts_for_filter(cf);
+                                                    let q_nr = batch.hand_needs_replay_for_hand(
+                                                        hand, rec, cf,
                                                     );
+                                                    if !q_nr && any_nr {
+                                                        let sc = aux_scratch
+                                                            .get_or_insert_with(HandScratch::new);
+                                                        sc.reset_for_no_replay(rec);
+                                                        batch.eval_replayed_hand_into_fast(
+                                                            hand,
+                                                            rec,
+                                                            cf,
+                                                            sc,
+                                                            &mut state,
+                                                            &mut accs_q[qi as usize],
+                                                            false,
+                                                        );
+                                                    } else if q_nr
+                                                        && (replay_opts.max_street
+                                                            != q_opts.max_street
+                                                            || replay_opts.need_after_hero_fold
+                                                                != q_opts.need_after_hero_fold)
+                                                    {
+                                                        let sc = aux_scratch
+                                                            .get_or_insert_with(HandScratch::new);
+                                                        sc.replay_with_opts(
+                                                            hand, rec, ev_slice, q_opts,
+                                                        );
+                                                        batch.eval_replayed_hand_into_fast(
+                                                            hand,
+                                                            rec,
+                                                            cf,
+                                                            sc,
+                                                            &mut state,
+                                                            &mut accs_q[qi as usize],
+                                                            false,
+                                                        );
+                                                    } else {
+                                                        batch.eval_replayed_hand_into_fast(
+                                                            hand,
+                                                            rec,
+                                                            cf,
+                                                            &multi.scratch,
+                                                            &mut state,
+                                                            &mut accs_q[qi as usize],
+                                                            false,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }
@@ -16905,16 +17110,50 @@ impl StatEngine {
                                     } else {
                                         multi.scratch.reset_for_no_replay(rec);
                                     }
+                                    let mut aux_scratch: Option<HandScratch> = None;
                                     for &qi in &matched_q {
-                                        batch.eval_replayed_hand_into_fast(
-                                            hand,
-                                            rec,
-                                            &router.compiled_filters[qi as usize],
-                                            &multi.scratch,
-                                            &mut state,
-                                            &mut accs_q[qi as usize],
-                                            false,
-                                        );
+                                        let cf = &router.compiled_filters[qi as usize];
+                                        let q_opts = batch.replay_opts_for_filter(cf);
+                                        let q_nr = batch.hand_needs_replay_for_hand(hand, rec, cf);
+                                        if !q_nr && any_nr {
+                                            let sc = aux_scratch.get_or_insert_with(HandScratch::new);
+                                            sc.reset_for_no_replay(rec);
+                                            batch.eval_replayed_hand_into_fast(
+                                                hand,
+                                                rec,
+                                                cf,
+                                                sc,
+                                                &mut state,
+                                                &mut accs_q[qi as usize],
+                                                false,
+                                            );
+                                        } else if q_nr
+                                            && (replay_opts.max_street != q_opts.max_street
+                                                || replay_opts.need_after_hero_fold
+                                                    != q_opts.need_after_hero_fold)
+                                        {
+                                            let sc = aux_scratch.get_or_insert_with(HandScratch::new);
+                                            sc.replay_with_opts(hand, rec, ev_slice, q_opts);
+                                            batch.eval_replayed_hand_into_fast(
+                                                hand,
+                                                rec,
+                                                cf,
+                                                sc,
+                                                &mut state,
+                                                &mut accs_q[qi as usize],
+                                                false,
+                                            );
+                                        } else {
+                                            batch.eval_replayed_hand_into_fast(
+                                                hand,
+                                                rec,
+                                                cf,
+                                                &multi.scratch,
+                                                &mut state,
+                                                &mut accs_q[qi as usize],
+                                                false,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -17222,5 +17461,50 @@ fn eval_ast(
                 eval_ast(else_branch, registry, results, cache, visiting)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ws2_vm_unit_tests {
+    use super::*;
+
+    #[test]
+    fn exact_preflop_flags_without_replay_guards_seat16_empty_events_pfr_and_dead_sb() {
+        let mut hand: HandRec = bytemuck::Zeroable::zeroed();
+        hand.bb_units = 10_000;
+        hand.event_count = 6;
+        let mut p = ZERO_PLAYER_HAND_REC;
+        p.starting_stack = 1_000_000;
+        p.preflop_flags = pf_flags::VPIP | pf_flags::SAW_FLOP;
+
+        // 1. seat_idx >= 16 must fall back (`None`), never return `acted_pre = true`
+        p.seat_idx = 16;
+        assert_eq!(exact_preflop_flags_without_replay(&hand, &p, true, false), None);
+
+        // 2. event_count == 0 with pf_flags::VPIP must return `(false, false, false, true)` (NOT acted_pre=true!)
+        p.seat_idx = 1;
+        hand.event_count = 0;
+        assert_eq!(
+            exact_preflop_flags_without_replay(&hand, &p, true, false),
+            Some((false, false, false, true))
+        );
+
+        // 3. `needs_pfr && vpip && !pfr` must fall back (`None`) so non-raising preflop Raise matches VM replay
+        hand.event_count = 6;
+        assert_eq!(exact_preflop_flags_without_replay(&hand, &p, false, true), None);
+        // Without `needs_pfr`, VPIP-only query still takes zero-replay exact fast path
+        assert_eq!(
+            exact_preflop_flags_without_replay(&hand, &p, false, false),
+            Some((true, true, false, true))
+        );
+
+        // 4. `DEAD_SB_HAND` on opp-only flag must fall back (`None`)
+        p.preflop_flags = pf_flags::RFI_OPP | pf_flags::DEAD_SB_HAND;
+        assert_eq!(exact_preflop_flags_without_replay(&hand, &p, false, false), None);
+        p.preflop_flags = pf_flags::RFI_OPP;
+        assert_eq!(
+            exact_preflop_flags_without_replay(&hand, &p, false, false),
+            Some((true, false, false, false))
+        );
     }
 }

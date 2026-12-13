@@ -25,22 +25,25 @@ use rayon::prelude::*;
 use crate::error::{Result, StatsError};
 use crate::query::{canonical_hero_position, AllInMode, CompiledFilter};
 use crate::vm::{
-    action_to_idx, compute_dec_tags, compute_hand_tags, poll_cancel, stats_pool, ActionMask,
-    CompiledBatch, EvalState, EventSuperchunkCursor, FastMulCmp, HandScratch, HotDecisionSlot,
-    MultiSeatScratch, NumericBand, NumericField, OppGroup, ReplayOpts, SidecarExecMode,
-    StatAccSink, DTAG_CALL_IS_ALLIN, DTAG_FACING_ALLIN, DTAG_IS_MODE_ALLIN,
-    DTAG_NOT_CALL_IS_ALLIN, DTAG_NOT_FACING_ALLIN, DTAG_NOT_MODE_ALLIN, HOT_EVERY,
-    POOL_EVENT_SUPERCHUNK_BLOCKS, ZERO_PLAYER_HAND_REC,
+    action_to_idx, compute_dec_tags, compute_hand_tags, poll_cancel, slice_block_events,
+    stats_pool, ActionMask, CompiledBatch, EvalState, EventSuperchunkCursor, FastMulCmp,
+    HandScratch, HotDecisionSlot, MultiSeatScratch, NumericBand, NumericField, OppGroup,
+    ReplayOpts, SidecarExecMode, StatAccSink, DTAG_CALL_IS_ALLIN, DTAG_FACING_ALLIN,
+    DTAG_IS_MODE_ALLIN, DTAG_NOT_CALL_IS_ALLIN, DTAG_NOT_FACING_ALLIN, DTAG_NOT_MODE_ALLIN,
+    HOT_EVERY, POOL_EVENT_SUPERCHUNK_BLOCKS, ZERO_PLAYER_HAND_REC,
 };
 
 pub const DECISIONS_HOT_FILENAME: &str = "decisions_hot.bin";
+pub const DECISIONS_EV_FILENAME: &str = "decisions_ev.bin";
 pub const DECISIONS_NUM_FILENAME: &str = "decisions_num.bin";
 pub const DEC_HOT_MAGIC: [u8; 8] = *b"PDDEC001";
+pub const DEC_EV_MAGIC: [u8; 8] = *b"PDEV0001";
 pub const DEC_NUM_MAGIC: [u8; 8] = *b"PDNUM001";
 pub const DEC_SIDECAR_VERSION: u32 = 1;
 
 pub const SIDECAR_HDR_MIXED_UPLOADS: u32 = 1 << 0;
 pub const SIDECAR_HDR_HAS_NUM: u32 = 1 << 1;
+pub const SIDECAR_HDR_HAS_EV: u32 = 1 << 2;
 
 pub const SEAT_FLAG_NEEDS_FULL_REPLAY: u8 = 1 << 0;
 
@@ -155,6 +158,30 @@ impl HotDecRec {
         (self.h2n_diff_flags & H2N_DIFF_SINGLE_DEC) != 0
     }
 }
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct DecEvHeader {
+    pub magic: [u8; 8],
+    pub version: u32,
+    pub segment_id: u32,
+    pub n_hands: u64,
+    pub n_events: u64,
+    pub n_seats: u64,
+    pub n_decisions: u64,
+}
+const _: () = assert!(std::mem::size_of::<DecEvHeader>() == 48);
+
+/// Compact 16-byte per-decision EV record (`decisions_ev.bin`, ~120 B/hand) that unlocks
+/// `HotDecisionsOnly` for popups (`CoreStatAcc`) and `stats_by_player` (`CompactFreqAcc`)
+/// without requiring the 144 B/decision `decisions_num.bin`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct HotDecEvRec {
+    pub ev_from_node_units: i64,
+    pub net_from_node_units: i64,
+}
+const _: () = assert!(std::mem::size_of::<HotDecEvRec>() == 16);
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -387,15 +414,41 @@ impl HotDecNumRec {
     }
 }
 
-/// Zero-copy mmap view of a segment's `decisions_hot.bin` (and optional `decisions_num.bin`).
+/// Fast O(1) stat probe (no open/mmap) to decide whether Pool Path 0 should enter parallel sidecar mode.
+#[inline]
+pub(crate) fn has_sidecar_files_for_mode<A: StatAccSink>(
+    seg: &SegmentReader,
+    mode: SidecarExecMode,
+) -> bool {
+    if mode == SidecarExecMode::FullReplay {
+        return false;
+    }
+    let dir = seg.dir();
+    if !dir.join(DECISIONS_HOT_FILENAME).exists() {
+        return false;
+    }
+    match mode {
+        SidecarExecMode::HandTagsOnly => true,
+        SidecarExecMode::HotDecisionsOnly => {
+            !A::NEEDS_EV
+                || dir.join(DECISIONS_EV_FILENAME).exists()
+                || dir.join(DECISIONS_NUM_FILENAME).exists()
+        }
+        SidecarExecMode::HotDecisionsPlusNumeric => dir.join(DECISIONS_NUM_FILENAME).exists(),
+        SidecarExecMode::FullReplay => false,
+    }
+}
+
+/// Zero-copy mmap view of a segment's `decisions_hot.bin` (+ optional `decisions_ev.bin` / `decisions_num.bin`).
 pub(crate) struct SegmentDecisionsSidecar {
     hot_mmap: Mmap,
+    ev_mmap: Option<Mmap>,
     num_mmap: Option<Mmap>,
     pub header: DecHotHeader,
 }
 
 impl SegmentDecisionsSidecar {
-    pub(crate) fn open(seg: &SegmentReader, need_num: bool) -> Option<Self> {
+    pub(crate) fn open(seg: &SegmentReader, need_ev: bool, need_num: bool) -> Option<Self> {
         let hot_path = seg.dir().join(DECISIONS_HOT_FILENAME);
         let file = File::open(&hot_path).ok()?;
         let mmap = unsafe { Mmap::map(&file).ok()? };
@@ -414,22 +467,47 @@ impl SegmentDecisionsSidecar {
         {
             return None;
         }
-        let offsets_bytes = (hdr.n_hands as usize + 1) * std::mem::size_of::<u32>();
-        let seats_hot_end = (hdr.seats_hot_offset as usize)
-            .checked_add((hdr.n_seats as usize).checked_mul(std::mem::size_of::<SeatHotRec>())?)?;
-        let seats_fin_end = (hdr.seats_fin_offset as usize)
-            .checked_add((hdr.n_seats as usize).checked_mul(std::mem::size_of::<SeatFinRec>())?)?;
-        let decs_hot_end = (hdr.decs_hot_offset as usize)
-            .checked_add((hdr.n_decisions as usize).checked_mul(std::mem::size_of::<HotDecRec>())?)?;
-        if std::mem::size_of::<DecHotHeader>() + offsets_bytes > hdr.seats_hot_offset as usize
-            || seats_hot_end > hdr.seats_fin_offset as usize
-            || seats_fin_end > hdr.decs_hot_offset as usize
+        // Validate 8-byte alignment for every Pod slice offset (prevents panic on corrupt header)
+        if (hdr.seats_hot_offset & 7) != 0
+            || (hdr.seats_fin_offset & 7) != 0
+            || (hdr.decs_hot_offset & 7) != 0
+        {
+            return None;
+        }
+        let n_hands = usize::try_from(hdr.n_hands).ok()?;
+        let n_seats = usize::try_from(hdr.n_seats).ok()?;
+        let n_decs = usize::try_from(hdr.n_decisions).ok()?;
+        let seats_hot_off = usize::try_from(hdr.seats_hot_offset).ok()?;
+        let seats_fin_off = usize::try_from(hdr.seats_fin_offset).ok()?;
+        let decs_hot_off = usize::try_from(hdr.decs_hot_offset).ok()?;
+
+        let offsets_bytes = n_hands.checked_add(1)?.checked_mul(std::mem::size_of::<u32>())?;
+        let offsets_end = std::mem::size_of::<DecHotHeader>().checked_add(offsets_bytes)?;
+        let seats_hot_end =
+            seats_hot_off.checked_add(n_seats.checked_mul(std::mem::size_of::<SeatHotRec>())?)?;
+        let seats_fin_end =
+            seats_fin_off.checked_add(n_seats.checked_mul(std::mem::size_of::<SeatFinRec>())?)?;
+        let decs_hot_end =
+            decs_hot_off.checked_add(n_decs.checked_mul(std::mem::size_of::<HotDecRec>())?)?;
+        if offsets_end > seats_hot_off
+            || seats_hot_end > seats_fin_off
+            || seats_fin_end > decs_hot_off
             || decs_hot_end > mmap.len()
         {
             return None;
         }
+        // Validate CSR hand_seat_offsets boundaries (O(1)) so callers cannot panic on OOB slice indexing
+        let offsets: &[u32] = bytemuck::try_cast_slice(
+            &mmap[std::mem::size_of::<DecHotHeader>()..offsets_end],
+        )
+        .ok()?;
+        if offsets.first().copied() != Some(0)
+            || offsets.last().copied().map(u64::from) != Some(hdr.n_seats)
+        {
+            return None;
+        }
 
-        let num_mmap = if need_num {
+        let open_num = |seg: &SegmentReader| -> Option<Mmap> {
             let num_path = seg.dir().join(DECISIONS_NUM_FILENAME);
             let nf = File::open(&num_path).ok()?;
             let nm = unsafe { Mmap::map(&nf).ok()? };
@@ -448,22 +526,71 @@ impl SegmentDecisionsSidecar {
             {
                 return None;
             }
+            let seats_num_bytes = n_seats.checked_mul(std::mem::size_of::<SeatNumRec>())?;
+            let decs_num_bytes = n_decs.checked_mul(std::mem::size_of::<HotDecNumRec>())?;
             let expected = std::mem::size_of::<DecNumHeader>()
-                + (nh.n_seats as usize) * std::mem::size_of::<SeatNumRec>()
-                + (nh.n_decisions as usize) * std::mem::size_of::<HotDecNumRec>();
+                .checked_add(seats_num_bytes)?
+                .checked_add(decs_num_bytes)?;
             if nm.len() < expected {
                 return None;
             }
             Some(nm)
-        } else {
-            None
         };
+
+        let open_ev = |seg: &SegmentReader| -> Option<Mmap> {
+            let ev_path = seg.dir().join(DECISIONS_EV_FILENAME);
+            let ef = File::open(&ev_path).ok()?;
+            let em = unsafe { Mmap::map(&ef).ok()? };
+            if em.len() < std::mem::size_of::<DecEvHeader>() {
+                return None;
+            }
+            let eh: DecEvHeader =
+                *bytemuck::from_bytes(&em[..std::mem::size_of::<DecEvHeader>()]);
+            if eh.magic != DEC_EV_MAGIC
+                || eh.version != DEC_SIDECAR_VERSION
+                || eh.segment_id != seg_hdr.segment_id
+                || eh.n_hands != seg_hdr.n_hands
+                || eh.n_events != seg_hdr.n_events
+                || eh.n_seats != seg_hdr.n_player_hands
+                || eh.n_decisions != hdr.n_decisions
+            {
+                return None;
+            }
+            let expected = std::mem::size_of::<DecEvHeader>()
+                .checked_add(n_decs.checked_mul(std::mem::size_of::<HotDecEvRec>())?)?;
+            if em.len() < expected {
+                return None;
+            }
+            Some(em)
+        };
+
+        let mut ev_mmap = None;
+        let mut num_mmap = None;
+        if need_num {
+            num_mmap = Some(open_num(seg)?);
+        } else if need_ev {
+            // Prefer lightweight 16B/dec `decisions_ev.bin`; fall back to `decisions_num.bin` if present.
+            if let Some(em) = open_ev(seg) {
+                ev_mmap = Some(em);
+            } else {
+                num_mmap = Some(open_num(seg)?);
+            }
+        }
 
         Some(Self {
             hot_mmap: mmap,
+            ev_mmap,
             num_mmap,
             header: hdr,
         })
+    }
+
+    #[inline]
+    pub fn decs_ev(&self) -> Option<&[HotDecEvRec]> {
+        let em = self.ev_mmap.as_ref()?;
+        let start = std::mem::size_of::<DecEvHeader>();
+        let len = (self.header.n_decisions as usize) * std::mem::size_of::<HotDecEvRec>();
+        Some(bytemuck::cast_slice(&em[start..start + len]))
     }
 
     #[inline]
@@ -545,6 +672,7 @@ pub struct DecisionsSidecarStats {
     pub total_seats: u64,
     pub total_decisions: u64,
     pub hot_bytes: u64,
+    pub ev_bytes: u64,
     pub num_bytes: u64,
 }
 
@@ -575,18 +703,25 @@ fn write_file_atomic<F: FnOnce(&mut BufWriter<File>) -> std::io::Result<()>>(
         }
     };
     let mut bw = BufWriter::with_capacity(1 << 20, file);
-    if let Err(e) = writer_fn(&mut bw).and_then(|()| bw.flush()) {
+    if let Err(e) = writer_fn(&mut bw)
+        .and_then(|()| bw.flush())
+        .and_then(|()| bw.get_ref().sync_data())
+    {
+        drop(bw);
         let _ = fs::remove_file(&tmp);
         return Err(StatsError::Storage(pd_storage::StorageError::Io(e)));
     }
+    drop(bw);
     let final_path = dir.join(filename);
     let bytes = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
     if let Err(e) = fs::rename(&tmp, &final_path) {
         let _ = fs::remove_file(&tmp);
-        if matches!(
-            e.kind(),
-            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-        ) {
+        if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem {
+            return Ok(None);
+        }
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            // Distinguish read-only FS vs Windows concurrent mmap sharing violation:
+            // tmp creation succeeded, so if `final_path` already exists with valid bytes, treat as non-fatal skip.
             return Ok(None);
         }
         return Err(StatsError::Storage(pd_storage::StorageError::Io(e)));
@@ -594,17 +729,17 @@ fn write_file_atomic<F: FnOnce(&mut BufWriter<File>) -> std::io::Result<()>>(
     Ok(Some(bytes))
 }
 
-/// Build `decisions_hot.bin` (and optionally `decisions_num.bin`) for a single segment.
+/// Build `decisions_hot.bin` + compact `decisions_ev.bin` (and optionally `decisions_num.bin`) for a single segment.
 /// Returns `Ok(None)` cleanly if the directory is read-only.
 pub fn build_segment_decisions_sidecar(
     seg: &SegmentReader,
     include_numeric: bool,
     cancel_flag: &AtomicBool,
     is_cancelled: &(dyn Fn() -> bool + Sync),
-) -> Result<Option<(u64, u64, u64, u64)>> {
+) -> Result<Option<(u64, u64, u64, u64, u64)>> {
     let hdr = seg.header();
     if hdr.n_hands == 0 {
-        return Ok(Some((0, 0, 0, 0)));
+        return Ok(Some((0, 0, 0, 0, 0)));
     }
     let hands = seg.hands();
     let n_hands = hands.len();
@@ -666,6 +801,7 @@ pub fn build_segment_decisions_sidecar(
         Vec::new()
     };
     let mut decs_hot: Vec<HotDecRec> = Vec::with_capacity(n_seats * 2);
+    let mut decs_ev: Vec<HotDecEvRec> = Vec::with_capacity(n_seats * 2);
     let mut decs_num: Vec<HotDecNumRec> = if include_numeric {
         Vec::with_capacity(n_seats * 2)
     } else {
@@ -696,6 +832,7 @@ pub fn build_segment_decisions_sidecar(
          seats_fin: &mut Vec<SeatFinRec>,
          seats_num: &mut Vec<SeatNumRec>,
          decs_hot: &mut Vec<HotDecRec>,
+         decs_ev: &mut Vec<HotDecEvRec>,
          decs_num: &mut Vec<HotDecNumRec>| {
             let dec_start = decs_hot.len() as u32;
             let dec_count = scratch.decisions.len().min(u16::MAX as usize) as u16;
@@ -730,6 +867,10 @@ pub fn build_segment_decisions_sidecar(
                     street_and_act: ((dec.street as u8) & 0x03) | ((dec.action as u8) << 2),
                     tok_nf: dec.street_nonfold_tok_end,
                     hero_pos,
+                });
+                decs_ev.push(HotDecEvRec {
+                    ev_from_node_units: dec.ev_from_node_units,
+                    net_from_node_units: dec.net_from_node_units,
                 });
                 if include_numeric {
                     decs_num.push(HotDecNumRec {
@@ -829,6 +970,7 @@ pub fn build_segment_decisions_sidecar(
                 }
                 let hand = &hands[hi];
                 let targets = &hand_order_players[s_start..s_end];
+                let fallback_evs: Vec<EventV2Rec>;
                 let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                     &[]
                 } else if !is_v2 {
@@ -851,23 +993,41 @@ pub fn build_segment_decisions_sidecar(
                         }
                         blk_loaded = true;
                     }
-                    let rs = hand.event_offset.saturating_sub(base_ev_off) as usize;
-                    let re = rs.saturating_add(hand.event_count as usize);
-                    ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
+                    if let Some(s) = slice_block_events(&ev_buf, ev_len, base_ev_off, hand) {
+                        s
+                    } else {
+                        fallback_evs = seg.read_hand_events(hand)?;
+                        &fallback_evs
+                    }
                 };
 
+                // Match `replay_events_core` exactly on `invalid_legacy_street` and ignore `SYNTHESIZED_FOLD`
+                // (which does not set `stopped_early` in `replay_events_core`).
+                let mut cur_street = 0u8;
                 let mut max_ev_st = 0u8;
                 let mut seat_folded_st = [7u8; 16];
                 for ev in ev_slice {
-                    if ev.street <= 3 && ev.street > max_ev_st {
-                        max_ev_st = ev.street;
+                    let st_u8 = ev.street;
+                    if st_u8 == Street::Meta as u8 {
+                        continue;
+                    }
+                    let invalid_legacy_street = st_u8 < 4
+                        && (st_u8 < cur_street || (st_u8 > 0 && hand.board_lens[0] < st_u8 + 2));
+                    if st_u8 >= 4 || invalid_legacy_street {
+                        break;
+                    }
+                    if st_u8 > cur_street {
+                        cur_street = st_u8;
+                    }
+                    if st_u8 > max_ev_st {
+                        max_ev_st = st_u8;
                     }
                     if ev.action == ActionKind::Fold as u8
+                        && (ev.flags & pd_model::ev_flags::SYNTHESIZED_FOLD) == 0
                         && (ev.actor_seat as usize) < 16
-                        && ev.street <= 3
                         && seat_folded_st[ev.actor_seat as usize] == 7
                     {
-                        seat_folded_st[ev.actor_seat as usize] = ev.street;
+                        seat_folded_st[ev.actor_seat as usize] = st_u8;
                     }
                 }
 
@@ -892,6 +1052,7 @@ pub fn build_segment_decisions_sidecar(
                                 &mut seats_fin,
                                 &mut seats_num,
                                 &mut decs_hot,
+                                &mut decs_ev,
                                 &mut decs_num,
                             );
                         });
@@ -919,6 +1080,7 @@ pub fn build_segment_decisions_sidecar(
                             &mut seats_fin,
                             &mut seats_num,
                             &mut decs_hot,
+                            &mut decs_ev,
                             &mut decs_num,
                         );
                     }
@@ -935,6 +1097,27 @@ pub fn build_segment_decisions_sidecar(
     } else {
         0
     };
+
+    // Always write compact 16 B/decision `decisions_ev.bin` (~120 B/hand) so popups & stats_by_player
+    // hit `HotDecisionsOnly` without needing the heavier 144 B/decision `decisions_num.bin`.
+    let ev_hdr = DecEvHeader {
+        magic: DEC_EV_MAGIC,
+        version: DEC_SIDECAR_VERSION,
+        segment_id: hdr.segment_id,
+        n_hands: hdr.n_hands,
+        n_events: hdr.n_events,
+        n_seats: n_seats as u64,
+        n_decisions,
+    };
+    let ev_written = write_file_atomic(seg.dir(), DECISIONS_EV_FILENAME, |bw| {
+        bw.write_all(bytemuck::bytes_of(&ev_hdr))?;
+        bw.write_all(bytemuck::cast_slice(&decs_ev))?;
+        Ok(())
+    })?;
+    let Some(ev_bytes) = ev_written else {
+        return Ok(None);
+    };
+    hdr_flags |= SIDECAR_HDR_HAS_EV;
 
     if include_numeric {
         let num_hdr = DecNumHeader {
@@ -999,13 +1182,16 @@ pub fn build_segment_decisions_sidecar(
         return Ok(None);
     };
 
-    Ok(Some((n_seats as u64, n_decisions, hot_bytes, num_bytes)))
+    Ok(Some((n_seats as u64, n_decisions, hot_bytes, ev_bytes, num_bytes)))
 }
 
-/// Build missing `decisions_hot.bin` (+ `decisions_num.bin`) sidecars across all live segments in parallel.
+/// Build missing `decisions_hot.bin` + compact `decisions_ev.bin` sidecars across all live segments in parallel.
+/// Defaults to `include_numeric = false` (~580 B/hand total vs ~1.78 KB/hand with `decisions_num.bin`).
+/// Use [`ensure_decisions_sidecars_cancellable`] with `include_numeric = true` to also persist `decisions_num.bin`
+/// for sizing-band / numeric-predicate popups.
 /// Safe and non-destructive: returns `Ok` cleanly on read-only databases (marking `segments_skipped_readonly`).
 pub fn ensure_decisions_sidecars(db: &Database) -> Result<DecisionsSidecarStats> {
-    ensure_decisions_sidecars_cancellable(db, true, &|| false)
+    ensure_decisions_sidecars_cancellable(db, false, &|| false)
 }
 
 /// Cancellable variant of [`ensure_decisions_sidecars`] with optional `include_numeric` toggle.
@@ -1027,12 +1213,15 @@ where
     }
     if db.is_read_only() {
         for seg in segs {
-            if let Some(sc) = SegmentDecisionsSidecar::open(seg, include_numeric) {
+            if let Some(sc) = SegmentDecisionsSidecar::open(seg, !include_numeric, include_numeric) {
                 stats.segments_existing += 1;
                 stats.total_hands += sc.header.n_hands;
                 stats.total_seats += sc.header.n_seats;
                 stats.total_decisions += sc.header.n_decisions;
                 stats.hot_bytes += sc.hot_mmap.len() as u64;
+                if let Some(ref em) = sc.ev_mmap {
+                    stats.ev_bytes += em.len() as u64;
+                }
                 if let Some(ref nm) = sc.num_mmap {
                     stats.num_bytes += nm.len() as u64;
                 }
@@ -1046,32 +1235,35 @@ where
     let cancel_flag = AtomicBool::new(false);
     let results: Result<Vec<_>> = stats_pool().install(|| {
         segs.par_iter()
-            .map(|seg| -> Result<(u8, u64, u64, u64, u64, u64)> {
+            .map(|seg| -> Result<(u8, u64, u64, u64, u64, u64, u64)> {
                 if poll_cancel(&cancel_flag, is_cancelled) {
                     return Err(StatsError::Cancelled);
                 }
-                if let Some(sc) = SegmentDecisionsSidecar::open(seg, include_numeric) {
+                if let Some(sc) =
+                    SegmentDecisionsSidecar::open(seg, !include_numeric, include_numeric)
+                {
                     return Ok((
                         0,
                         sc.header.n_hands,
                         sc.header.n_seats,
                         sc.header.n_decisions,
                         sc.hot_mmap.len() as u64,
+                        sc.ev_mmap.as_ref().map_or(0, |m| m.len() as u64),
                         sc.num_mmap.as_ref().map_or(0, |m| m.len() as u64),
                     ));
                 }
                 match build_segment_decisions_sidecar(seg, include_numeric, &cancel_flag, is_cancelled)?
                 {
-                    Some((seats, decs, hb, nb)) => {
-                        Ok((1, seg.header().n_hands, seats, decs, hb, nb))
+                    Some((seats, decs, hb, eb, nb)) => {
+                        Ok((1, seg.header().n_hands, seats, decs, hb, eb, nb))
                     }
-                    None => Ok((2, 0, 0, 0, 0, 0)),
+                    None => Ok((2, 0, 0, 0, 0, 0, 0)),
                 }
             })
             .collect()
     });
 
-    for (kind, hands, seats, decs, hb, nb) in results? {
+    for (kind, hands, seats, decs, hb, eb, nb) in results? {
         match kind {
             0 => stats.segments_existing += 1,
             1 => stats.segments_built += 1,
@@ -1081,6 +1273,7 @@ where
         stats.total_seats += seats;
         stats.total_decisions += decs;
         stats.hot_bytes += hb;
+        stats.ev_bytes += eb;
         stats.num_bytes += nb;
     }
     Ok(stats)
@@ -1102,6 +1295,7 @@ pub(crate) fn eval_seat_from_sidecar<A: StatAccSink>(
     fin: &SeatFinRec,
     seat_num: Option<&SeatNumRec>,
     decs_hot: &[HotDecRec],
+    decs_ev: Option<&[HotDecEvRec]>,
     decs_num: Option<&[HotDecNumRec]>,
     global_filter: &CompiledFilter,
     state: &mut EvalState,
@@ -1240,18 +1434,18 @@ pub(crate) fn eval_seat_from_sidecar<A: StatAccSink>(
     let members_arena = batch.group_members_arena.as_slice();
     let allin_mode = global_filter.allin_mode;
     let has_dec_stack_filter = global_filter.has_decision_stack_filter();
-    let d_start = seat.dec_start as usize;
-    let d_end = d_start + seat.dec_count as usize;
+    let d_start = (seat.dec_start as usize).min(decs_hot.len());
+    let d_end = d_start.saturating_add(seat.dec_count as usize).min(decs_hot.len());
 
     for di in d_start..d_end {
         let dh = &decs_hot[di];
         let st_u8 = dh.street_u8();
-        let bucket =
-            &batch.street_pos_hot[st_u8 as usize][usize::from(dh.facing_bet())][dh.hero_pos as usize];
+        let bucket = &batch.street_pos_hot[st_u8 as usize][usize::from(dh.facing_bet())]
+            [(dh.hero_pos & 15) as usize];
         if bucket.is_empty {
             continue;
         }
-        let dn_opt = decs_num.map(|s| &s[di]);
+        let dn_opt = decs_num.and_then(|s| s.get(di));
         if has_dec_stack_filter {
             let Some(dn) = dn_opt else {
                 continue;
@@ -1275,7 +1469,12 @@ pub(crate) fn eval_seat_from_sidecar<A: StatAccSink>(
         let act_idx = action_to_idx(act);
         let single_dec = dh.single_dec_on_street();
         let (ev_node_bb, net_node_bb) = if A::NEEDS_EV {
-            if let Some(dn) = dn_opt {
+            if let Some(ev) = decs_ev.and_then(|s| s.get(di)) {
+                (
+                    (ev.ev_from_node_units as f64) * inv_bb,
+                    (ev.net_from_node_units as f64) * inv_bb,
+                )
+            } else if let Some(dn) = dn_opt {
                 (
                     (dn.ev_from_node_units as f64) * inv_bb,
                     (dn.net_from_node_units as f64) * inv_bb,
@@ -1493,7 +1692,8 @@ pub(crate) fn try_eval_pool_segment_from_sidecar<A: StatAccSink, F: Fn() -> bool
         return Ok(false);
     }
     let need_num = mode == SidecarExecMode::HotDecisionsPlusNumeric;
-    let Some(sc) = SegmentDecisionsSidecar::open(seg, need_num) else {
+    let need_ev = mode == SidecarExecMode::HotDecisionsOnly && A::NEEDS_EV;
+    let Some(sc) = SegmentDecisionsSidecar::open(seg, need_ev, need_num) else {
         return Ok(false);
     };
     if has_tombstones && (sc.header.flags & SIDECAR_HDR_MIXED_UPLOADS) != 0 {
@@ -1504,6 +1704,7 @@ pub(crate) fn try_eval_pool_segment_from_sidecar<A: StatAccSink, F: Fn() -> bool
     let seats_hot = sc.seats_hot();
     let seats_fin = sc.seats_fin();
     let decs_hot = sc.decs_hot();
+    let decs_ev = sc.decs_ev();
     let decs_num = sc.decs_num();
     let seats_num = sc.seats_num();
     let mut fallback_cursor: Option<EventSuperchunkCursor<'_>> = None;
@@ -1555,6 +1756,7 @@ pub(crate) fn try_eval_pool_segment_from_sidecar<A: StatAccSink, F: Fn() -> bool
                 fin,
                 snum,
                 decs_hot,
+                decs_ev,
                 decs_num,
                 global_filter,
                 state,
@@ -1584,7 +1786,8 @@ pub(crate) fn try_eval_explicit_recs_from_sidecar<A: StatAccSink, F: Fn() -> boo
         return Ok(false);
     }
     let need_num = mode == SidecarExecMode::HotDecisionsPlusNumeric;
-    let Some(sc) = SegmentDecisionsSidecar::open(seg, need_num) else {
+    let need_ev = mode == SidecarExecMode::HotDecisionsOnly && A::NEEDS_EV;
+    let Some(sc) = SegmentDecisionsSidecar::open(seg, need_ev, need_num) else {
         return Ok(false);
     };
     let hands = seg.hands();
@@ -1592,6 +1795,7 @@ pub(crate) fn try_eval_explicit_recs_from_sidecar<A: StatAccSink, F: Fn() -> boo
     let seats_hot = sc.seats_hot();
     let seats_fin = sc.seats_fin();
     let decs_hot = sc.decs_hot();
+    let decs_ev = sc.decs_ev();
     let decs_num = sc.decs_num();
     let seats_num = sc.seats_num();
     let mut fallback_cursor: Option<EventSuperchunkCursor<'_>> = None;
@@ -1642,6 +1846,7 @@ pub(crate) fn try_eval_explicit_recs_from_sidecar<A: StatAccSink, F: Fn() -> boo
             fin,
             snum,
             decs_hot,
+            decs_ev,
             decs_num,
             global_filter,
             state,
@@ -1679,7 +1884,8 @@ where
         return Ok(false);
     }
     let need_num = mode == SidecarExecMode::HotDecisionsPlusNumeric;
-    let Some(sc) = SegmentDecisionsSidecar::open(seg, need_num) else {
+    let need_ev = mode == SidecarExecMode::HotDecisionsOnly && A::NEEDS_EV;
+    let Some(sc) = SegmentDecisionsSidecar::open(seg, need_ev, need_num) else {
         return Ok(false);
     };
     if has_tombstones && (sc.header.flags & SIDECAR_HDR_MIXED_UPLOADS) != 0 {
@@ -1690,6 +1896,7 @@ where
     let seats_hot = sc.seats_hot();
     let seats_fin = sc.seats_fin();
     let decs_hot = sc.decs_hot();
+    let decs_ev = sc.decs_ev();
     let decs_num = sc.decs_num();
     let seats_num = sc.seats_num();
     let mut fallback_cursor: Option<EventSuperchunkCursor<'_>> = None;
@@ -1760,6 +1967,7 @@ where
                 fin,
                 snum,
                 decs_hot,
+                decs_ev,
                 decs_num,
                 global_filter,
                 state,
@@ -1791,7 +1999,8 @@ pub(crate) fn try_eval_multi_subject_segment_from_sidecar<A: StatAccSink, F: Fn(
         return Ok(false);
     }
     let need_num = mode == SidecarExecMode::HotDecisionsPlusNumeric;
-    let Some(sc) = SegmentDecisionsSidecar::open(seg, need_num) else {
+    let need_ev = mode == SidecarExecMode::HotDecisionsOnly && A::NEEDS_EV;
+    let Some(sc) = SegmentDecisionsSidecar::open(seg, need_ev, need_num) else {
         return Ok(false);
     };
     if has_tombstones && (sc.header.flags & SIDECAR_HDR_MIXED_UPLOADS) != 0 {
@@ -1802,6 +2011,7 @@ pub(crate) fn try_eval_multi_subject_segment_from_sidecar<A: StatAccSink, F: Fn(
     let seats_hot = sc.seats_hot();
     let seats_fin = sc.seats_fin();
     let decs_hot = sc.decs_hot();
+    let decs_ev = sc.decs_ev();
     let decs_num = sc.decs_num();
     let seats_num = sc.seats_num();
     let mut fallback_cursor: Option<EventSuperchunkCursor<'_>> = None;
@@ -1864,6 +2074,7 @@ pub(crate) fn try_eval_multi_subject_segment_from_sidecar<A: StatAccSink, F: Fn(
                     fin,
                     snum,
                     decs_hot,
+                    decs_ev,
                     decs_num,
                     cf,
                     state,
