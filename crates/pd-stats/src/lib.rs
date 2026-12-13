@@ -1,11 +1,13 @@
 pub mod builtin_pack;
 pub mod custom_spec;
+pub mod decisions_sidecar;
 pub mod distributions;
 pub mod drilldown;
 pub mod error;
 pub mod pot_report;
 pub mod query;
 pub mod vm;
+pub(crate) mod vm_index;
 
 pub use builtin_pack::{
     canonical_pack, core_builtin_pack, default_registry, is_core_builtin_stat_id,
@@ -57,13 +59,17 @@ pub use query::{
     canonical_hero_position, canonical_table_position, AliasMember, AllInMode, CompiledFilter,
     QueryFilter, StackBasis, StackFilter, Subject,
 };
+pub use decisions_sidecar::{
+    ensure_decisions_sidecars, ensure_decisions_sidecars_cancellable, DecisionsSidecarStats,
+};
 pub use vm::{
     evaluate_expression_formula, hand_matches_decision_stacks, parse_expression, pos_bit,
-    ActionMask, ArithExpr, CmpOp, EvScopeArg, ExprAst, ExprBinOp, ExpressionStatDef,
-    HeroPrevMatch, LineAction, LineActor, LineAnchor, LinePattern, LineStep, NumericField,
-    PlainStatDef, PotType, Pred, StatAccumulator, StatDef, StatEngine, StatRegistry, StatResult,
-    StatScope, StatValueMode, StreetLineMatch, StreetRole, BLINDS_POS_MASK,
-    CANONICAL_NUMERIC_FIELDS, STEAL_POS_MASK, STRADDLE_POS_BIT,
+    ActionMask, ArithExpr, CmpOp, CompactPerPlayerResult, CompactStatCell, EvScopeArg, ExprAst,
+    ExprBinOp, ExpressionStatDef, HeroPrevMatch, LineAction, LineActor, LineAnchor, LinePattern,
+    LineStep, MultiSubjectQuery, NumericField, PlainStatDef, PotType, Pred, PreparedPopupBatch,
+    StatAccumulator, StatDef, StatEngine, StatRegistry, StatResult, StatScope, StatValueMode,
+    StreetLineMatch, StreetRole, BLINDS_POS_MASK, CANONICAL_NUMERIC_FIELDS, STEAL_POS_MASK,
+    STRADDLE_POS_BIT,
 };
 
 #[cfg(test)]
