@@ -10,17 +10,19 @@
 //!
 //! Strictly NO medians anywhere (`HonestSummary`: `n`, `sum`, `mean`, `min`, `max`, `std_dev`).
 
+use crate::behavioral::EventSuperchunkCursor;
 use crate::error::{AntiFraudError, Result};
 use crate::stats_math::{antifraud_pool, HonestSummary};
 use pd_model::{
-    ev_flags, pf_flags, ActionKind, Card, Currency, EventV2Rec, GameFormat, Position, Room, Street,
-    UNIT_SCALE,
+    ev_flags, pf_flags, ActionKind, Card, Currency, EventV2Rec, GameFormat, PlayerHandRec,
+    Position, Room, Street, UNIT_SCALE,
 };
 use pd_stats::{QueryFilter, Subject};
 use pd_storage::{Database, SegmentReader, TournamentSummaryRecord};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 const RANKS_DESC: [char; 13] = [
@@ -315,72 +317,147 @@ fn reconstruct_spin_games(
     }
     samples.sort_unstable_by_key(|s| (s.timestamp_utc, s.room_hand_id_num, s.hand_uid));
 
-    let distinct_thashes: HashSet<u64> = samples
-        .iter()
-        .map(|s| s.tournament_hash)
-        .filter(|&h| h != 0)
-        .collect();
-    let thash_is_informative = distinct_thashes.len() > 1;
+    let mut first_thash = 0u64;
+    let mut thash_is_informative = false;
+    for s in &samples {
+        if s.tournament_hash != 0 {
+            if first_thash == 0 {
+                first_thash = s.tournament_hash;
+            } else if s.tournament_hash != first_thash {
+                thash_is_informative = true;
+                break;
+            }
+        }
+    }
 
     let mut open: Vec<OpenGameChain> = Vec::new();
     let mut finished: Vec<OpenGameChain> = Vec::new();
+    // Index `t_hash -> indices in open` when `thash_is_informative` so multi-tabling stays O(1).
+    let mut by_thash: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut min_open_ts: i64 = i64::MAX;
+    let mut has_zero_stack = false;
 
-    let close_stale = |cur_ts: i64, open: &mut Vec<OpenGameChain>, finished: &mut Vec<OpenGameChain>| {
-        let mut i = 0usize;
-        while i < open.len() {
-            let gap_ok = cur_ts == 0
-                || open[i].last_ts == 0
-                || cur_ts.saturating_sub(open[i].last_ts) <= max_game_gap_secs;
-            if !gap_ok || open[i].expected_next_stack <= 0 {
-                let done = open.swap_remove(i);
-                finished.push(done);
-            } else {
-                i += 1;
+    let remove_from_idx = |by_thash: &mut HashMap<u64, Vec<usize>>, th: u64, idx: usize| {
+        if let Some(v) = by_thash.get_mut(&th) {
+            if let Some(p) = v.iter().position(|&x| x == idx) {
+                v.swap_remove(p);
+            }
+            if v.is_empty() {
+                by_thash.remove(&th);
             }
         }
     };
+    let replace_in_idx =
+        |by_thash: &mut HashMap<u64, Vec<usize>>, th: u64, old_idx: usize, new_idx: usize| {
+            if let Some(v) = by_thash.get_mut(&th) {
+                if let Some(slot) = v.iter_mut().find(|x| **x == old_idx) {
+                    *slot = new_idx;
+                }
+            }
+        };
 
     for s in samples {
-        close_stale(s.timestamp_utc, &mut open, &mut finished);
+        // Fast-path skip `close_stale` when provably no open chain is stale or busted.
+        let need_close = has_zero_stack
+            || (s.timestamp_utc != 0
+                && min_open_ts != i64::MAX
+                && s.timestamp_utc.saturating_sub(min_open_ts) > max_game_gap_secs);
+        if need_close {
+            let mut i = 0usize;
+            let mut new_min_ts = i64::MAX;
+            let mut new_has_zero = false;
+            while i < open.len() {
+                let gap_ok = s.timestamp_utc == 0
+                    || open[i].last_ts == 0
+                    || s.timestamp_utc.saturating_sub(open[i].last_ts) <= max_game_gap_secs;
+                if !gap_ok || open[i].expected_next_stack <= 0 {
+                    let last_idx = open.len() - 1;
+                    let done = open.swap_remove(i);
+                    if thash_is_informative {
+                        remove_from_idx(&mut by_thash, done.t_hash, i);
+                        if i < open.len() {
+                            replace_in_idx(&mut by_thash, open[i].t_hash, last_idx, i);
+                        }
+                    }
+                    finished.push(done);
+                } else {
+                    if open[i].last_ts != 0 && open[i].last_ts < new_min_ts {
+                        new_min_ts = open[i].last_ts;
+                    }
+                    if open[i].expected_next_stack <= 0 {
+                        new_has_zero = true;
+                    }
+                    i += 1;
+                }
+            }
+            min_open_ts = new_min_ts;
+            has_zero_stack = new_has_zero;
+        }
 
         let mut best_idx: Option<usize> = None;
         let mut best_score: (i64, i64) = (i64::MAX, i64::MIN);
-        for (idx, ch) in open.iter().enumerate() {
+        let mut eval_candidate = |idx: usize, ch: &OpenGameChain| {
             if thash_is_informative
                 && s.tournament_hash != 0
                 && ch.t_hash != 0
                 && s.tournament_hash != ch.t_hash
             {
-                continue;
+                return;
             }
             if s.n_players > ch.last_n_players {
-                continue;
+                return;
             }
             if s.starting_stack <= 0 || ch.expected_next_stack <= 0 {
-                continue;
+                return;
             }
             let same_game = s.tournament_hash != 0 && s.tournament_hash == ch.t_hash;
             let diff = (s.starting_stack - ch.expected_next_stack).abs();
             // A lost hand breaks the stack chain, but identical non-zero tournament hash is one game.
             if diff > 1 && !same_game {
-                continue;
+                return;
             }
             let hid_ok = s.room_hand_id_num == 0
                 || ch.last_hid == 0
                 || s.room_hand_id_num > ch.last_hid;
             if !hid_ok {
-                continue;
+                return;
             }
             let same_th = if same_game { 0 } else { 1 };
             let key = (diff.min(1) + same_th * 10, ch.last_ts);
-            if best_idx.is_none() || key.0 < best_score.0 || (key.0 == best_score.0 && key.1 > best_score.1) {
+            let better = match best_idx {
+                None => true,
+                Some(b_idx) => {
+                    key.0 < best_score.0
+                        || (key.0 == best_score.0
+                            && (key.1 > best_score.1 || (key.1 == best_score.1 && idx < b_idx)))
+                }
+            };
+            if better {
                 best_idx = Some(idx);
                 best_score = key;
+            }
+        };
+
+        if thash_is_informative && s.tournament_hash != 0 {
+            if let Some(cands) = by_thash.get(&s.tournament_hash) {
+                for &idx in cands {
+                    eval_candidate(idx, &open[idx]);
+                }
+            }
+            if let Some(cands) = by_thash.get(&0) {
+                for &idx in cands {
+                    eval_candidate(idx, &open[idx]);
+                }
+            }
+        } else {
+            for (idx, ch) in open.iter().enumerate() {
+                eval_candidate(idx, ch);
             }
         }
 
         if let Some(idx) = best_idx {
             let ch = &mut open[idx];
+            let old_th = ch.t_hash;
             ch.hands += 1;
             ch.last_ts = s.timestamp_utc;
             if ch.first_hid == 0 && s.room_hand_id_num > 0 {
@@ -392,13 +469,28 @@ fn reconstruct_spin_games(
             }
             if ch.t_hash == 0 && s.tournament_hash != 0 {
                 ch.t_hash = s.tournament_hash;
+                if thash_is_informative {
+                    remove_from_idx(&mut by_thash, old_th, idx);
+                    by_thash.entry(ch.t_hash).or_default().push(idx);
+                }
             }
             ch.has_nonconst_thash |= thash_is_informative && s.tournament_hash != 0;
             ch.last_n_players = s.n_players;
             ch.expected_next_stack = s.starting_stack.saturating_add(s.net_units);
+            if ch.expected_next_stack <= 0 {
+                has_zero_stack = true;
+            }
             ch.net_units_sum += s.net_units as i128;
             ch.ev_units_sum += s.ev_net_units as i128;
         } else {
+            let exp_next = s.starting_stack.saturating_add(s.net_units);
+            if exp_next <= 0 {
+                has_zero_stack = true;
+            }
+            if s.timestamp_utc != 0 && s.timestamp_utc < min_open_ts {
+                min_open_ts = s.timestamp_utc;
+            }
+            let new_idx = open.len();
             open.push(OpenGameChain {
                 t_hash: s.tournament_hash,
                 hands: 1,
@@ -409,10 +501,13 @@ fn reconstruct_spin_games(
                 has_room_id: s.room_hand_id_num > 0,
                 has_nonconst_thash: thash_is_informative && s.tournament_hash != 0,
                 last_n_players: s.n_players,
-                expected_next_stack: s.starting_stack.saturating_add(s.net_units),
+                expected_next_stack: exp_next,
                 net_units_sum: s.net_units as i128,
                 ev_units_sum: s.ev_net_units as i128,
             });
+            if thash_is_informative {
+                by_thash.entry(s.tournament_hash).or_default().push(new_idx);
+            }
         }
     }
 
@@ -466,7 +561,38 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
     let lo_bb = cfg.min_stack_bb.min(cfg.max_stack_bb);
     let hi_bb = cfg.min_stack_bb.max(cfg.max_stack_bb);
 
-    let compiled = cfg.query.compile(&Subject::player(player_id));
+    // When `only_blast_spin_format` is enabled, push `GameFormat::BlastSpin` into the compiled
+    // filter so `segment_may_match(hdr)` skips entire non-spin segments before any CSR/event I/O.
+    let eff_query: QueryFilter = if cfg.only_blast_spin_format {
+        if !cfg.query.game_formats.is_empty()
+            && !cfg.query.game_formats.contains(&GameFormat::BlastSpin)
+        {
+            return Ok(SpinBlastProfileReport {
+                player_id,
+                player_name: info.name,
+                room: Room::from_u8(info.room_id).as_str().to_string(),
+                total_hands: 0,
+                qualified_spots: 0,
+                games_reconstructed: 0,
+                reconstruction_method: "none".to_string(),
+                cev_per_game: None,
+                net_chips_per_game_mean: None,
+                net_chips_per_game: HonestSummary::default(),
+                ev_chips_per_game: HonestSummary::default(),
+                entropy_summary: HonestSummary::default(),
+                spot_buckets: Vec::new(),
+                combo_entropies: Vec::new(),
+                action_cells: BTreeMap::new(),
+                games: Vec::new(),
+            });
+        }
+        let mut q = cfg.query.clone();
+        q.game_formats = vec![GameFormat::BlastSpin];
+        q
+    } else {
+        cfg.query.clone()
+    };
+    let compiled = eff_query.compile(&Subject::player(player_id));
     let overlays = db.card_overlay_view();
     let has_overlays = db.has_overlays();
 
@@ -490,14 +616,20 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
                     return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                 }
                 let mut acc = SpinBlastSegAcc::default();
-                let mut recs = seg.read_player_hands_ephemeral(player_id)?;
+                let recs = seg.read_player_hands_ephemeral(player_id)?;
                 if recs.is_empty() {
                     return Ok(acc);
                 }
-                recs.sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
                 let hands = seg.hands();
-                let is_v2 = seg.is_v2();
-                let mut cur_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
+                let mut ev_candidates: Vec<(
+                    u32,
+                    u8,
+                    &'static str,
+                    &'static str,
+                    &'static str,
+                    u8,
+                    [u8; 6],
+                )> = Vec::new();
 
                 for (rec_idx, mut rec) in recs.into_iter().enumerate() {
                     if (rec_idx & 0xFF) == 0 && is_cancelled() {
@@ -539,54 +671,71 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
                         ev_net_units: rec.ev_net_units,
                     });
 
-                    let Some((tbl, pos_str, grp)) =
-                        classify_spot(hand.n_players, Position::from_u8(rec.position))
-                    else {
-                        continue;
-                    };
-
-                    let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
-                        &[]
-                    } else if !is_v2 {
-                        seg.hand_events(hand)
-                    } else {
-                        let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
-                        if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
-                            cur_blk = seg
-                                .read_event_block_ephemeral(b_idx)?
-                                .map(|(_, _, base_off, buf)| (b_idx, base_off, buf));
-                        }
-                        if let Some((_, base_off, ref buf)) = cur_blk {
-                            let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                            let e_off = s_off.saturating_add(hand.event_count as usize);
-                            buf.get(s_off..e_off).unwrap_or(&[])
-                        } else {
-                            &[]
-                        }
-                    };
-
-                    let Some((stack_bb, act_bucket)) =
-                        first_preflop_decision_bucket(ev_slice, rec.seat_idx, hand.bb_units.max(1))
-                    else {
-                        continue;
-                    };
-                    if stack_bb < lo_bb || stack_bb > hi_bb {
-                        continue;
-                    }
-
-                    let slot = acc
-                        .spot_counts
-                        .entry((tbl, pos_str, grp, stack_bb))
-                        .or_insert([0; 4]);
-                    slot[act_bucket] += 1;
-
-                    if rec.hole_len == 2 {
-                        if let Some(c169) =
-                            Card::matrix_169_index(Card(rec.hole_cards[0]), Card(rec.hole_cards[1]))
+                    if hand.event_count > 0 {
+                        if let Some((tbl, pos_str, grp)) =
+                            classify_spot(hand.n_players, Position::from_u8(rec.position))
                         {
-                            let c_slot =
-                                acc.combo_counts.entry((grp, stack_bb, c169)).or_insert([0; 4]);
-                            c_slot[act_bucket] += 1;
+                            ev_candidates.push((
+                                rec.hand_local_idx,
+                                rec.seat_idx,
+                                tbl,
+                                pos_str,
+                                grp,
+                                rec.hole_len,
+                                rec.hole_cards,
+                            ));
+                        }
+                    }
+                }
+
+                if !ev_candidates.is_empty() {
+                    ev_candidates.sort_unstable_by_key(|x| (x.0, x.1));
+                    let last_b_idx = ev_candidates
+                        .last()
+                        .map(|x| seg.event_block_for_hand_idx(x.0))
+                        .unwrap_or(0);
+                    let mut ev_cursor = EventSuperchunkCursor::new(seg);
+                    let total_cands = ev_candidates.len();
+                    for (idx, (h_idx, seat_idx, tbl, pos_str, grp, hole_len, hole_cards)) in
+                        ev_candidates.into_iter().enumerate()
+                    {
+                        if (idx & 0xFF) == 0 && is_cancelled() {
+                            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                        }
+                        let hand = &hands[h_idx as usize];
+                        let remaining_after = total_cands.saturating_sub(idx + 1);
+                        let ev_slice = ev_cursor.read_for_hand(
+                            hand,
+                            h_idx,
+                            remaining_after,
+                            last_b_idx,
+                            is_cancelled,
+                        )?;
+                        let Some((stack_bb, act_bucket)) =
+                            first_preflop_decision_bucket(ev_slice, seat_idx, hand.bb_units.max(1))
+                        else {
+                            continue;
+                        };
+                        if stack_bb < lo_bb || stack_bb > hi_bb {
+                            continue;
+                        }
+
+                        let slot = acc
+                            .spot_counts
+                            .entry((tbl, pos_str, grp, stack_bb))
+                            .or_insert([0; 4]);
+                        slot[act_bucket] += 1;
+
+                        if hole_len == 2 {
+                            if let Some(c169) =
+                                Card::matrix_169_index(Card(hole_cards[0]), Card(hole_cards[1]))
+                            {
+                                let c_slot = acc
+                                    .combo_counts
+                                    .entry((grp, stack_bb, c169))
+                                    .or_insert([0; 4]);
+                                c_slot[act_bucket] += 1;
+                            }
                         }
                     }
                 }
@@ -1053,23 +1202,22 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                 }
                 let mut acc = SpinAnalyticsSegAcc::default();
                 let hands = seg.hands();
-                let is_v2 = seg.is_v2();
-                let mut cur_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
+                let mut ev_candidates: Vec<(u32, u8, &'static str, &'static str)> = Vec::new();
 
-                let mut process_rec = |mut rec: pd_model::PlayerHandRec| -> Result<()> {
+                let mut process_rec = |mut rec: PlayerHandRec| {
                     if db.is_upload_tombstoned(rec.upload_id) {
-                        return Ok(());
+                        return;
                     }
                     let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
-                        return Ok(());
+                        return;
                     };
                     if db.is_upload_tombstoned(hand.upload_id) {
-                        return Ok(());
+                        return;
                     }
                     match subject {
                         Subject::SinglePlayer(pid) => {
                             if rec.player_id != *pid {
-                                return Ok(());
+                                return;
                             }
                         }
                         Subject::Alias { .. } => {
@@ -1082,7 +1230,7 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                                 })
                             });
                             if !ok {
-                                return Ok(());
+                                return;
                             }
                         }
                         Subject::Cohort { .. } => {
@@ -1090,7 +1238,7 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                                 .as_ref()
                                 .is_some_and(|s| s.contains(&rec.player_id))
                             {
-                                return Ok(());
+                                return;
                             }
                         }
                         Subject::AllPlayers | Subject::RoomFilter(_) => {}
@@ -1099,7 +1247,7 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                         overlays.apply(&mut rec);
                     }
                     if !compiled.matches_hand(hand, &rec) {
-                        return Ok(());
+                        return;
                     }
 
                     acc.total_hands += 1;
@@ -1161,56 +1309,23 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                         });
                     }
 
-                    if let Some((tbl, pos_str, _)) =
-                        classify_spot(hand.n_players, Position::from_u8(rec.position))
-                    {
-                        let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
-                            &[]
-                        } else if !is_v2 {
-                            seg.hand_events(hand)
-                        } else {
-                            let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
-                            if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
-                                cur_blk = seg
-                                    .read_event_block_ephemeral(b_idx)?
-                                    .map(|(_, _, base_off, buf)| (b_idx, base_off, buf));
-                            }
-                            if let Some((_, base_off, ref buf)) = cur_blk {
-                                let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                                let e_off = s_off.saturating_add(hand.event_count as usize);
-                                buf.get(s_off..e_off).unwrap_or(&[])
-                            } else {
-                                &[]
-                            }
-                        };
-                        if let Some((stack_bb, act_bucket)) =
-                            first_preflop_decision_bucket(ev_slice, rec.seat_idx, hand.bb_units.max(1))
+                    if hand.event_count > 0 {
+                        if let Some((tbl, pos_str, _)) =
+                            classify_spot(hand.n_players, Position::from_u8(rec.position))
                         {
-                            let br = spin_stack_bracket(stack_bb);
-                            let entry = acc
-                                .brackets
-                                .entry((tbl, pos_str, br))
-                                .or_insert_with(|| ([0; 4], Vec::new()));
-                            entry.0[act_bucket] += 1;
-                            if entry.1.len() < 25
-                                && !entry.1.last().is_some_and(|&u| u == hand.hand_uid)
-                            {
-                                entry.1.push(hand.hand_uid);
-                            }
+                            ev_candidates.push((rec.hand_local_idx, rec.seat_idx, tbl, pos_str));
                         }
                     }
-                    Ok(())
                 };
 
                 match subject {
                     Subject::SinglePlayer(pid) => {
-                        let mut recs = seg.read_player_hands_ephemeral(*pid)?;
-                        recs.sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
+                        let recs = seg.read_player_hands_ephemeral(*pid)?;
                         for (idx, rec) in recs.into_iter().enumerate() {
                             if (idx & 0xFF) == 0 && is_cancelled() {
                                 return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                             }
-                            process_rec(rec)?;
+                            process_rec(rec);
                         }
                     }
                     Subject::Cohort { player_ids, .. } if player_ids.len() <= 32 => {
@@ -1227,7 +1342,7 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                             if (idx & 0xFF) == 0 && is_cancelled() {
                                 return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                             }
-                            process_rec(rec)?;
+                            process_rec(rec);
                         }
                     }
                     Subject::Alias { .. }
@@ -1247,32 +1362,79 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                                 if (idx & 0xFF) == 0 && is_cancelled() {
                                     return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                                 }
-                                process_rec(rec)?;
+                                process_rec(rec);
                             }
                         }
                     }
                     _ => {
-                        let mut block_err: Option<AntiFraudError> = None;
-                        seg.for_each_player_block_serial_cancellable(
-                            None,
+                        let cancel_flag = AtomicBool::new(false);
+                        let mut cancelled = false;
+                        let mut ph_blk_buf: Vec<PlayerHandRec> = Vec::new();
+                        let mut ph_comp_buf: Vec<u8> = Vec::new();
+                        let bulk_res = seg.for_each_player_block_bulk_cancellable(
+                            Some(&cancel_flag),
+                            &mut ph_blk_buf,
+                            &mut ph_comp_buf,
                             |blk| {
-                                if block_err.is_some() {
+                                if cancelled {
                                     return;
                                 }
                                 if is_cancelled() {
-                                    block_err = Some(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                                    cancel_flag.store(true, Ordering::Relaxed);
+                                    cancelled = true;
                                     return;
                                 }
                                 for raw_rec in blk {
-                                    if let Err(e) = process_rec(*raw_rec) {
-                                        block_err = Some(e);
-                                        return;
-                                    }
+                                    process_rec(*raw_rec);
                                 }
                             },
+                        );
+                        if cancelled || matches!(bulk_res, Err(pd_storage::StorageError::Cancelled))
+                        {
+                            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                        }
+                        bulk_res?;
+                    }
+                }
+
+                // Stream sorted event candidates sequentially via 64-block superchunks (0 random block thrash!).
+                if !ev_candidates.is_empty() {
+                    ev_candidates.sort_unstable_by_key(|x| (x.0, x.1));
+                    let last_b_idx = ev_candidates
+                        .last()
+                        .map(|x| seg.event_block_for_hand_idx(x.0))
+                        .unwrap_or(0);
+                    let mut ev_cursor = EventSuperchunkCursor::new(seg);
+                    let total_cands = ev_candidates.len();
+                    for (idx, (h_idx, seat_idx, tbl, pos_str)) in
+                        ev_candidates.into_iter().enumerate()
+                    {
+                        if (idx & 0xFF) == 0 && is_cancelled() {
+                            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                        }
+                        let hand = &hands[h_idx as usize];
+                        let remaining_after = total_cands.saturating_sub(idx + 1);
+                        let ev_slice = ev_cursor.read_for_hand(
+                            hand,
+                            h_idx,
+                            remaining_after,
+                            last_b_idx,
+                            is_cancelled,
                         )?;
-                        if let Some(e) = block_err {
-                            return Err(e);
+                        if let Some((stack_bb, act_bucket)) =
+                            first_preflop_decision_bucket(ev_slice, seat_idx, hand.bb_units.max(1))
+                        {
+                            let br = spin_stack_bracket(stack_bb);
+                            let entry = acc
+                                .brackets
+                                .entry((tbl, pos_str, br))
+                                .or_insert_with(|| ([0; 4], Vec::new()));
+                            entry.0[act_bucket] += 1;
+                            if entry.1.len() < 25
+                                && !entry.1.last().is_some_and(|&u| u == hand.hand_uid)
+                            {
+                                entry.1.push(hand.hand_uid);
+                            }
                         }
                     }
                 }
@@ -2104,6 +2266,154 @@ mod tests_v5078 {
             rep.stack_brackets.iter().any(|b| b.table_state == "4max" && b.position == "BTN"),
             "4-max BTN must appear under 4max stack brackets"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws4_spin_blast_only_format_skip_and_multitable_chains() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_spin_ws4_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = UNIT_SCALE * 20;
+
+        let mk_hand_fmt = |hid: &str, tid: &str, ts: i64, fmt: GameFormat| {
+            let seats = vec![
+                pd_model::RawSeat {
+                    seat_no: 1,
+                    player_name: "SpinHero".into(),
+                    starting_stack: 20 * bb,
+                    bounty: 0,
+                    is_hero: true,
+                    is_sitting_out: false,
+                    hole_cards: pd_model::HoleCards::parse_tokens("As Ks"),
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                pd_model::RawSeat {
+                    seat_no: 2,
+                    player_name: "V2".into(),
+                    starting_stack: 20 * bb,
+                    bounty: 0,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    hole_cards: pd_model::HoleCards::EMPTY,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                pd_model::RawSeat {
+                    seat_no: 3,
+                    player_name: "V3".into(),
+                    starting_stack: 20 * bb,
+                    bounty: 0,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    hole_cards: pd_model::HoleCards::EMPTY,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ];
+            let events = vec![
+                pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                pd_model::RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                pd_model::RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                pd_model::RawEvent::simple(3, Street::Showdown, ActionKind::Collect, bb),
+            ];
+            let raw = pd_model::RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: hid.to_string(),
+                tournament_id: Some(tid.to_string()),
+                table_name: "T1".to_string(),
+                game_type: pd_model::GameType::Nlh,
+                format: fmt,
+                currency: Currency::Chips,
+                table_max: 3,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 500,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(bb + bb / 2),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats,
+                events,
+                boards: pd_model::BoardSet::EMPTY,
+                raw_text: format!("Hand #{hid}"),
+            };
+            pd_model::canonicalize_and_verify(raw, 1, 1).unwrap()
+        };
+
+        // Segment 1: pure MTT hands (must be skipped at segment header level when only_blast_spin_format = true)
+        db.ingest_hands(
+            "mtt_only.txt",
+            (0..5)
+                .map(|i| mk_hand_fmt(&format!("100{i}"), "5001", 1_750_000_000 + i * 30, GameFormat::Mtt))
+                .collect(),
+            vec![],
+        )
+        .unwrap();
+        // Segment 2: 2 interleaved BlastSpin tournaments
+        db.ingest_hands(
+            "spin_only.txt",
+            vec![
+                mk_hand_fmt("2001", "8001", 1_750_010_000, GameFormat::BlastSpin),
+                mk_hand_fmt("2002", "8002", 1_750_010_010, GameFormat::BlastSpin),
+                mk_hand_fmt("2003", "8001", 1_750_010_020, GameFormat::BlastSpin),
+                mk_hand_fmt("2004", "8002", 1_750_010_030, GameFormat::BlastSpin),
+            ],
+            vec![],
+        )
+        .unwrap();
+
+        let pid = db.resolve_player_id(Room::GGPoker, "SpinHero").unwrap().unwrap();
+        let spin_only = build_spin_blast_profile(
+            &db,
+            pid,
+            &SpinBlastConfig {
+                only_blast_spin_format: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(spin_only.total_hands, 4);
+        assert_eq!(spin_only.games_reconstructed, 2);
+        assert_eq!(spin_only.qualified_spots, 4);
+
+        let all_fmt = build_spin_blast_profile(
+            &db,
+            pid,
+            &SpinBlastConfig {
+                only_blast_spin_format: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all_fmt.total_hands, 9);
+        assert_eq!(all_fmt.games_reconstructed, 3);
+        assert_eq!(all_fmt.qualified_spots, 9);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

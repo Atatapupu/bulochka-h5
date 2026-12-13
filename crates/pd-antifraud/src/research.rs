@@ -8,14 +8,15 @@
 //! - ZERO medians anywhere (only `HonestSummary`: n, sum, mean, min..max, std_dev).
 
 use crate::error::{AntiFraudError, Result};
-use crate::stats_math::HonestSummary;
+use crate::stats_math::{antifraud_pool, HonestSummary};
 use pd_stats::{
     collect_stat_sample_uids_batch_cancellable, query_stat_hands, DrilldownFilter, HandSet,
-    QueryFilter, StatEngine, StatRegistry, StatResult, Subject,
+    QueryFilter, StatDef, StatEngine, StatRegistry, StatResult, Subject,
 };
 use pd_storage::{Database, ResearchRunRecord};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Honest single cell inside a `spot_map` or `subjects_compare` research result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -247,33 +248,129 @@ pub fn build_spot_map(
         .map(|c| (c.id.as_str(), c.filter.as_ref()))
         .collect();
 
-    let mut cells = BTreeMap::new();
-    for b in &spec.bindings {
-        let mut q = merge_filters(&spec.base_filter, row_filters.get(b.row_id.as_str()).copied().flatten());
+    // Group bindings sharing an identical effective QueryFilter so each filter scans the DB ONCE.
+    struct SpotFilterGroup {
+        query: QueryFilter,
+        binding_indices: Vec<usize>,
+        stat_ids: Vec<String>,
+    }
+    let mut filter_key_to_grp: HashMap<String, usize> = HashMap::new();
+    let mut groups: Vec<SpotFilterGroup> = Vec::new();
+    for (idx, b) in spec.bindings.iter().enumerate() {
+        let mut q = merge_filters(
+            &spec.base_filter,
+            row_filters.get(b.row_id.as_str()).copied().flatten(),
+        );
         q = merge_filters(&q, col_filters.get(b.col_id.as_str()).copied().flatten());
         q = merge_filters(&q, b.filter_override.as_ref());
-
-        let stat_map = StatEngine::compute(db, registry, &spec.subject, &q, &[b.stat_id.as_str()])?;
-        let res = stat_map.get(&b.stat_id);
-        let sample_uids = if spec.max_sample_hands > 0 && res.is_some_and(|r| r.opps > 0) {
-            query_stat_hands(
-                db,
-                registry,
-                &spec.subject,
-                &q,
-                &b.stat_id,
-                HandSet::Action,
-                None,
-                &DrilldownFilter::none(),
-                spec.max_sample_hands,
-                0,
-            )
-            .map(|dd| dd.hands.into_iter().map(|e| e.hand_uid).collect())
-            .unwrap_or_default()
+        let q_key = serde_json::to_string(&q)?;
+        let grp_idx = if let Some(&g) = filter_key_to_grp.get(&q_key) {
+            g
         } else {
-            Vec::new()
+            let g = groups.len();
+            filter_key_to_grp.insert(q_key, g);
+            groups.push(SpotFilterGroup {
+                query: q,
+                binding_indices: Vec::new(),
+                stat_ids: Vec::new(),
+            });
+            g
         };
+        let grp = &mut groups[grp_idx];
+        grp.binding_indices.push(idx);
+        if !grp.stat_ids.iter().any(|s| s == &b.stat_id) {
+            grp.stat_ids.push(b.stat_id.clone());
+        }
+    }
 
+    // Compute all filter groups (each group batches all stats sharing that filter in ONE VM scan).
+    let group_maps: Vec<HashMap<String, StatResult>> = if groups.len() <= 1 {
+        groups
+            .iter()
+            .map(|g| {
+                let ids: Vec<&str> = g.stat_ids.iter().map(String::as_str).collect();
+                Ok(StatEngine::compute(db, registry, &spec.subject, &g.query, &ids)?)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = groups
+                .iter()
+                .map(|g| {
+                    scope.spawn(move || -> Result<HashMap<String, StatResult>> {
+                        let ids: Vec<&str> = g.stat_ids.iter().map(String::as_str).collect();
+                        Ok(StatEngine::compute(db, registry, &spec.subject, &g.query, &ids)?)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("spot_map group worker panicked"))
+                .collect::<Result<Vec<_>>>()
+        })?
+    };
+
+    // Resolve sample UIDs in parallel ONLY for cells with non-zero opps (and non-zero actions for plain stats).
+    let mut binding_to_group: Vec<usize> = vec![0; spec.bindings.len()];
+    for (g_idx, g) in groups.iter().enumerate() {
+        for &b_idx in &g.binding_indices {
+            binding_to_group[b_idx] = g_idx;
+        }
+    }
+    let sample_jobs: Vec<usize> = if spec.max_sample_hands > 0 {
+        spec.bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(b_idx, b)| {
+                let g_idx = binding_to_group[b_idx];
+                let res = group_maps[g_idx].get(&b.stat_id)?;
+                if res.opps == 0 {
+                    return None;
+                }
+                if matches!(registry.get(&b.stat_id), Some(StatDef::Plain(_))) && res.actions == 0 {
+                    return None;
+                }
+                Some(b_idx)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let sample_results: HashMap<usize, Vec<u64>> = if sample_jobs.is_empty() {
+        HashMap::new()
+    } else {
+        antifraud_pool().install(|| {
+            sample_jobs
+                .par_iter()
+                .map(|&b_idx| {
+                    let b = &spec.bindings[b_idx];
+                    let g = &groups[binding_to_group[b_idx]];
+                    let uids = query_stat_hands(
+                        db,
+                        registry,
+                        &spec.subject,
+                        &g.query,
+                        &b.stat_id,
+                        HandSet::Action,
+                        None,
+                        &DrilldownFilter::none(),
+                        spec.max_sample_hands,
+                        0,
+                    )
+                    .map(|dd| dd.hands.into_iter().map(|e| e.hand_uid).collect())
+                    .unwrap_or_default();
+                    (b_idx, uids)
+                })
+                .collect()
+        })
+    };
+
+    let mut cells = BTreeMap::new();
+    for (b_idx, b) in spec.bindings.iter().enumerate() {
+        let g_idx = binding_to_group[b_idx];
+        let res = group_maps[g_idx].get(&b.stat_id);
+        let sample_uids = sample_results.get(&b_idx).cloned().unwrap_or_default();
         let cell_key = format!("{}::{}", b.row_id, b.col_id);
         cells.insert(
             cell_key,
@@ -388,6 +485,54 @@ pub fn build_subjects_compare(
     build_subjects_compare_cancellable(db, registry, spec, &|| false)
 }
 
+/// Compute stats for all `(subject, effective_query)` specs in parallel.
+/// Stage B drop-in point: once `StatEngine::compute_multi_subject` lands from WS2,
+/// subjects sharing the same effective `QueryFilter` fuse into a single DB scan here.
+fn compute_compare_subjects_stats<F>(
+    db: &Database,
+    registry: &StatRegistry,
+    prepared: &[(&Subject, QueryFilter)],
+    stat_ids: &[&str],
+    is_cancelled: &F,
+) -> Result<Vec<HashMap<String, StatResult>>>
+where
+    F: Fn() -> bool + Sync,
+{
+    if prepared.is_empty() {
+        return Ok(Vec::new());
+    }
+    if prepared.len() == 1 {
+        let (subj, q) = &prepared[0];
+        let computed =
+            StatEngine::compute_cancellable(db, registry, subj, q, stat_ids, is_cancelled)?;
+        return Ok(vec![computed]);
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = prepared
+            .iter()
+            .map(|(subj, q)| {
+                scope.spawn(move || -> Result<HashMap<String, StatResult>> {
+                    if is_cancelled() {
+                        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                    }
+                    Ok(StatEngine::compute_cancellable(
+                        db,
+                        registry,
+                        subj,
+                        q,
+                        stat_ids,
+                        is_cancelled,
+                    )?)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("subjects_compare stats worker panicked"))
+            .collect::<Result<Vec<_>>>()
+    })
+}
+
 /// Cooperatively cancellable variant of [`build_subjects_compare`].
 pub fn build_subjects_compare_cancellable<F>(
     db: &Database,
@@ -402,28 +547,49 @@ where
         return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
     }
     let stat_ids: Vec<&str> = spec.stats.iter().map(|s| s.stat_id.as_str()).collect();
+    let prepared: Vec<(&Subject, QueryFilter)> = spec
+        .subjects
+        .iter()
+        .map(|s| (&s.subject, merge_filters(&spec.base_filter, s.filter_override.as_ref())))
+        .collect();
 
-    // Compute each subject in a single batched StatEngine pass + single-pass sample UID collector
-    let mut per_subject: BTreeMap<
-        String,
-        (
-            std::collections::HashMap<String, StatResult>,
-            std::collections::HashMap<String, Vec<u64>>,
-        ),
-    > = BTreeMap::new();
-    for s in &spec.subjects {
-        if is_cancelled() {
-            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
-        }
-        let q = merge_filters(&spec.base_filter, s.filter_override.as_ref());
-        let computed = StatEngine::compute_cancellable(db, registry, &s.subject, &q, &stat_ids, is_cancelled)?;
-        let sample_map = if spec.max_sample_hands > 0 {
+    // Phase 1: Compute stats across all subjects concurrently (clean drop-in point for WS2 `compute_multi_subject`).
+    let computed_vec =
+        compute_compare_subjects_stats(db, registry, &prepared, &stat_ids, is_cancelled)?;
+
+    // Phase 2: Collect sample UIDs concurrently across subjects, skipping provably 0-opp / 0-action plain stats
+    // so `collect_stat_sample_uids_batch_cancellable` early-stops as soon as all active stats fill!
+    let sample_maps: Vec<HashMap<String, Vec<u64>>> = if spec.max_sample_hands == 0
+        || prepared.is_empty()
+    {
+        vec![HashMap::new(); prepared.len()]
+    } else if prepared.len() == 1 {
+        let (subj, q) = &prepared[0];
+        let active_ids: Vec<&str> = stat_ids
+            .iter()
+            .copied()
+            .filter(|&sid| {
+                let Some(r) = computed_vec[0].get(sid) else {
+                    return false;
+                };
+                if r.opps == 0 {
+                    return false;
+                }
+                if matches!(registry.get(sid), Some(StatDef::Plain(_))) && r.actions == 0 {
+                    return false;
+                }
+                true
+            })
+            .collect();
+        let m = if active_ids.is_empty() {
+            HashMap::new()
+        } else {
             match collect_stat_sample_uids_batch_cancellable(
                 db,
                 registry,
-                &s.subject,
-                &q,
-                &stat_ids,
+                subj,
+                q,
+                &active_ids,
                 spec.max_sample_hands,
                 is_cancelled,
             ) {
@@ -431,11 +597,76 @@ where
                 Err(pd_stats::StatsError::Cancelled) => {
                     return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                 }
-                Err(_) => std::collections::HashMap::new(),
+                Err(_) => HashMap::new(),
             }
-        } else {
-            std::collections::HashMap::new()
         };
+        vec![m]
+    } else {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = prepared
+                .iter()
+                .zip(computed_vec.iter())
+                .map(|((subj, q), computed)| {
+                    let active_ids: Vec<&str> = stat_ids
+                        .iter()
+                        .copied()
+                        .filter(|&sid| {
+                            let Some(r) = computed.get(sid) else {
+                                return false;
+                            };
+                            if r.opps == 0 {
+                                return false;
+                            }
+                            if matches!(registry.get(sid), Some(StatDef::Plain(_)))
+                                && r.actions == 0
+                            {
+                                return false;
+                            }
+                            true
+                        })
+                        .collect();
+                    scope.spawn(move || -> Result<HashMap<String, Vec<u64>>> {
+                        if is_cancelled() {
+                            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                        }
+                        if active_ids.is_empty() {
+                            return Ok(HashMap::new());
+                        }
+                        match collect_stat_sample_uids_batch_cancellable(
+                            db,
+                            registry,
+                            subj,
+                            q,
+                            &active_ids,
+                            spec.max_sample_hands,
+                            is_cancelled,
+                        ) {
+                            Ok(m) => Ok(m),
+                            Err(pd_stats::StatsError::Cancelled) => {
+                                Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled))
+                            }
+                            Err(_) => Ok(HashMap::new()),
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("subjects_compare sample worker panicked"))
+                .collect::<Result<Vec<_>>>()
+        })?
+    };
+
+    let mut per_subject: BTreeMap<
+        String,
+        (HashMap<String, StatResult>, HashMap<String, Vec<u64>>),
+    > = BTreeMap::new();
+    for ((s, computed), sample_map) in spec
+        .subjects
+        .iter()
+        .zip(computed_vec.into_iter())
+        .zip(sample_maps.into_iter())
+    {
         per_subject.insert(s.id.clone(), (computed, sample_map));
     }
 
@@ -532,4 +763,244 @@ pub fn save_research_run<P: Serialize, D: Serialize>(
         &payload_json,
     )?;
     Ok(rec)
+}
+
+#[cfg(test)]
+mod ws4_parity_tests {
+    use super::*;
+    use pd_model::{
+        canonicalize_and_verify, ActionKind, BoardSet, Currency, GameFormat, GameType, HoleCards,
+        RawEvent, RawParsedHand, RawSeat, Room, Street, UNIT_SCALE,
+    };
+    use pd_stats::default_registry;
+
+    #[test]
+    fn ws4_spot_map_filter_batching_and_subjects_compare_exact() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_af_ws4_res_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 100 * UNIT_SCALE;
+
+        let mut hands = Vec::new();
+        for i in 0..8 {
+            let seats = vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "HeroR".into(),
+                    starting_stack: 100 * bb,
+                    bounty: 0,
+                    is_hero: true,
+                    is_sitting_out: false,
+                    hole_cards: HoleCards::parse_tokens("As Ks"),
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "VillainR".into(),
+                    starting_stack: 100 * bb,
+                    bounty: 0,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    hole_cards: HoleCards::EMPTY,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ];
+            let mut events = vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+            ];
+            if i % 2 == 0 {
+                events.push(RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: 3 * bb,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                });
+                events.push(RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0));
+                events.push(RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 2 * bb));
+                events.push(RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 2 * bb));
+            } else {
+                events.push(RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0));
+                events.push(RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2));
+                events.push(RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb));
+            }
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: format!("res_{i}"),
+                tournament_id: None,
+                table_name: "R1".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 2,
+                button_seat: 1,
+                timestamp_utc: 1_750_500_000 + i * 60,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats,
+                events,
+                boards: BoardSet::EMPTY,
+                raw_text: format!("Hand #res_{i}"),
+            };
+            hands.push(canonicalize_and_verify(raw, 1, 1).unwrap());
+        }
+        db.ingest_hands("res.txt", hands, vec![]).unwrap();
+
+        let reg = default_registry();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "HeroR").unwrap().unwrap();
+        let vil_id = db.resolve_player_id(Room::PokerStars, "VillainR").unwrap().unwrap();
+
+        let spot = build_spot_map(
+            &db,
+            &reg,
+            &SpotMapSpec {
+                title: "SpotParity".into(),
+                subject: Subject::player(hero_id),
+                subject_label: "HeroR".into(),
+                base_filter: QueryFilter::new(),
+                rows: vec![SpotMapAxisItem {
+                    id: "all".into(),
+                    label: "All".into(),
+                    filter: None,
+                }],
+                cols: vec![
+                    SpotMapAxisItem {
+                        id: "vpip".into(),
+                        label: "VPIP".into(),
+                        filter: None,
+                    },
+                    SpotMapAxisItem {
+                        id: "pfr".into(),
+                        label: "PFR".into(),
+                        filter: None,
+                    },
+                    SpotMapAxisItem {
+                        id: "cbet".into(),
+                        label: "CBet".into(),
+                        filter: None,
+                    },
+                ],
+                bindings: vec![
+                    SpotMapBinding {
+                        row_id: "all".into(),
+                        col_id: "vpip".into(),
+                        stat_id: "VPIP".into(),
+                        filter_override: None,
+                        min_sample: None,
+                        decimals: 1,
+                    },
+                    SpotMapBinding {
+                        row_id: "all".into(),
+                        col_id: "pfr".into(),
+                        stat_id: "PFR".into(),
+                        filter_override: None,
+                        min_sample: None,
+                        decimals: 1,
+                    },
+                    SpotMapBinding {
+                        row_id: "all".into(),
+                        col_id: "cbet".into(),
+                        stat_id: "CBet Flop".into(),
+                        filter_override: None,
+                        min_sample: None,
+                        decimals: 1,
+                    },
+                ],
+                max_sample_hands: 5,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(spot.cells["all::vpip"].actions, 4);
+        assert_eq!(spot.cells["all::vpip"].opps, 8);
+        assert_eq!(spot.cells["all::vpip"].sample_hand_uids.len(), 4);
+        assert_eq!(spot.cells["all::pfr"].actions, 4);
+        assert_eq!(spot.cells["all::cbet"].opps, 0);
+        assert!(spot.cells["all::cbet"].sample_hand_uids.is_empty());
+
+        let cmp = build_subjects_compare(
+            &db,
+            &reg,
+            &SubjectsCompareSpec {
+                title: "CmpParity".into(),
+                base_filter: QueryFilter::new(),
+                subjects: vec![
+                    CompareSubjectSpec {
+                        id: "hero".into(),
+                        label: "HeroR".into(),
+                        subject: Subject::player(hero_id),
+                        filter_override: None,
+                    },
+                    CompareSubjectSpec {
+                        id: "vil".into(),
+                        label: "VillainR".into(),
+                        subject: Subject::player(vil_id),
+                        filter_override: None,
+                    },
+                    CompareSubjectSpec {
+                        id: "pool".into(),
+                        label: "Pool".into(),
+                        subject: Subject::AllPlayers,
+                        filter_override: None,
+                    },
+                ],
+                stats: vec![
+                    CompareStatRowSpec {
+                        stat_id: "VPIP".into(),
+                        label: "VPIP".into(),
+                        min_sample: None,
+                        decimals: 1,
+                    },
+                    CompareStatRowSpec {
+                        stat_id: "CBet Flop".into(),
+                        label: "CBet".into(),
+                        min_sample: None,
+                        decimals: 1,
+                    },
+                ],
+                reference_subject_id: Some("pool".into()),
+                max_sample_hands: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(cmp.rows.len(), 2);
+        assert_eq!(cmp.rows[0].by_subject["hero"].actions, 4);
+        assert_eq!(cmp.rows[0].by_subject["hero"].opps, 8);
+        assert_eq!(cmp.rows[0].by_subject["hero"].sample_hand_uids.len(), 4);
+        assert_eq!(cmp.rows[0].by_subject["vil"].actions, 0);
+        assert!(cmp.rows[0].by_subject["vil"].sample_hand_uids.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
