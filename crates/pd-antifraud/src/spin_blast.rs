@@ -1695,23 +1695,30 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                                             .entry((tbl, pos_str, br))
                                             .or_insert_with(|| ([0; 4], Vec::new()));
                                         entry.0[act_bucket] += 1;
-                                        if entry.1.len() < 25 {
-                                            entry.1.push((seg_idx, rec.hand_local_idx, hand.hand_uid));
-                                        } else {
-                                            // Keep bounded top-25 smallest `(seg_idx, h_idx)` even if CSR order isn't ascending.
-                                            let key = (seg_idx, rec.hand_local_idx);
-                                            if let Some((worst_pos, _)) = entry
-                                                .1
-                                                .iter()
-                                                .enumerate()
-                                                .max_by_key(|(_, x)| (x.0, x.1))
-                                            {
-                                                let worst = entry.1[worst_pos];
-                                                if key < (worst.0, worst.1)
-                                                    && !entry.1.iter().any(|x| x.2 == hand.hand_uid)
+                                        if !entry.1.iter().any(|x| x.2 == hand.hand_uid) {
+                                            if entry.1.len() < 25 {
+                                                entry.1.push((
+                                                    seg_idx,
+                                                    rec.hand_local_idx,
+                                                    hand.hand_uid,
+                                                ));
+                                            } else {
+                                                // Keep bounded top-25 smallest `(seg_idx, h_idx)` even if CSR order isn't ascending.
+                                                let key = (seg_idx, rec.hand_local_idx);
+                                                if let Some((worst_pos, _)) = entry
+                                                    .1
+                                                    .iter()
+                                                    .enumerate()
+                                                    .max_by_key(|(_, x)| (x.0, x.1))
                                                 {
-                                                    entry.1[worst_pos] =
-                                                        (seg_idx, rec.hand_local_idx, hand.hand_uid);
+                                                    let worst = entry.1[worst_pos];
+                                                    if key < (worst.0, worst.1) {
+                                                        entry.1[worst_pos] = (
+                                                            seg_idx,
+                                                            rec.hand_local_idx,
+                                                            hand.hand_uid,
+                                                        );
+                                                    }
                                                 }
                                             }
                                         }

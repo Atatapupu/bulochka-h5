@@ -573,7 +573,7 @@ impl FingerprintAcc {
         self.pre_ranges[idx][slot] += 1;
     }
 
-    fn merge(&mut self, other: Self) {
+    fn merge(&mut self, other: &mut Self) {
         self.hands += other.hands;
         if let Some(t) = other.first_timestamp_utc {
             self.first_timestamp_utc = Some(self.first_timestamp_utc.map_or(t, |cur| cur.min(t)));
@@ -583,7 +583,7 @@ impl FingerprintAcc {
         }
         if !other.pre_ranges.is_empty() {
             if self.pre_ranges.is_empty() {
-                self.pre_ranges = other.pre_ranges;
+                self.pre_ranges = std::mem::take(&mut other.pre_ranges);
             } else {
                 for (dst, src) in self.pre_ranges.iter_mut().zip(other.pre_ranges.iter()) {
                     dst[0] += src[0];
@@ -630,7 +630,7 @@ impl FingerprintAcc {
         }
     }
 
-    fn write_into_fingerprint(self, fp: &mut PlayerFingerprint) {
+    fn write_into_fingerprint(&self, fp: &mut PlayerFingerprint) {
         fp.hands = self.hands;
         fp.first_timestamp_utc = self.first_timestamp_utc;
         fp.last_timestamp_utc = self.last_timestamp_utc;
@@ -641,7 +641,7 @@ impl FingerprintAcc {
         const IP_NAMES: [&str; 3] = ["ip", "oop", "mid"];
 
         if !self.pre_ranges.is_empty() {
-            for (idx, cnt) in self.pre_ranges.into_iter().enumerate() {
+            for (idx, cnt) in self.pre_ranges.iter().copied().enumerate() {
                 if (cnt[0] | cnt[1] | cnt[2]) == 0 {
                     continue;
                 }
@@ -780,12 +780,12 @@ fn try_accumulate_hand_from_sidecar(
                 }
                 hero_pre_acted = true;
             } else if st_u8 <= 3 {
-                // Guard rare 3+ way postflop all-in on current street where `vm.rs` `dec_is_ip_all`
-                // (`!allin_before_street`) can differ from `canonicalize.rs` `ev.flags & IS_IP_ALL`.
+                // Guard any postflop all-in on current street (2-way or multiway) where `vm.rs`
+                // `dec_is_ip_all` (`!allin_before_street`) can differ from `canonicalize.rs`
+                // `ev.flags & IS_IP_ALL` (`!is_allin_seat && stacks[j] > 0`).
                 const DBOOL_ANY_POST_ALLIN: u32 = (1 << 0) | (1 << 4) | (1 << 23);
-                if d_line.n_street >= 3
-                    && ((d_line.bool_flags & DBOOL_ANY_POST_ALLIN) != 0
-                        || d_line.n_active_with_chips < d_line.n_street)
+                if (d_line.bool_flags & DBOOL_ANY_POST_ALLIN) != 0
+                    || d_line.n_active_with_chips < d_line.n_street
                 {
                     return false;
                 }
@@ -1039,7 +1039,7 @@ pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
         .collect();
 
     struct SegPrepSingle {
-        sidecar_acc: FingerprintAcc,
+        sidecar_acc: Box<FingerprintAcc>,
         matched: Vec<PlayerHandRec>,
     }
 
@@ -1051,7 +1051,7 @@ pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
                     return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                 }
                 let mut prep = SegPrepSingle {
-                    sidecar_acc: FingerprintAcc::default(),
+                    sidecar_acc: Box::new(FingerprintAcc::default()),
                     matched: Vec::new(),
                 };
                 let recs = seg.read_player_hands_ephemeral(player_id)?;
@@ -1116,11 +1116,11 @@ pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
             .collect::<Result<Vec<_>>>()
     })?;
 
-    let mut total_acc = FingerprintAcc::default();
+    let mut total_acc = Box::new(FingerprintAcc::default());
     let mut chunk_tasks: Vec<(usize, usize, usize, usize)> = Vec::new();
     let mut seg_matched: Vec<Vec<PlayerHandRec>> = Vec::with_capacity(seg_preps.len());
-    for (seg_idx, prep) in seg_preps.into_iter().enumerate() {
-        total_acc.merge(prep.sidecar_acc);
+    for (seg_idx, mut prep) in seg_preps.into_iter().enumerate() {
+        total_acc.merge(&mut prep.sidecar_acc);
         if !prep.matched.is_empty() {
             for (s, e, last_b) in
                 split_sorted_into_block_chunks(candidate_segs[seg_idx], &prep.matched, |r| {
@@ -1134,12 +1134,24 @@ pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
     }
 
     if !chunk_tasks.is_empty() {
-        let ev_acc: FingerprintAcc = antifraud_pool().install(|| {
-            chunk_tasks
-                .par_iter()
-                .try_fold(
-                    || (EventSuperchunkScratch::new(), FingerprintAcc::default()),
-                    |(mut scratch, mut acc), &(seg_idx, start, end, last_b)| -> Result<(EventSuperchunkScratch, FingerprintAcc)> {
+        // Flat lock-free AtomicUsize work-stealing with one heap-boxed `FingerprintAcc` per worker
+        // (eliminates recursive Rayon `try_reduce` stack frames across 10M+ hand chunk lists).
+        let next_task = std::sync::atomic::AtomicUsize::new(0);
+        let pool = antifraud_pool();
+        let n_workers = pool.current_num_threads().min(chunk_tasks.len()).max(1);
+        let worker_accs: Result<Vec<Box<FingerprintAcc>>> = pool.install(|| {
+            (0..n_workers)
+                .into_par_iter()
+                .map(|_| -> Result<Box<FingerprintAcc>> {
+                    let mut scratch = EventSuperchunkScratch::new();
+                    let mut acc = Box::new(FingerprintAcc::default());
+                    loop {
+                        let idx =
+                            next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= chunk_tasks.len() {
+                            break;
+                        }
+                        let (seg_idx, start, end, last_b) = chunk_tasks[idx];
                         let seg = candidate_segs[seg_idx];
                         let slice = &seg_matched[seg_idx][start..end];
                         for_each_hand_events_in_chunk(
@@ -1150,19 +1162,19 @@ pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
                             is_cancelled,
                             |r| r.hand_local_idx,
                             |rec, hand, ev_slice| {
-                                accumulate_hand_into_fingerprint_acc(&mut acc, hand, rec, ev_slice);
+                                accumulate_hand_into_fingerprint_acc(
+                                    &mut acc, hand, rec, ev_slice,
+                                );
                             },
                         )?;
-                        Ok((scratch, acc))
-                    },
-                )
-                .map(|r| r.map(|(_, acc)| acc))
-                .try_reduce(FingerprintAcc::default, |mut a, b| {
-                    a.merge(b);
-                    Ok(a)
+                    }
+                    Ok(acc)
                 })
-        })?;
-        total_acc.merge(ev_acc);
+                .collect()
+        });
+        for mut acc in worker_accs? {
+            total_acc.merge(&mut acc);
+        }
     }
 
     total_acc.write_into_fingerprint(&mut fp);
@@ -1484,8 +1496,8 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
     let mut seg_matched: Vec<Vec<(u32, u8, usize, PlayerHandRec)>> =
         Vec::with_capacity(seg_preps.len());
     for (seg_idx, prep) in seg_preps.into_iter().enumerate() {
-        for (slot_idx, acc) in prep.sidecar_accs {
-            merged_accs[slot_idx].merge(acc);
+        for (slot_idx, mut acc) in prep.sidecar_accs {
+            merged_accs[slot_idx].merge(&mut acc);
         }
         if !prep.matched.is_empty() {
             for (s, e, last_b) in
@@ -1498,20 +1510,25 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
     }
 
     if !chunk_tasks.is_empty() {
+        let next_task = std::sync::atomic::AtomicUsize::new(0);
+        let pool = antifraud_pool();
+        let n_workers = pool.current_num_threads().min(chunk_tasks.len()).max(1);
         if n_unique <= 32 {
-            let ev_accs: Vec<FingerprintAcc> = antifraud_pool().install(|| {
-                chunk_tasks
-                    .par_iter()
-                    .try_fold(
-                        || {
-                            (
-                                EventSuperchunkScratch::new(),
-                                (0..n_unique)
-                                    .map(|_| FingerprintAcc::default())
-                                    .collect::<Vec<_>>(),
-                            )
-                        },
-                        |(mut scratch, mut accs), &(seg_idx, start, end, last_b)| -> Result<(EventSuperchunkScratch, Vec<FingerprintAcc>)> {
+            let worker_accs: Result<Vec<Vec<FingerprintAcc>>> = pool.install(|| {
+                (0..n_workers)
+                    .into_par_iter()
+                    .map(|_| -> Result<Vec<FingerprintAcc>> {
+                        let mut scratch = EventSuperchunkScratch::new();
+                        let mut accs: Vec<FingerprintAcc> = (0..n_unique)
+                            .map(|_| FingerprintAcc::default())
+                            .collect();
+                        loop {
+                            let idx =
+                                next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= chunk_tasks.len() {
+                                break;
+                            }
+                            let (seg_idx, start, end, last_b) = chunk_tasks[idx];
                             let seg = candidate_segs[seg_idx];
                             let slice = &seg_matched[seg_idx][start..end];
                             for_each_hand_events_in_chunk(
@@ -1530,34 +1547,30 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
                                     );
                                 },
                             )?;
-                            Ok((scratch, accs))
-                        },
-                    )
-                    .map(|r| r.map(|(_, accs)| accs))
-                    .try_reduce(
-                        || {
-                            (0..n_unique)
-                                .map(|_| FingerprintAcc::default())
-                                .collect::<Vec<_>>()
-                        },
-                        |mut a, b| {
-                            for (dst, src) in a.iter_mut().zip(b) {
-                                dst.merge(src);
-                            }
-                            Ok(a)
-                        },
-                    )
-            })?;
-            for (dst, src) in merged_accs.iter_mut().zip(ev_accs) {
-                dst.merge(src);
+                        }
+                        Ok(accs)
+                    })
+                    .collect()
+            });
+            for mut accs in worker_accs? {
+                for (dst, src) in merged_accs.iter_mut().zip(accs.iter_mut()) {
+                    dst.merge(src);
+                }
             }
         } else {
-            let ev_map: HashMap<usize, FingerprintAcc> = antifraud_pool().install(|| {
-                chunk_tasks
-                    .par_iter()
-                    .try_fold(
-                        || (EventSuperchunkScratch::new(), HashMap::<usize, FingerprintAcc>::new()),
-                        |(mut scratch, mut accs), &(seg_idx, start, end, last_b)| -> Result<(EventSuperchunkScratch, HashMap<usize, FingerprintAcc>)> {
+            let worker_maps: Result<Vec<HashMap<usize, Box<FingerprintAcc>>>> = pool.install(|| {
+                (0..n_workers)
+                    .into_par_iter()
+                    .map(|_| -> Result<HashMap<usize, Box<FingerprintAcc>>> {
+                        let mut scratch = EventSuperchunkScratch::new();
+                        let mut accs: HashMap<usize, Box<FingerprintAcc>> = HashMap::new();
+                        loop {
+                            let idx =
+                                next_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= chunk_tasks.len() {
+                                break;
+                            }
+                            let (seg_idx, start, end, last_b) = chunk_tasks[idx];
                             let seg = candidate_segs[seg_idx];
                             let slice = &seg_matched[seg_idx][start..end];
                             for_each_hand_events_in_chunk(
@@ -1568,7 +1581,9 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
                                 is_cancelled,
                                 |x| x.0,
                                 |item, hand, ev_slice| {
-                                    let part = accs.entry(item.2).or_default();
+                                    let part = accs
+                                        .entry(item.2)
+                                        .or_insert_with(|| Box::new(FingerprintAcc::default()));
                                     accumulate_hand_into_fingerprint_acc(
                                         part,
                                         hand,
@@ -1577,19 +1592,15 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
                                     );
                                 },
                             )?;
-                            Ok((scratch, accs))
-                        },
-                    )
-                    .map(|r| r.map(|(_, accs)| accs))
-                    .try_reduce(HashMap::new, |mut a, b| {
-                        for (k, v) in b {
-                            a.entry(k).or_default().merge(v);
                         }
-                        Ok(a)
+                        Ok(accs)
                     })
-            })?;
-            for (slot_idx, acc) in ev_map {
-                merged_accs[slot_idx].merge(acc);
+                    .collect()
+            });
+            for map in worker_maps? {
+                for (slot_idx, mut acc) in map {
+                    merged_accs[slot_idx].merge(&mut acc);
+                }
             }
         }
     }

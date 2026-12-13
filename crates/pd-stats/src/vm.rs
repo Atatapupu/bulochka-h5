@@ -15245,6 +15245,9 @@ impl StatEngine {
                                     let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
                                         return false;
                                     };
+                                    if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                                        return false;
+                                    }
                                     if hand.board_lens[0] < pre_board {
                                         return false;
                                     }

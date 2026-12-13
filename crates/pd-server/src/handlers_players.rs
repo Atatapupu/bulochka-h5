@@ -2523,6 +2523,7 @@ pub async fn player_graph(
                     .unwrap_or(4);
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
+                    .stack_size(8 * 1024 * 1024)
                     .build()
                     .expect("failed to build graph rayon pool")
             });
@@ -3202,6 +3203,7 @@ pub async fn player_graph(
                 .unwrap_or(4);
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
+                .stack_size(8 * 1024 * 1024)
                 .build()
                 .expect("failed to build player graph rayon pool")
         });
