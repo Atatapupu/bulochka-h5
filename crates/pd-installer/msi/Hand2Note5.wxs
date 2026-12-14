@@ -233,7 +233,9 @@
 
       <Dialog Id="ExitDialog" Width="370" Height="180" Title="[ProductName] Setup">
         <Control Id="Title" Type="Text" X="18" Y="16" Width="334" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}[ProductName] [ProductVersion] Setup Complete" />
-        <Control Id="Description" Type="Text" X="18" Y="48" Width="334" Height="56" Transparent="yes" NoPrefix="yes" Text="[ProductName] has been installed or updated cleanly. Click Finish to close Setup." />
+        <Control Id="DescInstall" Type="Text" X="18" Y="48" Width="334" Height="56" Transparent="yes" NoPrefix="yes" Text="[ProductName] has been installed or updated cleanly. Click Finish to close Setup." Hidden="yes" ShowCondition="NOT REMOVE=&quot;ALL&quot; AND NOT REINSTALL" />
+        <Control Id="DescRepair" Type="Text" X="18" Y="48" Width="334" Height="56" Transparent="yes" NoPrefix="yes" Text="[ProductName] has been repaired cleanly. Click Finish to close Setup." Hidden="yes" ShowCondition="REINSTALL AND NOT REMOVE=&quot;ALL&quot;" />
+        <Control Id="DescRemove" Type="Text" X="18" Y="48" Width="334" Height="56" Transparent="yes" NoPrefix="yes" Text="[ProductName] has been removed cleanly. Your databases and user data were preserved. Click Finish to close Setup." Hidden="yes" ShowCondition="REMOVE=&quot;ALL&quot;" />
         <Control Id="BottomLine" Type="Line" X="0" Y="138" Width="370" Height="1" />
         <Control Id="Finish" Type="PushButton" X="292" Y="150" Width="62" Height="18" Default="yes" Cancel="yes" Text="Finish">
           <Publish Event="EndDialog" Value="Return" />

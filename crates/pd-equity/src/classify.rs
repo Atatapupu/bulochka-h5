@@ -385,11 +385,12 @@ pub fn classify_nlh_hand(hole: [Card; 2], board: &[Card]) -> Option<HandFeatures
             let all_rank_mask = b_rank_mask | (1u16 << r1) | (1u16 << r2);
             for r in 0..13u8 {
                 let bit = 1u16 << r;
-                if straight_high(all_rank_mask | bit) < 0 {
+                let player_hi = straight_high(all_rank_mask | bit);
+                if player_hi < 0 {
                     continue;
                 }
-                if board.len() == 4 && straight_high(b_rank_mask | bit) >= 0 {
-                    continue; // straight on board alone
+                if board.len() == 4 && straight_high(b_rank_mask | bit) >= player_hi {
+                    continue; // board alone makes an equal or higher straight
                 }
                 straight_ranks += 1;
             }
@@ -1329,5 +1330,60 @@ pub fn enrich_hand(hand: &mut CanonicalHand) {
                 p.rec.river_hand_class = f.packed;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod p1_09_tests {
+    use super::*;
+    use pd_model::Card;
+
+    #[test]
+    fn turn_gutshot_improving_board_straight_is_detected() {
+        let board = [
+            Card::parse("5c").unwrap(),
+            Card::parse("6d").unwrap(),
+            Card::parse("7h").unwrap(),
+            Card::parse("8s").unwrap(),
+        ];
+        // As Td + 9 -> 6-7-8-9-T straight (beats board's 5-6-7-8-9)
+        let f_at = classify_hand(
+            &[Card::parse("As").unwrap(), Card::parse("Td").unwrap()],
+            &board,
+        )
+        .unwrap();
+        assert_ne!(
+            f_at.packed & hand_class_bits::HAS_GUTSHOT,
+            0,
+            "As Td on 5c 6d 7h 8s must have gutshot"
+        );
+        assert_eq!(f_at.straight_ranks, 1);
+
+        // As Kd + 9 -> 5-6-7-8-9 board straight only (no player improvement)
+        let f_ak = classify_hand(
+            &[Card::parse("As").unwrap(), Card::parse("Kd").unwrap()],
+            &board,
+        )
+        .unwrap();
+        assert_eq!(
+            f_ak.packed & hand_class_bits::HAS_GUTSHOT,
+            0,
+            "As Kd on 5c 6d 7h 8s must NOT have gutshot"
+        );
+        assert_eq!(f_ak.straight_ranks, 0);
+
+        // Control: As Td on 6c 7d 8h Ks
+        let board2 = [
+            Card::parse("6c").unwrap(),
+            Card::parse("7d").unwrap(),
+            Card::parse("8h").unwrap(),
+            Card::parse("Ks").unwrap(),
+        ];
+        let f_ctrl = classify_hand(
+            &[Card::parse("As").unwrap(), Card::parse("Td").unwrap()],
+            &board2,
+        )
+        .unwrap();
+        assert_ne!(f_ctrl.packed & hand_class_bits::HAS_GUTSHOT, 0);
     }
 }

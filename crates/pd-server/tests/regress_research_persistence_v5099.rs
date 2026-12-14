@@ -540,6 +540,7 @@ async fn v5099_instant_save_all_kinds_cache_enrichment_trimming_and_staleness() 
             title: "TooBig".into(),
             kind: "spin_report".into(),
             folder: String::new(),
+            expected_db_uuid: None,
             params: json!({}),
             payload: json!({ "blob": oversized_str }),
             pot_report: None,
@@ -680,18 +681,40 @@ async fn v5099_http_save_research_run_accepts_over_2mib_and_caps_over_32mib() {
         "payload": { "blob": huge_blob },
     }))
     .unwrap();
-    let resp_33mb = client
+    match client
         .post(format!("{base_url}/api/research/runs"))
         .header("X-H2N5-Token", tok)
         .header("Content-Type", "application/json")
         .body(body_33mb)
         .send()
         .await
+    {
+        Ok(resp_33mb) => assert!(
+            resp_33mb.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+                || resp_33mb.status() == reqwest::StatusCode::BAD_REQUEST,
+            "POST /api/research/runs > 32 MiB should be rejected (got {})",
+            resp_33mb.status()
+        ),
+        // On Windows loopback, Axum rejects >32 MiB immediately before draining the upload,
+        // so hyper/reqwest can observe WSAECONNABORTED / BrokenPipe while still writing the body.
+        Err(err) => assert!(
+            err.is_request(),
+            "unexpected non-request transport error for > 32 MiB payload: {err:?}"
+        ),
+    }
+    let after_runs: Value = client
+        .get(format!("{base_url}/api/research"))
+        .header("X-H2N5-Token", tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
         .unwrap();
-    assert!(
-        resp_33mb.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE
-            || resp_33mb.status() == reqwest::StatusCode::BAD_REQUEST,
-        "POST /api/research/runs > 32 MiB should be rejected (got {})",
-        resp_33mb.status()
-    );
+    let leaked = after_runs["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["title"].as_str() == Some("TooLargeHttpSnapshot33MB"));
+    assert!(!leaked, "rejected > 32 MiB payload must not be persisted");
 }

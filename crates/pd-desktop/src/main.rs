@@ -818,7 +818,26 @@ fn run() -> Result<()> {
             Some(g) => Some(g),
             None => {
                 if let Some(db_path) = cli.db.as_ref().or(cli.positional_db.as_ref()) {
-                    let _ = forward_db_open_to_primary_instance(db_path);
+                    let mut forwarded = false;
+                    for attempt in 0..10 {
+                        if forward_db_open_to_primary_instance(db_path) {
+                            forwarded = true;
+                            break;
+                        }
+                        if attempt < 9 {
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                    }
+                    if !forwarded {
+                        let msg = format!(
+                            "Не удалось открыть базу '{}' в работающем окне Bulochka-h5 (нет ответа после 10 попыток).",
+                            db_path.display()
+                        );
+                        eprintln!("[pd-desktop] error: {msg}");
+                        #[cfg(windows)]
+                        win32::show_error_dialog("Bulochka-h5 — Ошибка открытия базы", &msg);
+                        anyhow::bail!(msg);
+                    }
                 }
                 return Ok(());
             }

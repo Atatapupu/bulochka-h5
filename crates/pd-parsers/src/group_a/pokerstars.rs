@@ -10,11 +10,13 @@ use pd_model::{
 };
 
 use crate::group_a::ps_common::{
+    build_exact_layers_and_collected, classify_collect_pot_bucket, compute_nlh_showdown_ranks,
     contains_ascii_ci, detect_currency, detect_game_type, extract_header_timestamp,
-    extract_table_name_fast, find_seat_by_name, is_foreign_ps_table_prefix, merge_hole_cards,
-    parse_bracket_cards, parse_leading_units, level_and_stakes, parse_ps_seat_line,
-    parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line, split_actor_colon,
-    split_actor_space, StreetProgression,
+    extract_table_name_fast, find_seat_by_name, is_converted_room_table, is_foreign_ps_table_prefix,
+    level_and_stakes, merge_hole_cards, parse_bracket_cards, parse_leading_units,
+    parse_ps_seat_line, parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line_strict,
+    record_collect_bucket, split_actor_colon, split_actor_space, validate_reported_pot_and_buckets,
+    CollectPotBucket, StreetProgression, SummaryPotLine,
 };
 use crate::tournament_meta::{
     detect_tournament_format_canonical, is_pokerstars_spin_and_go, parse_tournament_buyin,
@@ -173,7 +175,9 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     let mut rake_units: Units = 0;
     let mut splash_fee_units: Units = 0;
     let mut jackpot_units: Units = 0;
-    let mut total_pot_reported: Option<Units> = None;
+    let mut summary_pot = SummaryPotLine::default();
+    let mut collect_buckets: Vec<((u8, CollectPotBucket), Units, u32)> = Vec::new();
+    let mut seat_collects: Vec<(u8, CollectPotBucket, usize, Units)> = Vec::new();
     let mut is_rit = false;
     let mut cashouts: Vec<(usize, Units, Units)> = Vec::new();
     let mut seen_show: Vec<(usize, u8)> = Vec::new();
@@ -192,12 +196,18 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         }
 
         if in_summary {
-            if l.starts_with("Total pot ") {
-                let (tp, rk, sf, jp) = parse_summary_pot_line(l);
-                total_pot_reported = tp;
-                rake_units = rk;
-                splash_fee_units = sf;
-                jackpot_units = jp;
+            if l.len() >= 10 && l[..10].eq_ignore_ascii_case("total pot ") {
+                if summary_pot.total_pot.is_some() {
+                    if !matches!(summary_pot.total_pot, Some(Err(_))) {
+                        summary_pot.total_pot = Some(Err("duplicate Total pot line".to_string()));
+                    }
+                    continue;
+                }
+                let sp = parse_summary_pot_line_strict(l);
+                rake_units = sp.rake;
+                splash_fee_units = sp.splash_fee;
+                jackpot_units = sp.jackpot;
+                summary_pot = sp;
                 continue;
             }
             if l.starts_with("Hand was run ") {
@@ -662,6 +672,9 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
                     } else {
                         showdown_board_idx
                     };
+                    let bucket = classify_collect_pot_bucket(rest);
+                    record_collect_bucket(&mut collect_buckets, bidx, bucket, amt, sidx);
+                    seat_collects.push((bidx, bucket, sidx, amt));
                     events.push(RawEvent {
                         actor_seat: seat_no,
                         street: Street::Showdown,
@@ -730,6 +743,9 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     }
 
     let total_seated_chips: i128 = seats.iter().map(|s| s.starting_stack as i128).sum();
+    let (exact_layers, collected_by_seat) =
+        build_exact_layers_and_collected(&seats, &events, &total_put);
+    let nlh_showdown_ranks = compute_nlh_showdown_ranks(game_type, &seats, &boards, is_rit);
 
     // Keep only seats that actually participated (posted, acted, dealt, showed/mucked, returned, or collected).
     let active_seats: Vec<RawSeat> = seats
@@ -765,6 +781,34 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     {
         format = GameFormat::BlastSpin;
     }
+
+    if !is_converted_room_table(&table_name) {
+        if let Some(err_msg) = summary_pot.first_error() {
+            return Err(pd_model::QuarantineReason::ParseError(err_msg));
+        }
+    }
+
+    if cashouts.is_empty() && !is_converted_room_table(&table_name) {
+        validate_reported_pot_and_buckets(
+            &summary_pot,
+            &exact_layers,
+            &collected_by_seat,
+            base_net_pot,
+            rake_units,
+            splash_fee_units,
+            jackpot_units,
+            0,
+            is_rit,
+            boards.lens[1] > 0,
+            format.chip_tolerance(bb_units),
+            bb_units,
+            &collect_buckets,
+            &seat_collects,
+            nlh_showdown_ranks.as_deref(),
+            false,
+        )?;
+    }
+    let total_pot_reported = summary_pot.total_pot.and_then(Result::ok);
 
     Ok(RawParsedHand {
         room,

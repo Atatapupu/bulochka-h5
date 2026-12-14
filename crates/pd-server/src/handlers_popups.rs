@@ -2758,6 +2758,26 @@ fn h2n_numeric_id_str(stat_id: &str) -> Option<String> {
     parse_h2n_prefixed_stat_id(stat_id).map(|(_, id)| id.to_string())
 }
 
+fn strip_numeric_hash_prefix(tok: &str) -> &str {
+    let trimmed = tok.trim();
+    if let Some(rest) = trimmed.strip_prefix('#') {
+        let digits = rest.strip_prefix('-').unwrap_or(rest);
+        if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) {
+            return rest;
+        }
+    }
+    trimmed
+}
+
+fn normalize_popup_search_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|tok| strip_numeric_hash_prefix(tok))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 fn matches_popup_stat_query(
     tokens: Option<&[String]>,
     human_label: &str,
@@ -2788,32 +2808,36 @@ fn matches_popup_stat_query(
         hay.push(' ');
         hay.push_str(&pn.to_lowercase());
     }
-    toks.iter().all(|tok| hay.contains(tok.as_str()))
+    toks.iter()
+        .map(|tok| strip_numeric_hash_prefix(tok))
+        .all(|tok| hay.contains(tok))
 }
 
 fn popup_stat_relevance_tier(item: &PopupStatItemDto, q_norm: &str) -> u8 {
+    let q_clean = normalize_popup_search_query(q_norm);
+    let q_eff = q_clean.as_str();
     let sid_low = item.stat_id.to_lowercase();
     let num_id = h2n_numeric_id_str(&item.stat_id).unwrap_or_default();
     let lbl_low = item.label.to_lowercase();
     let raw_low = item.raw_label.to_lowercase();
     let is_placed = !item.cell_id.is_empty();
 
-    if sid_low == q_norm || (!num_id.is_empty() && num_id == q_norm) {
+    if sid_low == q_eff || (!num_id.is_empty() && num_id == q_eff) {
         return 0;
     }
-    if sid_low.starts_with(q_norm)
-        || sid_low.contains(q_norm)
-        || (!num_id.is_empty() && num_id.contains(q_norm))
+    if sid_low.starts_with(q_eff)
+        || sid_low.contains(q_eff)
+        || (!num_id.is_empty() && num_id.contains(q_eff))
     {
         return 1;
     }
-    if lbl_low == q_norm || raw_low == q_norm {
+    if lbl_low == q_eff || raw_low == q_eff {
         return 2;
     }
-    if lbl_low.starts_with(q_norm) || raw_low.starts_with(q_norm) {
+    if lbl_low.starts_with(q_eff) || raw_low.starts_with(q_eff) {
         return if is_placed { 3 } else { 4 };
     }
-    let tokens_in_name = q_norm
+    let tokens_in_name = q_eff
         .split_whitespace()
         .all(|t| lbl_low.contains(t) || raw_low.contains(t) || sid_low.contains(t));
     if tokens_in_name {
@@ -3131,9 +3155,8 @@ pub async fn list_popup_stats(
     let q_norm = q
         .q
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
+        .map(normalize_popup_search_query)
+        .filter(|s| !s.is_empty());
     let page_filter = q
         .page_id
         .as_deref()
@@ -3209,9 +3232,8 @@ pub async fn search_all_popup_stats(
     let q_norm = q
         .q
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
+        .map(normalize_popup_search_query)
+        .filter(|s| !s.is_empty());
     let exclude_popup_id = q.exclude_popup_id;
     let limit = q.limit.unwrap_or(80).clamp(1, 300);
     let offset = q.offset.unwrap_or(0);
@@ -3337,6 +3359,10 @@ pub struct EvaluatePopupResponse {
     pub eval_ms: f64,
     pub subject_label: String,
     pub total_hands: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_hands: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_hands: Option<u64>,
     pub cells: BTreeMap<String, EvaluatedCellDto>,
 }
 
@@ -3932,30 +3958,36 @@ fn exact_player_hands_o1(db: &pd_storage::Database, pid: u64) -> Option<u64> {
     }
 }
 
-fn exact_subject_hands_o1(db: &pd_storage::Database, subject: &pd_stats::Subject) -> Option<u64> {
+fn exact_subject_hand_counts_o1(
+    db: &pd_storage::Database,
+    subject: &pd_stats::Subject,
+) -> (Option<u64>, Option<u64>) {
     match subject {
-        pd_stats::Subject::SinglePlayer(pid) => exact_player_hands_o1(db, *pid),
+        pd_stats::Subject::SinglePlayer(pid) => {
+            let ph = exact_player_hands_o1(db, *pid);
+            (ph, ph)
+        }
         pd_stats::Subject::Alias { members, .. } => {
             if members.is_empty() {
-                return Some(0);
+                return (Some(0), Some(0));
             }
             if !members
                 .iter()
                 .all(|m| m.min_timestamp_utc.is_none() && m.max_timestamp_utc.is_none())
             {
-                return None;
+                return (None, None);
             }
             let mut seen = HashSet::with_capacity(members.len().min(MAX_O1_SUBJECT_PIDS));
             let mut unique_pids = Vec::with_capacity(members.len().min(MAX_O1_SUBJECT_PIDS));
             for m in members {
                 if seen.insert(m.player_id) {
                     if unique_pids.len() >= MAX_O1_SUBJECT_PIDS {
-                        return None;
+                        return (None, None);
                     }
                     unique_pids.push(m.player_id);
                 }
             }
-            sum_player_hands_o1_batch(db, &unique_pids)
+            (sum_player_hands_o1_batch(db, &unique_pids), None)
         }
         pd_stats::Subject::Cohort { player_ids, .. } => {
             let mut seen = HashSet::with_capacity(player_ids.len().min(MAX_O1_SUBJECT_PIDS));
@@ -3963,15 +3995,18 @@ fn exact_subject_hands_o1(db: &pd_storage::Database, subject: &pd_stats::Subject
             for &pid in player_ids {
                 if seen.insert(pid) {
                     if unique_pids.len() >= MAX_O1_SUBJECT_PIDS {
-                        return None;
+                        return (None, None);
                     }
                     unique_pids.push(pid);
                 }
             }
-            sum_player_hands_o1_batch(db, &unique_pids)
+            (sum_player_hands_o1_batch(db, &unique_pids), None)
         }
-        pd_stats::Subject::AllPlayers => Some(db.fast_live_hand_count()),
-        pd_stats::Subject::RoomFilter(_) => None,
+        pd_stats::Subject::AllPlayers => (
+            Some(db.fast_live_player_hand_count()),
+            Some(db.fast_live_hand_count()),
+        ),
+        pd_stats::Subject::RoomFilter(_) => (None, None),
     }
 }
 
@@ -4144,14 +4179,14 @@ pub async fn evaluate_popup(
             Some(sorted_pages.into_iter().collect())
         };
 
-        let o1_total_hands = if qf.is_unfiltered_for_summary() {
-            exact_subject_hands_o1(&db, &subject)
+        let (o1_player_hands, o1_unique_hands) = if qf.is_unfiltered_for_summary() {
+            exact_subject_hand_counts_o1(&db, &subject)
         } else {
-            None
+            (None, None)
         };
 
         let mut stat_ids = collect_popup_stat_ids(&cached, page_filter.as_ref());
-        if o1_total_hands.is_none()
+        if o1_player_hands.is_none()
             && cached.registry.get("HANDS").is_some()
             && !stat_ids.iter().any(|s| s.eq_ignore_ascii_case("HANDS"))
         {
@@ -4172,11 +4207,13 @@ pub async fn evaluate_popup(
                 Some(&state_cl.popup_events),
             )?
         };
-        let total_hands = results
-            .get("HANDS")
-            .map(|r| r.actions)
-            .or(o1_total_hands)
+        let player_hands = o1_player_hands
+            .or_else(|| results.get("HANDS").map(|r| r.actions))
             .unwrap_or(0);
+        let unique_hands = o1_unique_hands.or_else(|| {
+            matches!(subject, pd_stats::Subject::SinglePlayer(_)).then_some(player_hands)
+        });
+        let total_hands = player_hands;
         let cells = evaluate_popup_cells(&cached, &results, page_filter.as_ref());
 
         let resp = EvaluatePopupResponse {
@@ -4184,6 +4221,8 @@ pub async fn evaluate_popup(
             eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
             subject_label: clean_label,
             total_hands,
+            unique_hands,
+            player_hands: Some(player_hands),
             cells,
         };
         if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch {
@@ -4485,7 +4524,7 @@ mod tests_v5092 {
             name: None,
             player_ids: vec![pid1, pid2],
         };
-        assert_eq!(exact_subject_hands_o1(&db, &small), Some(2));
+        assert_eq!(exact_subject_hand_counts_o1(&db, &small), (Some(2), None));
 
         let big_ids: Vec<u64> = (1..=300).map(|x| x + 10_000).chain([pid1, pid2]).collect();
         let big = Subject::Cohort {
@@ -4493,11 +4532,61 @@ mod tests_v5092 {
             player_ids: big_ids,
         };
         assert_eq!(
-            exact_subject_hands_o1(&db, &big),
-            None,
-            ">256 PIDs must skip O(1) SQLite batch and return None"
+            exact_subject_hand_counts_o1(&db, &big),
+            (None, None),
+            ">256 PIDs must skip O(1) SQLite batch and return (None, None)"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p2_02_hash_prefixed_h2n3_ids_match_and_rank_exact_first() {
+        let mk_item = |sid: &str, lbl: &str| super::PopupStatItemDto {
+            stat_id: sid.to_string(),
+            label: lbl.to_string(),
+            raw_label: lbl.to_string(),
+            page_id: "p1".to_string(),
+            page_title: "Page".to_string(),
+            cell_id: "c1".to_string(),
+            formula: None,
+            kind: "plain",
+            source_popup_id: None,
+            source_popup_name: None,
+        };
+        let exact_neg = mk_item("h2n_f_-257761586", "4Bet Range Total");
+        let exact_expr = mk_item("h2n_e_12345", "Custom Expr");
+        let partial = mk_item("h2n_f_9123450", "Other Contains");
+
+        let q_neg = super::normalize_popup_search_query("#-257761586");
+        assert_eq!(q_neg, "-257761586");
+        assert!(super::matches_popup_stat_query(
+            Some(&["#-257761586".to_string()]),
+            &exact_neg.label,
+            &exact_neg.raw_label,
+            &exact_neg.stat_id,
+            None,
+            "Page",
+            "Page",
+            None,
+        ));
+        assert_eq!(super::popup_stat_relevance_tier(&exact_neg, "#-257761586"), 0);
+
+        let q_pos = super::normalize_popup_search_query("#12345");
+        assert_eq!(q_pos, "12345");
+        assert!(super::matches_popup_stat_query(
+            Some(&[q_pos.clone()]),
+            &exact_expr.label,
+            &exact_expr.raw_label,
+            &exact_expr.stat_id,
+            None,
+            "Page",
+            "Page",
+            None,
+        ));
+        let tier_exact = super::popup_stat_relevance_tier(&exact_expr, "#12345");
+        let tier_partial = super::popup_stat_relevance_tier(&partial, "#12345");
+        assert_eq!(tier_exact, 0);
+        assert!(tier_exact < tier_partial, "exact numeric ID must beat substring match");
     }
 }

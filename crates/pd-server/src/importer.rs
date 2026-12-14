@@ -1272,7 +1272,7 @@ fn process_non_external_file_in_worker(
     cancel: &Arc<AtomicBool>,
     observer: &dyn ImportLiveObserver,
     sink: &mut WorkerBatchSink<'_>,
-) -> io::Result<()> {
+) -> io::Result<(usize, bool, bool)> {
     if cancel.load(Ordering::Relaxed) || sink.stopped {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
     }
@@ -1286,6 +1286,7 @@ fn process_non_external_file_in_worker(
     let file_hint = pd_parsers::detect_source_format_hint(&file_path.to_string_lossy());
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut entry_errors: Vec<(String, String)> = Vec::new();
+    let mut saw_summary_file = false;
     let res: io::Result<usize> = if lower.ends_with(".zip") {
         let f = open_sequential_fast(file_path)?;
         let reader = CountingCancelReader::new(
@@ -1308,7 +1309,10 @@ fn process_non_external_file_in_worker(
                     pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                 )
             },
-            &mut |s| observer.on_tournament_summary(s),
+            &mut |s| {
+                saw_summary_file = true;
+                observer.on_tournament_summary(s);
+            },
             &mut |entry_name, e| {
                 let (_, msg) = report_archive_entry_err(
                     observer,
@@ -1349,7 +1353,10 @@ fn process_non_external_file_in_worker(
                     pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                 )
             },
-            &mut |s| observer.on_tournament_summary(s),
+            &mut |s| {
+                saw_summary_file = true;
+                observer.on_tournament_summary(s);
+            },
             &mut |entry_name, e| {
                 let (_, msg) = report_archive_entry_err(
                     observer,
@@ -1385,7 +1392,10 @@ fn process_non_external_file_in_worker(
                         pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                     )
                 },
-                &mut |s| observer.on_tournament_summary(s),
+                &mut |s| {
+                    saw_summary_file = true;
+                    observer.on_tournament_summary(s);
+                },
                 &mut |entry_name, e| {
                     let (_, msg) = report_archive_entry_err(
                         observer,
@@ -1401,7 +1411,10 @@ fn process_non_external_file_in_worker(
             split_hands_and_summaries_stream(
                 gz,
                 |h| sink.push_raw_hand_with_hint(&h, file_hint),
-                |s| observer.on_tournament_summary(s),
+                |s| {
+                    saw_summary_file = true;
+                    observer.on_tournament_summary(s);
+                },
             )
         }
     } else if file_size <= SMALL_TEXT_FILE_BYTES {
@@ -1415,7 +1428,10 @@ fn process_non_external_file_in_worker(
         let r = split_hands_and_summaries_stream(
             Cursor::new(read_buf.as_slice()),
             |h| sink.push_raw_hand_with_hint(&h, file_hint),
-            |s| observer.on_tournament_summary(s),
+            |s| {
+                saw_summary_file = true;
+                observer.on_tournament_summary(s);
+            },
         );
         if read_buf.capacity() > MAX_RETAINED_READ_BUF_BYTES {
             read_buf.clear();
@@ -1434,10 +1450,14 @@ fn process_non_external_file_in_worker(
         split_hands_and_summaries_stream(
             BufReader::with_capacity(1024 * 1024, reader),
             |h| sink.push_raw_hand_with_hint(&h, file_hint),
-            |s| observer.on_tournament_summary(s),
+            |s| {
+                saw_summary_file = true;
+                observer.on_tournament_summary(s);
+            },
         )
     };
 
+    let had_entry_errors = !entry_errors.is_empty();
     for (entry_name, msg) in entry_errors {
         sink.push_quarantine(
             "archive".to_string(),
@@ -1454,7 +1474,7 @@ fn process_non_external_file_in_worker(
         }
     }
 
-    res.map(|_| ())
+    res.map(|raw_hands| (raw_hands, saw_summary_file, had_entry_errors))
 }
 
 /// Process a single large non-RAR file (e.g. an 8 GB `.txt`, 2 GB `.zip`, or solid `.7z`) by
@@ -1856,6 +1876,14 @@ fn process_extracted_archive_files(
                     observer.on_warning(msg.clone());
                     observer.on_entry_error(&entry_label, &msg);
                     sink.push_quarantine("archive".into(), entry_label.clone(), QuarantineReason::ParseError(msg));
+                } else if let Ok((0, false, false)) = res {
+                    if *sz > 0 && !cancel.load(Ordering::Relaxed) {
+                        let size_kb = (*sz + 1023) / 1024;
+                        let msg = format!(
+                            "В непустом файле внутри архива «{entry_label}» ({size_kb} КБ) не распознано ни одной раздачи: формат не поддерживается или нет поддерживаемых раздач."
+                        );
+                        observer.on_warning(msg);
+                    }
                 }
             }
             credited.fetch_add(credit, Ordering::Relaxed);
@@ -1995,34 +2023,45 @@ fn process_extracted_archive_files(
                                     );
                                 }
                             }
-                        } else if let Err(e) = process_non_external_file_in_worker(
-                            p,
-                            &entry_label,
-                            sz,
-                            credit,
-                            &mut read_buf,
-                            extract_base_dir,
-                            active_7z_decoders,
-                            bytes_read_counter,
-                            cancel,
-                            observer,
-                            &mut sink,
-                        ) {
-                            if e.kind() == io::ErrorKind::Interrupted
-                                && cancel.load(Ordering::Relaxed)
-                            {
-                                return Err(e);
+                        } else {
+                            let res = process_non_external_file_in_worker(
+                                p,
+                                &entry_label,
+                                sz,
+                                credit,
+                                &mut read_buf,
+                                extract_base_dir,
+                                active_7z_decoders,
+                                bytes_read_counter,
+                                cancel,
+                                observer,
+                                &mut sink,
+                            );
+                            if let Err(e) = res {
+                                if e.kind() == io::ErrorKind::Interrupted
+                                    && cancel.load(Ordering::Relaxed)
+                                {
+                                    return Err(e);
+                                }
+                                let msg = format!(
+                                    "Не удалось прочитать файл внутри архива {entry_label}: {e}"
+                                );
+                                observer.on_warning(msg.clone());
+                                observer.on_entry_error(&entry_label, &msg);
+                                sink.push_quarantine(
+                                    "archive".into(),
+                                    entry_label.clone(),
+                                    QuarantineReason::ParseError(msg),
+                                );
+                            } else if let Ok((0, false, false)) = res {
+                                if sz > 0 && !cancel.load(Ordering::Relaxed) {
+                                    let size_kb = (sz + 1023) / 1024;
+                                    let msg = format!(
+                                        "В непустом файле внутри архива «{entry_label}» ({size_kb} КБ) не распознано ни одной раздачи: формат не поддерживается или нет поддерживаемых раздач."
+                                    );
+                                    observer.on_warning(msg);
+                                }
                             }
-                            let msg = format!(
-                                "Не удалось прочитать файл внутри архива {entry_label}: {e}"
-                            );
-                            observer.on_warning(msg.clone());
-                            observer.on_entry_error(&entry_label, &msg);
-                            sink.push_quarantine(
-                                "archive".into(),
-                                entry_label.clone(),
-                                QuarantineReason::ParseError(msg),
-                            );
                         }
                         credited.fetch_add(credit, Ordering::Relaxed);
                     }
@@ -2256,6 +2295,7 @@ where
     let active_extractions = Arc::new(AtomicUsize::new(0));
     let active_7z_decoders = Arc::new(AtomicUsize::new(0));
     let fatal_err: Arc<Mutex<Option<anyhow::Error>>> = Arc::new(Mutex::new(None));
+    let unrecognized_files: Arc<Mutex<Vec<(String, u64)>>> = Arc::new(Mutex::new(Vec::new()));
     let fd_counter = fast_deduped_counter.unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
     let fd_rooms: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
 
@@ -2368,6 +2408,7 @@ where
                 let active_ext_w = active_extractions.clone();
                 let active_7z_w = active_7z_decoders.clone();
                 let fatal_w = fatal_err.clone();
+                let unrec_w = unrecognized_files.clone();
 
                 spawn_worker_scoped(s, &format!("pd-imp-w{wi}"), move || {
                     let mut read_buf = Vec::with_capacity(256 * 1024);
@@ -2590,35 +2631,49 @@ where
                                         ),
                                     ))
                                 });
-                            if let Err(e) = file_res {
-                                if e.kind() == io::ErrorKind::Interrupted
-                                    && cancel_w.load(Ordering::Relaxed)
-                                {
-                                    break;
-                                }
-                                let msg = format!(
-                                    "Не удалось прочитать файл {}: {e}",
-                                    file_path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or(&clean_name)
-                                );
-                                if files_ref.len() == 1 {
-                                    if let Ok(mut g) = fatal_w.lock() {
-                                        if g.is_none() {
-                                            *g = Some(anyhow::anyhow!("{msg}"));
+                            match file_res {
+                                Ok((raw_hands, saw_summary_file, had_entry_errors)) => {
+                                    if !cancel_w.load(Ordering::Relaxed)
+                                        && file_size > 0
+                                        && raw_hands == 0
+                                        && !saw_summary_file
+                                        && !had_entry_errors
+                                    {
+                                        if let Ok(mut g) = unrec_w.lock() {
+                                            g.push((clean_name.clone(), file_size));
                                         }
                                     }
-                                    cancel_w.store(true, Ordering::Relaxed);
-                                    break;
                                 }
-                                observer.on_warning(msg.clone());
-                                observer.on_entry_error(&clean_name, &msg);
-                                sink.push_quarantine(
-                                    "file".to_string(),
-                                    clean_name.clone(),
-                                    QuarantineReason::ParseError(msg),
-                                );
+                                Err(e) => {
+                                    if e.kind() == io::ErrorKind::Interrupted
+                                        && cancel_w.load(Ordering::Relaxed)
+                                    {
+                                        break;
+                                    }
+                                    let msg = format!(
+                                        "Не удалось прочитать файл {}: {e}",
+                                        file_path
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or(&clean_name)
+                                    );
+                                    if files_ref.len() == 1 {
+                                        if let Ok(mut g) = fatal_w.lock() {
+                                            if g.is_none() {
+                                                *g = Some(anyhow::anyhow!("{msg}"));
+                                            }
+                                        }
+                                        cancel_w.store(true, Ordering::Relaxed);
+                                        break;
+                                    }
+                                    observer.on_warning(msg.clone());
+                                    observer.on_entry_error(&clean_name, &msg);
+                                    sink.push_quarantine(
+                                        "file".to_string(),
+                                        clean_name.clone(),
+                                        QuarantineReason::ParseError(msg),
+                                    );
+                                }
                             }
                         }
 
@@ -2702,6 +2757,10 @@ where
     }
     let total_fd = fd_counter.load(Ordering::Relaxed);
     let saw_summary = tracked_obs.saw_summary.load(Ordering::Relaxed);
+    let unrec_list = unrecognized_files
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     if !cancelled
         && total_hands_emitted == 0
         && total_fd == 0
@@ -2720,6 +2779,27 @@ where
         );
         observer.on_warning(msg.clone());
         observer.on_no_hands_recognised(&msg);
+    } else if !cancelled && !unrec_list.is_empty() {
+        let sample_names: Vec<String> = unrec_list
+            .iter()
+            .take(3)
+            .map(|(p, _)| {
+                Path::new(p)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(p.as_str())
+                    .to_string()
+            })
+            .collect();
+        let unrec_bytes: u64 = unrec_list.iter().map(|(_, sz)| *sz).sum();
+        let size_kb = (unrec_bytes + 1023) / 1024;
+        let msg = format!(
+            "Частичный пропуск при смешанном импорте: в {} из {} непустых файлов ({size_kb} КБ: {}) не распознано ни одной раздачи.",
+            unrec_list.len(),
+            files_total,
+            sample_names.join(", ")
+        );
+        observer.on_warning(msg);
     }
     let rooms_vec = fd_rooms
         .lock()

@@ -422,6 +422,28 @@ impl Default for ServerConfig {
     }
 }
 
+/// Canonicalizes/absolutizes a `config.sqlite` (or config dir) path and strips any Windows
+/// `\\?\` verbatim UNC prefix so child processes (`HAND2NOTE5_CONFIG_DIR`) never depend on
+/// relative working directories even after `os.chdir(...)`.
+pub fn absolutize_config_path(p: PathBuf) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(&p)
+    } else {
+        p
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return strip_windows_unc_prefix(&canon);
+    }
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return strip_windows_unc_prefix(&canon_parent.join(name));
+        }
+    }
+    strip_windows_unc_prefix(&abs)
+}
+
 impl ServerConfig {
     /// Resolves the shared `config.sqlite` path (`HAND2NOTE5_CONFIG_DIR` / `POKERDESK_CONFIG_DIR`
     /// env override, otherwise `%LOCALAPPDATA%\Hand2Note 5\config.sqlite`).
@@ -431,17 +453,19 @@ impl ServerConfig {
                 let trimmed = val.trim();
                 if !trimmed.is_empty() {
                     let p = PathBuf::from(trimmed);
-                    if p.extension()
+                    let resolved = if p.extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"))
                     {
-                        return p;
-                    }
-                    return p.join("config.sqlite");
+                        p
+                    } else {
+                        p.join("config.sqlite")
+                    };
+                    return absolutize_config_path(resolved);
                 }
             }
         }
-        default_global_config_path()
+        absolutize_config_path(default_global_config_path())
     }
 }
 
@@ -644,7 +668,9 @@ impl AppState {
     ) -> anyhow::Result<Arc<Self>> {
         // Best-effort cleanup of stale temp extraction dirs from prior crashed sessions (>1 hour old).
         crate::importer::cleanup_orphaned_extract_temps();
+        let config_path = absolutize_config_path(config_path);
         let store = GlobalConfigStore::open_or_create(&config_path)?;
+        let config_path = absolutize_config_path(config_path);
         let cabinet_store = BulochkaCabinetStore::open_or_create(
             config_path.with_file_name("bulochka_cabinet.sqlite"),
         )?;
@@ -1914,11 +1940,11 @@ impl AppState {
     pub fn resolve_python_sdk_dir(&self) -> Option<PathBuf> {
         let mut candidates = Vec::new();
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
+            let mut cur = exe.parent();
+            for _ in 0..5 {
+                let Some(dir) = cur else { break };
                 candidates.push(dir.join("bindings").join("python"));
-                if let Some(parent) = dir.parent() {
-                    candidates.push(parent.join("bindings").join("python"));
-                }
+                cur = dir.parent();
             }
         }
         candidates.extend([

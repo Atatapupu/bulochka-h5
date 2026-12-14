@@ -405,6 +405,8 @@ async fn mixed_popup_assembly_hydrates_transitively_and_evaluates_live() {
             min_hands: Some(1),
             player_ids: None,
             filter: None,
+            limit: None,
+            offset: None,
         }),
     )
     .await
@@ -598,6 +600,8 @@ async fn audit_v5097_preview_multihop_diagram_missing_expr_and_cache_cap() {
             min_hands: Some(1),
             player_ids: None,
             filter: None,
+            limit: None,
+            offset: None,
         }),
     )
     .await

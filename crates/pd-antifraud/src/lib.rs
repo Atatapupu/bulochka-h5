@@ -35,9 +35,10 @@ pub use layers::{
     evaluate_player_portrait, evaluate_player_portrait_cancellable,
     evaluate_player_portrait_with_pack_cancellable, extract_profile_values, extract_value,
     load_or_builtin_profile, run_profile, run_profile_cancellable, validate_profile,
-    AntiFraudProfile, AntiFraudRunReport, CompiledProfile, LayerOp, LayerRule, LayerVerdict,
-    LegacyMttThresholds, LegacyProveB, PlayerLayerVerdict, PlayerPortrait, PortraitAxisValue,
-    ProfileAxisMeta, ProfileLayers, RunProfileOptions, ShareSpec, ValueSpec, ValueSpecObj,
+    validate_profile_against_registry, AntiFraudProfile, AntiFraudRunReport, CompiledProfile,
+    LayerOp, LayerRule, LayerVerdict, LegacyMttThresholds, LegacyProveB, PlayerLayerVerdict,
+    PlayerPortrait, PortraitAxisValue, ProfileAxisMeta, ProfileLayers, RunProfileOptions, ShareSpec,
+    ValueSpec, ValueSpecObj,
 };
 pub use research::{
     build_spot_map, build_subjects_compare, build_subjects_compare_cancellable, save_research_run,
@@ -63,6 +64,26 @@ pub use stats_math::{
     chi2_sf, ln_gamma, normal_p_two_sided, round_opt, sample_hypergeometric,
     sample_multivariate_hypergeometric, HonestSummary, SplitMix64,
 };
+
+/// Paginate `Database::list_players` in bounded batches so pools with >1M players never truncate.
+pub(crate) fn list_all_players_paginated(
+    db: &pd_storage::Database,
+    room_filter: Option<pd_model::Room>,
+) -> std::result::Result<Vec<pd_storage::PlayerInfo>, pd_storage::StorageError> {
+    const PAGE: usize = 100_000;
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let batch = db.list_players(room_filter, None, PAGE, offset)?;
+        let got = batch.len();
+        out.extend(batch);
+        if got < PAGE {
+            break;
+        }
+        offset = offset.saturating_add(got);
+    }
+    Ok(out)
+}
 
 #[cfg(test)]
 mod tests {
@@ -1235,6 +1256,7 @@ mod tests {
                 went_to_sd_cases: 0,
                 won_at_sd_cases: 0,
                 lost_at_sd_cases: 0,
+                missing_dep: false,
             },
         );
         let share_spec = crate::layers::ValueSpec::Detailed(crate::layers::ValueSpecObj {

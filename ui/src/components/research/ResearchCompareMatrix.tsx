@@ -13,7 +13,7 @@ import {
   TrendingUp,
   X,
 } from 'lucide-react';
-import { api } from '../../api/client';
+import { api, formatSaveResearchError } from '../../api/client';
 import { collectAllGroupNames, matchesMultiTokenSearch, normalizeGroupPath } from '../../utils/listGrouping';
 import { deltaHeatStyle } from './ReportCanvas';
 import type {
@@ -306,6 +306,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   const evaluatedFilterRef = useRef<FilterSpec | null>(null);
   const hasEvaluatedFilterRef = useRef<boolean>(false);
   const resultDbSigRef = useRef<string | null>(null);
+  const resultDbUuidRef = useRef<string | null>(null);
   const userStartedRunRef = useRef<boolean>(false);
 
   const hydrateFromRun = useCallback((detail: ResearchRunDetail) => {
@@ -394,7 +395,11 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     const dbSig =
       detail.db_snapshot_sig ??
       (typeof params.db_snapshot_sig === 'string' ? params.db_snapshot_sig : null);
+    const dbUuid =
+      detail.db_uuid ??
+      (typeof params.db_uuid === 'string' ? params.db_uuid : null);
     resultDbSigRef.current = dbSig;
+    resultDbUuidRef.current = dbUuid;
     setMatrix(rawPayload);
     setEvalMs(typeof params.eval_ms === 'number' ? params.eval_ms : null);
     setLastRunKey(null);
@@ -490,6 +495,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     hasEvaluatedFilterRef.current = false;
     evaluatedStatPopupsRef.current = {};
     resultDbSigRef.current = null;
+    resultDbUuidRef.current = null;
     userStartedRunRef.current = false;
     setMatrix(null);
     setEvalMs(null);
@@ -802,6 +808,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       evaluatedFilterRef.current = snapFilter;
       hasEvaluatedFilterRef.current = true;
       resultDbSigRef.current = res.db_snapshot_sig ?? null;
+      resultDbUuidRef.current = res.db_uuid ?? null;
       setMatrix(res.payload);
       setEvalMs(res.eval_ms);
       setLastRunKey(snapKey);
@@ -953,6 +960,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
         title: saveRunTitle.trim(),
         kind: 'subjects_compare',
         folder: saveRunFolder.trim(),
+        expected_db_uuid: resultDbUuidRef.current ?? undefined,
         params: {
           subjects: snapSubjects,
           stats: activeStats,
@@ -962,17 +970,18 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           filter: hasEvaluatedFilterRef.current ? evaluatedFilterRef.current : filter,
           transposed,
           eval_ms: evalMs,
+          db_uuid: resultDbUuidRef.current ?? undefined,
           db_snapshot_sig: resultDbSigRef.current,
         },
         payload: matrix as unknown as Record<string, unknown>,
       });
-      setSavedMeta({
+      setSavedMeta((prev) => ({
         runId: saved.run_id,
         title: saved.title,
         createdAt: saved.created_at,
         dbSig: saved.db_snapshot_sig ?? resultDbSigRef.current,
-        isStale: false,
-      });
+        isStale: saved.is_stale ?? prev?.isStale ?? false,
+      }));
       setSaveRunModalOpen(false);
       onNotify(
         'good',
@@ -983,12 +992,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       );
       onSavedRun?.(saved.run_id);
     } catch (err: unknown) {
-      onNotify(
-        'bad',
-        err instanceof Error
-          ? err.message
-          : tr('Не удалось сохранить отчёт', 'Failed to save report')
-      );
+      onNotify('bad', formatSaveResearchError(err, tr));
     } finally {
       setSaving(false);
     }

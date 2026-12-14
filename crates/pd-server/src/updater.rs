@@ -721,15 +721,25 @@ pub(crate) const WINDOWS_UPDATE_RELAUNCH_CMD: &str = r#"@echo off
 chcp 65001 >nul
 setlocal DisableDelayedExpansion
 set /a TRIES=0
+set "TL_TMP=%TEMP%\pd_tl_%PD_WAIT_PID%.tmp"
 :wait_exit
-tasklist /FI "PID eq %PD_WAIT_PID%" /FO CSV /NH 2>nul | findstr /C:",\"%PD_WAIT_PID%\"," >nul
+tasklist /FI "PID eq %PD_WAIT_PID%" /FO CSV /NH >"%TL_TMP%" 2>&1
+if errorlevel 1 goto wait_ps
+findstr /B /I /C:"ERROR:" "%TL_TMP%" >nul
+if not errorlevel 1 goto wait_ps
+findstr /C:",\"%PD_WAIT_PID%\"," "%TL_TMP%" >nul
 if errorlevel 1 goto wait_settle
 set /a TRIES+=1
 if %TRIES% GEQ 30 goto wait_settle
 ping -n 2 127.0.0.1 >nul
 goto wait_exit
+:wait_ps
+powershell -NoProfile -NonInteractive -Command "for ($i = 0; $i -lt 30; $i++) { if (-not (Get-Process -Id ([int]$env:PD_WAIT_PID) -ErrorAction SilentlyContinue)) { exit 0 }; Start-Sleep -Seconds 1 }" >nul 2>&1
 :wait_settle
+del /q "%TL_TMP%" 2>nul
 ping -n 2 127.0.0.1 >nul
+call :verify_msi
+if errorlevel 1 goto cleanup
 set /a LOCK_TRIES=0
 :run_msi
 msiexec.exe /i "%PD_MSI_PATH%" /qb REBOOT=ReallySuppress /l*v "%PD_UPDATE_LOG%"
@@ -739,6 +749,8 @@ if "%MSI_RC%"=="1618" goto retry_lock
 if "%MSI_RC%"=="3010" goto cleanup
 if "%MSI_RC%"=="1602" goto cleanup
 if "%MSI_RC%"=="1638" goto cleanup
+call :verify_msi
+if errorlevel 1 goto cleanup
 msiexec.exe /i "%PD_MSI_PATH%"
 set "MSI_RC=%ERRORLEVEL%"
 if "%MSI_RC%"=="0" goto relaunch
@@ -747,12 +759,22 @@ goto cleanup
 set /a LOCK_TRIES+=1
 if %LOCK_TRIES% GEQ 3 goto fallback_ui
 ping -n 4 127.0.0.1 >nul
+call :verify_msi
+if errorlevel 1 goto cleanup
 goto run_msi
 :fallback_ui
+call :verify_msi
+if errorlevel 1 goto cleanup
 msiexec.exe /i "%PD_MSI_PATH%"
 set "MSI_RC=%ERRORLEVEL%"
 if "%MSI_RC%"=="0" goto relaunch
 goto cleanup
+:verify_msi
+if not defined PD_MSI_PATH exit /b 2
+if not defined PD_MSI_SHA256 exit /b 2
+if not defined PD_MSI_SIZE exit /b 2
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -Command "$p=$env:PD_MSI_PATH; $it=Get-Item -LiteralPath $p -ErrorAction Stop; if ($it.Length -ne [int64]$env:PD_MSI_SIZE) { exit 2 }; $fs=[System.IO.File]::OpenRead($p); try { $sha=[System.Security.Cryptography.SHA256]::Create(); try { $h=[System.BitConverter]::ToString($sha.ComputeHash($fs)).Replace('-','').ToLowerInvariant() } finally { $sha.Dispose() } } finally { $fs.Dispose() }; if ($h -ne $env:PD_MSI_SHA256.ToLowerInvariant()) { exit 3 }" <nul >nul 2>&1
+exit /b %ERRORLEVEL%
 :relaunch
 set "PD_TARGET_EXE="
 set "PD_REG_DIR="
@@ -767,10 +789,14 @@ for %%I in ("%PD_TARGET_EXE%") do set "PD_TARGET_DIR=%%~dpI"
 set "PD_CMD_PATH="
 set "PD_WAIT_PID="
 set "PD_MSI_PATH="
+set "PD_MSI_SHA256="
+set "PD_MSI_SIZE="
 set "PD_RELAUNCH_EXE="
 set "PD_UPDATE_LOG="
 start "" /D "%PD_TARGET_DIR%" "%PD_TARGET_EXE%"
 :cleanup
+set "PD_MSI_SHA256="
+set "PD_MSI_SIZE="
 del /f /q "%~f0" >nul 2>&1
 "#;
 
@@ -804,6 +830,8 @@ pub(crate) fn spawn_windows_msi_update_with_relaunch(
     updates_dir: &Path,
     logs_dir: &Path,
     parent_pid: u32,
+    expected_sha256: &str,
+    expected_size: u64,
 ) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
 
@@ -823,6 +851,8 @@ pub(crate) fn spawn_windows_msi_update_with_relaunch(
         .env("PD_CMD_PATH", cmd_script_path.as_os_str())
         .env("PD_WAIT_PID", parent_pid.to_string())
         .env("PD_MSI_PATH", msi_path.as_os_str())
+        .env("PD_MSI_SHA256", expected_sha256)
+        .env("PD_MSI_SIZE", expected_size.to_string())
         .env("PD_RELAUNCH_EXE", relaunch_exe.as_os_str())
         .env("PD_UPDATE_LOG", log_path.as_os_str())
         .stdin(Stdio::null())
@@ -894,7 +924,8 @@ pub async fn launch_installer(
     let msi_verify_path = msi_path.clone();
     let exp_size = manifest.windows_x64_msi.size_bytes;
     let exp_sha = manifest.windows_x64_msi.sha256.clone();
-    tokio::task::spawn_blocking(move || verify_file_sha256_and_size(&msi_verify_path, exp_size, &exp_sha))
+    let exp_sha_verify = exp_sha.clone();
+    tokio::task::spawn_blocking(move || verify_file_sha256_and_size(&msi_verify_path, exp_size, &exp_sha_verify))
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))?
         .map_err(ApiError::bad_request)?;
@@ -917,6 +948,8 @@ pub async fn launch_installer(
                     &updates_root,
                     &logs_dir,
                     std::process::id(),
+                    &exp_sha,
+                    exp_size,
                 )
                 .map_err(|e| ApiError::internal(format!("failed to launch updater helper: {e}")))?;
                 schedule_desktop_exit_for_update(&state, Duration::from_millis(350));
@@ -1212,6 +1245,12 @@ mod tests {
             "chcp 65001",
             "%PD_WAIT_PID%",
             "%PD_MSI_PATH%",
+            "$env:PD_MSI_SHA256",
+            "$env:PD_MSI_SIZE",
+            "WindowsPowerShell\\v1.0\\powershell.exe",
+            "SHA256]::Create()",
+            "call :verify_msi",
+            ":verify_msi",
             "%PD_RELAUNCH_EXE%",
             "%PD_UPDATE_LOG%",
             "REBOOT=ReallySuppress",
@@ -1274,14 +1313,23 @@ mod tests {
                 "chcp 65001 >nul\r\n",
                 "setlocal DisableDelayedExpansion\r\n",
                 "set /a TRIES=0\r\n",
+                "set \"TL_TMP=%TEMP%\\pd_tl_probe_%PD_WAIT_PID%.tmp\"\r\n",
                 ":wait_exit\r\n",
-                "tasklist /FI \"PID eq %PD_WAIT_PID%\" /FO CSV /NH 2>nul | findstr /C:\",\\\"%PD_WAIT_PID%\\\",\" >nul\r\n",
+                "tasklist /FI \"PID eq %PD_WAIT_PID%\" /FO CSV /NH >\"%TL_TMP%\" 2>&1\r\n",
+                "if errorlevel 1 goto wait_ps\r\n",
+                "findstr /B /I /C:\"ERROR:\" \"%TL_TMP%\" >nul\r\n",
+                "if not errorlevel 1 goto wait_ps\r\n",
+                "findstr /C:\",\\\"%PD_WAIT_PID%\\\",\" \"%TL_TMP%\" >nul\r\n",
                 "if errorlevel 1 goto done_wait\r\n",
                 "set /a TRIES+=1\r\n",
                 "if %TRIES% GEQ 30 goto done_wait\r\n",
                 "ping -n 2 127.0.0.1 >nul\r\n",
                 "goto wait_exit\r\n",
+                ":wait_ps\r\n",
+                "powershell -NoProfile -NonInteractive -Command \"$n=0; while ($n -lt 30 -and (Get-Process -Id ([int]$env:PD_WAIT_PID) -ErrorAction SilentlyContinue)) { $n++; Start-Sleep -Seconds 1 }; exit $n\" >nul 2>&1\r\n",
+                "set /a TRIES=%ERRORLEVEL%\r\n",
                 ":done_wait\r\n",
+                "del /q \"%TL_TMP%\" 2>nul\r\n",
                 "> \"%PD_OUT_FILE%\" echo tries=%TRIES%\r\n",
                 "if exist \"%PD_UNICODE_ARG%\" >> \"%PD_OUT_FILE%\" echo unicode_ok=yes\r\n",
                 "exit /b 0\r\n",
@@ -1315,6 +1363,65 @@ mod tests {
                 out_txt.contains("unicode_ok=yes"),
                 "cmd probe must see Unicode/space/& path via quoted env var: {out_txt}"
             );
+
+            // Execute the exact `:verify_msi` subroutine extracted from `WINDOWS_UPDATE_RELAUNCH_CMD`
+            assert!(!WINDOWS_UPDATE_RELAUNCH_CMD.contains("Get-FileHash"));
+            let idx = WINDOWS_UPDATE_RELAUNCH_CMD
+                .find("\n:verify_msi")
+                .map(|i| i + 1)
+                .expect(":verify_msi label must exist");
+            let verify_sub = &WINDOWS_UPDATE_RELAUNCH_CMD[idx..];
+            let msi_probe_file = dir.join("probe_installer.msi");
+            let msi_bytes = b"simulated-msi-payload-v5100-check";
+            fs::write(&msi_probe_file, msi_bytes).unwrap();
+            let real_sha = format!("{:x}", Sha256::digest(msi_bytes));
+            let verify_cmd = dir.join("verify_sub_probe.cmd");
+            let verify_script = format!(
+                "@echo off\r\nchcp 65001 >nul\r\nsetlocal DisableDelayedExpansion\r\ncall :verify_msi\r\nexit /b %ERRORLEVEL%\r\n{}",
+                verify_sub.replace("\r\n", "\n").replace('\n', "\r\n")
+            );
+            fs::write(&verify_cmd, verify_script.as_bytes()).unwrap();
+
+            let st_ok = Command::new("cmd.exe")
+                .current_dir(&dir)
+                .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
+                .env("PD_CMD_PATH", verify_cmd.as_os_str())
+                .env("PD_MSI_PATH", msi_probe_file.as_os_str())
+                .env("PD_MSI_SHA256", &real_sha)
+                .env("PD_MSI_SIZE", msi_bytes.len().to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(st_ok.success(), ":verify_msi must succeed on matching size+SHA256");
+
+            // Tampered byte with identical size must fail closed!
+            let mut tampered = msi_bytes.to_vec();
+            tampered[0] ^= 0xFF;
+            fs::write(&msi_probe_file, &tampered).unwrap();
+            let st_bad_sha = Command::new("cmd.exe")
+                .current_dir(&dir)
+                .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
+                .env("PD_CMD_PATH", verify_cmd.as_os_str())
+                .env("PD_MSI_PATH", msi_probe_file.as_os_str())
+                .env("PD_MSI_SHA256", &real_sha)
+                .env("PD_MSI_SIZE", msi_bytes.len().to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(!st_bad_sha.success(), ":verify_msi must fail on tampered byte");
+
+            // Size mismatch must fail closed!
+            let st_bad_size = Command::new("cmd.exe")
+                .current_dir(&dir)
+                .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
+                .env("PD_CMD_PATH", verify_cmd.as_os_str())
+                .env("PD_MSI_PATH", msi_probe_file.as_os_str())
+                .env("PD_MSI_SHA256", &real_sha)
+                .env("PD_MSI_SIZE", (msi_bytes.len() + 1).to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .unwrap();
+            assert!(!st_bad_size.success(), ":verify_msi must fail on size mismatch");
         }
 
         let _ = fs::remove_dir_all(&dir);

@@ -106,6 +106,8 @@ async fn by_player_selection_keeps_labels_order_and_stats() {
             min_hands: Some(2),
             player_ids,
             filter: None,
+            limit: None,
+            offset: None,
         };
         let all = stats_by_player(State(state.clone()), Json(request(None))).await.unwrap().0;
         assert_eq!(all.players.len(), 2);
@@ -240,6 +242,7 @@ async fn v5091_cohort_summary_batch_and_folder_endpoints() {
         Json(CreateFolderRequest {
             scope: "cohorts".into(),
             folder: "BatchGrp".into(),
+            expected_db_uuid: None,
         }),
     )
     .await
@@ -265,6 +268,7 @@ async fn v5091_cohort_summary_batch_and_folder_endpoints() {
             scope: "cohorts".into(),
             old_folder: "BatchGrp".into(),
             new_folder: "RenamedGrp".into(),
+            expected_db_uuid: None,
         }),
     )
     .await
@@ -283,6 +287,7 @@ async fn v5091_cohort_summary_batch_and_folder_endpoints() {
         Json(DeleteFolderRequest {
             scope: "cohorts".into(),
             folder: "RenamedGrp".into(),
+            expected_db_uuid: None,
         }),
     )
     .await

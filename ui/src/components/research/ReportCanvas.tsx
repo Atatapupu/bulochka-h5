@@ -24,6 +24,7 @@ import {
   fmtDateCompact,
   fmtInt,
   fmtNum,
+  fmtPValue,
   fmtPct,
   fmtSigned,
   fmtSignedBb,
@@ -453,9 +454,15 @@ const SpinReportCanvasView: React.FC<{
       {
         label: tr('Турниры', 'Tournaments'),
         value: fmtInt(data.tournaments_count, lang),
-        sub: `${fmtInt(data.total_hands, lang)} ${tr('раздач', 'hands')}${
+        sub: `${fmtInt(data.total_hands, lang)} ${
+          data.is_pool_mode ? tr('игрок-рук', 'player-hands') : tr('раздач', 'hands')
+        }${
           data.hands_per_game_mean != null
-            ? ` · ${fmtNum(data.hands_per_game_mean, 1)}/${tr('игру', 'g')}`
+            ? ` · ${fmtNum(data.hands_per_game_mean, 1)}${
+                data.is_pool_mode
+                  ? `/${tr('турнир', 'game')} (${tr('зап.', 'rows')})`
+                  : `/${tr('игру', 'g')}`
+              }`
             : ''
         }`,
       },
@@ -488,7 +495,7 @@ const SpinReportCanvasView: React.FC<{
         sub:
           (fin?.full_results_matched ?? 0) > 0
             ? `ITM ${fmtPct(fin.itm_pct, 1)} · ${tr('Поб.', 'Win')} ${fmtPct(fin.win_pct, 1)} (${fmtSpinUsdSigned(fin.net_profit_usd)})`
-            : tr('Нужны summaries с местом', 'Needs full finish summaries'),
+            : tr('Нужны файлы итогов турнира с занятым местом', 'Needs tournament summary files with finish positions'),
       },
       {
         label: tr('Итог фишек (Net / EV)', 'Total Chips (Net / EV)'),
@@ -538,11 +545,15 @@ const SpinReportCanvasView: React.FC<{
     <div className="rep-canvas">
       <div className="rep-canvas-meta">
         <span className="rep-meta-tag">
-          <b>{data.subject_label}</b>
+          <b>
+            {data.subject_label === 'All Players'
+              ? tr('Вся база (пул)', 'All Hands (Pool)')
+              : data.subject_label}
+          </b>
         </span>
         <span className="rep-meta-tag">
           {fmtInt(data.tournaments_count, lang)} {tr('турниров', 'games')} · {fmtInt(data.total_hands, lang)}{' '}
-          {tr('раздач', 'hands')}
+          {data.is_pool_mode ? tr('игрок-рук', 'player-hands') : tr('раздач', 'hands')}
         </span>
         <span className="rep-meta-tag">{Math.round(data.eval_ms)} {tr('мс', 'ms')}</span>
       </div>
@@ -555,7 +566,8 @@ const SpinReportCanvasView: React.FC<{
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
               <span className="rep-kpi-label">{item.title}</span>
               <span className="pd-badge">
-                {fmtInt(item.split.hands, lang)} {tr('раздач', 'hands')}
+                {fmtInt(item.split.hands, lang)}{' '}
+                {data.is_pool_mode ? tr('игрок-рук', 'player-hands') : tr('раздач', 'hands')}
               </span>
             </div>
             <div
@@ -640,7 +652,7 @@ const SpinReportCanvasView: React.FC<{
                   <th>{tr('Множитель', 'Multiplier')}</th>
                   <th className="num">{tr('Турниры', 'Games')}</th>
                   <th className="num">{tr('Доля %', 'Share %')}</th>
-                  <th className="num">{tr('Раздач', 'Hands')}</th>
+                  <th className="num">{data.is_pool_mode ? tr('Игрок-рук', 'Player-hands') : tr('Раздач', 'Hands')}</th>
                   <th className="num">{tr('cEV / игру', 'cEV / game')}</th>
                   <th className="num">{tr('Фишки / игру', 'Chips / game')}</th>
                   <th className="num">{tr('Побед %', 'Win %')}</th>
@@ -700,7 +712,7 @@ const SpinReportCanvasView: React.FC<{
                 <tr>
                   <th>{tr('Бай-ин', 'Buy-in')}</th>
                   <th className="num">{tr('Турниры', 'Games')}</th>
-                  <th className="num">{tr('Раздач', 'Hands')}</th>
+                  <th className="num">{data.is_pool_mode ? tr('Игрок-рук', 'Player-hands') : tr('Раздач', 'Hands')}</th>
                   <th className="num">{tr('cEV / игру', 'cEV / game')}</th>
                   <th className="num">{tr('Фишки / игру', 'Chips / game')}</th>
                   <th className="num">{tr('Итогов', 'Summaries')}</th>
@@ -824,7 +836,7 @@ const SpinReportCanvasView: React.FC<{
                   <th className="num">{tr('Множ.', 'Mult')}</th>
                   <th className="num">{tr('Место', 'Place')}</th>
                   <th className="num">{tr('Приз', 'Prize')}</th>
-                  <th className="num">{tr('Раздач', 'Hands')}</th>
+                  <th className="num">{data.is_pool_mode ? tr('Игрок-рук', 'Player-hands') : tr('Раздач', 'Hands')}</th>
                   <th className="num">{tr('Фишки', 'Net')}</th>
                   <th className="num">cEV</th>
                 </tr>
@@ -1164,6 +1176,8 @@ function simCanvasFlagLabel(flag: string, lang: 'ru' | 'en'): string {
     case 'chipdump':
     case 'h2h_transfer_anomaly':
       return en ? 'H2H Anomaly' : 'Аномалия H2H';
+    case 'h2h_constant_transfer':
+      return en ? 'Constant H2H Transfer (σ=0)' : 'Постоянный перелив H2H (σ=0)';
     default:
       return flag;
   }
@@ -1181,10 +1195,10 @@ const AntiFraudSimilarityCanvasView: React.FC<{
   const sortedPairs = useMemo(() => {
     const q = search.trim().toLowerCase();
     const base = data.pairs.filter((p) => {
-      if (onlyShared && !(p.shared_tables > 0 || p.flags.some((f) => f === 'coseat' || f === 'elevated_coseat'))) {
+      if (onlyShared && !((p.shared_tables ?? 0) > 0 || p.flags.some((f) => f === 'coseat' || f === 'elevated_coseat'))) {
         return false;
       }
-      if (onlyH2h && !p.flags.some((f) => f === 'chipdump' || f === 'h2h_transfer_anomaly')) {
+      if (onlyH2h && !p.flags.some((f) => f === 'chipdump' || f === 'h2h_transfer_anomaly' || f === 'h2h_constant_transfer')) {
         return false;
       }
       if (q && !`${p.player_a_name} ${p.player_b_name}`.toLowerCase().includes(q)) return false;
@@ -1203,7 +1217,7 @@ const AntiFraudSimilarityCanvasView: React.FC<{
       (p) => simCoveredAxes(p.components) >= 3 && (p.overall_similarity ?? 0) >= 0.8
     ).length;
     const sharedCnt = data.pairs.filter(
-      (p) => p.shared_tables > 0 || p.flags.some((f) => f === 'coseat' || f === 'elevated_coseat')
+      (p) => (p.shared_tables ?? 0) > 0 || p.flags.some((f) => f === 'coseat' || f === 'elevated_coseat')
     ).length;
     return [
       {
@@ -1327,7 +1341,25 @@ const AntiFraudSimilarityCanvasView: React.FC<{
                       <td className="num">{fmtSimCanvasPct(pair.components.post_by_hand)}</td>
                       <td className="num">{fmtInt(pair.shared_tables, lang)}</td>
                       <td className="num">{fmtPct(pair.temporal_overlap_pct, 0)}</td>
-                      <td className="num">{fmtSigned(pair.h2h_net_a_to_b_bb, 1)}</td>
+                      <td
+                        className="num"
+                        title={
+                          pair.h2h_hands != null
+                            ? `H2H n=${pair.h2h_hands}, σ=${fmtNum(pair.h2h_transfer_std_dev_bb, 1)}, z=${fmtNum(pair.h2h_z_score, 2)}, p=${fmtPValue(pair.h2h_p_value)}`
+                            : undefined
+                        }
+                      >
+                        {fmtSigned(pair.h2h_net_a_to_b_bb, 1)}
+                        {pair.h2h_constant_transfer ? (
+                          <span className="faint" style={{ marginLeft: 4, fontSize: 10 }}>
+                            (σ=0)
+                          </span>
+                        ) : pair.h2h_z_score != null ? (
+                          <span className="faint" style={{ marginLeft: 4, fontSize: 10 }}>
+                            (z={fmtNum(pair.h2h_z_score, 1)})
+                          </span>
+                        ) : null}
+                      </td>
                       <td>
                         {honestFlags.length > 0 ? (
                           honestFlags.map((f) => (
@@ -3071,6 +3103,7 @@ export const ReportCanvas: React.FC<ReportCanvasProps> = ({
   compareTransposed,
   onToggleCompareTransposed,
 }) => {
+  const { tr } = useI18n();
   const [activeTabId, setActiveTabId] = useState<string>('');
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({});
 
@@ -3214,7 +3247,11 @@ export const ReportCanvas: React.FC<ReportCanvasProps> = ({
       <div className="rep-canvas">
         {spotMap.subject_label ? (
           <div className="rep-canvas-meta">
-            <span className="rep-canvas-subtitle">{spotMap.subject_label}</span>
+            <span className="rep-canvas-subtitle">
+              {spotMap.subject_label === 'All Players'
+                ? tr('Вся база', 'All Players')
+                : spotMap.subject_label}
+            </span>
           </div>
         ) : null}
         <div className="rep-card">

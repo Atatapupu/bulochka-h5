@@ -267,6 +267,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const [runs, setRuns] = useState<ResearchRunSummary[]>([]);
   const [runFolders, setRunFolders] = useState<string[]>([]);
   const [currentDbSig, setCurrentDbSig] = useState<string>('');
+  const [currentDbUuid, setCurrentDbUuid] = useState<string>('');
+  const [runsDbUuid, setRunsDbUuid] = useState<string>('');
   const [runsDbKey, setRunsDbKey] = useState<string>('');
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
   const [detail, setDetail] = useState<ResearchRunDetail | null>(null);
@@ -379,6 +381,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         setRuns([]);
         setRunFolders([]);
         setCurrentDbSig('');
+        setCurrentDbUuid('');
+        setRunsDbUuid('');
         setRunsDbKey(targetDbKey);
         setSelectedRunId(null);
         setDetail(null);
@@ -395,6 +399,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         setRuns(res.runs);
         setRunFolders(res.folders ?? []);
         setCurrentDbSig(res.current_db_snapshot_sig ?? '');
+        setCurrentDbUuid(res.current_db_uuid ?? '');
+        setRunsDbUuid(res.current_db_uuid ?? '');
         setRunsDbKey(targetDbKey);
         if (selectId != null) {
           setSelectedRunId(selectId);
@@ -930,11 +936,22 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       confirmLabel: tr('Удалить', 'Delete'),
       onConfirm: async () => {
         try {
-          await api.deleteResearchRun(runId);
+          const expectedUuid = (runsDbUuid || currentDbUuid || '').trim() || undefined;
+          await api.deleteResearchRun(runId, expectedUuid);
           onNotify('info', tr(`Отчёт #${runId} удалён`, `Report #${runId} deleted`));
           await loadRuns();
         } catch (err: unknown) {
-          onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления', 'Failed to delete'));
+          onNotify(
+            'bad',
+            err instanceof ApiError && err.status === 409
+              ? tr(
+                  'Активная база изменилась — удаление отменено, чтобы не затронуть чужую базу. Обновите список.',
+                  'Active database changed — delete aborted to protect the other database. Refresh the list.'
+                )
+              : err instanceof Error
+                ? err.message
+                : tr('Ошибка удаления', 'Failed to delete')
+          );
         }
       },
     });
@@ -965,7 +982,11 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     try {
       if (folderModal.mode === 'create') {
         const fullPath = folderModal.parentPath ? `${folderModal.parentPath}/${rawName}` : rawName;
-        const res = await api.createResearchFolder(folderModal.scope, fullPath);
+        const expectedUuid =
+          folderModal.scope === 'runs' || folderModal.scope === 'cohorts'
+            ? (runsDbUuid || currentDbUuid || '').trim() || undefined
+            : undefined;
+        const res = await api.createResearchFolder(folderModal.scope, fullPath, expectedUuid);
         if (folderModal.scope === 'presets') setPresetFolders(res.folders);
         else setRunFolders(res.folders);
         onNotify('good', tr(`Создана папка «${fullPath}»`, `Folder "${fullPath}" created`));
@@ -974,7 +995,16 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           ? folderModal.oldPath.slice(0, folderModal.oldPath.lastIndexOf('/'))
           : '';
         const newPath = rawName.includes('/') ? rawName : parent ? `${parent}/${rawName}` : rawName;
-        const res = await api.renameResearchFolder(folderModal.scope, folderModal.oldPath, newPath);
+        const expectedUuid =
+          folderModal.scope === 'runs' || folderModal.scope === 'cohorts'
+            ? (runsDbUuid || currentDbUuid || '').trim() || undefined
+            : undefined;
+        const res = await api.renameResearchFolder(
+          folderModal.scope,
+          folderModal.oldPath,
+          newPath,
+          expectedUuid
+        );
         if (folderModal.scope === 'presets') {
           setPresetFolders(res.folders);
           await loadScriptPresets();
@@ -986,7 +1016,17 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       }
       setFolderModal(null);
     } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка операции с папкой', 'Folder action failed'));
+      onNotify(
+        'bad',
+        err instanceof ApiError && err.status === 409
+          ? tr(
+              'Активная база изменилась — переименование папки отменено. Обновите список.',
+              'Active database changed — folder rename aborted. Refresh the list.'
+            )
+          : err instanceof Error
+            ? err.message
+            : tr('Ошибка операции с папкой', 'Folder action failed')
+      );
     } finally {
       setFolderBusy(false);
     }
@@ -1002,7 +1042,11 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       confirmLabel: tr('Удалить папку', 'Delete Folder'),
       onConfirm: async () => {
         try {
-          const res = await api.deleteResearchFolder(scope, folderPath);
+          const expectedUuid =
+            scope === 'runs' || scope === 'cohorts'
+              ? (runsDbUuid || currentDbUuid || '').trim() || undefined
+              : undefined;
+          const res = await api.deleteResearchFolder(scope, folderPath, expectedUuid);
           if (scope === 'presets') {
             setPresetFolders(res.folders);
             await loadScriptPresets();
@@ -1012,7 +1056,17 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           }
           onNotify('info', tr(`Папка «${folderPath}» удалена`, `Folder "${folderPath}" removed`));
         } catch (err: unknown) {
-          onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления папки', 'Failed to delete folder'));
+          onNotify(
+            'bad',
+            err instanceof ApiError && err.status === 409
+              ? tr(
+                  'Активная база изменилась — удаление папки отменено. Обновите список.',
+                  'Active database changed — folder delete aborted. Refresh the list.'
+                )
+              : err instanceof Error
+                ? err.message
+                : tr('Ошибка удаления папки', 'Failed to delete folder')
+          );
         }
       },
     });
@@ -1028,7 +1082,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         await api.moveResearchPresetFolder(id, targetFolder);
         await loadScriptPresets();
       } else {
-        await api.moveResearchRunFolder(id, targetFolder);
+        const expectedUuid = (runsDbUuid || currentDbUuid || '').trim() || undefined;
+        await api.moveResearchRunFolder(id, targetFolder, expectedUuid);
         await loadRuns();
       }
       onNotify(
@@ -1038,7 +1093,17 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           : tr('Перемещено в корень', 'Moved to root')
       );
     } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка перемещения', 'Move failed'));
+      onNotify(
+        'bad',
+        err instanceof ApiError && err.status === 409
+          ? tr(
+              'Активная база изменилась — перемещение отчёта отменено. Обновите список.',
+              'Active database changed — run move aborted. Refresh the list.'
+            )
+          : err instanceof Error
+            ? err.message
+            : tr('Ошибка перемещения', 'Move failed')
+      );
     }
   };
 
@@ -2081,6 +2146,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                         {detail.title}
                         <span className="pd-badge gold">{kindLabel(detail.kind, lang)}</span>
                         {detail.is_stale ||
+                        (detail.db_uuid &&
+                          currentDbUuid &&
+                          detail.db_uuid !== currentDbUuid) ||
                         (detail.db_snapshot_sig &&
                           currentDbSig &&
                           detail.db_snapshot_sig !== currentDbSig) ? (

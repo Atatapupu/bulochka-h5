@@ -123,6 +123,7 @@ export interface HealthResponse {
   version: string;
   active_db_path: string | null;
   active_db_hands: number;
+  active_db_uuid?: string | null;
   active_db_snapshot_sig?: string | null;
   uptime_secs: number;
   opening_db_path?: string | null;
@@ -179,6 +180,7 @@ export interface DatabaseInfo {
   max_timestamp_utc: number | null;
   disk_bytes: number;
   bytes_per_hand?: number | null;
+  db_uuid?: string;
   db_snapshot_sig: string;
   game_types?: GameTypeCountDto[];
   game_formats?: GameFormatCountDto[];
@@ -315,6 +317,9 @@ export interface ImportReceipt {
   rooms: string[];
   duration_ms: number;
   hands_per_sec: number;
+  files_scanned?: number;
+  warnings?: string[];
+  no_hands_recognised?: string | null;
 }
 
 export interface UploadRecord {
@@ -869,6 +874,8 @@ export interface PopupEvaluateResponse {
   eval_ms: number;
   subject_label: string;
   total_hands: number;
+  unique_hands?: number | null;
+  player_hands?: number | null;
   cells: Record<string, EvaluatedCellDto>;
 }
 
@@ -1680,6 +1687,7 @@ export interface ResearchComparePayloadDto {
 export interface ResearchCompareResponse {
   eval_ms: number;
   saved_run_id: number | null;
+  db_uuid?: string;
   db_snapshot_sig?: string;
   payload: ResearchComparePayloadDto;
 }
@@ -1693,7 +1701,10 @@ export interface ResearchRunSummary {
   params: Record<string, unknown>;
   folder: string;
   created_at: number;
+  db_uuid?: string | null;
+  current_db_uuid?: string | null;
   db_snapshot_sig?: string | null;
+  is_stale?: boolean;
 }
 
 export interface ResearchRunDetail extends ResearchRunSummary {
@@ -1706,6 +1717,7 @@ export interface SaveResearchRunRequest {
   title: string;
   kind: string;
   folder?: string;
+  expected_db_uuid?: string | null;
   params?: Record<string, unknown>;
   payload?: unknown;
   pot_report?: PotReportResult;
@@ -2088,6 +2100,7 @@ export interface PotsReportResponse {
   eval_ms: number;
   saved_run_id?: number | null;
   saved_preset?: ResearchPresetDto | null;
+  db_uuid?: string;
   db_snapshot_sig?: string;
   report: PotReportResult;
   initial_hands?: PotHandsPageResult | null;
@@ -2143,6 +2156,7 @@ export interface AntiFraudRosterItem {
   why?: string;
   reasons: AntiFraudReason[];
   evidence_hand_uids: number[];
+  evidence_note?: string | null;
   mark: string | null;
   note: string | null;
 }
@@ -2163,6 +2177,7 @@ export interface AntiFraudRunResponse {
   };
   roster: AntiFraudRosterItem[];
   saved_run_id?: number | null;
+  db_uuid?: string;
   db_snapshot_sig?: string;
   roster_truncated_clear?: number;
 }
@@ -2208,10 +2223,14 @@ export interface SimilarityPair {
   chi2_stat: number | null;
   chi2_p_value: number | null;
   thinning_null_z: number | null;
-  shared_tables: number;
+  shared_tables: number | null;
   temporal_overlap_pct: number | null;
-  h2h_hands: number;
+  h2h_hands: number | null;
   h2h_net_a_to_b_bb: number | null;
+  h2h_transfer_std_dev_bb?: number | null;
+  h2h_z_score?: number | null;
+  h2h_p_value?: number | null;
+  h2h_constant_transfer?: boolean;
   flags: string[];
 }
 
@@ -2220,6 +2239,7 @@ export interface AntiFraudSimilarityResponse {
   players_compared: number;
   pairs: SimilarityPair[];
   saved_run_id?: number | null;
+  db_uuid?: string;
   db_snapshot_sig?: string;
 }
 
@@ -2948,7 +2968,9 @@ export interface SpinAnalyticsReport {
   by_multiplier: SpinMultiplierRow[];
   stack_brackets: SpinStackBracketRow[];
   games: SpinGameRow[];
+  effective_filter?: FilterSpec;
   saved_run_id?: number | null;
+  db_uuid?: string;
   db_snapshot_sig?: string;
 }
 

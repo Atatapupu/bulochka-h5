@@ -2227,7 +2227,7 @@ fn resolve_hand_events<'a>(
         return Ok(&[]);
     }
     if !is_v2 {
-        return Ok(seg.hand_events(hand));
+        return Ok(seg.try_hand_events_v1(hand)?);
     }
     let b_idx = seg.event_block_for_hand_idx(hand_local_idx);
     if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
@@ -2531,6 +2531,7 @@ fn compute_pot_report_inner(
             ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index)
         }
         Some(members) if members.len() <= LARGE_EXPLICIT_MEMBER_THRESHOLD => {
+            let room_checker = crate::vm::MemberRoomChecker::from_members(db, &members)?;
             let mut seg_groups = Vec::new();
             for (seg_idx, seg) in db.segments().iter().enumerate() {
                 let hdr = seg.header();
@@ -2558,11 +2559,12 @@ fn compute_pot_report_inner(
                             continue;
                         }
                     }
-                    if seg.player_csr_entry(m.player_id).is_some() {
+                    if seg.checked_player_csr_entry_for_scan(m.player_id)?.is_some() {
                         seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
                     }
                 }
                 if !seg_members.is_empty() {
+                    db.validate_segment_csr_rooms(seg)?;
                     seg_groups.push((seg_idx as u32, seg, seg_members));
                 }
             }
@@ -2574,18 +2576,27 @@ fn compute_pot_report_inner(
                         return Err(crate::error::StatsError::Cancelled);
                     }
                     let hands = seg.hands();
-                    let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                    let corrupt_found = AtomicBool::new(false);
+                    let mut recs = db.read_multi_player_hands_checked(
+                        seg,
                         &seg_members,
                         req_pf_flags,
                         true,
                         Some(&cancel_flag),
                         |raw_rec, min_ts, max_ts| {
+                            let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return false;
+                            };
+                            if !crate::vm::vm_player_rec_valid(hand, raw_rec)
+                                || !room_checker.matches(raw_rec.player_id, hand.room_id)
+                            {
+                                corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return false;
+                            }
                             if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                                 return false;
                             }
-                            let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                                return false;
-                            };
                             if let Some(lo) = min_ts {
                                 if hand.timestamp_utc < lo {
                                     return false;
@@ -2606,6 +2617,9 @@ fn compute_pot_report_inner(
                             passes_cheap_prefilter(hand, raw_rec, spec)
                         },
                     )?;
+                    if corrupt_found.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err(crate::vm::vm_segment_corrupt_err(seg));
+                    }
                     if recs.is_empty() {
                         continue;
                     }
@@ -2904,20 +2918,30 @@ fn compute_pot_report_inner(
                                     return Err(crate::error::StatsError::Cancelled);
                                 }
                                 let hands = seg.hands();
-                                let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                                let corrupt_found = AtomicBool::new(false);
+                                let mut recs = db.read_multi_player_hands_checked(
+                                    seg,
                                     &seg_members,
                                     req_pf_flags,
                                     false,
                                     Some(&cancel_flag),
                                     |raw_rec, min_ts, max_ts| {
+                                        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
+                                        else {
+                                            corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            return false;
+                                        };
+                                        if !crate::vm::vm_player_rec_valid(hand, raw_rec)
+                                            || !room_checker
+                                                .matches(raw_rec.player_id, hand.room_id)
+                                        {
+                                            corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                                            return false;
+                                        }
                                         if has_tombstones && tombstoned.contains(&raw_rec.upload_id)
                                         {
                                             return false;
                                         }
-                                        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
-                                        else {
-                                            return false;
-                                        };
                                         if let Some(lo) = min_ts {
                                             if hand.timestamp_utc < lo {
                                                 return false;
@@ -2938,6 +2962,9 @@ fn compute_pot_report_inner(
                                         passes_cheap_prefilter(hand, raw_rec, spec)
                                     },
                                 )?;
+                                if corrupt_found.load(std::sync::atomic::Ordering::Relaxed) {
+                                    return Err(crate::vm::vm_segment_corrupt_err(seg));
+                                }
                                 if recs.is_empty() {
                                     return Ok((st, ev_buf, spot_scratch));
                                 }
@@ -3133,6 +3160,7 @@ fn compute_pot_report_inner(
                             if pot_poll_cancel(&cancel_flag, cancel) {
                                 return Err(crate::error::StatsError::Cancelled);
                             }
+                            db.validate_segment_all_player_rooms_and_recs(seg)?;
                             let hands = seg.hands();
                             let is_v2 = seg.is_v2();
                             let mut cur_blk: Option<(usize, u64, usize)> = None;
@@ -3235,6 +3263,9 @@ fn compute_pot_report_inner(
                                 pending.clear();
                             };
 
+                            if !is_v2 {
+                                seg.ensure_events_binding_valid()?;
+                            }
                             seg.for_each_player_block_into_cancellable(Some(&cancel_flag), &mut blk_buf, |blk| {
                                 if flush_err.is_some() {
                                     return;
@@ -3263,8 +3294,13 @@ fn compute_pot_report_inner(
                                     }
                                     let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
                                     else {
-                                        continue;
+                                        flush_err = Some(crate::vm::vm_segment_corrupt_err(seg));
+                                        return;
                                     };
+                                    if !crate::vm::vm_player_rec_valid(hand, &raw_rec) {
+                                        flush_err = Some(crate::vm::vm_segment_corrupt_err(seg));
+                                        return;
+                                    }
                                     if let Some(ref m) = large_matcher {
                                         if !m.matches(raw_rec.player_id, hand.timestamp_utc) {
                                             continue;
@@ -3284,7 +3320,13 @@ fn compute_pot_report_inner(
                                         continue;
                                     }
                                     if !is_v2 {
-                                        let events = seg.hand_events(hand);
+                                        let events = match seg.try_hand_events_v1(hand) {
+                                            Ok(ev) => ev,
+                                            Err(e) => {
+                                                flush_err = Some(crate::error::StatsError::Storage(e));
+                                                return;
+                                            }
+                                        };
                                         if need_dec_stacks
                                             && !crate::vm::hand_matches_decision_stacks(
                                                 hand,
@@ -4077,11 +4119,12 @@ fn compute_mtt_entries_with_tombstones(
                     continue;
                 }
             }
-            if seg.player_csr_entry(pid).is_some() {
+            if seg.checked_player_csr_entry(pid)?.is_some() {
                 seg_members.push((pid, collect_lo, collect_hi));
             }
         }
         if !seg_members.is_empty() {
+            db.validate_segment_csr_rooms(seg)?;
             seg_groups.push((seg, seg_members));
         }
     }
@@ -4089,24 +4132,34 @@ fn compute_mtt_entries_with_tombstones(
         return Ok(None);
     }
 
+    let room_checker = crate::vm::MemberRoomChecker::from_members(db, &members)?;
     let cancel_flag = AtomicBool::new(false);
     let collect_seg = |seg: &pd_storage::SegmentReader,
                        seg_members: &[(u64, Option<i64>, Option<i64>)],
                        parallel_blocks: bool|
      -> Result<Vec<MttHandStub>> {
         let hands = seg.hands();
-        let recs = seg.read_multi_player_hands_ephemeral_cancellable(
+        let corrupt_found = AtomicBool::new(false);
+        let recs = db.read_multi_player_hands_checked(
+            seg,
             seg_members,
             0,
             parallel_blocks,
             Some(&cancel_flag),
             |raw_rec, min_ts, max_ts| {
+                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                    corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                };
+                if !crate::vm::vm_player_rec_valid(hand, raw_rec)
+                    || !room_checker.matches(raw_rec.player_id, hand.room_id)
+                {
+                    corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                }
                 if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                     return false;
                 }
-                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                    return false;
-                };
                 if has_tombstones && tombstoned.contains(&hand.upload_id) {
                     return false;
                 }
@@ -4135,6 +4188,9 @@ fn compute_mtt_entries_with_tombstones(
                 true
             },
         )?;
+        if corrupt_found.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::vm::vm_segment_corrupt_err(seg));
+        }
         if recs.is_empty() {
             return Ok(Vec::new());
         }
@@ -4410,11 +4466,12 @@ fn collect_stage_base_stacks(
                         continue;
                     }
                 }
-                if seg.player_csr_entry(pid).is_some() {
+                if seg.checked_player_csr_entry(pid)?.is_some() {
                     seg_members.push((pid, collect_lo, collect_hi));
                 }
             }
             if !seg_members.is_empty() {
+                db.validate_segment_csr_rooms(seg)?;
                 seg_groups.push((seg, seg_members));
             }
         }
@@ -4422,6 +4479,7 @@ fn collect_stage_base_stacks(
             return Ok(StageBaseStacks::ByPlayerTourney(std::collections::HashMap::new()));
         }
 
+        let room_checker = crate::vm::MemberRoomChecker::from_members(db, members)?;
         type AccMap = std::collections::HashMap<(u64, u8, u64), (i64, u64, Units)>;
         let scan_seg = |seg: &pd_storage::SegmentReader,
                         seg_members: &[(u64, Option<i64>, Option<i64>)],
@@ -4429,21 +4487,30 @@ fn collect_stage_base_stacks(
                         acc: &mut AccMap|
          -> Result<()> {
             let hands = seg.hands();
-            let recs = seg.read_multi_player_hands_ephemeral_cancellable(
+            let corrupt_found = AtomicBool::new(false);
+            let recs = db.read_multi_player_hands_checked(
+                seg,
                 seg_members,
                 0,
                 parallel_blocks,
                 Some(&cancel_flag),
                 |raw_rec, min_ts, max_ts| {
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return false;
+                    };
+                    if !crate::vm::vm_player_rec_valid(hand, raw_rec)
+                        || !room_checker.matches(raw_rec.player_id, hand.room_id)
+                    {
+                        corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return false;
+                    }
                     if raw_rec.starting_stack <= 0 {
                         return false;
                     }
                     if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                         return false;
                     }
-                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                        return false;
-                    };
                     if has_tombstones && tombstoned.contains(&hand.upload_id) {
                         return false;
                     }
@@ -4469,6 +4536,9 @@ fn collect_stage_base_stacks(
                     true
                 },
             )?;
+            if corrupt_found.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::vm::vm_segment_corrupt_err(seg));
+            }
             for rec in recs {
                 let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                     continue;
@@ -4585,6 +4655,7 @@ fn collect_stage_base_stacks(
                         if pot_poll_cancel(&cancel_flag, cancel) {
                             return Err(crate::error::StatsError::Cancelled);
                         }
+                        db.validate_segment_all_player_rooms_and_recs(seg)?;
                         let hands = seg.hands();
                         let mut loop_err: Option<crate::error::StatsError> = None;
                         seg.for_each_player_block_into_cancellable(Some(&cancel_flag), &mut blk_buf, |blk| {
@@ -4596,15 +4667,20 @@ fn collect_stage_base_stacks(
                                 return;
                             }
                             for &raw_rec in blk {
+                                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                    loop_err = Some(crate::vm::vm_segment_corrupt_err(seg));
+                                    return;
+                                };
+                                if !crate::vm::vm_player_rec_valid(hand, &raw_rec) {
+                                    loop_err = Some(crate::vm::vm_segment_corrupt_err(seg));
+                                    return;
+                                }
                                 if raw_rec.starting_stack <= 0 {
                                     continue;
                                 }
                                 if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                                     continue;
                                 }
-                                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                                    continue;
-                                };
                                 if has_tombstones && tombstoned.contains(&hand.upload_id) {
                                     continue;
                                 }
@@ -5658,6 +5734,7 @@ where
     let (mut ranked, exact_all_count): (Vec<RankedHandRef>, Option<u64>) = match explicit_list {
         Some(ref members) if members.is_empty() => (Vec::new(), None),
         Some(members) if members.len() <= LARGE_EXPLICIT_MEMBER_THRESHOLD => {
+            let room_checker = crate::vm::MemberRoomChecker::from_members(db, &members)?;
             let mut seg_groups = Vec::new();
             for (seg_idx, seg) in segs.iter().enumerate() {
                 let hdr = seg.header();
@@ -5685,11 +5762,12 @@ where
                             continue;
                         }
                     }
-                    if seg.player_csr_entry(m.player_id).is_some() {
+                    if seg.checked_player_csr_entry(m.player_id)?.is_some() {
                         seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
                     }
                 }
                 if !seg_members.is_empty() {
+                    db.validate_segment_csr_rooms(seg)?;
                     seg_groups.push((seg_idx as u32, seg, seg_members));
                 }
             }
@@ -5794,19 +5872,28 @@ where
                                 return Err(crate::error::StatsError::Cancelled);
                             }
                             let hands = seg.hands();
-                            let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                            let corrupt_found = AtomicBool::new(false);
+                            let mut recs = db.read_multi_player_hands_checked(
+                                seg,
                                 &seg_members,
                                 req_pf_flags,
                                 false,
                                 Some(&cancel_flag),
                                 |raw_rec, min_ts, max_ts| {
+                                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
+                                    else {
+                                        corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return false;
+                                    };
+                                    if !crate::vm::vm_player_rec_valid(hand, raw_rec)
+                                        || !room_checker.matches(raw_rec.player_id, hand.room_id)
+                                    {
+                                        corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return false;
+                                    }
                                     if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                                         return false;
                                     }
-                                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
-                                    else {
-                                        return false;
-                                    };
                                     if let Some(lo) = min_ts {
                                         if hand.timestamp_utc < lo {
                                             return false;
@@ -5837,6 +5924,9 @@ where
                                     passes_cheap_prefilter(hand, raw_rec, spec)
                                 },
                             )?;
+                            if corrupt_found.load(std::sync::atomic::Ordering::Relaxed) {
+                                return Err(crate::vm::vm_segment_corrupt_err(seg));
+                            }
                             if recs.is_empty() {
                                 return Ok((acc, cnt));
                             }
@@ -5932,6 +6022,7 @@ where
                             if pot_poll_cancel(&cancel_flag, cancel) {
                                 return Err(crate::error::StatsError::Cancelled);
                             }
+                            db.validate_segment_all_player_rooms_and_recs(seg)?;
                             let hands = seg.hands();
                             let is_v2 = seg.is_v2();
                             let mut cur_blk: Option<(usize, u64, usize)> = None;
@@ -6036,6 +6127,9 @@ where
                                 pending.clear();
                             };
 
+                            if !is_v2 {
+                                seg.ensure_events_binding_valid()?;
+                            }
                             seg.for_each_player_block_into_cancellable(Some(&cancel_flag), &mut blk_buf, |blk| {
                                 if flush_err.is_some() {
                                     return;
@@ -6064,8 +6158,13 @@ where
                                     }
                                     let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
                                     else {
-                                        continue;
+                                        flush_err = Some(crate::vm::vm_segment_corrupt_err(seg));
+                                        return;
                                     };
+                                    if !crate::vm::vm_player_rec_valid(hand, &raw_rec) {
+                                        flush_err = Some(crate::vm::vm_segment_corrupt_err(seg));
+                                        return;
+                                    }
                                     if let Some(ref m) = large_matcher {
                                         if !m.matches(raw_rec.player_id, hand.timestamp_utc) {
                                             continue;
@@ -6093,7 +6192,13 @@ where
                                         continue;
                                     }
                                     if !is_v2 {
-                                        let events = seg.hand_events(hand);
+                                        let events = match seg.try_hand_events_v1(hand) {
+                                            Ok(ev) => ev,
+                                            Err(e) => {
+                                                flush_err = Some(crate::error::StatsError::Storage(e));
+                                                return;
+                                            }
+                                        };
                                         if need_dec_stacks
                                             && !crate::vm::hand_matches_decision_stacks(
                                                 hand,
@@ -6386,6 +6491,11 @@ pub fn collect_tournament_hands_with_tail(
 
     let large_matcher = (members.len() > LARGE_EXPLICIT_MEMBER_THRESHOLD)
         .then(|| ExplicitMemberMatcher::from_members(&members));
+    let room_checker = if large_matcher.is_none() {
+        Some(crate::vm::MemberRoomChecker::from_members(db, &members)?)
+    } else {
+        None
+    };
     let mut seg_groups = Vec::new();
     for seg in db.segments() {
         let hdr = seg.header();
@@ -6399,6 +6509,7 @@ pub fn collect_tournament_hands_with_tail(
             continue;
         }
         if large_matcher.is_some() {
+            db.validate_segment_all_player_rooms_and_recs(seg)?;
             seg_groups.push((seg, Vec::new()));
         } else {
             let mut seg_members = Vec::new();
@@ -6413,11 +6524,12 @@ pub fn collect_tournament_hands_with_tail(
                         continue;
                     }
                 }
-                if seg.player_csr_entry(m.player_id).is_some() {
+                if seg.checked_player_csr_entry(m.player_id)?.is_some() {
                     seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
                 }
             }
             if !seg_members.is_empty() {
+                db.validate_segment_csr_rooms(seg)?;
                 seg_groups.push((seg, seg_members));
             }
         }
@@ -6433,17 +6545,26 @@ pub fn collect_tournament_hands_with_tail(
         let hands = seg.hands();
         let mut recs = if let Some(ref matcher) = large_matcher {
             let mut streamed = Vec::new();
+            let mut loop_err: Option<crate::error::StatsError> = None;
             seg.for_each_player_block_into_cancellable(None, &mut blk_buf, |blk| {
+                if loop_err.is_some() {
+                    return;
+                }
                 for &raw_rec in blk {
                     if !matcher.contains_player(raw_rec.player_id) {
                         continue;
                     }
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        loop_err = Some(crate::vm::vm_segment_corrupt_err(seg));
+                        return;
+                    };
+                    if !crate::vm::vm_player_rec_valid(hand, &raw_rec) {
+                        loop_err = Some(crate::vm::vm_segment_corrupt_err(seg));
+                        return;
+                    }
                     if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                         continue;
                     }
-                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                        continue;
-                    };
                     if has_tombstones && tombstoned.contains(&hand.upload_id) {
                         continue;
                     }
@@ -6458,20 +6579,33 @@ pub fn collect_tournament_hands_with_tail(
                     streamed.push(raw_rec);
                 }
             })?;
+            if let Some(e) = loop_err {
+                return Err(e);
+            }
             streamed
         } else {
-            seg.read_multi_player_hands_ephemeral_cancellable(
+            let checker = room_checker.as_ref().expect("room_checker initialized");
+            let corrupt_found = AtomicBool::new(false);
+            let out = db.read_multi_player_hands_checked(
+                seg,
                 &seg_members,
                 0,
                 false,
                 None,
                 |raw_rec, min_ts, max_ts| {
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return false;
+                    };
+                    if !crate::vm::vm_player_rec_valid(hand, raw_rec)
+                        || !checker.matches(raw_rec.player_id, hand.room_id)
+                    {
+                        corrupt_found.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return false;
+                    }
                     if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                         return false;
                     }
-                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                        return false;
-                    };
                     if has_tombstones && tombstoned.contains(&hand.upload_id) {
                         return false;
                     }
@@ -6492,7 +6626,11 @@ pub fn collect_tournament_hands_with_tail(
                     }
                     true
                 },
-            )?
+            )?;
+            if corrupt_found.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(crate::vm::vm_segment_corrupt_err(seg));
+            }
+            out
         };
         if recs.is_empty() {
             continue;
@@ -9143,6 +9281,220 @@ mod tests {
             tail.iter().map(|h| h.timestamp_utc).collect::<Vec<_>>(),
             vec![1_750_000_400, 1_750_000_500]
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5100_wave6_b2_pot_report_rejects_mix_peer_and_dupe() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_w6_pot_b2_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bb = 1_000 * pd_model::UNIT_SCALE;
+
+        let mk_hand = |room: Room, uid: u64, hid: &str, p1: &str, p2: &str, upload_id: u32| {
+            let raw = RawParsedHand {
+                room,
+                room_hand_id: hid.to_string(),
+                tournament_id: None,
+                table_name: "T_MIX".to_string(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_760_000_000 + uid as i64,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(bb + bb / 2),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: p1.into(),
+                        starting_stack: 50 * bb,
+                        bounty: 0,
+                        is_hero: true,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::parse_tokens("As Ah"),
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: p2.into(),
+                        starting_stack: 50 * bb,
+                        bounty: 0,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::EMPTY,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb),
+                ],
+                boards: BoardSet::EMPTY,
+                raw_text: format!("Hand #{hid}"),
+            };
+            canonicalize_and_verify(raw, uid, upload_id).unwrap()
+        };
+
+        // 1. Single-segment PS+GG mix peer swap rejects both Player and AllPlayers in H1 & L0
+        let mix_db = dir.join("mix_pot.pddb");
+        let (alpha_pid, bravo_pid) = {
+            let mut db = Database::open_or_create(&mix_db).unwrap();
+            let mut hands = Vec::new();
+            for i in 0..8u64 {
+                hands.push(mk_hand(
+                    Room::PokerStars,
+                    i + 1,
+                    &format!("PS_{i}"),
+                    "Alpha",
+                    "Bravo",
+                    1,
+                ));
+            }
+            hands.push(mk_hand(Room::GGPoker, 99, "GG_1", "Gamma", "Delta", 1));
+            db.ingest_hands("mix.txt", hands, vec![]).unwrap();
+            (
+                db.resolve_player_id(Room::PokerStars, "Alpha").unwrap().unwrap(),
+                db.resolve_player_id(Room::PokerStars, "Bravo").unwrap().unwrap(),
+            )
+        };
+        let py_script = "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); c.execute('UPDATE players SET room_id = ? WHERE player_id = ?', (int(sys.argv[2]), int(sys.argv[3]))); c.commit(); c.execute('PRAGMA wal_checkpoint(TRUNCATE)'); c.close()";
+        let out = std::process::Command::new("python")
+            .args(["-c", py_script])
+            .arg(mix_db.join("meta.sqlite"))
+            .arg((Room::GGPoker as u8).to_string())
+            .arg(bravo_pid.to_string())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        for l0 in [false, true] {
+            if l0 {
+                let s = std::fs::read_dir(mix_db.join("segments"))
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.join("hands.bin").is_file())
+                    .unwrap();
+                std::fs::remove_file(s.join("csr_integrity.bin")).unwrap();
+                std::fs::remove_file(s.join("hand_players.idx")).unwrap();
+            }
+            let ro = Database::open_read_only(&mix_db).unwrap();
+            assert!(
+                compute_pot_report_with_index(&ro, &Subject::player(alpha_pid), "Alpha", &PotReportSpec::default(), None).is_err(),
+                "pot player must reject mix peer (l0={l0})"
+            );
+            assert!(
+                compute_pot_report_with_index(&ro, &Subject::AllPlayers, "All", &PotReportSpec::default(), None).is_err(),
+                "pot all must reject mix peer (l0={l0})"
+            );
+        }
+
+        // 2. 2-block 2049-hand duplicate seat_no rejects both Player and AllPlayers in H1 & L1
+        let dup_db = dir.join("dup2049_pot.pddb");
+        let ap_dup = {
+            let mut db = Database::open_or_create(&dup_db).unwrap();
+            let mut hands = Vec::with_capacity(2049);
+            for i in 0..2049u64 {
+                hands.push(mk_hand(
+                    Room::PokerStars,
+                    200 + i,
+                    &format!("D_{i}"),
+                    "Alpha",
+                    "Bravo",
+                    1,
+                ));
+            }
+            db.ingest_hands("dup.txt", hands, vec![]).unwrap();
+            db.resolve_player_id(Room::PokerStars, "Alpha").unwrap().unwrap()
+        };
+        let s_dup = std::fs::read_dir(dup_db.join("segments"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.join("hands.bin").is_file())
+            .unwrap();
+        let seg = pd_storage::SegmentReader::open(&s_dup).unwrap();
+        let mut recs = seg.read_all_player_hands_ephemeral().unwrap();
+        drop(seg);
+        let a_sn = recs.iter().find(|r| r.hand_local_idx == 2048 && r.player_id == ap_dup).unwrap().seat_no;
+        let b_idx = recs.iter().position(|r| r.hand_local_idx == 2048 && r.player_id != ap_dup).unwrap();
+        recs[b_idx].seat_no = a_sn;
+
+        let mut zst_out = Vec::new();
+        let mut blk_entries = Vec::new();
+        let mut offset = 0u64;
+        for (bi, chunk) in recs.chunks(pd_storage::PLAYER_BLOCK_RECS).enumerate() {
+            let raw: &[u8] = unsafe {
+                std::slice::from_raw_parts(
+                    chunk.as_ptr().cast::<u8>(),
+                    chunk.len() * std::mem::size_of::<pd_model::PlayerHandRec>(),
+                )
+            };
+            let comp = pd_storage::segment::compress_block(raw, 9).unwrap();
+            blk_entries.push(pd_storage::segment::PlayerBlockEntry {
+                first_rec_idx: (bi * pd_storage::PLAYER_BLOCK_RECS) as u64,
+                rec_count: chunk.len() as u32,
+                compressed_len: comp.len() as u32,
+                block_offset: offset,
+            });
+            offset += comp.len() as u64;
+            zst_out.extend_from_slice(&comp);
+        }
+        std::fs::write(s_dup.join("player_hands.zst"), &zst_out).unwrap();
+        let blk_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                blk_entries.as_ptr().cast::<u8>(),
+                blk_entries.len() * std::mem::size_of::<pd_storage::segment::PlayerBlockEntry>(),
+            )
+        };
+        std::fs::write(s_dup.join("player_blocks.idx"), blk_bytes).unwrap();
+
+        for l1 in [false, true] {
+            if l1 {
+                std::fs::remove_file(s_dup.join("csr_integrity.bin")).unwrap();
+            }
+            let ro = Database::open_read_only(&dup_db).unwrap();
+            assert!(
+                compute_pot_report_with_index(&ro, &Subject::player(ap_dup), "Alpha", &PotReportSpec::default(), None).is_err(),
+                "pot player must reject 2049-hand last-block dupe (l1={l1})"
+            );
+            assert!(
+                compute_pot_report_with_index(&ro, &Subject::AllPlayers, "All", &PotReportSpec::default(), None).is_err(),
+                "pot all must reject 2049-hand last-block dupe (l1={l1})"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

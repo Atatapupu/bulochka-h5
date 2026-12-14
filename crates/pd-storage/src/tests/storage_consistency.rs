@@ -601,16 +601,66 @@ fn retry_compaction_reserves_the_next_segment_until_cleanup() {
 }
 
 #[test]
-fn retry_read_uses_fallback_on_reversed_position_offsets() {
+fn corrupt_hand_players_idx_fails_closed() {
     let (dir, db) = fixture();
     drop(db);
     let path = dir.path().join("segments/seg_000001/hand_players.idx");
-    let mut data = fs::read(&path).unwrap();
-    data[24..32].copy_from_slice(&4u64.to_le_bytes());
-    fs::write(path, data).unwrap();
+    let orig = fs::read(&path).unwrap();
+
+    // Case 1: corrupt offsets[0] (4 > 3)
+    let mut rev = orig.clone();
+    rev[24..32].copy_from_slice(&4u64.to_le_bytes());
+    fs::write(&path, &rev).unwrap();
     let db = Database::open_read_only(dir.path()).unwrap();
+    assert!(matches!(db.get_hand_by_uid(1), Err(StorageError::Corrupt { .. })));
+    assert!(matches!(
+        db.segments()[0].checked_hand_players_index(),
+        Err(StorageError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        db.segments()[0].try_hand_players(0),
+        Err(StorageError::Corrupt { .. })
+    ));
+    assert!(matches!(
+        db.segments()[0].try_hand_players_ephemeral(0),
+        Err(StorageError::Corrupt { .. })
+    ));
+
+    // Case 2: shrink last offset below n_player_hands (2 < 3)
+    let mut shrunk = orig.clone();
+    shrunk[32..40].copy_from_slice(&2u64.to_le_bytes());
+    fs::write(&path, &shrunk).unwrap();
+    let db2 = Database::open_read_only(dir.path()).unwrap();
+    assert!(matches!(db2.get_hand_by_uid(1), Err(StorageError::Corrupt { .. })));
+
+    // Case 3: duplicate seat index position in tail (overwrite positions[1] with positions[0])
+    let mut dup_pos = orig;
+    let tail_off = 24 + 2 * 8;
+    let first_pos = dup_pos[tail_off..tail_off + 4].to_vec();
+    dup_pos[tail_off + 4..tail_off + 8].copy_from_slice(&first_pos);
+    fs::write(&path, &dup_pos).unwrap();
+    let db3 = Database::open_read_only(dir.path()).unwrap();
+    assert!(matches!(db3.get_hand_by_uid(1), Err(StorageError::Corrupt { .. })));
+    assert!(matches!(
+        db3.segments()[0].try_hand_players_ephemeral(0),
+        Err(StorageError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn missing_hand_players_idx_uses_checked_fallback() {
+    let (dir, db) = fixture();
+    drop(db);
+    let path = dir.path().join("segments/seg_000001/hand_players.idx");
+    fs::remove_file(&path).unwrap();
+    let db = Database::open_read_only(dir.path()).unwrap();
+    assert!(matches!(db.segments()[0].checked_hand_players_index(), Ok(None)));
     assert_eq!(db.get_hand_by_uid(1).unwrap().unwrap().players.len(), 3);
-    assert_eq!(db.segments()[0].hand_players_ephemeral(0).len(), 3);
+    assert_eq!(db.segments()[0].try_hand_players(0).unwrap().len(), 3);
+    assert_eq!(
+        db.segments()[0].try_hand_players_ephemeral(0).unwrap().len(),
+        3
+    );
 }
 
 #[test]
@@ -677,4 +727,96 @@ fn sparse_event_cursor_ids_are_reader_local_and_clearable() {
         Err(StorageError::Cancelled)
     ));
     assert!(cursor.read(u32::MAX, || false).is_err());
+}
+
+#[test]
+fn p0_01_manifest_write_failure_keeps_summary_exact_on_retry_and_reopen() {
+    let dir = TempDbDir::new("p0_01_manifest_fail");
+    let mut db = Database::open_or_create(dir.path()).unwrap();
+    db.ingest_hands("first", vec![hand(1, "")], vec![]).unwrap();
+    let uid = db.begin_streaming_upload("second", IngestOptions::default()).unwrap();
+    let batch: Vec<CanonicalHand> = (2..=46).map(|i| hand(i, "")).collect();
+
+    // Simulate OS failure when writing `manifest.json.tmp` during upload #2
+    let tmp_blocker = dir.path().join("manifest.json.tmp");
+    fs::create_dir_all(&tmp_blocker).unwrap();
+    let err = db.append_upload_chunk(uid, batch, vec![]);
+    let _ = fs::remove_dir_all(&tmp_blocker);
+    assert!(err.is_err(), "blocked manifest.json.tmp must fail chunk commit");
+
+    let _ = db.cancel_streaming_upload(uid, true).unwrap();
+    assert_eq!(db.fast_live_hand_count(), 1);
+    assert!(!db.is_summary_dirty());
+    assert!(db.get_hand_by_uid(2).unwrap().is_none());
+    for pid in 1..=3u64 {
+        let s = db.get_player_summary(pid).unwrap().unwrap();
+        assert_eq!(s.hands, 1, "player {pid} summary must stay 1 before reopen");
+    }
+    drop(db);
+
+    let db2 = Database::open_or_create(dir.path()).unwrap();
+    assert_eq!(db2.fast_live_hand_count(), 1);
+    assert!(db2.get_hand_by_uid(2).unwrap().is_none());
+    for pid in 1..=3u64 {
+        let s = db2.get_player_summary(pid).unwrap().unwrap();
+        assert_eq!(s.hands, 1, "player {pid} summary must stay 1 after reopen");
+    }
+}
+
+#[test]
+fn p0_02_corrupt_player_block_returns_err_not_partial_hand() {
+    let dir = TempDbDir::new("p0_02_corrupt_ph_blk");
+    {
+        let mut db = Database::open_or_create(dir.path()).unwrap();
+        db.ingest_hands("seed", vec![hand(1, "")], vec![]).unwrap();
+    }
+    let ph_zst = dir.path().join("segments/seg_000001/player_hands.zst");
+    let mut bytes = fs::read(&ph_zst).unwrap();
+    assert!(bytes.len() > 20);
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xFF;
+    fs::write(&ph_zst, &bytes).unwrap();
+
+    let db = Database::open_read_only(dir.path()).unwrap();
+    assert!(
+        db.get_hand_by_uid(1).is_err(),
+        "corrupt player_hands.zst must return Err, never partial empty seats"
+    );
+    assert!(db.get_hand_summary_by_uid(1).is_err());
+    assert!(db.segments()[0].try_hand_players(0).is_err());
+    assert!(db.segments()[0].try_hand_players_ephemeral(0).is_err());
+}
+
+#[test]
+fn p0_04_distinct_db_uuids_and_sigs_within_same_second() {
+    let dir_a = TempDbDir::new("p0_04_db_a");
+    let dir_b = TempDbDir::new("p0_04_db_b");
+    let mut db_a = Database::open_or_create(dir_a.path()).unwrap();
+    let mut db_b = Database::open_or_create(dir_b.path()).unwrap();
+    db_a.ingest_hands("a", vec![hand(1, "Qs Qh")], vec![]).unwrap();
+    db_b.ingest_hands("b", vec![hand(1, "Jd Jh")], vec![]).unwrap();
+
+    assert_ne!(db_a.db_uuid(), db_b.db_uuid());
+    assert_ne!(db_a.db_snapshot_sig(), db_b.db_snapshot_sig());
+    drop(db_a);
+    drop(db_b);
+    let lw_a = Database::read_lightweight_summary(dir_a.path()).unwrap();
+    let lw_b = Database::read_lightweight_summary(dir_b.path()).unwrap();
+    assert_ne!(lw_a.db_uuid, lw_b.db_uuid);
+    assert_ne!(lw_a.db_snapshot_sig, lw_b.db_snapshot_sig);
+}
+
+#[test]
+fn wave2_instance_id_and_write_revision_distinct_across_opens() {
+    let dir_a = TempDbDir::new("w2_inst_a");
+    let dir_b = TempDbDir::new("w2_inst_b");
+    let mut db_a = Database::open_or_create(dir_a.path()).unwrap();
+    let inst_a1 = db_a.instance_id();
+    db_a.ingest_hands("a", vec![hand(1, "As Ks")], vec![]).unwrap();
+    drop(db_a);
+
+    let db_a2 = Database::open_read_only(dir_a.path()).unwrap();
+    let db_b = Database::open_or_create(dir_b.path()).unwrap();
+    assert_ne!(inst_a1, db_a2.instance_id());
+    assert_ne!(db_a2.instance_id(), db_b.instance_id());
 }

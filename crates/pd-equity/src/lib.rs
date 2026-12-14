@@ -1865,5 +1865,275 @@ mod tests {
         let re = compute_allin_ev(&mut he);
         assert!(!re.applied);
         assert_eq!(re.method, EvMethod::NotAllin);
+
+        // Scenario (f): Wave 2 NEW-P1 15 — `PostDead` dead blinds stay in main pot without creating
+        // unequal-ante caps or distorting all-in layer ceilings.
+        let ev_f = vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostDead, units_from_f64(2.0)),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: units_from_f64(19.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(18.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(42.0)),
+        ];
+        let mut hf = canonicalize_and_verify(
+            make_base_raw("sc_f", [20.0, 200.0, 200.0], ev_f, "Kd Qc 7s 2d 3c"),
+            105,
+            1,
+        )
+        .unwrap();
+        let rf = compute_allin_ev(&mut hf);
+        assert!(rf.applied);
+        assert_eq!(rf.layers.len(), 1);
+        assert_eq!(rf.layers[0].gross_units, units_from_f64(42.0));
+        let sum_f: i64 = rf.expected_collected.iter().sum();
+        assert!((sum_f - units_from_f64(42.0)).abs() <= 2);
+
+        // Scenario (g): Wave 2 NEW-P1 15 — conflicting declared `Main pot` fails closed with `EvMethod::ConflictingMainPot`
+        let mut hg = hb.clone();
+        hg.raw_text = "*** SUMMARY ***\nTotal pot $120.00 | Main pot $5.00. Side pot $115.00.\n".to_string();
+        let rg = compute_allin_ev(&mut hg);
+        assert!(!rg.applied);
+        assert_eq!(rg.method, EvMethod::ConflictingMainPot);
+        assert_ne!(hg.hand_rec.flags & hand_flags::ALLIN_EV_CONFLICTING_POT, 0);
+        assert_eq!(hg.players[0].rec.ev_net_units, hg.players[0].rec.net_units);
+
+        // Scenario (h): Wave 3 — `Side pot 1 $...` index-skip + layer count/amount mismatch check
+        let ev_h = vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: units_from_f64(19.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(18.0)),
+            RawEvent {
+                actor_seat: 3,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: units_from_f64(50.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(30.0)),
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(60.0)),
+            RawEvent::simple(3, Street::Showdown, ActionKind::Collect, units_from_f64(60.0)),
+        ];
+        let mut hh = canonicalize_and_verify(
+            make_base_raw("sc_h", [20.0, 200.0, 50.0], ev_h, "Kd Qc 7s 2d 3c"),
+            106,
+            1,
+        )
+        .unwrap();
+        hh.raw_text = "*** SUMMARY ***\nTotal pot $120.00 | Main pot $60.00 | Side pot 1 $60.00\n".to_string();
+        let rh_ok = compute_allin_ev(&mut hh);
+        assert!(rh_ok.applied, "matching Main=60 + Side 1=60 must apply EV: {:?}", rh_ok.method);
+        assert_eq!(hh.hand_rec.flags & hand_flags::ALLIN_EV_CONFLICTING_POT, 0);
+
+        hh.raw_text = "*** SUMMARY ***\nTotal pot $120.00 | Main pot $60.00 | Side pot 1 $30.00 Side pot 2 $30.00\n".to_string();
+        let rh_bad = compute_allin_ev(&mut hh);
+        assert!(!rh_bad.applied);
+        assert_eq!(rh_bad.method, EvMethod::ConflictingMainPot);
+        assert_ne!(hh.hand_rec.flags & hand_flags::ALLIN_EV_CONFLICTING_POT, 0);
+    }
+
+    #[test]
+    fn v5100_wave4_allin_ev_pot_layers_and_conflicting_main_pot() {
+        // 1. 1/110/110 unequal individual ante with conflicting Summary `Main pot 21 | Side pot 200`
+        let make_mtt = |id: &str, stacks: [f64; 3], events: Vec<RawEvent>, raw_text: String| RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: id.into(),
+            tournament_id: Some("88001".to_string()),
+            table_name: "MTTAnte".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Mtt,
+            currency: Currency::Chips,
+            table_max: 3,
+            button_seat: 1,
+            timestamp_utc: 1_797_100_100,
+            sb_units: units_from_f64(50.0),
+            bb_units: units_from_f64(100.0),
+            ante_units: units_from_f64(10.0),
+            straddle_units: 0,
+            buyin_cents: 1000,
+            bounty_pool_cents: 0,
+            tournament_level: 1,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(units_from_f64(221.0)),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            buyin_currency: Currency::Usd,
+            buyin_known: true,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Short".into(),
+                    starting_stack: units_from_f64(stacks[0]),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ah"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "DeepA".into(),
+                    starting_stack: units_from_f64(stacks[1]),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Qc Qd"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "DeepB".into(),
+                    starting_stack: units_from_f64(stacks[2]),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Kc Kd"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events,
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(0, &parse_cards("2c 7d 9h Jc 4s"));
+                bs
+            },
+            raw_text,
+        };
+        let ev_110 = vec![
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::PostAnte,
+                amount: units_from_f64(1.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, units_from_f64(10.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostAnte, units_from_f64(10.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, units_from_f64(50.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, units_from_f64(100.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(50.0)),
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(3.0)),
+            RawEvent::simple(2, Street::Showdown, ActionKind::Collect, units_from_f64(218.0)),
+        ];
+        let mut h_bad = canonicalize_and_verify(
+            make_mtt(
+                "ante_conflict",
+                [1.0, 110.0, 110.0],
+                ev_110.clone(),
+                "*** SUMMARY ***\nTotal pot 221 | Main pot 21 | Side pot 200 | Rake 0\n".to_string(),
+            ),
+            201,
+            1,
+        )
+        .unwrap();
+        let r_bad = compute_allin_ev(&mut h_bad);
+        assert!(!r_bad.applied);
+        assert_eq!(r_bad.method, EvMethod::ConflictingMainPot);
+        assert_ne!(h_bad.hand_rec.flags & hand_flags::ALLIN_EV_CONFLICTING_POT, 0);
+        assert_eq!(h_bad.players[0].rec.ev_net_units, h_bad.players[0].rec.net_units);
+
+        // Matching Summary `Main pot 3 | Side pot 218` succeeds and caps Short's equity at <= 3 chips
+        let mut h_ok = canonicalize_and_verify(
+            make_mtt(
+                "ante_ok",
+                [1.0, 110.0, 110.0],
+                ev_110,
+                "*** SUMMARY ***\nTotal pot 221 | Main pot 3 | Side pot 218 | Rake 0\n".to_string(),
+            ),
+            202,
+            1,
+        )
+        .unwrap();
+        let r_ok = compute_allin_ev(&mut h_ok);
+        assert!(r_ok.applied);
+        assert!(r_ok.expected_collected[0] <= units_from_f64(3.0));
+
+        // 2. Zero-fee hand gets exact 0 layer tolerance (45.01 + 49.99 vs Main 45 + Side 50 -> ConflictingMainPot)
+        let mut h_zero_fee = h_ok.clone();
+        h_zero_fee.raw_text = "*** SUMMARY ***\nTotal pot 221 | Main pot 3.05 | Side pot 217.95 | Rake 0\n".to_string();
+        let r_zf = compute_allin_ev(&mut h_zero_fee);
+        assert!(!r_zf.applied);
+        assert_eq!(r_zf.method, EvMethod::ConflictingMainPot);
+
+        // 3. After-Rake & reversed Side pot 2 | Side pot 1 parsed accurately; dup/gap/Main ??? rejected
+        let mut h_rev = h_ok.clone();
+        h_rev.raw_text = "*** SUMMARY ***\nTotal pot 221 | Main pot 3 | Rake 0 | Side pot 1 218\n".to_string();
+        assert!(compute_allin_ev(&mut h_rev).applied);
+        let mut h_bad_main = h_ok.clone();
+        h_bad_main.raw_text = "*** SUMMARY ***\nTotal pot 221 | Main pot ??? | Side pot 218 | Rake 0\n".to_string();
+        assert_eq!(compute_allin_ev(&mut h_bad_main).method, EvMethod::ConflictingMainPot);
+
+        // 4. HU GGPoker all-in-on-ante 686/900 keeps single 1586 main pot and computes exact All-in EV
+        let ev_hu_ante = vec![
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::PostAnte,
+                amount: units_from_f64(686.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, units_from_f64(900.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(1000.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, units_from_f64(1000.0)),
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(1586.0)),
+        ];
+        let mut hu_raw = make_mtt(
+            "gg_hu_ante",
+            [686.0, 5000.0, 1.0],
+            ev_hu_ante,
+            "*** SUMMARY ***\nTotal pot 1586 | Rake 0\n".to_string(),
+        );
+        hu_raw.bb_units = units_from_f64(1000.0);
+        hu_raw.ante_units = units_from_f64(900.0);
+        hu_raw.seats.pop();
+        hu_raw.table_max = 2;
+        let mut ch_hu = canonicalize_and_verify(hu_raw, 203, 1).unwrap();
+        let r_hu = compute_allin_ev(&mut ch_hu);
+        assert!(r_hu.applied, "HU 686/900 all-in-on-ante must apply EV: {:?}", r_hu.method);
+        assert_eq!(r_hu.layers.len(), 1);
+        assert_eq!(r_hu.layers[0].gross_units, units_from_f64(1586.0));
     }
 }

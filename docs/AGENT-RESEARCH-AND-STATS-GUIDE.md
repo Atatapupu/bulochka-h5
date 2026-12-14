@@ -14,7 +14,7 @@
 | CLI-движок *(опционально)* | *в MSI не входит — всё доступно через UI/HTTP/SDK* | `target/release/pokerdesk.exe` (`cargo build --release -p pd-cli`) | Headless-импорт, статы, раздачи, H2N3-конвертер, антифрод, запуск скриптов |
 | Инструкция для AI-агентов | `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` | `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` | Актуальный путь отдаёт `GET /api/health` → `agent_guide_path` |
 | Общие конфиги (попапы и статы) | `%LOCALAPPDATA%\Hand2Note 5\config.sqlite` | тот же или `--config-dir` / `HAND2NOTE5_CONFIG_DIR` | Не зависит от баз `.pddb` |
-| Текущий порт и токен UI | `%LOCALAPPDATA%\Hand2Note 5\runtime.json` | тот же | Содержит `port`, `token`, `pid`, `version` для подключения к живому окну |
+| Текущий порт и токен UI | `%LOCALAPPDATA%\Hand2Note 5\runtime.json` (или `runtime-<port>.json`) | тот же | Содержит `port`, `token`, `pid`, `version` для подключения к живому окну `Bulochka-h5.exe` (`runtime-<port>.json` при явном `--port <N>`, `runtime.json` при `--port 0`) |
 | База рук | `D:\Hand2Note5\my_base.pddb\` | `D:\Hand2Note5\my_base.pddb\` | Сегментное `mmap`-хранилище v2 + `meta.sqlite` (`research_runs`, когорты, карантин) |
 
 **Системное требование для `.py`-ресерчей:** установленный **Python 3.10+** в `PATH`. Сырые папки с руками (`C:\Poker\HandHistory`) и конфиги Hand2Note 3 (`C:\Program Files\Hand2Note\Config`) открываются **строго read-only**.
@@ -44,7 +44,7 @@
   - один игрок: `{ "kind": "player", "player_id": 123 }`
   - алиас / когорта: `{ "kind": "alias", "alias_id": 1 }` или `{ "kind": "cohort", "cohort_id": 1 }`
   - фильтр румов: `{ "kind": "room", "rooms": ["Poker888", "PokerStars"] }`
-- **48 базовых встроенных статов — всё остальное создаётся явно:** встроенный каталог (`stats_catalog()` / `GET /api/stats/catalog`) включает **48 базовых статов** (`HANDS`, `VPIP`, `PFR`, `BB_PER_100`, `EV_BB_PER_100`, `WTSD`, `WSD`, `WWSF`, `AFQ`, `RFI`, 8 позиций `RFI_UTG`..`RFI_SB` с `RFI_MP` вместо `UTG+2`, `RFI_HU`, а также базовые префлоп- и постфлоп-линии). Более детальные споты (сплиты по сайзингам, текстурам доски, типам банков `SRP`/`3BP`) создаются явно под свою задачу через кастомные `plain`/`expression` спецификации, импорт H2N3 Config или попапы из Каталога сообщества.
+- **Базовый встроенный каталог (`stats_catalog()` / `GET /api/stats/catalog`) — всё остальное создаётся явно:** проверяйте актуальный список встроенных и кастомных статов напрямую через `stats_catalog()` / `GET /api/stats/catalog` (сейчас включает **53 встроенных определения** и **82 числовых поля**, а также канонические позиции `EP1` / `EP2` / `MP` / `LJ` / `HJ` / `CO` / `BTN` / `SB` / `BB` через `canonical_position()`). Более детальные споты (сплиты по сайзингам, текстурам доски, типам банков `SRP`/`3BP`) создаются явно под свою задачу через кастомные `plain`/`expression` спецификации, импорт H2N3 Config или попапы из Каталога сообщества.
 - **Сверяй ID статов:** список доступных базовых, кастомных и импортированных ID (например `VPIP`, `PFR`, `RFI_BTN` или ваши кастомные статы) проверяй через `stats_catalog()` / `GET /api/stats/catalog`, а точную логику/AST любого стата — через `GET /api/stats/def/{stat_id}` (`?popup_id=`). Несуществующий ID вернёт ошибку.
 - **Raw scan vs QueryFilter:**
   - `db.scan_hands_raw(..., game_type=0)` использует константы из `bindings/python/pokerdesk.py`: `POS_*` (`POS_UNK..POS_BTN`), `ROOM_*` (`ROOM_POKER888..ROOM_CLAWPOKER`), `GAME_*` (`GAME_NLH=0..GAME_SHORT_DECK=4`), `FORMAT_*`, `CURRENCY_*`, `STREET_*`, `ACTION_*`, а также битовые маски `EV_FLAG_*`, `HAND_FLAG_*`, `PF_FLAG_*`.
@@ -106,15 +106,15 @@ add_stat_to_popup("OFFLINE_CBET_F", new_popup_name="Мои статы", new_page
 
 ### 3.3 Через локальный HTTP API
 
-Пока запущен `Bulochka-h5.exe` (`runtime.json` в `%LOCALAPPDATA%\Hand2Note 5\runtime.json`) или `pokerdesk.exe serve <db.pddb> --port 8787`, доступны эндпоинты:
+Пока запущен `Bulochka-h5.exe` (`%LOCALAPPDATA%\Hand2Note 5\runtime.json` или `runtime-<port>.json` при явном `--port <N>`) или автономный `pokerdesk.exe serve <db.pddb> --port 8787` (файл `runtime*.json` не создаёт), доступны эндпоинты:
 
-> **Авторизация сессии (v5.0.54+):** при запуске `Bulochka-h5.exe` создаёт одноразовый 256-битный `token` и записывает `{ "port": ..., "token": "..." }` в `%LOCALAPPDATA%\Hand2Note 5\runtime.json` (доступ только у текущего пользователя). Все HTTP-запросы к `/api/*` обязаны передавать точный заголовок `Host: 127.0.0.1:<port>` и заголовок `X-H2N5-Token: <token>` (либо `Authorization: Bearer <token>`). При работе оффлайн через `pokerdesk.dll` (раздел 3.2) токен не нужен.
+> **Авторизация сессии (v5.0.54+):** при запуске `Bulochka-h5.exe` создаёт одноразовый 256-битный `token` и записывает `{ "port": ..., "token": "..." }` в `%LOCALAPPDATA%\Hand2Note 5\runtime.json` (при `--port <N>` — в `runtime-<N>.json`, доступ только у текущего пользователя). Все HTTP-запросы к `/api/*` в Desktop-режиме обязаны передавать точный заголовок `Host: 127.0.0.1:<port>` и заголовок `X-H2N5-Token: <token>` (либо `Authorization: Bearer <token>`). В автономном `pokerdesk.exe serve` токен сессии по умолчанию отключён (защита `Host`/`Origin`/`Referer`/`Sec-Fetch-Site` остаётся активной). При работе оффлайн через `pokerdesk.dll` (раздел 3.2) токен не нужен.
 
 - `GET /api/stats/catalog` — список всех встроенных и кастомных статов (с их `group`) + полный список из **82** числовых полей `numeric_fields`.
 - `GET /api/stats/def/{stat_id}` (`?popup_id=`) — точное определение любого встроенного, кастомного или H2N3 стата (`kind`, `scope`, `value_mode`, `opp`/`act` AST, `formula`, `referenced_stat_ids`, `custom_spec`).
 - `GET /api/stats/custom` — список сохранённых кастомных статов из `config.sqlite`.
 - `GET /api/popups` и `GET /api/popups/{id}/stats?q=&page_id=&limit=200` — поиск любых статов и формул внутри импортированных H2N3-попапов (`MyPopup` и др., 7k–100k+ статов).
-- `POST /api/stats/by-player` — **массовый расчёт любых статов/формул из каталога или H2N3-попапа по ВСЕМ игрокам базы за один проход** (`{ "popup_id": 1, "stat_ids": ["h2n_e_360860919"], "min_hands": 500 }`, ~3–5 с на 10 млн рук, плоские ~50 МБ RAM!). Идеально для сегментации игроков по кластерам (`CL_6max` и т.п.) и последующего создания когорт через `POST /api/cohorts`.
+- `POST /api/stats/by-player` — **пагинированный расчёт любых статов/формул из каталога или H2N3-попапа по игрокам базы** (`{ "popup_id": 1, "stat_ids": ["h2n_e_360860919"], "min_hands": 500, "limit": 200, "offset": 0 }`; поле `next_offset` **опускается** в JSON при окончании страниц — проверяйте `resp.get("next_offset") is not None`). Потребление RAM растёт пропорционально произведению **`число оцениваемых игроков × число запрошенных статов`**: если рабочие аккумуляторы превышают `512 MiB`, движок автоматически переходит к ограниченным multi-batch проходам по группам игроков и объединяет результаты, а сервер оценивает и сортирует весь отфильтрованный пул до нарезки `offset..offset+limit` (одно уменьшение `limit` урезает только JSON-ответ, поэтому для баз `100M+` разбивайте `player_ids` / группы `stat_ids` явно). Исключение: если запрошены только сводные статы из подмножества `HANDS` / `BB_PER_100` / `EV_BB_PER_100` без фильтров, кроме `min_hands`, и без явного списка `player_ids`, сервер читает готовые агрегаты из `meta.sqlite::player_summary` с пагинацией на уровне SQLite без прохода по сегментам. Идеально для сегментации игроков по кластерам (`CL_6max` и т.п.) и последующего создания когорт через `POST /api/cohorts`.
 - `POST /api/research/compare` — расчёт и сохранение матрицы сравнения когорт/игроков с поддержкой `popup_id` для статов из H2N3-попапов (`save: true`).
 - `POST /api/stats/preview` — **проверка стата на живой базе** без сохранения (возвращает значение, `actions / opportunities`, `ev_from_node` и реальные примеры `action_hands` и `miss_hands`).
 - `POST /api/stats/custom` — валидация и сохранение стата в общий `%LOCALAPPDATA%\Hand2Note 5\config.sqlite` (сразу становится доступен во всех базах, попапах и в `pokerdesk.dll`).
@@ -202,9 +202,13 @@ POST /api/stats/custom
 
 ## 4. Как писать и сохранять Python-ресерчи
 
-Любой Python-скрипт читает `.pddb` напрямую через `pokerdesk.dll` (zero-copy `mmap`, десятки–сотни тысяч рук/с) и сохраняет отчёт через `db.save_research_run(...)` прямо в `meta.sqlite::research_runs`. Сохранённый отчёт появляется во вкладке **`Ресерчи → Отчёты и скрипты`** автоматически при переключении вкладки/фокусе окна или по кнопке **«Обновить»** в панели «Шаблоны и отчёты» (с графиками и 1-кликом до списка раздач в реплеере).
+Любой Python-скрипт читает `.pddb` напрямую через `pokerdesk.dll` (zero-copy `mmap`, десятки–сотни тысяч рук/с) и сохраняет отчёт через `db.save_research_run(...)`:
+- при запуске **из работающего приложения/сервера (`POST /api/research/run-script`)** сервер передаёт `POKERDESK_READ_ONLY=1`, `POKERDESK_EXECUTION_ID` и `POKERDESK_RUN_OUTPUT_DIR`: `PokerDesk(args.db, dll_path=args.dll)` автоматически открывает базу **read-only** (не конфликтуя с `.write.lock` живого приложения), а `db.save_research_run(...)` атомарно кладёт JSON результата в изолированный каталог запуска, откуда сервер сразу переносит отчёт в `meta.sqlite::research_runs`;
+- при запуске **автономно в CLI** (когда приложение закрыто, либо только чтение через `read_only=True`): используйте `read_only=None` (read-only для `POKERDESK_READ_ONLY=1` и write для локального CLI без активного окна) или явный `--read-only`.
 
-### 4.1 Минимальный шаблон скрипта (копируется и запускается как есть)
+Сохранённый отчёт появляется во вкладке **`Ресерчи → Отчёты и скрипты`** с графиками и 1-кликом до списка раздач в реплеере.
+
+### 4.1 Минимальный шаблон скрипта (совместим и с UI `run-script`, и с CLI)
 
 ```python
 #!/usr/bin/env python3
@@ -213,17 +217,37 @@ from pathlib import Path
 
 GAME_CODES = {"nlh": 0, "plo4": 1, "plo5": 2, "plo6": 3, "shortdeck": 4}
 
-def _ensure_sdk_on_path(sdk_dir_arg: str = "") -> None:
-    candidates = [sdk_dir_arg, os.environ.get("POKERDESK_SDK", "")]
+def _ensure_sdk_on_path(sdk_dir_arg: str = "", dll_arg: str = "") -> None:
+    import importlib.util
+    explicit = sdk_dir_arg or os.environ.get("POKERDESK_SDK", "")
+    if explicit and Path(explicit).joinpath("pokerdesk.py").is_file():
+        explicit_str = str(Path(explicit).resolve())
+        if explicit_str in sys.path:
+            sys.path.remove(explicit_str)
+        sys.path.insert(0, explicit_str)
+        return
+    dll_src = dll_arg or os.environ.get("POKERDESK_DLL", "")
+    if dll_src:
+        for p in Path(dll_src).resolve().parents[:3]:
+            cand = p / "bindings" / "python"
+            if cand.joinpath("pokerdesk.py").is_file():
+                cand_str = str(cand)
+                if cand_str in sys.path:
+                    sys.path.remove(cand_str)
+                sys.path.insert(0, cand_str)
+                return
+    if importlib.util.find_spec("pokerdesk") is not None:
+        return
     here = Path(__file__).resolve()
-    candidates.extend([str(p / "bindings" / "python") for p in here.parents[:4]])
+    candidates = [str(p / "bindings" / "python") for p in here.parents[:4]]
     local_app = os.environ.get("LOCALAPPDATA", "")
     if local_app:
         candidates.append(str(Path(local_app) / "Programs" / "Bulochka-h5" / "bindings" / "python"))
         candidates.append(str(Path(local_app) / "Programs" / "Hand2Note 5" / "bindings" / "python"))
     for cand in candidates:
-        if cand and Path(cand).joinpath("pokerdesk.py").is_file() and cand not in sys.path:
-            sys.path.insert(0, cand)
+        if cand and Path(cand).joinpath("pokerdesk.py").is_file():
+            if cand not in sys.path:
+                sys.path.insert(0, cand)
             return
 
 def main() -> None:
@@ -232,75 +256,96 @@ def main() -> None:
     ap.add_argument("--dll", default=os.environ.get("POKERDESK_DLL"))
     ap.add_argument("--sdk-dir", default="")
     ap.add_argument("--game", default="nlh", choices=sorted(GAME_CODES))
+    ap.add_argument("--read-only", action="store_true", help="Open .pddb strictly read-only (default follows POKERDESK_READ_ONLY)")
     args = ap.parse_args()
 
-    _ensure_sdk_on_path(args.sdk_dir)
-    from pokerdesk import ACTION_BET, STREET_FLOP, PokerDesk, honest_summary
+    _ensure_sdk_on_path(args.sdk_dir, args.dll or "")
+    from pokerdesk import PokerDesk
 
     game_code = GAME_CODES[args.game]
+    ro_flag = True if args.read_only else None  # `None` автоматически уважает POKERDESK_READ_ONLY=1 внутри UI/сервера
 
-    with PokerDesk(args.db, read_only=False, dll_path=args.dll) as db:
+    with PokerDesk(args.db, read_only=ro_flag, dll_path=args.dll) as db:
         scanned_hands = 0
         sample_uids = []
+        stack_n = 0
+        stack_sum = 0.0
+        stack_min = None
+        stack_max = None
 
         # 1A) Быстрый bounded-RAM проход по ЦЕЛЫМ раздачам (hand + ВСЕ игроки за столом + events)
-        #     Идеален для ресерчей «кластер SB vs кластер BB», 3BP по текстурам, мультивей-спотов!
         #     `player_id != 0` включает CSR fast-path (`PdHandBatchItemV2`, сканирует только сегменты и блоки игрока).
-        #     Числовой `#Game No` (`hand.room_hand_id_num`) доступен даже при импорте с `--no-raw` (sidecar `room_hand_ids.bin`).
         def on_hands(items_ptr, count):
-            nonlocal scanned_hands
+            nonlocal scanned_hands, stack_n, stack_sum, stack_min, stack_max
             scanned_hands += count
             for i in range(count):
+                h = items_ptr[i].hand.contents
                 if len(sample_uids) < 20:
-                    sample_uids.append(int(items_ptr[i].hand.contents.hand_uid))
+                    sample_uids.append(int(h.hand_uid))
+                if h.bb_units > 0 and items_ptr[i].player_count > 0:
+                    p0 = items_ptr[i].players[0]
+                    st_bb = p0.starting_stack / float(h.bb_units)
+                    stack_n += 1
+                    stack_sum += st_bb
+                    stack_min = st_bb if stack_min is None or st_bb < stack_min else stack_min
+                    stack_max = st_bb if stack_max is None or st_bb > stack_max else stack_max
             return False  # True = досрочная остановка
 
         db.scan_hands_raw(on_hands, game_type=game_code, min_players=2, batch_size=256, player_id=0)
+        mean_bb = (stack_sum / stack_n) if stack_n else None
 
-        # 1B) Либо по записям «игрок-рука» (player_id=0 — все игроки, либо конкретный player_id):
-        # db.scan_player_hands_raw(0, on_batch, batch_size=1024)
-
-        # 2) Также доступны встроенные вызовы без ручного скана (unknown-ключи query вызовут ошибку):
-        # stats = db.eval_stats(["VPIP", "PFR", "RFI_BTN"], player_name="Hero", query={"game_types": ["Nlh"]})
-        # portrait = db.player_portrait(player_id)
-        # sim = db.compare_players(pid_a, pid_b)
-        # cohort = db.eval_dynamic_cohort("Regs", rule_expr="hands >= 500 AND VPIP >= 20 AND VPIP <= 30", save=True)
-
-        # 3) Собрать payload (см. схемы в разделе 4.3) и сохранить результат в UI Bulochka-h5
+        # 2) Собрать payload и сохранить результат (через staging в run-script или напрямую в standalone CLI)
         payload = {
             "rows": [
                 {
                     "name": f"Просканировано раздач ({args.game.upper()})",
                     "count": scanned_hands,
+                    "mean_starting_stack_bb": mean_bb,
+                    "min_starting_stack_bb": stack_min,
+                    "max_starting_stack_bb": stack_max,
                     "ev_from_node_bb_mean": None,
                     "sample_hand_uids": sample_uids,
                 }
             ]
         }
-        saved = db.save_research_run(
-            title=f"Мой ресерч · {args.game.upper()}",
-            kind="table",  # "dashboard" | "distribution" | "spot_map" | "subjects_compare" | "table"
-            payload=payload,
-            params={"game": args.game},
-            script_path=__file__,
+        staging_dir = os.environ.get("POKERDESK_RUN_OUTPUT_DIR", "").strip()
+        effective_ro = bool(
+            args.read_only
+            or os.environ.get("POKERDESK_READ_ONLY", "").strip().lower() in ("1", "true", "yes")
         )
-        print(f"SAVED_RUN_ID={saved.get('run_id')} SCANNED={scanned_hands}")
+        if effective_ro and not staging_dir:
+            print(f"SAVED_RUN_ID=None STAGED=False READ_ONLY=True SCANNED={scanned_hands}")
+        else:
+            saved = db.save_research_run(
+                title=f"Мой ресерч · {args.game.upper()}",
+                kind="table",  # "dashboard" | "distribution" | "spot_map" | "subjects_compare" | "table"
+                payload=payload,
+                params={"game": args.game},
+                script_path=__file__,
+            )
+            print(f"SAVED_RUN_ID={saved.get('run_id', saved.get('id'))} STAGED={bool(saved.get('staged'))} SCANNED={scanned_hands}")
 
 if __name__ == "__main__":
     main()
 ```
 
-### 4.2 Как запускать скрипт
+### 4.2 Как запускать скрипт (активная БД через UI vs автономный CLI)
 
-Все 3 способа работают на одном и том же шаблоне выше без правки кода (нужен **Python 3.10+**):
+Нужен **Python 3.10+**. Важно не путать режим запуска при открытом окне `Bulochka-h5` и автономный CLI:
 
-- **Из интерфейса Bulochka-h5 (установленный MSI):** `Ресерчи` → `Отчёты и скрипты` → **`+ Скрипт`** → **`Выбрать .py…`** → аргументы по желанию (например `--game nlh`) → **`Запустить`** (UI сам задаёт `PYTHONPATH`, `POKERDESK_DB` и `POKERDESK_DLL`).
-- **Напрямую из PowerShell (с установленным MSI, без репозитория):**
+- **Сценарий A — активная база открыта в UI (`POST /api/research/run-script`):**
+  `Ресерчи` → `Отчёты и скрипты` → **`+ Скрипт`** → **`Выбрать .py…`** → аргументы (например `--game nlh`) → **`Запустить`**.
+  Сервер сам задаёт `PYTHONPATH`, `POKERDESK_DB`, `POKERDESK_DLL`, `POKERDESK_READ_ONLY=1`, `POKERDESK_EXECUTION_ID` и `POKERDESK_RUN_OUTPUT_DIR`. При `read_only=None` скрипт читает `.pddb` без конфликта с `.write.lock` и сохраняет отчёт в `new_runs` автоматически.
+  > Не передавайте `read_only=False` в скрипт, запускаемый против базы, которая уже открыта сервером/десктоп-приложением на запись — движок честно вернёт ошибку блокировки `.write.lock` (`CONFLICT` / LockHeld).
+- **Сценарий B — автономный запуск из PowerShell (когда приложение НЕ держит эту `.pddb` на запись):**
   ```powershell
   $env:PYTHONPATH = "$env:LOCALAPPDATA\Programs\Bulochka-h5\bindings\python"
+  # Запись напрямую в meta.sqlite (приложение закрыто):
   python my_research.py --db D:\Hand2Note5\my_base.pddb --dll "$env:LOCALAPPDATA\Programs\Bulochka-h5\pokerdesk.dll" --game nlh
+  # Или строгое чтение даже при параллельном сервере (без записи в meta.sqlite):
+  python my_research.py --db D:\Hand2Note5\my_base.pddb --dll "$env:LOCALAPPDATA\Programs\Bulochka-h5\pokerdesk.dll" --read-only
   ```
-- **Из CLI (если собран из исходников `cargo build --release -p pd-cli`):**
+- **Сценарий C — встроенный CLI (`pokerdesk.exe script-run`):**
   ```powershell
   .\target\release\pokerdesk.exe script-run D:\Hand2Note5\my_base.pddb my_research.py -- --game nlh
   ```
@@ -455,6 +500,179 @@ if __name__ == "__main__":
 }
 ```
 
+### 4.4 Raw `player.position` vs `canonical_position` / `canonical_position_name`
+
+В бинарной записи `PlayerHandRec.position` хранится **сырой (raw) позиционный код** на момент парсинга от первой не-блайнд позиции (`POS_UTG = 3`, `POS_UTG1 = 4`, `POS_UTG2 = 5`, `POS_LJ = 6`, `POS_HJ = 7`, `POS_CO = 8`, `POS_BTN = 9`, `POS_SB = 1`, `POS_BB = 2`, `POS_EP = 11`). На неполных 7-max / 8-max столах или при мёртвом SB позиции «отрезаются слева от BTN», поэтому без нормализации `raw_position = POS_UTG (3)` на 7-max фактически означает **MP**, а на 8-max — **EP2**!
+
+Для точного перевода всегда используйте встроенную функцию SDK `canonical_position(...)` / `canonical_position_name(...)` (`pokerdesk.dll::pd_canonical_position`):
+
+```python
+from pokerdesk import (
+    HAND_FLAG_HAS_DEAD_SB, POS_LJ, POS_UTG, POS_UTG1, POS_UTG2,
+    canonical_position_name,
+)
+
+# Примеры (передавайте реальные player.position, hand.n_players, player.preflop_flags, hand.flags):
+assert canonical_position_name(POS_UTG, 9) == "EP1"     # 9-max: EP1, EP2, MP, LJ, HJ, CO, BTN, SB, BB
+assert canonical_position_name(POS_UTG1, 9) == "EP2"
+assert canonical_position_name(POS_UTG, 8) == "EP2"     # 8-max: 1-й не-блайнд seat = EP2, 2-й = MP
+assert canonical_position_name(POS_UTG1, 8) == "MP"
+assert canonical_position_name(POS_UTG, 7) == "MP"      # 7-max: 1-й не-блайнд seat = MP, далее LJ, HJ, CO
+assert canonical_position_name(POS_LJ, 6) == "LJ"       # 6-max: 1-й не-блайнд seat = LJ, далее HJ, CO, BTN, SB, BB
+assert canonical_position_name(POS_UTG2, 6) == "MP"     # произвольный сырой POS_UTG2 сохраняет MP
+
+# Dead SB (нет живого SB -> на 1 не-блайнд позицию больше, чем при обычном столе того же n_players!):
+assert canonical_position_name(POS_UTG, 6, 0, HAND_FLAG_HAS_DEAD_SB) == "MP"
+assert canonical_position_name(POS_UTG, 7, 0, HAND_FLAG_HAS_DEAD_SB) == "EP2"
+```
+
+### 4.5 Четыре проверяемых рецепта (исполняются на реальной `.pddb`)
+
+Ниже 4 готовых сценария под реальные методы `PokerDesk` SDK (`bindings/python/pokerdesk.py`).
+
+#### Рецепт 1 — Исследование активной базы (чтение + сохранение через `run-script`)
+```python
+import os
+from pokerdesk import PokerDesk, canonical_position_name
+
+# При запуске из UI /api/research/run-script POKERDESK_READ_ONLY=1 выставлен автоматически.
+with PokerDesk(os.environ["POKERDESK_DB"], dll_path=os.environ.get("POKERDESK_DLL")) as db:
+    by_pos: dict[str, list] = {}
+    sample_uids: dict[str, list[int]] = {}
+
+    def on_batch(items_ptr, count: int) -> bool:
+        for i in range(count):
+            hand = items_ptr[i].hand.contents
+            bb = hand.bb_units or 1
+            for j in range(items_ptr[i].player_count):
+                p = items_ptr[i].players[j]
+                pos = canonical_position_name(p.position, hand.n_players, p.preflop_flags, hand.flags)
+                net_bb = p.net_units / float(bb)
+                acc = by_pos.get(pos)
+                if acc is None:
+                    by_pos[pos] = [1, net_bb]
+                else:
+                    acc[0] += 1
+                    acc[1] += net_bb
+                uids = sample_uids.setdefault(pos, [])
+                if len(uids) < 10:
+                    uids.append(int(hand.hand_uid))
+        return False
+
+    db.scan_hands_raw(on_batch, batch_size=256)
+    rows = []
+    for pos, (cnt, sum_bb) in sorted(by_pos.items()):
+        rows.append({
+            "name": pos,
+            "count": cnt,
+            "mean_net_bb": round(sum_bb / cnt, 2) if cnt > 0 else None,
+            "sample_hand_uids": sample_uids.get(pos, []),
+        })
+    db.save_research_run(title="Рецепт 1 · Профит по каноническим позициям", kind="table", payload={"rows": rows})
+```
+
+#### Рецепт 2 — Проверка нового кастомного стата (доля + положительные/отрицательные UID)
+```python
+import os
+from pokerdesk import PokerDesk
+
+with PokerDesk(os.environ["POKERDESK_DB"], read_only=True, dll_path=os.environ.get("POKERDESK_DLL")) as db:
+    players = db.list_players(limit=1)
+    assert players, "В контрольной базе нет игроков"
+    pid = players[0]["player_id"]
+    prev = db.preview_stat(
+        kind="plain",
+        plain={
+            "description": "RFI Check",
+            "scope": "Preflop",
+            "unopened": True,
+            "action_kinds": ["raise", "allin"],
+        },
+        player_id=pid,
+        sample_limit=5,
+    )
+    st = prev["stat"]
+    print(f"actions={st['actions']} opps={st['opps']} value={st['value']}")
+    # Ручная верификация конкретных UID из action_hands и miss_hands:
+    for item in prev.get("action_hands", [])[:2]:
+        hand = db.get_hand(int(item["hand_uid"]))
+        assert hand["hand_uid"] == int(item["hand_uid"])
+    for item in prev.get("miss_hands", [])[:2]:
+        hand = db.get_hand(int(item["hand_uid"]))
+        assert hand["hand_uid"] == int(item["hand_uid"])
+```
+
+#### Рецепт 3 — Проверка Антифрод-профиля (фильтры, нулевая дисперсия `σ = 0`, доказательные руки)
+```python
+import json, os, tempfile
+from pokerdesk import PokerDesk
+
+profile = {
+    "id": "recipe-check",
+    "label": "Recipe Check",
+    "minHands": 1,
+    "values": {"vpip": "VPIP", "pfr": "PFR"},
+    "layers": {
+        "reduce": [{"id": "vpip_range", "valueKey": "vpip", "op": ">=", "value": 0.0}],
+        "prove": [{"id": "pfr_check", "valueKey": "pfr", "op": ">=", "value": 0.0}],
+        "veto": [],
+    },
+}
+with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+    json.dump(profile, tf)
+    profile_path = tf.name
+
+try:
+    with PokerDesk(os.environ["POKERDESK_DB"], read_only=True, dll_path=os.environ.get("POKERDESK_DLL")) as db:
+        rep = db.run_antifraud(profile_path, min_hands=1)
+        for axis_key, summary in rep.get("axis_summaries", {}).items():
+            std_dev = summary.get("std_dev")
+            flag = " [ZERO_VARIANCE std_dev=0 -> —]" if std_dev == 0.0 else ""
+            print(f"axis={axis_key} n={summary['n']} mean={summary['mean']} std_dev={std_dev}{flag}")
+        for row in rep.get("rows", [])[:3]:
+            for uid in row.get("evidence_hand_uids", [])[:2]:
+                h = db.get_hand(int(uid))
+                assert h["hand_uid"] == int(uid)
+finally:
+    os.unlink(profile_path)
+```
+
+#### Рецепт 4 — Диагностика импортированного H2N-стата (отсутствующее определение vs `opps == 0`)
+```python
+import os
+
+# Разделяем две разные ситуации при работе с импортированными H2N3-попапами:
+# 1) GET /api/stats/def/{stat_id}?popup_id=... -> HTTP 404 означает отсутствие определения самого {stat_id} в реестре;
+#    HTTP 200 возвращает id, referenced_stat_ids и опциональное поле warnings (опускается в JSON, если пустое — читайте resp.get("warnings") or [];
+#    компилятор H2N3 может регистрировать заглушки, поэтому сам статус 200 не гарантирует наличие всех вложенных зависимостей — проверяйте warnings и eval_stats).
+# 2) В оффлайн Python SDK сравниваем eval_stats для известного и несуществующего ID:
+from pokerdesk import PokerDesk, PokerDeskError
+
+with PokerDesk(os.environ["POKERDESK_DB"], read_only=True, dll_path=os.environ.get("POKERDESK_DLL")) as db:
+    players = db.list_players(limit=1)
+    assert players, "В контрольной базе нет игроков"
+    pid = players[0]["player_id"]
+    popups = db.list_popups()
+    popup_id = popups[0]["popup_id"] if popups else None
+    defined_ids = {s["id"] for s in db.stats_catalog(popup_id=popup_id).get("stats", [])}
+    for sid in ("VPIP", "MISSING_STAT_XYZ"):
+        if sid not in defined_ids:
+            print(f"{sid}: DEFINITION_MISSING (отсутствует в каталоге/попапе)")
+            continue
+        try:
+            res = db.eval_stats([sid], player_id=pid, popup_id=popup_id)
+            st = res[sid]
+        except PokerDeskError as exc:
+            print(f"{sid}: ERROR ({exc})")
+            continue
+        if st.get("missing_dep"):
+            print(f"{sid}: MISSING_DEPENDENCY (missing_dep=True, value=None/'--')")
+        elif st.get("value") is not None:
+            print(f"{sid}: DEFINED_OK (value={st['value']}, {st['actions']}/{st['opps']})")
+        else:
+            print(f"{sid}: DEFINED_NO_VALUE (opps={st['opps']}, value=None/'--', ops: {st['actions']}/{st['opps']}; empty sample or undefined formula)")
+```
+
 ---
 
 ## 5. Антифрод: кастомизация JSON-профилей и детекторов клонов
@@ -569,8 +787,8 @@ if __name__ == "__main__":
 # Просмотр раздачи (Plain / Raw / JSON)
 .\target\release\pokerdesk.exe hand D:\Hand2Note5\my_base.pddb 110 --plain
 
-# Посчитать 17 базовых встроенных статов или произвольные ID (в т.ч. кастомные/попапные) по игроку
-.\target\release\pokerdesk.exe stats D:\Hand2Note5\my_base.pddb --player Hero --stat-ids HANDS,VPIP,PFR,RFI_BTN,WTSD,WSD,WWSF,BB_PER_100,EV_BB_PER_100
+# Посчитать 53 базовых встроенных стата (без --stat-ids считается дефолтный набор с RFI) или произвольные ID по игроку
+.\target\release\pokerdesk.exe stats D:\Hand2Note5\my_base.pddb --player Hero --stat-ids HANDS,VPIP,PFR,RFI,WTSD,WSD,WWSF,BB_PER_100,EV_BB_PER_100
 
 # Разница двух статов (A minus B) для аудита формул
 .\target\release\pokerdesk.exe hands D:\Hand2Note5\my_base.pddb --player Hero --stat VPIP --minus PFR
@@ -631,9 +849,10 @@ POST /api/popups
 
 - `GET /api/research/folders?scope=presets|runs|spots` — список папок (пути через `/`, корень = `""`).
 - `POST /api/research/folders` `{ "scope": "runs", "folder": "Постфлоп/Ривер" }` — создать папку/подпапку.
-- `PUT /api/research/folders` `{ "scope": "runs", "old_folder": "Постфлоп/Ривер", "new_folder": "Постфлоп/Овербеты" }` — каскадное переименование.
-- `DELETE /api/research/folders` `{ "scope": "runs", "folder": "Постфлоп/Ривер" }` — безопасное удаление папки (вложенные отчёты и подпапки поднимаются на уровень выше, ничего не удаляется).
-- `PATCH /api/research/{run_id}/folder` и `PATCH /api/research/presets/{preset_id}/folder` `{ "folder": "Постфлоп" }` — переместить элемент в папку или в корень (`""`).
+- `PUT /api/research/folders` `{ "scope": "runs", "old_folder": "Постфлоп/Ривер", "new_folder": "Постфлоп/Овербеты", "expected_db_uuid": "<optional>" }` — каскадное переименование (`409 Conflict` при несовпадении `expected_db_uuid` для DB-привязанных scope `runs`/`cohorts`).
+- `DELETE /api/research/folders` `{ "scope": "runs", "folder": "Постфлоп/Ривер", "expected_db_uuid": "<optional>" }` — безопасное удаление папки (`409 Conflict` при несовпадении `expected_db_uuid` для `runs`/`cohorts`; вложенные отчёты и подпапки поднимаются на уровень выше, ничего не удаляется).
+- `PATCH /api/research/{run_id}/folder` `{ "folder": "Постфлоп", "expected_db_uuid": "<optional>" }` и `PATCH /api/research/presets/{preset_id}/folder` `{ "folder": "Постфлоп" }` — переместить элемент в папку или в корень (`""`).
+- `DELETE /api/research/{run_id}?expected_db_uuid=<optional>` (или заголовок `X-Expected-Db-Uuid`) — удалить сохранённый отчёт (`409 Conflict` при смене активной базы).
 - `GET /api/research/{run_id}/export` и `POST /api/research/import` — выгрузка/загрузка отдельного готового отчёта (`.pdreport.json`), который открывается на другой машине даже без исходной `.pddb`.
 
 ### 7.3 Нативный отчёт «Банки, позиции и стеки», «Мои споты» и «Сила руки» (`POST /api/research/pots-report`)

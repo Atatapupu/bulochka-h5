@@ -96,6 +96,7 @@ impl<'a> EventCursor<'a> {
     #[inline]
     pub fn read(&mut self, idx: u32, cancelled: impl FnOnce() -> bool) -> Result<&[EventV2Rec]> {
         let seg = self.seg;
+        seg.ensure_events_binding_valid()?;
         let hand = seg
             .hands()
             .get(idx as usize)
@@ -104,7 +105,7 @@ impl<'a> EventCursor<'a> {
             return Ok(&[]);
         }
         if !seg.is_v2() {
-            return Ok(seg.hand_events(hand));
+            return seg.try_hand_events_v1(hand);
         }
         let block = seg.event_block_for_hand_idx(idx);
         let key = (seg.reader_id, idx);

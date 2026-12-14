@@ -449,7 +449,7 @@ fn build_hand_detail_from_stored_with_cancel(
     let gt = GameType::from_u8(stored.hand.game_type);
     let gt_label = game_type_display(gt).to_string();
     let db_sig = if state.is_some() {
-        db.db_snapshot_sig()
+        format!("{}|{}|{}", db.instance_id(), db.db_uuid(), db.db_snapshot_sig())
     } else {
         String::new()
     };
@@ -3465,12 +3465,22 @@ fn synthesize_ps_hh_core(
     let _ = writeln!(&mut out, "*** SUMMARY ***");
     let splash_fee_units = (-h.splash_units).max(0);
     let total_pot_units = (total_collected + h.rake_units.max(0) + splash_fee_units).max(bb_units);
-    let _ = writeln!(
-        &mut out,
-        "Total pot {} | Rake {}",
-        fmt_export_amt(total_pot_units, is_chips, cash_sym),
-        fmt_export_amt(h.rake_units.max(0), is_chips, cash_sym)
-    );
+    if splash_fee_units > 0 {
+        let _ = writeln!(
+            &mut out,
+            "Total pot {} | Rake {} | Splash fee {}",
+            fmt_export_amt(total_pot_units, is_chips, cash_sym),
+            fmt_export_amt(h.rake_units.max(0), is_chips, cash_sym),
+            fmt_export_amt(splash_fee_units, is_chips, cash_sym)
+        );
+    } else {
+        let _ = writeln!(
+            &mut out,
+            "Total pot {} | Rake {}",
+            fmt_export_amt(total_pot_units, is_chips, cash_sym),
+            fmt_export_amt(h.rake_units.max(0), is_chips, cash_sym)
+        );
+    }
     if board_len >= 3 {
         let _ = writeln!(&mut out, "Board [{}]", fmt_cards_ps(&h.boards[0..board_len], board_len));
     }

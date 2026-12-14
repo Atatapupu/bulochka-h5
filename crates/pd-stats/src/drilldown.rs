@@ -10,8 +10,9 @@ use crate::query::{
 };
 use crate::vm::{
     collect_seg_groups_from_refs, db_has_live_overlays, load_tombstoned_set, poll_cancel,
-    stats_pool, CompiledBatch, EvalView, HandScratch, PlainStatDef, StatRegistry, StatResult,
-    StatScope, StatValueMode, DTAG_HERO_PFR, DTAG_HERO_VPIP, DTAG_IS_PFA,
+    stats_pool, vm_segment_corrupt_err, CompiledBatch, EvalView, HandScratch, MemberRoomChecker,
+    PlainStatDef, StatRegistry, StatResult, StatScope, StatValueMode, DTAG_HERO_PFR,
+    DTAG_HERO_VPIP, DTAG_IS_PFA,
 };
 use pd_equity::classify::PostflopCategory;
 use pd_model::{ActionKind, Card, EventV2Rec, HandRec, PlayerHandRec, Position, Room, Street};
@@ -890,13 +891,15 @@ where
             // - Complete wave/segment execution + exact `cutoff_ts` pruning guarantees 100%
             //   deterministic pagination with ZERO overlap across pages even with overlapping
             //   segment timestamps!
+            let room_checker = MemberRoomChecker::from_members(db, &members)?;
             let seg_groups = collect_seg_groups_from_refs(
+                db,
                 &seg_refs,
                 &members,
                 &global_filter,
                 has_tombstones,
                 &tombstoned,
-            );
+            )?;
 
             if !seg_groups.is_empty() {
                 if seg_groups.len() <= 8 {
@@ -914,7 +917,9 @@ where
                         let seg_id = seg.header().segment_id;
                         let hands = seg.hands();
                         let seg_pruned = AtomicBool::new(false);
-                        let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                        let corrupt_found = AtomicBool::new(false);
+                        let mut recs = db.read_multi_player_hands_checked(
+                            seg,
                             &seg_members,
                             req_pf_flags,
                             true,
@@ -924,8 +929,13 @@ where
                                     return false;
                                 }
                                 let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                    corrupt_found.store(true, Ordering::Relaxed);
                                     return false;
                                 };
+                                if !room_checker.matches(raw_rec.player_id, hand.room_id) {
+                                    corrupt_found.store(true, Ordering::Relaxed);
+                                    return false;
+                                }
                                 if hand.board_lens[0] < req_min_board {
                                     return false;
                                 }
@@ -979,6 +989,9 @@ where
                                 true
                             },
                         )?;
+                        if corrupt_found.load(Ordering::Relaxed) {
+                            return Err(vm_segment_corrupt_err(seg));
+                        }
                         if seg_pruned.load(Ordering::Relaxed) {
                             pruned_any = true;
                         }
@@ -1077,9 +1090,18 @@ where
                         consolidate_entries(&mut entries, &mut cutoff_ts, &mut pruned_any);
                     }
                 } else {
-                    // Many segments (>8): run newest-first waves of complete segments in parallel on `stats_pool()`.
-                    let wave_sz = if exact_top_k { 8 } else { seg_groups.len() };
-                    for wave in seg_groups.chunks(wave_sz) {
+                    // Many segments (>8): run newest-first adaptive waves of complete segments in parallel on `stats_pool()`.
+                    let threads = stats_pool().current_num_threads().max(1);
+                    let mut wave_sz = if exact_top_k {
+                        threads.saturating_mul(2).max(32)
+                    } else {
+                        seg_groups.len()
+                    };
+                    let mut wave_pos = 0usize;
+                    while wave_pos < seg_groups.len() {
+                        let wave_end = wave_pos.saturating_add(wave_sz).min(seg_groups.len());
+                        let wave = &seg_groups[wave_pos..wave_end];
+                        wave_pos = wave_end;
                         if poll_cancel(&cancel_flag, is_cancelled) {
                             return Err(StatsError::Cancelled);
                         }
@@ -1107,7 +1129,9 @@ where
                                         let seg_id = seg.header().segment_id;
                                         let hands = seg.hands();
                                         let seg_pruned = AtomicBool::new(false);
-                                        let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                                        let corrupt_found = AtomicBool::new(false);
+                                        let mut recs = db.read_multi_player_hands_checked(
+                                            seg,
                                             seg_members,
                                             req_pf_flags,
                                             false,
@@ -1117,8 +1141,13 @@ where
                                                     return false;
                                                 }
                                                 let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                                    corrupt_found.store(true, Ordering::Relaxed);
                                                     return false;
                                                 };
+                                                if !room_checker.matches(raw_rec.player_id, hand.room_id) {
+                                                    corrupt_found.store(true, Ordering::Relaxed);
+                                                    return false;
+                                                }
                                                 if hand.board_lens[0] < req_min_board {
                                                     return false;
                                                 }
@@ -1173,6 +1202,9 @@ where
                                                 true
                                             },
                                         )?;
+                                        if corrupt_found.load(Ordering::Relaxed) {
+                                            return Err(vm_segment_corrupt_err(seg));
+                                        }
                                         if seg_pruned.load(Ordering::Relaxed) {
                                             local_pruned = true;
                                         }
@@ -1244,6 +1276,11 @@ where
                         }
                         entries.extend(wave_entries);
                         consolidate_entries(&mut entries, &mut cutoff_ts, &mut pruned_any);
+                        if exact_top_k && cutoff_ts.is_none() {
+                            wave_sz = wave_sz
+                                .saturating_mul(2)
+                                .min(threads.saturating_mul(16).max(64));
+                        }
                     }
                 }
             }
@@ -1263,6 +1300,9 @@ where
                 if !global_filter.segment_may_match(hdr) {
                     continue;
                 }
+                seg.ensure_csr_integrity()?;
+                seg.ensure_legacy_csr_endpoints_valid()?;
+                db.validate_segment_all_player_rooms_and_recs(seg)?;
                 let seg_cut = if exact_top_k { cutoff_ts } else { None };
                 if let Some(cut) = seg_cut {
                     if hdr.max_timestamp_utc < cut {
@@ -1273,7 +1313,7 @@ where
                 let seg_id = hdr.segment_id;
                 let hands = seg.hands();
                 let n_blocks = seg.event_block_count();
-                if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
+                if let Some((hp_offsets, hp_positions)) = seg.checked_hand_players_index()? {
                     if n_blocks == 0 {
                         continue;
                     }
@@ -1364,7 +1404,7 @@ where
                                             let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                                                 &[]
                                             } else if !is_v2 {
-                                                seg.hand_events(hand)
+                                                seg.try_hand_events_v1(hand)?
                                             } else {
                                                 if !blk_loaded {
                                                     if poll_cancel(&cancel_flag, is_cancelled) {
@@ -1406,6 +1446,7 @@ where
                     }
                     entries.extend(seg_entries);
                 } else {
+                    seg.ensure_events_binding_valid()?;
                     let mut scratch = HandScratch::new();
                     let players_len = seg.read_all_player_hands_into_cancellable(
                         Some(&cancel_flag),
@@ -1846,6 +1887,7 @@ where
 
     match subject.explicit_members() {
         Some(members) => {
+            let room_checker = MemberRoomChecker::from_members(db, &members)?;
             let mut ev_buf: Vec<EventV2Rec> = Vec::new();
             'outer: for seg in db.segments().iter().rev() {
                 if done || inspected >= max_hands_inspected {
@@ -1855,8 +1897,10 @@ where
                     return Err(StatsError::Cancelled);
                 }
                 let Some(recs) = collect_seg_member_sample_recs(
+                    db,
                     seg,
                     &members,
+                    &room_checker,
                     &global_filter,
                     &tombstoned,
                     has_tombstones,
@@ -1913,9 +1957,12 @@ where
                 if !global_filter.segment_may_match(hdr) {
                     continue;
                 }
+                seg.ensure_csr_integrity()?;
+                seg.ensure_legacy_csr_endpoints_valid()?;
+                db.validate_segment_all_player_rooms_and_recs(seg)?;
                 let hands = seg.hands();
                 let n_blocks = seg.event_block_count();
-                if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
+                if let Some((hp_offsets, hp_positions)) = seg.checked_hand_players_index()? {
                     if n_blocks == 0 {
                         continue;
                     }
@@ -1991,8 +2038,10 @@ where
 const SAMPLE_SCAN_MAX_HANDS: usize = 120_000;
 
 fn collect_seg_member_sample_recs(
+    db: &Database,
     seg: &SegmentReader,
     members: &[AliasMember],
+    room_checker: &MemberRoomChecker,
     global_filter: &CompiledFilter,
     tombstoned: &HashSet<u32>,
     has_tombstones: bool,
@@ -2005,20 +2054,23 @@ fn collect_seg_member_sample_recs(
     if !global_filter.segment_may_match(hdr) {
         return Ok(None);
     }
-    let seg_members: Vec<(u64, Option<i64>, Option<i64>)> = members
-        .iter()
-        .filter(|m| {
-            m.min_timestamp_utc.is_none_or(|lo| hdr.max_timestamp_utc >= lo)
-                && m.max_timestamp_utc.is_none_or(|hi| hdr.min_timestamp_utc <= hi)
-                && seg.player_csr_entry(m.player_id).is_some()
-        })
-        .map(|m| (m.player_id, m.min_timestamp_utc, m.max_timestamp_utc))
-        .collect();
+    let mut seg_members: Vec<(u64, Option<i64>, Option<i64>)> = Vec::new();
+    for m in members {
+        if m.min_timestamp_utc.is_none_or(|lo| hdr.max_timestamp_utc >= lo)
+            && m.max_timestamp_utc.is_none_or(|hi| hdr.min_timestamp_utc <= hi)
+            && seg.checked_player_csr_entry_for_scan(m.player_id)?.is_some()
+        {
+            seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
+        }
+    }
     if seg_members.is_empty() {
         return Ok(None);
     }
+    db.validate_segment_csr_rooms(seg)?;
     let hands = seg.hands();
-    let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+    let corrupt_found = AtomicBool::new(false);
+    let mut recs = db.read_multi_player_hands_checked(
+        seg,
         &seg_members,
         0,
         false,
@@ -2028,8 +2080,13 @@ fn collect_seg_member_sample_recs(
                 return false;
             }
             let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                corrupt_found.store(true, Ordering::Relaxed);
                 return false;
             };
+            if !room_checker.matches(raw_rec.player_id, hand.room_id) {
+                corrupt_found.store(true, Ordering::Relaxed);
+                return false;
+            }
             if has_tombstones && tombstoned.contains(&hand.upload_id) {
                 return false;
             }
@@ -2046,6 +2103,9 @@ fn collect_seg_member_sample_recs(
             global_filter.matches_hand_non_card(hand, raw_rec)
         },
     )?;
+    if corrupt_found.load(Ordering::Relaxed) {
+        return Err(vm_segment_corrupt_err(seg));
+    }
     if recs.is_empty() {
         return Ok(None);
     }
@@ -2065,8 +2125,10 @@ struct SegSampleHits {
 
 #[allow(clippy::too_many_arguments)]
 fn member_sample_hits_in_segment<F>(
+    db: &Database,
     seg: &SegmentReader,
     members: &[AliasMember],
+    room_checker: &MemberRoomChecker,
     batch: &CompiledBatch,
     global_filter: &CompiledFilter,
     tombstoned: &HashSet<u32>,
@@ -2090,8 +2152,10 @@ where
         return Err(StatsError::Cancelled);
     }
     let Some(recs) = collect_seg_member_sample_recs(
+        db,
         seg,
         members,
+        room_checker,
         global_filter,
         tombstoned,
         has_tombstones,
@@ -2197,6 +2261,7 @@ fn collect_member_samples_parallel<F>(
 where
     F: Fn() -> bool + Sync,
 {
+    let room_checker = MemberRoomChecker::from_members(db, members)?;
     let segs: Vec<&SegmentReader> = db.segments().iter().rev().collect();
     let pool = stats_pool();
     let max_window = (pool.current_num_threads() * 4).max(8);
@@ -2218,8 +2283,10 @@ where
                 .par_iter()
                 .map(|seg| {
                     member_sample_hits_in_segment(
+                        db,
                         seg,
                         members,
+                        &room_checker,
                         batch,
                         global_filter,
                         tombstoned,

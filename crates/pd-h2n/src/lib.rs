@@ -750,6 +750,7 @@ mod tests {
                 went_to_sd_cases: 15,
                 won_at_sd_cases: 10,
                 lost_at_sd_cases: 5,
+                missing_dep: false,
             },
         );
         // 40.0 - (100 - 40.0)*0.5 + 20.0 / 100.0 = 40.0 - 30.0 + 0.2 = 10.2
@@ -2971,5 +2972,68 @@ mod tests {
         ));
         assert_ne!(c_extra_p.def.act, pd_stats::Pred::Walk);
         assert!(format!("{:?}", c_extra_p.def.act).contains("first_on_street: true"));
+    }
+
+    #[test]
+    fn p1_11_h2n_missing_filter_id_compiles_as_missing_stub() {
+        use std::collections::HashMap;
+        let mut popup = ImportedPopup {
+            id: "missing_dep_test".into(),
+            name: "MissingDep".into(),
+            ..Default::default()
+        };
+        popup.missing_filter_ids.push(999_888);
+        popup.expressions.insert(
+            77_777,
+            ExpressionStatEntity {
+                header: MultiEntityHeader {
+                    id: 77_777,
+                    name: "CasesMissingPlusOne".into(),
+                    ..Default::default()
+                },
+                expression: StatisticalExpression {
+                    formula: "Cases(999888) + 1".into(),
+                    filter_ids: vec![999_888],
+                },
+                was_encrypted: false,
+            },
+        );
+        let bundle = compile_h2n_popup(&popup);
+        let stub_id = h2n_filter_stat_id(999_888);
+        let stub = bundle
+            .registry
+            .get_plain(&stub_id)
+            .expect("missing filter stub registered");
+        assert!(stub.is_missing_stub);
+
+        let expr_def = bundle
+            .registry
+            .get_expression(&h2n_expr_stat_id(77_777))
+            .expect("expression registered");
+        let results = HashMap::from([(
+            stub_id.to_ascii_lowercase(),
+            pd_stats::StatResult {
+                id: stub_id,
+                actions: 0,
+                opps: 0,
+                pct: None,
+                value: None,
+                ev_net_bb_total: 0.0,
+                ev_from_node_bb_total: 0.0,
+                ev_from_street_bb_total: [0.0; 4],
+                net_bb_total: 0.0,
+                net_from_node_bb_total: 0.0,
+                net_currency_total: 0.0,
+                ev_currency_total: 0.0,
+                won_any_pot_cases: 0,
+                went_to_sd_cases: 0,
+                won_at_sd_cases: 0,
+                lost_at_sd_cases: 0,
+                missing_dep: true,
+            },
+        )]);
+        let val = pd_stats::evaluate_expression_formula(&expr_def.formula, &bundle.registry, &results)
+            .expect("eval expression");
+        assert_eq!(val, None);
     }
 }

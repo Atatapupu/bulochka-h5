@@ -3,6 +3,7 @@ pub mod canonicalize;
 pub mod card;
 pub mod event;
 pub mod hand;
+pub mod pot_layers;
 pub mod room;
 
 pub use binary::{
@@ -1525,5 +1526,135 @@ mod tests {
         assert_eq!(bb_p.preflop_flags & pf_flags::FOUR_BET_OPP, 0);
         assert_ne!(btn.preflop_flags & pf_flags::CBET_FLOP_OPP, 0);
         assert_ne!(btn.preflop_flags & pf_flags::CBET_FLOP, 0);
+    }
+
+    #[test]
+    fn p0_03_and_p0_14_allin_flags_and_cash_tolerance() {
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(
+            0,
+            &[
+                Card::parse("2c").unwrap(),
+                Card::parse("7d").unwrap(),
+                Card::parse("9h").unwrap(),
+            ],
+        );
+        let make_raw = |room: Room, seat2_stack: Units, marked_ai: bool, collect: Units| RawParsedHand {
+            room,
+            room_hand_id: "p0_14".into(),
+            tournament_id: None,
+            table_name: "Cash".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_750_000_001,
+            sb_units: 500_000,
+            bb_units: 1_000_000, // $50/$100 -> 1 bb = 1_000_000 units
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            buyin_currency: Currency::Usd,
+            buyin_known: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Btn".into(),
+                    starting_stack: 20_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "Bb".into(),
+                    starting_stack: seat2_stack,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 500_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 1_000_000),
+                RawEvent {
+                    is_raise_to: true,
+                    ..RawEvent::simple(1, Street::Preflop, ActionKind::Raise, 3_000_000)
+                },
+                RawEvent {
+                    actor_seat: 2,
+                    street: Street::Preflop,
+                    action: ActionKind::Call,
+                    amount: 2_000_000,
+                    is_raise_to: false,
+                    is_allin_marked: marked_ai,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 1_000_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 1_000_000),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, collect),
+            ],
+            boards: bs,
+            raw_text: "p0_14".into(),
+        };
+
+        // Case 1: exact 0 remaining without marker -> both STRICT_ALLIN and H2N_ALLIN_15BB
+        let mut h_zero = make_raw(Room::PokerStars, 3_000_000, false, 6_000_000);
+        h_zero.events.retain(|e| e.street == Street::Preflop);
+        h_zero.events.push(RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 6_000_000));
+        let ch0 = canonicalize_and_verify(h_zero, 1, 1).unwrap();
+        let ev0 = ch0.events.iter().find(|e| e.actor_seat == 1 && e.action == ActionKind::Call as u8).unwrap();
+        assert_ne!(ev0.flags & ev_flags::STRICT_ALLIN, 0);
+        assert_ne!(ev0.flags & ev_flags::H2N_ALLIN_15BB, 0);
+
+        // Case 2: 1.50 bb remaining without marker -> ONLY H2N_ALLIN_15BB, NOT STRICT_ALLIN
+        let ch15 = canonicalize_and_verify(make_raw(Room::PokerStars, 4_500_000, false, 6_000_000), 2, 1).unwrap();
+        let ev15 = ch15.events.iter().find(|e| e.actor_seat == 1 && e.action == ActionKind::Call as u8).unwrap();
+        assert_eq!(ev15.flags & ev_flags::STRICT_ALLIN, 0);
+        assert_ne!(ev15.flags & ev_flags::H2N_ALLIN_15BB, 0);
+
+        // Case 3: 1.75 bb remaining WITH all-in marker on PokerStars -> quarantined!
+        let err175 = canonicalize_and_verify(make_raw(Room::PokerStars, 4_750_000, true, 6_000_000), 3, 1);
+        assert!(matches!(err175, Err(QuarantineReason::InvalidAction(_))));
+
+        // Case 4: 1.75 bb remaining WITH all-in marker on CoinPoker quirk -> accepted with ROOM_ALLIN_MARKED only (no STRICT_ALLIN/H2N_ALLIN_15BB)
+        let ch_cp = canonicalize_and_verify(make_raw(Room::CoinPoker, 4_750_000, true, 6_000_000), 4, 1).unwrap();
+        let ev_cp = ch_cp.events.iter().find(|e| e.actor_seat == 1 && e.action == ActionKind::Call as u8).unwrap();
+        assert_ne!(ev_cp.flags & ev_flags::ROOM_ALLIN_MARKED, 0);
+        assert_eq!(ev_cp.flags & ev_flags::STRICT_ALLIN, 0);
+        assert_eq!(ev_cp.flags & ev_flags::H2N_ALLIN_15BB, 0);
+
+        // Case 5: $0.99 cash deficit on $50/$100 -> quarantined (chip_tolerance == 100 units = $0.01)
+        let err_cash = canonicalize_and_verify(make_raw(Room::PokerStars, 10_000_000, false, 5_990_100), 5, 1);
+        assert!(matches!(err_cash, Err(QuarantineReason::ChipImbalance { .. })));
+
+        // Case 6 (Wave 2 NEW-P0 07): non-split single-winner cash hand must reject even 1 cent ($0.01 = 100 units) deficit
+        let err_1c = canonicalize_and_verify(make_raw(Room::PokerStars, 10_000_000, false, 5_999_900), 6, 1);
+        assert!(
+            matches!(err_1c, Err(QuarantineReason::ChipImbalance { .. })),
+            "single-winner non-split cash hand must require exact cent balance: {err_1c:?}"
+        );
     }
 }

@@ -1005,7 +1005,78 @@ impl DedupStore {
                 cnt = cnt.saturating_sub(u_cnt);
             }
         }
-        acc ^ cnt.wrapping_mul(0x94D0_49BB_1331_11EB)
+        if cnt == 0 {
+            0
+        } else {
+            acc ^ cnt.wrapping_mul(0x94D0_49BB_1331_11EB)
+        }
+    }
+
+    /// Streams `card_overlay.log` sequentially from disk and computes the exact same
+    /// order-independent checksum as [`DedupStore::live_overlay_checksum`] without loading
+    /// all records into RAM (returns `0` when missing, empty, or all entries tombstoned).
+    pub fn live_overlay_checksum_from_path(path: &Path, tombstoned: &HashSet<u32>) -> u64 {
+        Self::live_overlay_checksum_and_count_from_path(path, tombstoned).0
+    }
+
+    /// Streams `card_overlay.log` once and returns `(checksum, live_record_count)` excluding
+    /// records belonging to tombstoned uploads.
+    pub fn live_overlay_checksum_and_count_from_path(
+        path: &Path,
+        tombstoned: &HashSet<u32>,
+    ) -> (u64, u64) {
+        let Ok(file) = File::open(path) else {
+            return (0, 0);
+        };
+        let Ok(meta) = file.metadata() else {
+            return (0, 0);
+        };
+        let file_len = meta.len() as usize;
+        if file_len < HEADER_LEN {
+            return (0, 0);
+        }
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
+        let mut hdr = [0u8; HEADER_LEN];
+        if reader.read_exact(&mut hdr).is_err() {
+            return (0, 0);
+        }
+        if &hdr[0..8] != OVERLAY_MAGIC.as_slice() {
+            return (0, 0);
+        }
+        let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        if version != FILE_VERSION {
+            return (0, 0);
+        }
+        let rec_size = std::mem::size_of::<CardOverlayRec>();
+        let complete_count = (file_len - HEADER_LEN) / rec_size;
+        if complete_count == 0 {
+            return (0, 0);
+        }
+        const BATCH_RECS: usize = 8192;
+        let mut buf = vec![0u8; BATCH_RECS * rec_size];
+        let mut remaining = complete_count * rec_size;
+        let mut acc = 0u64;
+        let mut cnt = 0u64;
+        while remaining > 0 {
+            let to_read = remaining.min(buf.len());
+            if reader.read_exact(&mut buf[..to_read]).is_err() {
+                return (0, 0);
+            }
+            for chunk in buf[..to_read].chunks_exact(rec_size) {
+                let rec: CardOverlayRec = bytemuck::pod_read_unaligned(chunk);
+                if tombstoned.contains(&rec.upload_id) {
+                    continue;
+                }
+                acc = acc.wrapping_add(overlay_record_hash(&rec));
+                cnt += 1;
+            }
+            remaining -= to_read;
+        }
+        if cnt == 0 {
+            (0, 0)
+        } else {
+            (acc ^ cnt.wrapping_mul(0x94D0_49BB_1331_11EB), cnt)
+        }
     }
 
     /// Return unique `hand_uid` values currently referenced by any card overlay record.

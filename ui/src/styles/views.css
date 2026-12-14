@@ -399,7 +399,7 @@
 /* AntiFraud virtualized table & 102 portrait axes */
 .af-virt-viewport {
   flex: 1 1 0;
-  min-height: 360px;
+  min-height: 120px;
   overflow-x: auto;
   overflow-y: auto;
   position: relative;
@@ -1067,6 +1067,7 @@
 }
 
 .grp-folder-box {
+  flex-shrink: 0;
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--surface-sub);
@@ -1703,7 +1704,7 @@
 .sim-score-card {
   padding: 12px 15px;
   display: grid;
-  grid-template-columns: 205px minmax(280px, 1.4fr) 195px;
+  grid-template-columns: 205px minmax(240px, 1.4fr) minmax(245px, max-content);
   gap: 16px;
   align-items: center;
 }
@@ -1785,7 +1786,13 @@
 .sim-meta-line {
   display: flex;
   justify-content: space-between;
+  align-items: baseline;
   gap: 8px;
+}
+
+.sim-meta-line > .faint {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .sim-scan-split {
@@ -1916,6 +1923,7 @@
     overflow: visible;
   }
   .af-virt-viewport {
+    min-height: 220px;
     max-height: 460px;
   }
   .sb-preview-split {

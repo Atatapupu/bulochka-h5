@@ -3,7 +3,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::handlers_stats::{looks_like_h2n_stat_id, resolve_stat_id_in_registry};
 use crate::state::{AppState, CachedPopup, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use pd_antifraud::{
     build_spin_analytics_report_cancellable, build_subjects_compare_cancellable,
@@ -46,6 +46,62 @@ fn extract_snapshot_sig(params: &serde_json::Value) -> Option<String> {
         .map(str::to_string)
 }
 
+fn ensure_expected_db_uuid(actual_uuid: &str, expected: Option<&str>) -> ApiResult<()> {
+    if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        if exp != actual_uuid {
+            return Err(ApiError::conflict(format!(
+                "активная база изменилась после расчёта (ожидалась db_uuid={exp}, текущая={actual_uuid})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+pub struct ExpectedDbUuidQuery {
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
+}
+
+fn validate_kind_slug(kind: &str) -> bool {
+    !kind.is_empty()
+        && kind.len() <= 64
+        && kind
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn extract_db_uuid(params: &serde_json::Value) -> Option<String> {
+    params
+        .get("db_uuid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_db_snapshot_sig(params: &serde_json::Value) -> Option<String> {
+    params
+        .get("db_snapshot_sig")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn compute_run_is_stale(
+    run_uuid: Option<&str>,
+    current_uuid: &str,
+    run_sig: Option<&str>,
+    current_sig: &str,
+) -> bool {
+    let uuid_mismatch = run_uuid
+        .is_some_and(|u| !u.is_empty() && !current_uuid.is_empty() && u != current_uuid);
+    let sig_mismatch = run_sig
+        .is_some_and(|s| !s.is_empty() && !current_sig.is_empty() && s != current_sig);
+    uuid_mismatch || sig_mismatch
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ResearchRunSummaryDto {
     pub run_id: i64,
@@ -57,7 +113,13 @@ pub struct ResearchRunSummaryDto {
     pub folder: String,
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_db_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_snapshot_sig: Option<String>,
+    #[serde(default)]
+    pub is_stale: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -72,14 +134,29 @@ pub struct ResearchRunDetailDto {
     pub folder: String,
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_db_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_snapshot_sig: Option<String>,
     pub current_db_snapshot_sig: String,
     pub is_stale: bool,
 }
 
-fn to_summary(rec: ResearchRunRecord) -> ResearchRunSummaryDto {
+fn to_summary(
+    rec: ResearchRunRecord,
+    current_uuid: &str,
+    current_sig: &str,
+) -> ResearchRunSummaryDto {
     let params = serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
+    let db_uuid = extract_db_uuid(&params);
     let db_snapshot_sig = extract_snapshot_sig(&params);
+    let is_stale = compute_run_is_stale(
+        db_uuid.as_deref(),
+        current_uuid,
+        db_snapshot_sig.as_deref(),
+        current_sig,
+    );
     ResearchRunSummaryDto {
         run_id: rec.run_id,
         title: rec.title,
@@ -89,17 +166,28 @@ fn to_summary(rec: ResearchRunRecord) -> ResearchRunSummaryDto {
         params,
         folder: rec.folder,
         created_at: rec.created_at,
+        db_uuid,
+        current_db_uuid: (!current_uuid.is_empty()).then(|| current_uuid.to_string()),
         db_snapshot_sig,
+        is_stale,
     }
 }
 
-fn to_detail(rec: ResearchRunRecord, current_sig: &str) -> ResearchRunDetailDto {
+fn to_detail(
+    rec: ResearchRunRecord,
+    current_uuid: &str,
+    current_sig: &str,
+) -> ResearchRunDetailDto {
     let params = serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
     let payload = serde_json::from_str(&rec.payload_json).unwrap_or_else(|_| serde_json::json!({}));
+    let db_uuid = extract_db_uuid(&params);
     let db_snapshot_sig = extract_snapshot_sig(&params);
-    let is_stale = db_snapshot_sig
-        .as_deref()
-        .is_some_and(|s| !s.is_empty() && !current_sig.is_empty() && s != current_sig);
+    let is_stale = compute_run_is_stale(
+        db_uuid.as_deref(),
+        current_uuid,
+        db_snapshot_sig.as_deref(),
+        current_sig,
+    );
     ResearchRunDetailDto {
         run_id: rec.run_id,
         title: rec.title,
@@ -110,6 +198,8 @@ fn to_detail(rec: ResearchRunRecord, current_sig: &str) -> ResearchRunDetailDto 
         payload,
         folder: rec.folder,
         created_at: rec.created_at,
+        db_uuid,
+        current_db_uuid: (!current_uuid.is_empty()).then(|| current_uuid.to_string()),
         db_snapshot_sig,
         current_db_snapshot_sig: current_sig.to_string(),
         is_stale,
@@ -120,6 +210,8 @@ fn to_detail(rec: ResearchRunRecord, current_sig: &str) -> ResearchRunDetailDto 
 pub struct ListResearchResponse {
     pub runs: Vec<ResearchRunSummaryDto>,
     pub folders: Vec<String>,
+    #[serde(default)]
+    pub current_db_uuid: String,
     pub current_db_snapshot_sig: String,
 }
 
@@ -132,15 +224,23 @@ pub async fn list_research_runs(
     let offset = q.offset.unwrap_or(0);
     let kind = q.kind.filter(|s| !s.trim().is_empty());
 
-    let (runs, folders, current_sig) = tokio::task::spawn_blocking(
-        move || -> ApiResult<(Vec<ResearchRunSummaryDto>, Vec<String>, String)> {
+    let (runs, folders, current_uuid, current_sig) = tokio::task::spawn_blocking(
+        move || -> ApiResult<(Vec<ResearchRunSummaryDto>, Vec<String>, String, String)> {
             let db = db_arc
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let current_uuid = db.db_uuid().to_string();
             let current_sig = db.db_snapshot_sig();
             let rows = db.list_research_run_summaries(kind.as_deref(), limit, offset)?;
             let folders = db.list_research_run_folders()?;
-            Ok((rows.into_iter().map(to_summary).collect(), folders, current_sig))
+            Ok((
+                rows.into_iter()
+                    .map(|r| to_summary(r, &current_uuid, &current_sig))
+                    .collect(),
+                folders,
+                current_uuid,
+                current_sig,
+            ))
         },
     )
     .await
@@ -149,6 +249,7 @@ pub async fn list_research_runs(
     Ok(Json(ListResearchResponse {
         runs,
         folders,
+        current_db_uuid: current_uuid,
         current_db_snapshot_sig: current_sig,
     }))
 }
@@ -162,11 +263,12 @@ pub async fn get_research_run(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let current_uuid = db.db_uuid().to_string();
         let current_sig = db.db_snapshot_sig();
         let rec = db
             .get_research_run(run_id)?
             .ok_or_else(|| ApiError::not_found(format!("research run {run_id} not found")))?;
-        Ok(to_detail(rec, &current_sig))
+        Ok(to_detail(rec, &current_uuid, &current_sig))
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -180,6 +282,8 @@ pub struct SaveResearchRunRequest {
     pub kind: String,
     #[serde(default)]
     pub folder: String,
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
     #[serde(default)]
     pub params: serde_json::Value,
     #[serde(default)]
@@ -242,6 +346,8 @@ pub async fn save_research_run(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let db_uuid = db.db_uuid().to_string();
+        ensure_expected_db_uuid(&db_uuid, req.expected_db_uuid.as_deref())?;
         let db_sig = db.db_snapshot_sig();
 
         let mut params_val = if kind == "pots_report" {
@@ -271,6 +377,16 @@ pub async fn save_research_run(
         };
 
         if let Some(obj) = params_val.as_object_mut() {
+            let has_uuid = obj
+                .get("db_uuid")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_uuid && !db_uuid.is_empty() {
+                obj.insert(
+                    "db_uuid".to_string(),
+                    serde_json::Value::String(db_uuid.clone()),
+                );
+            }
             let has_sig = obj
                 .get("db_snapshot_sig")
                 .and_then(|v| v.as_str())
@@ -337,7 +453,7 @@ pub async fn save_research_run(
             &payload_json,
             &target_folder,
         )?;
-        Ok(to_summary(rec))
+        Ok(to_summary(rec, &db_uuid, &db_sig))
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -354,12 +470,26 @@ pub struct DeleteResearchResponse {
 pub async fn delete_research_run(
     State(state): State<Arc<AppState>>,
     AxumPath(run_id): AxumPath<i64>,
+    Query(q): Query<ExpectedDbUuidQuery>,
+    headers: HeaderMap,
 ) -> ApiResult<Json<DeleteResearchResponse>> {
     let (_p, db_arc) = state.active_db()?;
+    let expected = q
+        .expected_db_uuid
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get("x-expected-db-uuid")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
     let deleted = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        ensure_expected_db_uuid(db.db_uuid(), expected.as_deref())?;
         Ok(db.delete_research_run(run_id)?)
     })
     .await
@@ -859,6 +989,8 @@ impl Drop for WindowsJobGuard {
 
 const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 3600;
 const MAX_SCRIPT_TIMEOUT_SECS: u64 = 14_400;
+const MAX_CAPTURED_STREAM_BYTES: usize = 2 * 1024 * 1024;
+static SCRIPT_EXEC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn resolve_script_timeout_secs(timeout_secs: Option<u64>) -> u64 {
     timeout_secs
@@ -866,37 +998,240 @@ fn resolve_script_timeout_secs(timeout_secs: Option<u64>) -> u64 {
         .clamp(1, MAX_SCRIPT_TIMEOUT_SECS)
 }
 
-fn collect_new_runs_since(
+#[derive(Deserialize)]
+struct StagedResearchRunFile {
+    title: String,
+    kind: String,
+    #[serde(default)]
+    script_path: String,
+    #[serde(default)]
+    script_hash: String,
+    #[serde(default)]
+    folder: String,
+    #[serde(default)]
+    params: serde_json::Value,
+    #[serde(default)]
+    payload: serde_json::Value,
+}
+
+struct ValidatedStagedRun {
+    title: String,
+    kind: String,
+    script_path: String,
+    script_hash: String,
+    params_json: String,
+    payload_json: String,
+    folder: String,
+}
+
+fn ingest_staged_research_runs(
     db: &pd_storage::Database,
-    prev_max_id: i64,
+    stage_dir: &Path,
+    expected_execution_id: &str,
     norm_target_folder: Option<&str>,
 ) -> ApiResult<Vec<ResearchRunSummaryDto>> {
-    const PAGE: usize = 50;
-    let mut out = Vec::new();
-    let mut offset = 0usize;
-    loop {
-        let latest = db.list_research_run_summaries(None, PAGE, offset)?;
-        let page_len = latest.len();
-        let mut reached_old = false;
-        for mut r in latest {
-            if r.run_id > prev_max_id {
-                if let Some(fld) = norm_target_folder {
-                    if r.folder.is_empty() {
-                        let _ = db.set_research_run_folder(r.run_id, fld);
-                        r.folder = fld.to_string();
-                    }
-                }
-                out.push(to_summary(r));
-            } else {
-                reached_old = true;
+    let mut files: Vec<PathBuf> = std::fs::read_dir(stage_dir)
+        .map_err(|e| ApiError::internal(format!("read staging dir: {e}")))?
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .collect();
+    files.sort();
+
+    let current_uuid = db.db_uuid().to_string();
+    let current_sig = db.db_snapshot_sig();
+
+    // Pass 1: validate EVERY matching staged artifact atomically before inserting any row.
+    let mut validated: Vec<ValidatedStagedRun> = Vec::with_capacity(files.len());
+    for path in files {
+        let raw = std::fs::read_to_string(&path)
+            .map_err(|e| ApiError::internal(format!("read staged run {}: {e}", path.display())))?;
+        let raw_val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            ApiError::bad_request(format!("corrupt staged run JSON {}: {e}", path.display()))
+        })?;
+        let exec_id = raw_val
+            .get("execution_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if exec_id != expected_execution_id {
+            continue;
+        }
+        let staged: StagedResearchRunFile = serde_json::from_value(raw_val).map_err(|e| {
+            ApiError::bad_request(format!("invalid staged run schema {}: {e}", path.display()))
+        })?;
+        let title = staged.title.trim().to_string();
+        let kind = staged.kind.trim().to_string();
+        if title.is_empty() || title.chars().count() > 240 {
+            return Err(ApiError::bad_request(
+                "staged research run title must be 1..=240 characters",
+            ));
+        }
+        if !validate_kind_slug(&kind) {
+            return Err(ApiError::bad_request(
+                "staged research run kind must be 1..=64 [A-Za-z0-9_-] characters",
+            ));
+        }
+        let mut params_val = if staged.params.is_object() {
+            staged.params
+        } else if staged.params.is_null() {
+            serde_json::json!({})
+        } else {
+            serde_json::json!({ "value": staged.params })
+        };
+        if let Some(staged_uuid) = extract_db_uuid(&params_val) {
+            ensure_expected_db_uuid(&current_uuid, Some(&staged_uuid))?;
+        }
+        let need_uuid = extract_db_uuid(&params_val).is_none();
+        let need_sig = extract_db_snapshot_sig(&params_val).is_none();
+        if let Some(obj) = params_val.as_object_mut() {
+            // Preserve non-empty read-time `db_uuid` & `db_snapshot_sig` stamped by SDK when the script opened the DB.
+            if need_uuid && !current_uuid.is_empty() {
+                obj.insert(
+                    "db_uuid".to_string(),
+                    serde_json::Value::String(current_uuid.clone()),
+                );
+            }
+            if need_sig {
+                obj.insert(
+                    "db_snapshot_sig".to_string(),
+                    serde_json::Value::String(current_sig.clone()),
+                );
             }
         }
-        if reached_old || page_len < PAGE {
-            break;
+        let params_json = serde_json::to_string(&params_val)?;
+        let payload_json = serde_json::to_string(&staged.payload)?;
+        if params_json.len().saturating_add(payload_json.len()) > MAX_RESEARCH_PAYLOAD_BYTES {
+            return Err(ApiError::bad_request(
+                "staged script research report exceeds 32 MB limit",
+            ));
         }
-        offset += PAGE;
+        let staged_folder = normalize_folder_path(&staged.folder);
+        let eff_folder = if !staged_folder.is_empty() {
+            staged_folder
+        } else {
+            norm_target_folder.unwrap_or("").to_string()
+        };
+        validated.push(ValidatedStagedRun {
+            title,
+            kind,
+            script_path: staged.script_path,
+            script_hash: staged.script_hash,
+            params_json,
+            payload_json,
+            folder: eff_folder,
+        });
+    }
+
+    // Pass 2: insert all validated runs.
+    let mut out = Vec::with_capacity(validated.len());
+    for item in validated {
+        let rec = db.create_research_run_in_folder(
+            &item.title,
+            &item.kind,
+            &item.script_path,
+            &item.script_hash,
+            &item.params_json,
+            &item.payload_json,
+            &item.folder,
+        )?;
+        out.push(to_summary(rec, &current_uuid, &current_sig));
     }
     Ok(out)
+}
+
+fn open_script_spill_log(
+    execution_id: &str,
+    label: &str,
+    initial_bytes: &[u8],
+) -> Option<(PathBuf, std::io::BufWriter<std::fs::File>)> {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir().join("bulochka-h5-script-logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("{execution_id}_{label}.log"));
+    let file = std::fs::File::create(&path).ok()?;
+    let mut writer = std::io::BufWriter::new(file);
+    let _ = writer.write_all(initial_bytes);
+    Some((path, writer))
+}
+
+async fn read_capped_stream<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: Option<R>,
+    max_bytes: usize,
+    execution_id: String,
+    label: &'static str,
+) -> String {
+    let Some(mut r) = reader.take() else {
+        return String::new();
+    };
+    let mut kept: Vec<u8> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut spill_file: Option<(PathBuf, std::io::BufWriter<std::fs::File>)> = None;
+    let mut buf = vec![0u8; 32 * 1024];
+    loop {
+        let n_res = std::future::poll_fn(|cx| {
+            let mut rbuf = tokio::io::ReadBuf::new(&mut buf);
+            match std::pin::Pin::new(&mut r).poll_read(cx, &mut rbuf) {
+                std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(rbuf.filled().len())),
+                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        })
+        .await;
+        match n_res {
+            Ok(0) => break,
+            Ok(n) => {
+                let chunk = &buf[..n];
+                total_bytes += n as u64;
+                if kept.len() < max_bytes {
+                    let room = max_bytes - kept.len();
+                    let take = n.min(room);
+                    kept.extend_from_slice(&chunk[..take]);
+                    if take < n {
+                        if spill_file.is_none() {
+                            spill_file = open_script_spill_log(&execution_id, label, &kept);
+                        }
+                        if let Some((_, ref mut w)) = spill_file {
+                            use std::io::Write as _;
+                            let _ = w.write_all(&chunk[take..]);
+                        }
+                    }
+                } else {
+                    if spill_file.is_none() {
+                        spill_file = open_script_spill_log(&execution_id, label, &kept);
+                    }
+                    if let Some((_, ref mut w)) = spill_file {
+                        use std::io::Write as _;
+                        let _ = w.write_all(chunk);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let mut s = String::from_utf8_lossy(&kept).into_owned();
+    if total_bytes as usize > max_bytes {
+        if let Some((path, mut w)) = spill_file {
+            use std::io::Write as _;
+            let _ = w.flush();
+            s.push_str(&format!(
+                "\n...[truncated to {} MiB in response; total {} bytes, full log: {}]",
+                max_bytes / (1024 * 1024),
+                total_bytes,
+                path.display()
+            ));
+        } else {
+            s.push_str(&format!(
+                "\n...[truncated to {} MiB; total {} bytes]",
+                max_bytes / (1024 * 1024),
+                total_bytes
+            ));
+        }
+    }
+    s
 }
 
 // Unix installations may only provide python3. Fall back only when spawning
@@ -931,20 +1266,19 @@ async fn execute_python_research_script(
     let sdk_dir_opt = state.resolve_python_sdk_dir();
     let timeout = Duration::from_secs(timeout_secs.clamp(1, MAX_SCRIPT_TIMEOUT_SECS));
 
-    // Capture max existing run_id before running script
-    let db_arc_before = db_arc.clone();
-    let prev_max_id: i64 = tokio::task::spawn_blocking(move || -> ApiResult<i64> {
-        let db = db_arc_before
-            .read()
-            .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let runs = db.list_research_run_summaries(None, 1, 0)?;
-        Ok(runs.first().map_or(0, |r| r.run_id))
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    let seq = SCRIPT_EXEC_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let execution_id = format!("exec_{ts_ms}_{}_{seq}", std::process::id());
+    let stage_dir = tempfile::Builder::new()
+        .prefix("pd_script_stage_")
+        .tempdir()
+        .map_err(|e| ApiError::internal(format!("failed to create script staging dir: {e}")))?;
 
     let t0 = Instant::now();
-    let child = launch_python(|executable| {
+    let mut child = launch_python(|executable| {
         let mut cmd = tokio::process::Command::new(executable);
         cmd.stdin(std::process::Stdio::null());
         cmd.stdout(std::process::Stdio::piped());
@@ -960,8 +1294,15 @@ async fn execute_python_research_script(
             cmd.arg(a);
         }
         cmd.env("POKERDESK_DB", &db_path);
+        cmd.env("POKERDESK_READ_ONLY", "1");
+        cmd.env("POKERDESK_EXECUTION_ID", &execution_id);
+        cmd.env("POKERDESK_RUN_OUTPUT_DIR", stage_dir.path());
         if let Some(ref dll) = dll_opt {
             cmd.env("POKERDESK_DLL", dll);
+        }
+        if !state.config_path.as_os_str().is_empty() {
+            let abs_cfg = crate::state::absolutize_config_path(state.config_path.clone());
+            cmd.env("HAND2NOTE5_CONFIG_DIR", abs_cfg);
         }
         if let Some(ref sdk_dir) = sdk_dir_opt {
             let sep = if cfg!(windows) { ";" } else { ":" };
@@ -980,35 +1321,61 @@ async fn execute_python_research_script(
     #[cfg(windows)]
     let _job_guard = child.id().and_then(WindowsJobGuard::attach_pid);
 
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            ApiError::bad_request(format!(
+    let stdout_task = tokio::spawn(read_capped_stream(
+        child.stdout.take(),
+        MAX_CAPTURED_STREAM_BYTES,
+        execution_id.clone(),
+        "stdout",
+    ));
+    let stderr_task = tokio::spawn(read_capped_stream(
+        child.stderr.take(),
+        MAX_CAPTURED_STREAM_BYTES,
+        execution_id.clone(),
+        "stderr",
+    ));
+
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(res) => res.map_err(|e| ApiError::internal(format!("failed to await python: {e}")))?,
+        Err(_) => {
+            let _ = child.kill().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(ApiError::bad_request(format!(
                 "script timed out after {} seconds",
                 timeout.as_secs()
-            ))
-        })?
-        .map_err(|e| ApiError::internal(format!("failed to await python: {e}")))?;
+            )));
+        }
+    };
 
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let exit_code = output.status.code().unwrap_or(-1);
-    let success = output.status.success();
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let exit_code = status.code().unwrap_or(-1);
+    let success = status.success();
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
 
-    // Reload any newly persisted research_runs from meta.sqlite (WAL-visible immediately)
-    let norm_target_folder = target_folder
-        .as_deref()
-        .map(normalize_folder_path)
-        .filter(|s| !s.is_empty());
-    let new_runs = tokio::task::spawn_blocking(move || -> ApiResult<Vec<ResearchRunSummaryDto>> {
-        let db = db_arc
-            .read()
-            .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        collect_new_runs_since(&db, prev_max_id, norm_target_folder.as_deref())
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    let new_runs = if success {
+        let norm_target_folder = target_folder
+            .as_deref()
+            .map(normalize_folder_path)
+            .filter(|s| !s.is_empty());
+        let stage_path = stage_dir.path().to_path_buf();
+        let exec_id_cl = execution_id.clone();
+        tokio::task::spawn_blocking(move || -> ApiResult<Vec<ResearchRunSummaryDto>> {
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            ingest_staged_research_runs(
+                &db,
+                &stage_path,
+                &exec_id_cl,
+                norm_target_folder.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    } else {
+        Vec::new()
+    };
 
     Ok(RunScriptResponse {
         exit_code,
@@ -1299,6 +1666,8 @@ fn copy_stat_with_deps(
 pub struct CompareSubjectsResponse {
     pub eval_ms: f64,
     pub saved_run_id: Option<i64>,
+    #[serde(default)]
+    pub db_uuid: String,
     pub db_snapshot_sig: String,
     pub payload: SubjectsComparePayload,
 }
@@ -1398,10 +1767,11 @@ pub async fn compare_subjects(
             resolved_stat_ids.push(st.stat_id.clone());
         }
 
-        let (title, payload, db_sig, saved_run_id) = {
+        let (title, payload, db_uuid, db_sig, saved_run_id) = {
             let db = db_arc
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let db_uuid = db.db_uuid().to_string();
             let db_sig = db.db_snapshot_sig();
             let base_filter = build_query_filter(req.filter.as_ref())?;
 
@@ -1477,6 +1847,7 @@ pub async fn compare_subjects(
                     "filter": req.filter,
                     "transposed": req.transposed,
                     "eval_ms": eval_ms_so_far,
+                    "db_uuid": db_uuid,
                     "db_snapshot_sig": db_sig,
                 });
                 let params_json = serde_json::to_string(&params)?;
@@ -1499,13 +1870,14 @@ pub async fn compare_subjects(
             } else {
                 None
             };
-            (title, payload, db_sig, saved_run_id)
+            (title, payload, db_uuid, db_sig, saved_run_id)
         };
         let _ = title;
 
         Ok(CompareSubjectsResponse {
             eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
             saved_run_id,
+            db_uuid,
             db_snapshot_sig: db_sig,
             payload,
         })
@@ -1540,8 +1912,11 @@ pub struct SpinReportRequest {
 pub struct SpinReportResponse {
     #[serde(flatten)]
     pub report: SpinAnalyticsReport,
+    pub effective_filter: FilterSpec,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_run_id: Option<i64>,
+    #[serde(default)]
+    pub db_uuid: String,
     pub db_snapshot_sig: String,
 }
 
@@ -1574,9 +1949,12 @@ pub async fn spin_report(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let db_uuid = db.db_uuid().to_string();
         let db_sig = db.db_snapshot_sig();
         let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
-        let qf = build_query_filter(req.filter.as_ref())?;
+        let mut effective_filter = req.filter.clone().unwrap_or_default();
+        effective_filter.game_formats = vec!["blast_spin".to_string()];
+        let qf = build_query_filter(Some(&effective_filter))?;
         let report = build_spin_analytics_report_cancellable(
             &db,
             &subject,
@@ -1597,8 +1975,9 @@ pub async fn spin_report(
             let params_val = serde_json::json!({
                 "subject": req.subject,
                 "subject_label": report.subject_label,
-                "filter": req.filter,
+                "filter": effective_filter,
                 "eval_ms": report.eval_ms,
+                "db_uuid": db_uuid,
                 "db_snapshot_sig": db_sig,
             });
             let params_json = serde_json::to_string(&params_val)?;
@@ -1618,7 +1997,9 @@ pub async fn spin_report(
         };
         Ok(SpinReportResponse {
             report,
+            effective_filter,
             saved_run_id,
+            db_uuid,
             db_snapshot_sig: db_sig,
         })
     })
@@ -1653,6 +2034,8 @@ pub struct CreateFolderRequest {
     #[serde(default = "default_runs_scope")]
     pub scope: String,
     pub folder: String,
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1661,6 +2044,8 @@ pub struct RenameFolderRequest {
     pub scope: String,
     pub old_folder: String,
     pub new_folder: String,
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1668,12 +2053,16 @@ pub struct DeleteFolderRequest {
     #[serde(default = "default_runs_scope")]
     pub scope: String,
     pub folder: String,
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct MoveItemFolderRequest {
     #[serde(default)]
     pub folder: String,
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1770,10 +2159,12 @@ pub async fn create_research_folder(
         _ => {
             let (_p, db_arc) = state.active_db()?;
             let is_cohorts = scope == "cohorts";
+            let expected_uuid = req.expected_db_uuid;
             tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
                 let db = db_arc
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                ensure_expected_db_uuid(db.db_uuid(), expected_uuid.as_deref())?;
                 Ok(if is_cohorts {
                     db.create_cohort_folder(&norm)?
                 } else {
@@ -1827,10 +2218,12 @@ pub async fn rename_research_folder(
         _ => {
             let (_p, db_arc) = state.active_db()?;
             let is_cohorts = scope == "cohorts";
+            let expected_uuid = req.expected_db_uuid;
             tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
                 let db = db_arc
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                ensure_expected_db_uuid(db.db_uuid(), expected_uuid.as_deref())?;
                 Ok(if is_cohorts {
                     db.rename_cohort_folder(&old_norm, &new_norm)?
                 } else {
@@ -1876,10 +2269,12 @@ pub async fn delete_research_folder(
         _ => {
             let (_p, db_arc) = state.active_db()?;
             let is_cohorts = scope == "cohorts";
+            let expected_uuid = req.expected_db_uuid;
             tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
                 let db = db_arc
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                ensure_expected_db_uuid(db.db_uuid(), expected_uuid.as_deref())?;
                 Ok(if is_cohorts {
                     db.delete_cohort_folder(&norm)?
                 } else {
@@ -1929,10 +2324,12 @@ pub async fn move_research_run_folder(
     let (_p, db_arc) = state.active_db()?;
     let folder = normalize_folder_path(&req.folder);
     let folder_cl = folder.clone();
+    let expected_uuid = req.expected_db_uuid;
     let updated = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        ensure_expected_db_uuid(db.db_uuid(), expected_uuid.as_deref())?;
         Ok(db.set_research_run_folder(run_id, &folder_cl)?)
     })
     .await
@@ -2080,6 +2477,7 @@ pub async fn import_research_run(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let current_uuid = db.db_uuid().to_string();
         let current_sig = db.db_snapshot_sig();
         let rec = db.create_research_run_in_folder(
             parsed.title.trim(),
@@ -2090,7 +2488,7 @@ pub async fn import_research_run(
             &payload_json,
             &target_folder,
         )?;
-        Ok(to_detail(rec, &current_sig))
+        Ok(to_detail(rec, &current_uuid, &current_sig))
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -2196,6 +2594,8 @@ pub struct PotsReportResponse {
     pub saved_run_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_preset: Option<ResearchPresetDto>,
+    #[serde(default)]
+    pub db_uuid: String,
     pub db_snapshot_sig: String,
     pub report: PotReportResult,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2348,10 +2748,11 @@ pub async fn compute_pots_report(
         }
         let spec = build_pot_report_spec(&req)?;
 
-        let (report, initial_hands, db_sig, saved_report_enriched) = {
+        let (report, initial_hands, db_uuid, db_sig, saved_report_enriched) = {
             let db = db_arc
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let db_uuid = db.db_uuid().to_string();
             let db_sig = db.db_snapshot_sig();
             state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
             let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
@@ -2442,7 +2843,7 @@ pub async fn compute_pots_report(
                 None
             };
 
-            (report, init_hands, db_sig, saved_report_enriched)
+            (report, init_hands, db_uuid, db_sig, saved_report_enriched)
         };
 
         let eval_ms = report.eval_ms;
@@ -2459,6 +2860,12 @@ pub async fn compute_pots_report(
             let dashboard = pot_report_to_dashboard_json(&report_title, report_for_save);
             let mut params_val = serde_json::to_value(&req)?;
             if let Some(obj) = params_val.as_object_mut() {
+                if !db_uuid.is_empty() {
+                    obj.insert(
+                        "db_uuid".to_string(),
+                        serde_json::Value::String(db_uuid.clone()),
+                    );
+                }
                 obj.insert(
                     "db_snapshot_sig".to_string(),
                     serde_json::Value::String(db_sig.clone()),
@@ -2555,6 +2962,7 @@ pub async fn compute_pots_report(
             eval_ms,
             saved_run_id,
             saved_preset,
+            db_uuid,
             db_snapshot_sig: db_sig,
             report,
             initial_hands,
@@ -2878,21 +3286,51 @@ mod tests {
     }
 
     #[test]
-    fn v5078_k31_collect_new_runs_pages_beyond_50_runs() {
+    fn v5078_k31_ingest_staged_runs_handles_many_files_and_filters_execution_id() {
         let dir = std::env::temp_dir().join(format!("pd_v5078_k31_{}.pddb", std::process::id()));
+        let stage = std::env::temp_dir().join(format!("pd_v5078_stage_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&stage);
+        std::fs::create_dir_all(&stage).unwrap();
         let db = pd_storage::Database::open_or_create(&dir).unwrap();
-        let base = db
-            .create_research_run("old", "script", "old.py", "", "{}", "{}")
+        let _other = db
+            .create_research_run("concurrent_other", "script", "other.py", "", "{}", "{}")
             .unwrap();
+        std::fs::write(
+            stage.join("0000_foreign.json"),
+            r#"{"execution_id":"wrong_exec","title":"Foreign","kind":"script","folder":"","params":{},"payload":{}}"#,
+        )
+        .unwrap();
         for i in 1..=65 {
-            db.create_research_run(&format!("run_{i}"), "script", "bulk.py", "", "{}", "{}")
-                .unwrap();
+            let body = serde_json::json!({
+                "execution_id": "exec_target_1",
+                "title": format!("run_{i:03}"),
+                "kind": "script",
+                "script_path": "bulk.py",
+                "script_hash": "h",
+                "folder": "",
+                "params": {},
+                "payload": {},
+            });
+            std::fs::write(
+                stage.join(format!("run_{i:03}.json")),
+                body.to_string(),
+            )
+            .unwrap();
         }
-        let got = super::collect_new_runs_since(&db, base.run_id, Some("BatchFolder")).unwrap();
-        assert_eq!(got.len(), 65, "all 65 newly created runs must be collected across pages");
+        let got = super::ingest_staged_research_runs(
+            &db,
+            &stage,
+            "exec_target_1",
+            Some("BatchFolder"),
+        )
+        .unwrap();
+        assert_eq!(got.len(), 65, "all 65 matching staged runs must be ingested");
         assert!(got.iter().all(|r| r.folder == "BatchFolder"));
+        assert!(got.iter().all(|r| r.db_uuid.as_deref() == Some(db.db_uuid())));
+        assert!(got.iter().all(|r| !r.title.contains("Foreign")));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&stage);
     }
 }

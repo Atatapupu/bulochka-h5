@@ -21,13 +21,87 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
+#[inline]
+pub(crate) fn vm_player_rec_valid(hand: &HandRec, rec: &PlayerHandRec) -> bool {
+    rec.hand_uid == hand.hand_uid
+        && rec.player_id != 0
+        && rec.seat_idx < hand.n_players
+        && rec.seat_idx < 32
+        && rec.seat_no != 0
+        && rec.seat_no <= pd_storage::segment::max_valid_seat_no(hand)
+        && rec.seat_no < 32
+}
+
+pub(crate) struct MemberRoomChecker {
+    single: Option<(u64, u8)>,
+    multi: Option<HashMap<u64, u8>>,
+}
+
+impl MemberRoomChecker {
+    pub(crate) fn from_members(db: &Database, members: &[AliasMember]) -> Result<Self> {
+        if members.len() == 1 {
+            let pid = members[0].player_id;
+            let rid = db.player_room_id(pid)?;
+            return Ok(Self {
+                single: rid.map(|r| (pid, r)),
+                multi: None,
+            });
+        }
+        let pids: Vec<u64> = members.iter().map(|m| m.player_id).collect();
+        let rooms = db.resolve_player_rooms_batch(&pids)?;
+        Ok(Self {
+            single: None,
+            multi: Some(rooms),
+        })
+    }
+
+    #[inline]
+    pub(crate) fn matches(&self, pid: u64, hand_room_id: u8) -> bool {
+        if let Some((spid, srid)) = self.single {
+            pid == spid && srid == hand_room_id
+        } else if let Some(ref map) = self.multi {
+            map.get(&pid).is_some_and(|&rid| rid == hand_room_id)
+        } else {
+            false
+        }
+    }
+}
+
+pub(crate) fn vm_segment_corrupt_err(seg: &SegmentReader) -> StatsError {
+    StatsError::Storage(pd_storage::StorageError::Corrupt {
+        path: seg.dir().to_path_buf(),
+        detail: format!(
+            "segment {} corrupt or cross-room player_hand record encountered during scan",
+            seg.header().segment_id
+        ),
+    })
+}
+
+fn vm_corrupt_rec_err(seg: &SegmentReader, hand_local_idx: u32, rec: &PlayerHandRec) -> StatsError {
+    StatsError::Storage(pd_storage::StorageError::Corrupt {
+        path: seg.dir().to_path_buf(),
+        detail: format!(
+            "segment {} corrupt player_hand record at hand_local_idx={hand_local_idx} (rec_uid={} pid={} seat_idx={} seat_no={})",
+            seg.header().segment_id, rec.hand_uid, rec.player_id, rec.seat_idx, rec.seat_no
+        ),
+    })
+}
+
 /// Parallel thread pool for stat scans (up to 20 threads on 32-thread CPUs, keeping headroom <= 70%).
 pub(crate) fn stats_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism()
+        let default_threads = std::thread::available_parallelism()
             .map(|n| ((n.get() * 2) / 3).clamp(4, 20))
             .unwrap_or(4);
+        let threads = match std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+        {
+            Some(env_n) => default_threads.min(env_n).clamp(1, 20),
+            None => default_threads,
+        };
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .stack_size(8 * 1024 * 1024)
@@ -39,18 +113,19 @@ pub(crate) fn stats_pool() -> &'static rayon::ThreadPool {
 
 #[inline]
 pub(crate) fn match_segment_members(
+    db: &Database,
     seg: &SegmentReader,
     members: &[AliasMember],
     global_filter: &CompiledFilter,
     has_tombstones: bool,
     tombstoned: &HashSet<u32>,
-) -> Option<Vec<(u64, Option<i64>, Option<i64>)>> {
+) -> Result<Option<Vec<(u64, Option<i64>, Option<i64>)>>> {
     let hdr = seg.header();
     if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
-        return None;
+        return Ok(None);
     }
     if !global_filter.segment_may_match(hdr) {
-        return None;
+        return Ok(None);
     }
     let mut seg_members: Vec<(u64, Option<i64>, Option<i64>)> = Vec::new();
     for m in members {
@@ -64,72 +139,110 @@ pub(crate) fn match_segment_members(
                 continue;
             }
         }
-        if seg.player_csr_entry(m.player_id).is_some() {
+        if seg.checked_player_csr_entry_for_scan(m.player_id)?.is_some() {
             seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
         }
     }
     if seg_members.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(seg_members)
+        db.validate_segment_csr_rooms(seg)?;
+        Ok(Some(seg_members))
     }
 }
 
 pub(crate) fn collect_seg_groups_from_slice<'a>(
+    db: &Database,
     segments: &'a [SegmentReader],
     members: &[AliasMember],
     global_filter: &CompiledFilter,
     has_tombstones: bool,
     tombstoned: &HashSet<u32>,
-) -> Vec<(&'a SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)> {
-    if segments.len() >= 256 {
-        stats_pool().install(|| {
-            segments
-                .par_iter()
-                .filter_map(|seg| {
-                    match_segment_members(seg, members, global_filter, has_tombstones, tombstoned)
-                        .map(|m| (seg, m))
-                })
-                .collect()
-        })
+) -> Result<Vec<(&'a SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)>> {
+    if segments.len() >= 4 {
+        db.warm_player_rooms_lookup()?;
+        let items: Vec<Result<Option<(&'a SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)>>> =
+            stats_pool().install(|| {
+                segments
+                    .par_iter()
+                    .map(|seg| {
+                        Ok(match_segment_members(
+                            db,
+                            seg,
+                            members,
+                            global_filter,
+                            has_tombstones,
+                            tombstoned,
+                        )?
+                        .map(|m| (seg, m)))
+                    })
+                    .collect()
+            });
+        let mut out = Vec::new();
+        for it in items {
+            if let Some(pair) = it? {
+                out.push(pair);
+            }
+        }
+        Ok(out)
     } else {
-        segments
-            .iter()
-            .filter_map(|seg| {
-                match_segment_members(seg, members, global_filter, has_tombstones, tombstoned)
-                    .map(|m| (seg, m))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for seg in segments {
+            if let Some(m) =
+                match_segment_members(db, seg, members, global_filter, has_tombstones, tombstoned)?
+            {
+                out.push((seg, m));
+            }
+        }
+        Ok(out)
     }
 }
 
 pub(crate) fn collect_seg_groups_from_refs<'a>(
+    db: &Database,
     seg_refs: &[&'a SegmentReader],
     members: &[AliasMember],
     global_filter: &CompiledFilter,
     has_tombstones: bool,
     tombstoned: &HashSet<u32>,
-) -> Vec<(&'a SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)> {
-    if seg_refs.len() >= 256 {
-        stats_pool().install(|| {
-            seg_refs
-                .par_iter()
-                .copied()
-                .filter_map(|seg| {
-                    match_segment_members(seg, members, global_filter, has_tombstones, tombstoned)
-                        .map(|m| (seg, m))
-                })
-                .collect()
-        })
+) -> Result<Vec<(&'a SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)>> {
+    if seg_refs.len() >= 4 {
+        db.warm_player_rooms_lookup()?;
+        let items: Vec<Result<Option<(&'a SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)>>> =
+            stats_pool().install(|| {
+                seg_refs
+                    .par_iter()
+                    .copied()
+                    .map(|seg| {
+                        Ok(match_segment_members(
+                            db,
+                            seg,
+                            members,
+                            global_filter,
+                            has_tombstones,
+                            tombstoned,
+                        )?
+                        .map(|m| (seg, m)))
+                    })
+                    .collect()
+            });
+        let mut out = Vec::new();
+        for it in items {
+            if let Some(pair) = it? {
+                out.push(pair);
+            }
+        }
+        Ok(out)
     } else {
-        seg_refs
-            .iter()
-            .copied()
-            .filter_map(|seg| {
-                match_segment_members(seg, members, global_filter, has_tombstones, tombstoned)
-                    .map(|m| (seg, m))
-            })
-            .collect()
+        let mut out = Vec::new();
+        for &seg in seg_refs {
+            if let Some(m) =
+                match_segment_members(db, seg, members, global_filter, has_tombstones, tombstoned)?
+            {
+                out.push((seg, m));
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -4102,6 +4215,9 @@ pub struct PlainStatDef {
     /// Optional per-stat filter applied on top of the global query filter.
     #[serde(default)]
     pub filter: Option<QueryFilter>,
+    /// True when this placeholder represents a missing/unresolved H2N3 dependency stub.
+    #[serde(default)]
+    pub is_missing_stub: bool,
 }
 
 impl PlainStatDef {
@@ -4124,6 +4240,7 @@ impl PlainStatDef {
             value_mode: StatValueMode::Frequency,
             every_decision: false,
             filter: None,
+            is_missing_stub: false,
         }
     }
 
@@ -4147,6 +4264,7 @@ impl PlainStatDef {
             value_mode: StatValueMode::Mean { field, scale },
             every_decision: false,
             filter: None,
+            is_missing_stub: false,
         }
     }
 
@@ -4168,6 +4286,7 @@ impl PlainStatDef {
             value_mode: StatValueMode::Count,
             every_decision: false,
             filter: None,
+            is_missing_stub: false,
         }
     }
 
@@ -4188,6 +4307,11 @@ impl PlainStatDef {
 
     pub fn with_filter(mut self, filter: QueryFilter) -> Self {
         self.filter = Some(filter);
+        self
+    }
+
+    pub fn with_missing_stub(mut self, is_missing_stub: bool) -> Self {
+        self.is_missing_stub = is_missing_stub;
         self
     }
 }
@@ -4943,6 +5067,27 @@ impl StatAccumulator {
     }
 
     pub fn into_result(self, def: &PlainStatDef) -> StatResult {
+        if def.is_missing_stub {
+            return StatResult {
+                id: def.id.clone(),
+                actions: 0,
+                opps: 0,
+                pct: None,
+                value: None,
+                ev_net_bb_total: 0.0,
+                ev_from_node_bb_total: 0.0,
+                ev_from_street_bb_total: [0.0; 4],
+                net_bb_total: 0.0,
+                net_from_node_bb_total: 0.0,
+                net_currency_total: 0.0,
+                ev_currency_total: 0.0,
+                won_any_pot_cases: 0,
+                went_to_sd_cases: 0,
+                won_at_sd_cases: 0,
+                lost_at_sd_cases: 0,
+                missing_dep: true,
+            };
+        }
         let (pct, value) = match def.value_mode {
             StatValueMode::Frequency => {
                 let p = if self.opps > 0 {
@@ -4987,12 +5132,14 @@ impl StatAccumulator {
             went_to_sd_cases: self.went_to_sd_cases,
             won_at_sd_cases: self.won_at_sd_cases,
             lost_at_sd_cases: self.lost_at_sd_cases,
+            missing_dep: false,
         }
     }
 }
 
-/// Honest stat result: stores exact raw integers + raw totals; `pct`/`value` are `None` (`--` / `NO_DATA`)
-/// whenever `opps == 0` or an expression evaluates to undefined/div-by-zero (NEVER substitutes `0`).
+/// Honest stat result: stores exact raw integers + raw totals; `pct` is `None` (`--` / `NO_DATA`)
+/// whenever `opps == 0` (frequency stats), and `value` is `None` when an expression evaluates to undefined/div-by-zero
+/// (while defined constant/additive expressions such as `13` or `0` keep their numeric value when `opps == 0`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StatResult {
     pub id: String,
@@ -5013,6 +5160,10 @@ pub struct StatResult {
     pub went_to_sd_cases: u64,
     pub won_at_sd_cases: u64,
     pub lost_at_sd_cases: u64,
+    /// True when this stat (or an upstream dependency) is an uncompiled/missing stub so downstream
+    /// `Cases(...)`/`Opps(...)`/sums return `NO_DATA` instead of synthetic zeros.
+    #[serde(default)]
+    pub missing_dep: bool,
 }
 
 impl StatResult {
@@ -5029,12 +5180,16 @@ impl StatResult {
     }
 
     pub fn from_expression(id: String, value: Option<f64>) -> Self {
+        Self::from_expression_with_missing(id, value, false)
+    }
+
+    pub fn from_expression_with_missing(id: String, value: Option<f64>, missing_dep: bool) -> Self {
         Self {
             id,
             actions: 0,
             opps: 0,
             pct: None,
-            value,
+            value: if missing_dep { None } else { value },
             ev_net_bb_total: 0.0,
             ev_from_node_bb_total: 0.0,
             ev_from_street_bb_total: [0.0; 4],
@@ -5046,6 +5201,7 @@ impl StatResult {
             went_to_sd_cases: 0,
             won_at_sd_cases: 0,
             lost_at_sd_cases: 0,
+            missing_dep,
         }
     }
 }
@@ -6591,7 +6747,7 @@ impl<'a> EventSuperchunkCursor<'a> {
             return Ok(&[]);
         }
         if !self.is_v2 {
-            return Ok(self.seg.hand_events(hand));
+            return Ok(self.seg.try_hand_events_v1(hand)?);
         }
         let b_idx = self.seg.event_block_for_hand_idx(hand_local_idx);
         if self.cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
@@ -10437,6 +10593,14 @@ where
     if live_segs.is_empty() {
         return Ok(vec![StatAccumulator::default(); n_stats]);
     }
+    stats_pool().install(|| {
+        live_segs
+            .par_iter()
+            .try_for_each(|&seg| -> Result<()> {
+                db.validate_segment_all_player_rooms_and_recs(seg)?;
+                Ok(())
+            })
+    })?;
 
     let replay_opts = batch.replay_opts_for_filter(global_filter);
     let pre_pos_mask: u16 =
@@ -10482,12 +10646,13 @@ where
                         }
                         let hands = seg.hands();
                         let mut cancelled = false;
+                        let mut corrupt_err: Option<StatsError> = None;
                         seg.for_each_player_block_bulk_cancellable(
                             Some(cancel_flag),
                             &mut blk_buf,
                             &mut raw_chunk,
                             |blk| {
-                                if cancelled || poll_cancel(cancel_flag, is_cancelled) {
+                                if cancelled || corrupt_err.is_some() || poll_cancel(cancel_flag, is_cancelled) {
                                     cancelled = true;
                                     return;
                                 }
@@ -10500,8 +10665,13 @@ where
                                         continue;
                                     }
                                     let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                                        continue;
+                                        corrupt_err = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                                        return;
                                     };
+                                    if !vm_player_rec_valid(hand, &raw_rec) {
+                                        corrupt_err = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                                        return;
+                                    }
                                     if has_tombstones && tombstoned.contains(&hand.upload_id) {
                                         continue;
                                     }
@@ -10534,6 +10704,9 @@ where
                                 }
                             },
                         )?;
+                        if let Some(e) = corrupt_err {
+                            return Err(e);
+                        }
                         if cancelled {
                             return Err(StatsError::Cancelled);
                         }
@@ -10591,12 +10764,13 @@ where
                         let hands = seg.hands();
                         matched_recs.clear();
                         let mut cancelled = false;
+                        let mut corrupt_err: Option<StatsError> = None;
                         seg.for_each_player_block_bulk_cancellable(
                             Some(cancel_flag),
                             &mut blk_buf,
                             &mut raw_chunk,
                             |blk| {
-                                if cancelled || poll_cancel(cancel_flag, is_cancelled) {
+                                if cancelled || corrupt_err.is_some() || poll_cancel(cancel_flag, is_cancelled) {
                                     cancelled = true;
                                     return;
                                 }
@@ -10612,8 +10786,13 @@ where
                                         continue;
                                     }
                                     let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                                        continue;
+                                        corrupt_err = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                                        return;
                                     };
+                                    if !vm_player_rec_valid(hand, &raw_rec) {
+                                        corrupt_err = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                                        return;
+                                    }
                                     if pre_board > 0 && hand.board_lens[0] < pre_board {
                                         continue;
                                     }
@@ -10645,6 +10824,9 @@ where
                                 }
                             },
                         )?;
+                        if let Some(e) = corrupt_err {
+                            return Err(e);
+                        }
                         if cancelled {
                             return Err(StatsError::Cancelled);
                         }
@@ -10757,7 +10939,7 @@ where
     let mut normal_segs: Vec<&SegmentReader> = Vec::new();
     let mut fallback_segs: Vec<&SegmentReader> = Vec::new();
     for seg in live_segs {
-        if seg.hand_players_index().is_some()
+        if seg.checked_hand_players_index()?.is_some()
             && seg.header().n_player_hands <= POOL_NORMAL_SEG_MAX_PH
         {
             normal_segs.push(seg);
@@ -10814,7 +10996,7 @@ where
                         }
                         let hands = seg.hands();
                         let n_blocks = seg.event_block_count();
-                        let Some((hp_offsets, _)) = seg.hand_players_index() else {
+                        let Some((hp_offsets, _)) = seg.checked_hand_players_index()? else {
                             return Ok((
                                 accs,
                                 multi,
@@ -10854,12 +11036,13 @@ where
                         overflow_recs.clear();
 
                         let mut cancelled = false;
+                        let mut corrupt_err: Option<StatsError> = None;
                         seg.for_each_player_block_bulk_cancellable(
                             Some(cancel_flag),
                             &mut blk_buf,
                             &mut raw_chunk,
                             |blk| {
-                                if cancelled || poll_cancel(cancel_flag, is_cancelled) {
+                                if cancelled || corrupt_err.is_some() || poll_cancel(cancel_flag, is_cancelled) {
                                     cancelled = true;
                                     return;
                                 }
@@ -10876,8 +11059,13 @@ where
                                     }
                                     let h_local = raw_rec.hand_local_idx as usize;
                                     let Some(hand) = hands.get(h_local) else {
-                                        continue;
+                                        corrupt_err = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                                        return;
                                     };
+                                    if !vm_player_rec_valid(hand, &raw_rec) {
+                                        corrupt_err = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                                        return;
+                                    }
                                     if pre_board > 0 && hand.board_lens[0] < pre_board {
                                         continue;
                                     }
@@ -10940,6 +11128,9 @@ where
                                 }
                             },
                         )?;
+                        if let Some(e) = corrupt_err {
+                            return Err(e);
+                        }
                         if cancelled {
                             return Err(StatsError::Cancelled);
                         }
@@ -11030,7 +11221,7 @@ where
                                     let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                                         &[]
                                     } else if !is_v2 {
-                                        seg.hand_events(hand)
+                                        seg.try_hand_events_v1(hand)?
                                     } else {
                                         if !blk_loaded {
                                             if poll_cancel(cancel_flag, is_cancelled) {
@@ -11144,7 +11335,7 @@ where
             return Err(StatsError::Cancelled);
         }
 
-        if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
+        if let Some((hp_offsets, hp_positions)) = seg.checked_hand_players_index()? {
             let hands = seg.hands();
             let players_len = seg.read_all_player_hands_into_cancellable(
                 Some(cancel_flag),
@@ -11184,8 +11375,11 @@ where
                                         continue;
                                     }
                                     let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                                        continue;
+                                        return Err(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
                                     };
+                                    if !vm_player_rec_valid(hand, &raw_rec) {
+                                        return Err(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                                    }
                                     if has_tombstones && tombstoned.contains(&hand.upload_id) {
                                         continue;
                                     }
@@ -11292,11 +11486,45 @@ where
                             }
                             let p_start = hp_offsets[h_idx] as usize;
                             let p_end = hp_offsets[h_idx + 1] as usize;
+                            if p_start > p_end
+                                || p_end > hp_positions.len()
+                                || (p_end - p_start) != (hand.n_players as usize)
+                            {
+                                return Err(StatsError::Storage(pd_storage::StorageError::Corrupt {
+                                    path: seg.dir().to_path_buf(),
+                                    detail: format!(
+                                        "segment {} corrupt hand_players.idx slice {p_start}..{p_end} (len={}) for hand {h_idx} (n_players={})",
+                                        seg.header().segment_id,
+                                        hp_positions.len(),
+                                        hand.n_players
+                                    ),
+                                }));
+                            }
+                            let mut seen_seat_idxs = 0u32;
+                            let mut seen_seat_nos = 0u32;
+                            let mut seen_pids = [0u64; 32];
+                            let mut seen_pid_cnt = 0usize;
                             targets_buf.clear();
-                            for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
+                            for &pos in &hp_positions[p_start..p_end] {
                                 let Some(&raw_rec) = players_buf.get(pos as usize) else {
-                                    continue;
+                                    return Err(StatsError::Storage(pd_storage::StorageError::Corrupt {
+                                        path: seg.dir().to_path_buf(),
+                                        detail: format!(
+                                            "segment {} player_hands pos {pos} out of bounds ({}) for hand {h_idx}",
+                                            seg.header().segment_id,
+                                            players_buf.len()
+                                        ),
+                                    }));
                                 };
+                                seg.validate_hand_player_rec(
+                                    hand,
+                                    h_idx as u32,
+                                    &raw_rec,
+                                    &mut seen_seat_idxs,
+                                    &mut seen_seat_nos,
+                                    &mut seen_pids,
+                                    &mut seen_pid_cnt,
+                                )?;
                                 if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                                     continue;
                                 }
@@ -11350,7 +11578,7 @@ where
                             let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                                 &[]
                             } else if !is_v2 {
-                                seg.hand_events(hand)
+                                seg.try_hand_events_v1(hand)?
                             } else {
                                 if !blk_loaded {
                                     if poll_cancel(cancel_flag, is_cancelled) {
@@ -11474,14 +11702,16 @@ where
             }
         } else {
             // Legacy segment without `hand_players.idx`: bounded-RAM sequential fallback.
+            seg.ensure_events_binding_valid()?;
             let mut scratch = HandScratch::new();
             let mut fired = vec![0u32; n_stats];
             let mut line_cache = vec![0u32; n_lines];
             let mut epoch = 0u32;
             let hands = seg.hands();
             let mut legacy_cancelled = false;
-            seg.for_each_all_player_hands(|raw_rec| {
-                if legacy_cancelled {
+            let mut legacy_corrupt: Option<StatsError> = None;
+            seg.try_for_each_all_player_hands(|raw_rec| {
+                if legacy_cancelled || legacy_corrupt.is_some() {
                     return;
                 }
                 if (epoch & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
@@ -11492,8 +11722,13 @@ where
                     return;
                 }
                 let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                    legacy_corrupt = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
                     return;
                 };
+                if !vm_player_rec_valid(hand, &raw_rec) {
+                    legacy_corrupt = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                    return;
+                }
                 if has_tombstones && tombstoned.contains(&hand.upload_id) {
                     return;
                 }
@@ -11525,7 +11760,10 @@ where
                         &mut totals,
                     );
                 });
-            });
+            })?;
+            if let Some(e) = legacy_corrupt {
+                return Err(e);
+            }
             if legacy_cancelled {
                 return Err(StatsError::Cancelled);
             }
@@ -11640,10 +11878,10 @@ impl StatEngine {
         }
 
         // 3. Evaluate all requested expression stats using unrounded intermediate values
-        let mut expr_cache: HashMap<String, Option<f64>> = HashMap::new();
+        let mut expr_cache: HashMap<String, (Option<f64>, bool)> = HashMap::new();
         for eid in &expr_ids {
             let mut visiting = HashSet::new();
-            let val = eval_expression_stat(
+            let (val, missing_dep) = eval_expression_stat_with_status(
                 eid,
                 registry,
                 &all_results_ci,
@@ -11652,7 +11890,7 @@ impl StatEngine {
             )?;
             all_results_ci.insert(
                 eid.to_ascii_lowercase(),
-                StatResult::from_expression(eid.clone(), val),
+                StatResult::from_expression_with_missing(eid.clone(), val, missing_dep),
             );
         }
 
@@ -11748,17 +11986,19 @@ impl StatEngine {
                     // intra-segment parallelism when few segments exist!
                     let segments = db.segments();
                     let overlays = db.card_overlay_view();
+                    let room_checker = MemberRoomChecker::from_members(db, &members)?;
                     let seg_groups = collect_seg_groups_from_slice(
+                        db,
                         segments,
                         &members,
                         &global_filter,
                         has_tombstones,
                         &tombstoned,
-                    );
+                    )?;
 
                     if seg_groups.is_empty() {
                         vec![StatAccumulator::default(); n_stats]
-                    } else if seg_groups.len() <= 8 {
+                    } else if seg_groups.len() <= 2 {
                         // Few-segment (including 1-segment DBs) parallel block-aligned path:
                         // decompresses player blocks in parallel ONCE, sorts by hand_local_idx, and spreads
                         // event-block evaluation across ALL `stats_pool()` threads!
@@ -11768,7 +12008,9 @@ impl StatEngine {
                                 return Err(StatsError::Cancelled);
                             }
                             let hands = seg.hands();
-                            let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                            let corrupt_found = AtomicBool::new(false);
+                            let mut recs = db.read_multi_player_hands_checked(
+                                seg,
                                 &seg_members,
                                 pre_pf,
                                 true,
@@ -11778,8 +12020,15 @@ impl StatEngine {
                                         return false;
                                     }
                                     let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                        corrupt_found.store(true, Ordering::Relaxed);
                                         return false;
                                     };
+                                    if !vm_player_rec_valid(hand, raw_rec)
+                                        || !room_checker.matches(raw_rec.player_id, hand.room_id)
+                                    {
+                                        corrupt_found.store(true, Ordering::Relaxed);
+                                        return false;
+                                    }
                                     if hand.board_lens[0] < pre_board {
                                         return false;
                                     }
@@ -11803,6 +12052,15 @@ impl StatEngine {
                                     true
                                 },
                             )?;
+                            if corrupt_found.load(Ordering::Relaxed) {
+                                return Err(StatsError::Storage(pd_storage::StorageError::Corrupt {
+                                    path: seg.dir().to_path_buf(),
+                                    detail: format!(
+                                        "segment {} corrupt player_hand record encountered during scan",
+                                        seg.header().segment_id
+                                    ),
+                                }));
+                            }
                             if recs.is_empty() {
                                 continue;
                             }
@@ -11985,7 +12243,9 @@ impl StatEngine {
                                         }
                                         let hands = seg.hands();
                                         let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
-                                        let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                                        let corrupt_found = AtomicBool::new(false);
+                                        let mut recs = db.read_multi_player_hands_checked(
+                                            seg,
                                             &seg_members,
                                             pre_pf,
                                             false,
@@ -11995,8 +12255,16 @@ impl StatEngine {
                                                     return false;
                                                 }
                                                 let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                                    corrupt_found.store(true, Ordering::Relaxed);
                                                     return false;
                                                 };
+                                                if !vm_player_rec_valid(hand, raw_rec)
+                                                    || !room_checker
+                                                        .matches(raw_rec.player_id, hand.room_id)
+                                                {
+                                                    corrupt_found.store(true, Ordering::Relaxed);
+                                                    return false;
+                                                }
                                                 if hand.board_lens[0] < pre_board {
                                                     return false;
                                                 }
@@ -12020,6 +12288,15 @@ impl StatEngine {
                                                 true
                                             },
                                         )?;
+                                        if corrupt_found.load(Ordering::Relaxed) {
+                                            return Err(StatsError::Storage(pd_storage::StorageError::Corrupt {
+                                                path: seg.dir().to_path_buf(),
+                                                detail: format!(
+                                                    "segment {} corrupt player_hand record encountered during scan",
+                                                    seg.header().segment_id
+                                                ),
+                                            }));
+                                        }
                                         if seg_members.len() > 1 {
                                             recs.sort_unstable_by_key(|r| {
                                                 (r.hand_local_idx, r.player_id, r.seat_idx)
@@ -12141,6 +12418,35 @@ impl StatEngine {
     where
         F: Fn() -> bool + Sync,
     {
+        const MAX_PER_PLAYER_ACC_BYTES: usize = 512 * 1024 * 1024;
+        Self::compute_per_player_with_mem_cap_cancellable(
+            db,
+            registry,
+            query,
+            stat_ids,
+            min_hands,
+            only_player_ids,
+            MAX_PER_PLAYER_ACC_BYTES,
+            is_cancelled,
+        )
+    }
+
+    /// Bounded-RAM `compute_per_player`: runs a single pass when estimated raw accumulator RAM fits
+    /// within `max_acc_bytes` (default 512 MiB), or partitions eligible players into bounded batches
+    /// dropping intermediate `StatAccumulator`s after each chunk so high-cardinality DBs cannot OOM.
+    pub fn compute_per_player_with_mem_cap_cancellable<F>(
+        db: &Database,
+        registry: &StatRegistry,
+        query: &QueryFilter,
+        stat_ids: &[&str],
+        min_hands: u64,
+        only_player_ids: Option<&HashSet<u64>>,
+        max_acc_bytes: usize,
+        is_cancelled: &F,
+    ) -> Result<HashMap<u64, HashMap<String, StatResult>>>
+    where
+        F: Fn() -> bool + Sync,
+    {
         if stat_ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -12225,6 +12531,86 @@ impl StatEngine {
         let batch = CompiledBatch::compile_with_min_street(&plain_defs, min_max_street);
         let global_filter = query.compile(&Subject::AllPlayers);
         let tombstoned = load_tombstoned_set(db)?;
+        let n_stats = plain_defs.len();
+        let req_ids_owned: Vec<String> = stat_ids.iter().map(|s| (*s).to_string()).collect();
+
+        let acc_row_bytes = n_stats.saturating_mul(std::mem::size_of::<StatAccumulator>());
+        let est_players: usize = match &eligible_set {
+            Some(s) => s.len(),
+            None => db.count_players().unwrap_or(0) as usize,
+        };
+        let need_chunking = n_stats > 0
+            && acc_row_bytes > 0
+            && est_players.saturating_mul(acc_row_bytes) > max_acc_bytes;
+
+        if !need_chunking {
+            return Self::eval_per_player_subset_cancellable(
+                db,
+                registry,
+                query,
+                &plain_defs,
+                &expr_ids,
+                &req_ids_owned,
+                &batch,
+                &global_filter,
+                &tombstoned,
+                eligible_set.as_ref(),
+                is_cancelled,
+            );
+        }
+
+        let players_per_chunk = (max_acc_bytes / acc_row_bytes.max(1)).max(1);
+        let mut all_ids: Vec<u64> = if let Some(s) = eligible_set {
+            s.into_iter().collect()
+        } else {
+            db.list_all_player_ids()?
+        };
+        if all_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        all_ids.sort_unstable();
+
+        let mut merged_out: HashMap<u64, HashMap<String, StatResult>> = HashMap::new();
+        for chunk_ids in all_ids.chunks(players_per_chunk) {
+            if is_cancelled() {
+                return Err(StatsError::Cancelled);
+            }
+            let chunk_set: HashSet<u64> = chunk_ids.iter().copied().collect();
+            let part = Self::eval_per_player_subset_cancellable(
+                db,
+                registry,
+                query,
+                &plain_defs,
+                &expr_ids,
+                &req_ids_owned,
+                &batch,
+                &global_filter,
+                &tombstoned,
+                Some(&chunk_set),
+                is_cancelled,
+            )?;
+            merged_out.extend(part);
+        }
+        Ok(merged_out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_per_player_subset_cancellable<F>(
+        db: &Database,
+        registry: &StatRegistry,
+        query: &QueryFilter,
+        plain_defs: &[PlainStatDef],
+        expr_ids: &[String],
+        req_ids_owned: &[String],
+        batch: &CompiledBatch,
+        global_filter: &CompiledFilter,
+        tombstoned: &HashSet<u32>,
+        eligible_set: Option<&HashSet<u64>>,
+        is_cancelled: &F,
+    ) -> Result<HashMap<u64, HashMap<String, StatResult>>>
+    where
+        F: Fn() -> bool + Sync,
+    {
         let has_tombstones = !tombstoned.is_empty();
         let apply_overlays =
             db_has_live_overlays(db) && (query.only_with_hole_cards || batch.needs_hole_cards);
@@ -12246,6 +12632,83 @@ impl StatEngine {
 
         let mut per_player_accs: HashMap<u64, Vec<StatAccumulator>> = HashMap::new();
 
+        if n_stats == 0 {
+            db.warm_player_rooms_lookup()?;
+            for seg in db.segments() {
+                if poll_cancel(&cancel_flag, is_cancelled) {
+                    return Err(StatsError::Cancelled);
+                }
+                let hdr = seg.header();
+                if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                    continue;
+                }
+                if !global_filter.segment_may_match(hdr) {
+                    continue;
+                }
+                db.validate_segment_all_player_rooms_and_recs(seg)?;
+                if query.is_unfiltered_for_summary()
+                    && !has_tombstones
+                    && (!apply_overlays || !query.only_with_hole_cards)
+                {
+                    for e in seg.player_csr() {
+                        if e.count > 0 && eligible_set.is_none_or(|s| s.contains(&e.player_id)) {
+                            per_player_accs.entry(e.player_id).or_insert_with(Vec::new);
+                        }
+                    }
+                    continue;
+                }
+                let hands = seg.hands();
+                let mut epoch_zero = 0u32;
+                let mut zero_cancelled = false;
+                let mut zero_corrupt: Option<StatsError> = None;
+                seg.try_for_each_all_player_hands(|raw_rec| {
+                    if zero_cancelled || zero_corrupt.is_some() {
+                        return;
+                    }
+                    epoch_zero = epoch_zero.wrapping_add(1);
+                    if (epoch_zero & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
+                        zero_cancelled = true;
+                        return;
+                    }
+                    if let Some(ref elig) = eligible_set {
+                        if !elig.contains(&raw_rec.player_id) {
+                            return;
+                        }
+                    }
+                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                        return;
+                    }
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        zero_corrupt = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                        return;
+                    };
+                    if !vm_player_rec_valid(hand, &raw_rec) {
+                        zero_corrupt = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                        return;
+                    }
+                    if apply_overlays {
+                        if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                            return;
+                        }
+                        let mut rec = raw_rec;
+                        db.apply_card_overlay(&mut rec);
+                        if query.only_with_hole_cards && rec.hole_len == 0 {
+                            return;
+                        }
+                    } else if !global_filter.matches_hand(hand, &raw_rec) {
+                        return;
+                    }
+                    per_player_accs.entry(raw_rec.player_id).or_insert_with(Vec::new);
+                })?;
+                if let Some(e) = zero_corrupt {
+                    return Err(e);
+                }
+                if zero_cancelled {
+                    return Err(StatsError::Cancelled);
+                }
+            }
+        }
+
         if n_stats > 0 {
             let overlays = db.card_overlay_view();
             let mut players_buf_reuse: Vec<PlayerHandRec> = Vec::new();
@@ -12260,8 +12723,10 @@ impl StatEngine {
                 if !global_filter.segment_may_match(hdr) {
                     continue;
                 }
+                db.validate_segment_all_player_rooms_and_recs(seg)?;
+                seg.ensure_events_binding_valid()?;
 
-                if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
+                if let Some((hp_offsets, hp_positions)) = seg.checked_hand_players_index()? {
                     let hands = seg.hands();
                     let players_len = seg.read_all_player_hands_into_cancellable(
                         Some(&cancel_flag),
@@ -12305,8 +12770,11 @@ impl StatEngine {
                                                     continue;
                                                 }
                                                 let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                                                    continue;
+                                                    return Err(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
                                                 };
+                                                if !vm_player_rec_valid(hand, &raw_rec) {
+                                                    return Err(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                                                }
                                                 if has_tombstones && tombstoned.contains(&hand.upload_id) {
                                                     continue;
                                                 }
@@ -12410,11 +12878,44 @@ impl StatEngine {
                                                 }
                                                 let p_start = hp_offsets[h_idx] as usize;
                                                 let p_end = hp_offsets[h_idx + 1] as usize;
-                                                let p_slice = hp_positions.get(p_start..p_end).unwrap_or(&[]);
-                                                for &pos in p_slice {
+                                                if p_start > p_end
+                                                    || p_end > hp_positions.len()
+                                                    || (p_end - p_start) != (hand.n_players as usize)
+                                                {
+                                                    return Err(StatsError::Storage(pd_storage::StorageError::Corrupt {
+                                                        path: seg.dir().to_path_buf(),
+                                                        detail: format!(
+                                                            "segment {} corrupt hand_players.idx slice {p_start}..{p_end} (len={}) for hand {h_idx} (n_players={})",
+                                                            seg.header().segment_id,
+                                                            hp_positions.len(),
+                                                            hand.n_players
+                                                        ),
+                                                    }));
+                                                }
+                                                let mut seen_seat_idxs = 0u32;
+                                                let mut seen_seat_nos = 0u32;
+                                                let mut seen_pids = [0u64; 32];
+                                                let mut seen_pid_cnt = 0usize;
+                                                for &pos in &hp_positions[p_start..p_end] {
                                                     let Some(&raw_rec) = players_buf.get(pos as usize) else {
-                                                        continue;
+                                                        return Err(StatsError::Storage(pd_storage::StorageError::Corrupt {
+                                                            path: seg.dir().to_path_buf(),
+                                                            detail: format!(
+                                                                "segment {} player_hands pos {pos} out of bounds ({}) for hand {h_idx}",
+                                                                seg.header().segment_id,
+                                                                players_buf.len()
+                                                            ),
+                                                        }));
                                                     };
+                                                    seg.validate_hand_player_rec(
+                                                        hand,
+                                                        h_idx as u32,
+                                                        &raw_rec,
+                                                        &mut seen_seat_idxs,
+                                                        &mut seen_seat_nos,
+                                                        &mut seen_pids,
+                                                        &mut seen_pid_cnt,
+                                                    )?;
                                                     if let Some(ref elig) = eligible_set {
                                                         if !elig.contains(&raw_rec.player_id) {
                                                             continue;
@@ -12451,7 +12952,7 @@ impl StatEngine {
                                                     let ev_slice: &[EventV2Rec] = if !need_replay || hand.event_count == 0 {
                                                         &[]
                                                     } else if !is_v2 {
-                                                        seg.hand_events(hand)
+                                                        seg.try_hand_events_v1(hand)?
                                                     } else {
                                                         if !blk_loaded {
                                                             if poll_cancel(&cancel_flag, is_cancelled) {
@@ -12521,14 +13022,16 @@ impl StatEngine {
                             .or_insert(src_vec);
                     }
                 } else {
+                    seg.ensure_events_binding_valid()?;
                     let mut scratch = HandScratch::new();
                     let mut fired = vec![0u32; n_stats];
                     let mut line_cache = vec![0u32; n_lines];
                     let mut epoch = 0u32;
                     let hands = seg.hands();
                     let mut legacy_cancelled = false;
-                    seg.for_each_all_player_hands(|raw_rec| {
-                        if legacy_cancelled {
+                    let mut legacy_corrupt: Option<StatsError> = None;
+                    seg.try_for_each_all_player_hands(|raw_rec| {
+                        if legacy_cancelled || legacy_corrupt.is_some() {
                             return;
                         }
                         if (epoch & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
@@ -12544,8 +13047,13 @@ impl StatEngine {
                             return;
                         }
                         let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                            legacy_corrupt = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
                             return;
                         };
+                        if !vm_player_rec_valid(hand, &raw_rec) {
+                            legacy_corrupt = Some(vm_corrupt_rec_err(seg, raw_rec.hand_local_idx, &raw_rec));
+                            return;
+                        }
                         if apply_overlays {
                             if !global_filter.matches_hand_non_card(hand, &raw_rec) {
                                 return;
@@ -12582,7 +13090,10 @@ impl StatEngine {
                                 accs,
                             );
                         });
-                    });
+                    })?;
+                    if let Some(e) = legacy_corrupt {
+                        return Err(e);
+                    }
                     if legacy_cancelled {
                         return Err(StatsError::Cancelled);
                     }
@@ -12592,7 +13103,6 @@ impl StatEngine {
 
         // 3. Convert plain accumulators + evaluate expression stats per player in parallel
         let entries: Vec<(u64, Vec<StatAccumulator>)> = per_player_accs.into_iter().collect();
-        let req_ids_owned: Vec<String> = stat_ids.iter().map(|s| (*s).to_string()).collect();
 
         let evaluated: Result<Vec<(u64, HashMap<String, StatResult>)>> = stats_pool().install(|| {
             entries
@@ -12607,10 +13117,10 @@ impl StatEngine {
                         let res = acc.into_result(def);
                         all_ci.insert(res.id.to_ascii_lowercase(), res);
                     }
-                    let mut expr_cache: HashMap<String, Option<f64>> = HashMap::new();
-                    for eid in &expr_ids {
+                    let mut expr_cache: HashMap<String, (Option<f64>, bool)> = HashMap::new();
+                    for eid in expr_ids {
                         let mut visiting = HashSet::new();
-                        let val = eval_expression_stat(
+                        let (val, missing_dep) = eval_expression_stat_with_status(
                             eid,
                             registry,
                             &all_ci,
@@ -12619,11 +13129,15 @@ impl StatEngine {
                         )?;
                         all_ci.insert(
                             eid.to_ascii_lowercase(),
-                            StatResult::from_expression(eid.clone(), val),
+                            StatResult::from_expression_with_missing(
+                                eid.clone(),
+                                val,
+                                missing_dep,
+                            ),
                         );
                     }
                     let mut out = HashMap::with_capacity(req_ids_owned.len());
-                    for sid in &req_ids_owned {
+                    for sid in req_ids_owned {
                         if let Some(res) = all_ci.get(&sid.to_ascii_lowercase()) {
                             out.insert(sid.clone(), res.clone());
                         }
@@ -12649,16 +13163,25 @@ pub fn evaluate_expression_formula(
     let ast = parse_expression(formula)?;
     let mut cache = HashMap::new();
     let mut visiting = HashSet::new();
-    eval_ast(&ast, registry, results_by_lower, &mut cache, &mut visiting)
+    let mut hit_missing = false;
+    let val = eval_ast(
+        &ast,
+        registry,
+        results_by_lower,
+        &mut cache,
+        &mut visiting,
+        &mut hit_missing,
+    )?;
+    Ok(if hit_missing { None } else { val })
 }
 
-pub(crate) fn eval_expression_stat(
+pub(crate) fn eval_expression_stat_with_status(
     id: &str,
     registry: &StatRegistry,
     results_by_lower: &HashMap<String, StatResult>,
-    cache: &mut HashMap<String, Option<f64>>,
+    cache: &mut HashMap<String, (Option<f64>, bool)>,
     visiting: &mut HashSet<String>,
-) -> Result<Option<f64>> {
+) -> Result<(Option<f64>, bool)> {
     let key = id.to_ascii_lowercase();
     if let Some(&cached) = cache.get(&key) {
         return Ok(cached);
@@ -12671,44 +13194,77 @@ pub(crate) fn eval_expression_stat(
         .ok_or_else(|| StatsError::UnknownStat(id.to_string()))?;
     visiting.insert(key.clone());
     let ast = expr_def.ast()?;
-    let val = eval_ast(&ast, registry, results_by_lower, cache, visiting)?;
+    let mut hit_missing = false;
+    let val = eval_ast(
+        &ast,
+        registry,
+        results_by_lower,
+        cache,
+        visiting,
+        &mut hit_missing,
+    )?;
     visiting.remove(&key);
-    cache.insert(key, val);
-    Ok(val)
+    let final_pair = if hit_missing { (None, true) } else { (val, false) };
+    cache.insert(key, final_pair);
+    Ok(final_pair)
 }
 
-fn lookup_stat<'a>(
+#[inline]
+fn lookup_valid_stat<'a>(
     id: &str,
     results_by_lower: &'a HashMap<String, StatResult>,
-) -> Result<&'a StatResult> {
-    results_by_lower
+    hit_missing: &mut bool,
+) -> Result<Option<&'a StatResult>> {
+    let r = results_by_lower
         .get(&id.to_ascii_lowercase())
-        .ok_or_else(|| StatsError::UnknownStat(id.to_string()))
+        .ok_or_else(|| StatsError::UnknownStat(id.to_string()))?;
+    if r.missing_dep {
+        *hit_missing = true;
+        return Ok(None);
+    }
+    Ok(Some(r))
 }
 
 fn eval_ast(
     ast: &ExprAst,
     registry: &StatRegistry,
     results: &HashMap<String, StatResult>,
-    cache: &mut HashMap<String, Option<f64>>,
+    cache: &mut HashMap<String, (Option<f64>, bool)>,
     visiting: &mut HashSet<String>,
+    hit_missing: &mut bool,
 ) -> Result<Option<f64>> {
     match ast {
         ExprAst::Const(v) => Ok(if v.is_finite() { Some(*v) } else { None }),
         ExprAst::NoData => Ok(None),
         ExprAst::Value(id) => {
             if let Some(res) = results.get(&id.to_ascii_lowercase()) {
+                if res.missing_dep {
+                    *hit_missing = true;
+                    return Ok(None);
+                }
                 Ok(res.value)
             } else if registry.get_expression(id).is_some() {
-                eval_expression_stat(id, registry, results, cache, visiting)
+                let (val, dep_missing) =
+                    eval_expression_stat_with_status(id, registry, results, cache, visiting)?;
+                if dep_missing {
+                    *hit_missing = true;
+                    return Ok(None);
+                }
+                Ok(val)
             } else {
                 Err(StatsError::UnknownStat(id.clone()))
             }
         }
-        ExprAst::Cases(id) => Ok(Some(lookup_stat(id, results)?.actions as f64)),
-        ExprAst::Opps(id) => Ok(Some(lookup_stat(id, results)?.opps as f64)),
+        ExprAst::Cases(id) => {
+            Ok(lookup_valid_stat(id, results, hit_missing)?.map(|r| r.actions as f64))
+        }
+        ExprAst::Opps(id) => {
+            Ok(lookup_valid_stat(id, results, hit_missing)?.map(|r| r.opps as f64))
+        }
         ExprAst::EvTotalNetBb { stat_id, scope } => {
-            let r = lookup_stat(stat_id, results)?;
+            let Some(r) = lookup_valid_stat(stat_id, results, hit_missing)? else {
+                return Ok(None);
+            };
             if r.actions == 0 {
                 return Ok(None);
             }
@@ -12721,52 +13277,61 @@ fn eval_ast(
         }
         // Empty-sum identity `0.0` preserves additive compound H2N3 formulas (`EVFromNodeBB(A) / ... + AmountWon(B)`).
         ExprAst::EvFromNodeBb(id) => {
-            let r = lookup_stat(id, results)?;
-            Ok(Some(r.ev_from_node_bb_total))
+            Ok(lookup_valid_stat(id, results, hit_missing)?.map(|r| r.ev_from_node_bb_total))
         }
         ExprAst::AmountWon(id) => {
-            let r = lookup_stat(id, results)?;
-            Ok(Some(r.net_bb_total))
+            Ok(lookup_valid_stat(id, results, hit_missing)?.map(|r| r.net_bb_total))
         }
         ExprAst::AmountWonCurrency(id) => {
-            let r = lookup_stat(id, results)?;
-            Ok(Some(r.net_currency_total))
+            Ok(lookup_valid_stat(id, results, hit_missing)?.map(|r| r.net_currency_total))
         }
-        ExprAst::WonAnyPotCases(id) => Ok(Some(lookup_stat(id, results)?.won_any_pot_cases as f64)),
-        ExprAst::WentToSdCases(id) => Ok(Some(lookup_stat(id, results)?.went_to_sd_cases as f64)),
-        ExprAst::WonAtSdCases(id) => Ok(Some(lookup_stat(id, results)?.won_at_sd_cases as f64)),
-        ExprAst::LostAtSdCases(id) => Ok(Some(lookup_stat(id, results)?.lost_at_sd_cases as f64)),
+        ExprAst::WonAnyPotCases(id) => {
+            Ok(lookup_valid_stat(id, results, hit_missing)?.map(|r| r.won_any_pot_cases as f64))
+        }
+        ExprAst::WentToSdCases(id) => {
+            Ok(lookup_valid_stat(id, results, hit_missing)?.map(|r| r.went_to_sd_cases as f64))
+        }
+        ExprAst::WonAtSdCases(id) => {
+            Ok(lookup_valid_stat(id, results, hit_missing)?.map(|r| r.won_at_sd_cases as f64))
+        }
+        ExprAst::LostAtSdCases(id) => {
+            Ok(lookup_valid_stat(id, results, hit_missing)?.map(|r| r.lost_at_sd_cases as f64))
+        }
         ExprAst::IsNoData(a) => {
-            let v = eval_ast(a, registry, results, cache, visiting)?;
+            let v = eval_ast(a, registry, results, cache, visiting, hit_missing)?;
             Ok(Some(if v.is_none() { 1.0 } else { 0.0 }))
         }
         ExprAst::HasData(a) => {
-            let v = eval_ast(a, registry, results, cache, visiting)?;
+            let v = eval_ast(a, registry, results, cache, visiting, hit_missing)?;
             Ok(Some(if v.is_some() { 1.0 } else { 0.0 }))
         }
-        ExprAst::Neg(a) => Ok(eval_ast(a, registry, results, cache, visiting)?.map(|x| -x)),
+        ExprAst::Neg(a) => {
+            Ok(eval_ast(a, registry, results, cache, visiting, hit_missing)?.map(|x| -x))
+        }
         ExprAst::Not(a) => {
-            let v = eval_ast(a, registry, results, cache, visiting)?;
+            let v = eval_ast(a, registry, results, cache, visiting, hit_missing)?;
             Ok(Some(if v.is_some_and(|x| x != 0.0) { 0.0 } else { 1.0 }))
         }
-        ExprAst::Abs(a) => Ok(eval_ast(a, registry, results, cache, visiting)?.map(|x| x.abs())),
-        ExprAst::Sqrt(a) => Ok(eval_ast(a, registry, results, cache, visiting)?
+        ExprAst::Abs(a) => {
+            Ok(eval_ast(a, registry, results, cache, visiting, hit_missing)?.map(|x| x.abs()))
+        }
+        ExprAst::Sqrt(a) => Ok(eval_ast(a, registry, results, cache, visiting, hit_missing)?
             .and_then(|x| if x >= 0.0 { Some(x.sqrt()) } else { None })),
         ExprAst::Pow(a, b) => {
-            let Some(av) = eval_ast(a, registry, results, cache, visiting)? else {
+            let Some(av) = eval_ast(a, registry, results, cache, visiting, hit_missing)? else {
                 return Ok(None);
             };
-            let Some(bv) = eval_ast(b, registry, results, cache, visiting)? else {
+            let Some(bv) = eval_ast(b, registry, results, cache, visiting, hit_missing)? else {
                 return Ok(None);
             };
             let r = av.powf(bv);
             Ok(if r.is_finite() { Some(r) } else { None })
         }
         ExprAst::BinArith { op, lhs, rhs } => {
-            let Some(lv) = eval_ast(lhs, registry, results, cache, visiting)? else {
+            let Some(lv) = eval_ast(lhs, registry, results, cache, visiting, hit_missing)? else {
                 return Ok(None);
             };
-            let Some(rv) = eval_ast(rhs, registry, results, cache, visiting)? else {
+            let Some(rv) = eval_ast(rhs, registry, results, cache, visiting, hit_missing)? else {
                 return Ok(None);
             };
             let res = match op {
@@ -12783,10 +13348,10 @@ fn eval_ast(
             Ok(if res.is_finite() { Some(res) } else { None })
         }
         ExprAst::Cmp { op, lhs, rhs } => {
-            let Some(lv) = eval_ast(lhs, registry, results, cache, visiting)? else {
+            let Some(lv) = eval_ast(lhs, registry, results, cache, visiting, hit_missing)? else {
                 return Ok(None);
             };
-            let Some(rv) = eval_ast(rhs, registry, results, cache, visiting)? else {
+            let Some(rv) = eval_ast(rhs, registry, results, cache, visiting, hit_missing)? else {
                 return Ok(None);
             };
             let ok = match op {
@@ -12800,25 +13365,25 @@ fn eval_ast(
             Ok(Some(if ok { 1.0 } else { 0.0 }))
         }
         ExprAst::And(a, b) => {
-            let av = eval_ast(a, registry, results, cache, visiting)?;
+            let av = eval_ast(a, registry, results, cache, visiting, hit_missing)?;
             if !av.is_some_and(|x| x != 0.0) {
                 return Ok(Some(0.0));
             }
-            let bv = eval_ast(b, registry, results, cache, visiting)?;
+            let bv = eval_ast(b, registry, results, cache, visiting, hit_missing)?;
             Ok(Some(if bv.is_some_and(|x| x != 0.0) { 1.0 } else { 0.0 }))
         }
         ExprAst::Or(a, b) => {
-            let av = eval_ast(a, registry, results, cache, visiting)?;
+            let av = eval_ast(a, registry, results, cache, visiting, hit_missing)?;
             if av.is_some_and(|x| x != 0.0) {
                 return Ok(Some(1.0));
             }
-            let bv = eval_ast(b, registry, results, cache, visiting)?;
+            let bv = eval_ast(b, registry, results, cache, visiting, hit_missing)?;
             Ok(Some(if bv.is_some_and(|x| x != 0.0) { 1.0 } else { 0.0 }))
         }
         ExprAst::Min(args) => {
             let mut best: Option<f64> = None;
             for a in args {
-                if let Some(v) = eval_ast(a, registry, results, cache, visiting)? {
+                if let Some(v) = eval_ast(a, registry, results, cache, visiting, hit_missing)? {
                     best = Some(best.map_or(v, |cur| cur.min(v)));
                 }
             }
@@ -12827,7 +13392,7 @@ fn eval_ast(
         ExprAst::Max(args) => {
             let mut best: Option<f64> = None;
             for a in args {
-                if let Some(v) = eval_ast(a, registry, results, cache, visiting)? {
+                if let Some(v) = eval_ast(a, registry, results, cache, visiting, hit_missing)? {
                     best = Some(best.map_or(v, |cur| cur.max(v)));
                 }
             }
@@ -12836,7 +13401,7 @@ fn eval_ast(
         ExprAst::ArgMinIndex(args) => {
             let mut best: Option<(usize, f64)> = None;
             for (idx, a) in args.iter().enumerate() {
-                if let Some(v) = eval_ast(a, registry, results, cache, visiting)? {
+                if let Some(v) = eval_ast(a, registry, results, cache, visiting, hit_missing)? {
                     if best.is_none_or(|(_, bv)| v < bv) {
                         best = Some((idx, v));
                     }
@@ -12847,7 +13412,7 @@ fn eval_ast(
         ExprAst::ArgMaxIndex(args) => {
             let mut best: Option<(usize, f64)> = None;
             for (idx, a) in args.iter().enumerate() {
-                if let Some(v) = eval_ast(a, registry, results, cache, visiting)? {
+                if let Some(v) = eval_ast(a, registry, results, cache, visiting, hit_missing)? {
                     if best.is_none_or(|(_, bv)| v > bv) {
                         best = Some((idx, v));
                     }
@@ -12857,7 +13422,7 @@ fn eval_ast(
         }
         ExprAst::Coalesce(args) => {
             for a in args {
-                if let Some(v) = eval_ast(a, registry, results, cache, visiting)? {
+                if let Some(v) = eval_ast(a, registry, results, cache, visiting, hit_missing)? {
                     return Ok(Some(v));
                 }
             }
@@ -12868,11 +13433,11 @@ fn eval_ast(
             then_branch,
             else_branch,
         } => {
-            let cv = eval_ast(cond, registry, results, cache, visiting)?;
+            let cv = eval_ast(cond, registry, results, cache, visiting, hit_missing)?;
             if cv.is_some_and(|x| x != 0.0) {
-                eval_ast(then_branch, registry, results, cache, visiting)
+                eval_ast(then_branch, registry, results, cache, visiting, hit_missing)
             } else {
-                eval_ast(else_branch, registry, results, cache, visiting)
+                eval_ast(else_branch, registry, results, cache, visiting, hit_missing)
             }
         }
     }

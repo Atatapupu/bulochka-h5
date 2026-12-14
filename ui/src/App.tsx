@@ -12,7 +12,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import { api } from './api/client';
+import { api, ApiError } from './api/client';
 import type {
   AliasDto,
   AllInMode,
@@ -67,6 +67,7 @@ import {
   isCashFormatKey,
   parseBuyinUsdRange,
   roomLabel,
+  ruPlural,
 } from './utils/format';
 import {
   type DateRangeSpec,
@@ -175,6 +176,7 @@ export const App: React.FC = () => {
   const [sizingRev, setSizingRev] = useState(0);
   const [presetsRev, setPresetsRev] = useState(0);
   const [pendingPopupSelectId, setPendingPopupSelectId] = useState<number | null>(null);
+  const handleConsumedSelectPopupId = useCallback(() => setPendingPopupSelectId(null), []);
   const [bulochkaStatus, setBulochkaStatus] = useState<BulochkaStatusDto | null>(null);
   const [pendingResearchTab, setPendingResearchTab] = useState<'vychitka' | null>(null);
   const [pendingVychitkaSpot, setPendingVychitkaSpot] = useState<{ handUids: number[]; label: string } | null>(null);
@@ -1028,8 +1030,13 @@ export const App: React.FC = () => {
           setOpeningDb(null);
           await refreshDatabases();
         }
-      } catch {
+      } catch (err: unknown) {
         if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          cancelled = true;
+          window.clearInterval(id);
+          return;
+        }
         consecutiveErrors += 1;
         if (consecutiveErrors >= 5) {
           setServerOffline(true);
@@ -1057,7 +1064,12 @@ export const App: React.FC = () => {
           setServerOffline(false);
           void refreshDatabases();
         }
-      } catch {
+      } catch (err: unknown) {
+        if (err instanceof ApiError && err.status === 401) {
+          cancelled = true;
+          window.clearInterval(id);
+          return;
+        }
         if (!cancelled) {
           setServerOffline(true);
         }
@@ -1875,16 +1887,22 @@ export const App: React.FC = () => {
           await refreshDatabases();
           await refreshSubjects();
           if (delta > 0) {
+            const wordRu = ruPlural(delta, 'новая рука', 'новые руки', 'новых рук');
+            const wordEn = delta === 1 ? 'new hand' : 'new hands';
             notify(
               'good',
               tr(
-                `Автоимпорт: +${fmtInt(delta)} новых рук`,
-                `Auto-import: +${fmtInt(delta)} new hands`
+                `Автоимпорт: +${fmtInt(delta)} ${wordRu}`,
+                `Auto-import: +${fmtInt(delta)} ${wordEn}`
               )
             );
           }
         }
-      } catch {
+      } catch (err: unknown) {
+        if (err instanceof ApiError && err.status === 401) {
+          cancelled = true;
+          window.clearInterval(id);
+        }
         // ignore transient poll error
       }
     };
@@ -3134,7 +3152,7 @@ export const App: React.FC = () => {
               popupsRev={popupsRev}
               sizingRev={sizingRev}
               pendingSelectPopupId={pendingPopupSelectId}
-              onConsumedSelectPopupId={() => setPendingPopupSelectId(null)}
+              onConsumedSelectPopupId={handleConsumedSelectPopupId}
               subject={subjectInfo.spec}
               filter={activeFilter}
               catalog={catalog}

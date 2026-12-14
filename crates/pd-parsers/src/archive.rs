@@ -249,6 +249,100 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// Wraps a stream and records whether any non-whitespace, non-NUL content beyond BOM bytes was seen.
+struct NonWsSniffRead<R> {
+    inner: R,
+    head: [u8; 4],
+    head_len: usize,
+    saw_non_ws_after_head: bool,
+}
+
+impl<R> NonWsSniffRead<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            head: [0u8; 4],
+            head_len: 0,
+            saw_non_ws_after_head: false,
+        }
+    }
+
+    fn saw_meaningful_bytes(&self) -> bool {
+        let h = &self.head[..self.head_len];
+        let bom_len = if h.starts_with(&[0x00, 0x00, 0xFE, 0xFF])
+            || h.starts_with(&[0xFF, 0xFE, 0x00, 0x00])
+        {
+            4
+        } else if h.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            3
+        } else if h.starts_with(&[0xFF, 0xFE]) || h.starts_with(&[0xFE, 0xFF]) {
+            2
+        } else {
+            0
+        };
+        self.saw_non_ws_after_head
+            || h[bom_len..]
+                .iter()
+                .any(|&b| !b.is_ascii_whitespace() && b != 0)
+    }
+}
+
+impl<R: Read> Read for NonWsSniffRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let mut idx = 0usize;
+        if self.head_len < 4 {
+            let take = (4 - self.head_len).min(n);
+            self.head[self.head_len..self.head_len + take].copy_from_slice(&buf[..take]);
+            self.head_len += take;
+            idx = take;
+        }
+        if !self.saw_non_ws_after_head
+            && idx < n
+            && buf[idx..n].iter().any(|&b| !b.is_ascii_whitespace() && b != 0)
+        {
+            self.saw_non_ws_after_head = true;
+        }
+        Ok(n)
+    }
+}
+
+fn split_sniffed_archive_stream<R: Read, F, FS, FE>(
+    inner: R,
+    container_path: &Path,
+    full_inner: &str,
+    on_hand: &mut F,
+    on_summary: &mut FS,
+    on_entry_err: &mut FE,
+) -> io::Result<usize>
+where
+    F: FnMut(&SourceRef, String),
+    FS: FnMut(ParsedTournamentSummary),
+    FE: FnMut(&str, &io::Error),
+{
+    let src_ref = SourceRef::archive_entry(container_path, full_inner.to_owned());
+    let mut sniff = NonWsSniffRead::new(inner);
+    let mut entry_summaries = 0usize;
+    let res = split_hands_and_summaries_stream(
+        &mut sniff,
+        |h| on_hand(&src_ref, h),
+        |s| {
+            entry_summaries += 1;
+            on_summary(s);
+        },
+    );
+    if matches!(res, Ok(0)) && entry_summaries == 0 && sniff.saw_meaningful_bytes() {
+        on_entry_err(
+            full_inner,
+            &io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unrecognized hand history format in archive entry",
+            ),
+        );
+    }
+    res
+}
+
 /// Nested `.zip` / `.7z` / `.zip.gz` streams up to 16 MiB decode purely in RAM; larger ones spill
 /// automatically to a self-cleaning temp file inside `extract_base_dir` (never causing multi-GB RAM spikes).
 const NESTED_ARCHIVE_INMEM_LIMIT: usize = 16 * 1024 * 1024;
@@ -2877,20 +2971,23 @@ pub fn stream_hands_and_summaries_from_zip_reader_in_dir<
             })()
         } else if lower.ends_with(".gz") {
             let csz = entry.compressed_size();
-            let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
-            let gz = BoundedRead::new(MultiGzDecoder::new(entry), csz);
-            split_hands_and_summaries_stream(
-                gz,
-                |h| on_hand(&src_ref, h),
-                |s| on_summary(s),
+            split_sniffed_archive_stream(
+                BoundedRead::new(MultiGzDecoder::new(entry), csz),
+                container_path,
+                &full_inner,
+                on_hand,
+                on_summary,
+                on_entry_err,
             )
         } else {
             let csz = entry.compressed_size();
-            let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
-            split_hands_and_summaries_stream(
+            split_sniffed_archive_stream(
                 BoundedRead::new(entry, csz),
-                |h| on_hand(&src_ref, h),
-                |s| on_summary(s),
+                container_path,
+                &full_inner,
+                on_hand,
+                on_summary,
+                on_entry_err,
             )
         };
 

@@ -163,6 +163,8 @@ pub enum Room {
 }
 
 impl Room {
+    pub const MAX_VALID_ID: u8 = 17;
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
@@ -274,6 +276,19 @@ impl GameFormat {
 
     pub const fn is_mtt_family(self) -> bool {
         matches!(self, Self::Mtt | Self::Pko | Self::MysteryBounty)
+    }
+
+    /// Strict chip conservation / pot rounding tolerance (`Units`):
+    /// - Cash / SnapZoom / cash AoF: at most 1 cent (`100` units) for odd-cent split rounding.
+    /// - Chip tournaments / Spins: at most 1 tournament chip (`UNIT_SCALE`), capped at 1% BB on tiny blinds.
+    pub const fn chip_tolerance(self, bb_units: Units) -> Units {
+        if self.is_tournament() {
+            let pct = bb_units / 100;
+            let cap = if pct < UNIT_SCALE { pct } else { UNIT_SCALE };
+            if cap > 100 { cap } else { 100 }
+        } else {
+            100
+        }
     }
 
     pub const fn from_u8(v: u8) -> Self {

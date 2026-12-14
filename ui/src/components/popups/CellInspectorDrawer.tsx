@@ -475,6 +475,10 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     data?.stat_scope === 'turn' ||
     data?.stat_scope === 'river' ||
     data?.stat_scope === 'postflop';
+  const hasMatrixData = Boolean(
+    data?.matrix?.cells?.some((c) => c.actions > 0 || c.opps > 0)
+  );
+  const showRangeMatrix = !isPostflop && (isPreflop || hasMatrixData);
 
   const diagramClasses = useMemo(() => {
     const all = data?.postflop_diagram?.classes ?? [];
@@ -1074,8 +1078,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
         ) : data ? (
           <>
             <div className="ins-col-analytics">
-            {/* PREFLOP ONLY: 13x13 Preflop Range Matrix (NEVER shown on postflop stats!) */}
-            {isPreflop ? (
+            {/* PREFLOP / HAND-SCOPE WITH RANGE DATA: 13x13 Matrix (excluded on postflop stats) */}
+            {showRangeMatrix ? (
               <RangeMatrix13x13
                 matrix={data.matrix}
                 handSet={handSet}

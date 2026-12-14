@@ -496,7 +496,7 @@ where
     let stat_ids: Vec<&str> = stat_ids_owned.iter().map(String::as_str).collect();
 
     let min_hands_floor = rule.min_hands_lower_bound();
-    let all_players = db.list_players(None, None, 1_000_000, 0)?;
+    let all_players = crate::list_all_players_paginated(db, None)?;
     let players_scanned = all_players.len() as u64;
 
     let marks_list = db.list_player_marks(None)?;

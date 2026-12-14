@@ -488,7 +488,7 @@ pub fn is_core_builtin_stat_id(id: &str) -> bool {
 }
 
 /// Internal legacy regression pack — NOT exposed as public built-in catalog.
-/// Call [`core_builtin_pack`] for the minimal 17 public built-in stats.
+/// Call [`core_builtin_pack`] for the minimal 53 public built-in stats.
 pub fn canonical_pack() -> StatRegistry {
     let p = BuiltinPreds::new();
     let mut reg = StatRegistry::new();
@@ -2378,7 +2378,7 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
     }
 }
 
-/// Build the **52-stat public built-in registry** (`CORE_BUILTIN_STAT_IDS`).
+/// Build the **53-stat public built-in registry** (`CORE_BUILTIN_STAT_IDS`).
 pub fn core_builtin_pack() -> StatRegistry {
     let canon = canonical_pack();
     let mut core = StatRegistry::new();

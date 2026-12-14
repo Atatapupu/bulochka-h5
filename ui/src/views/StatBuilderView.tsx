@@ -23,6 +23,7 @@ import {
   fmtInt,
   fmtRatioBp,
   fmtSignedBb,
+  normalizeStatSearchQuery,
 } from '../utils/format';
 import { CardRow } from '../components/CardTile';
 import { PdSelect } from '../components/PdSelect';
@@ -1035,17 +1036,17 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     const ctrl = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
+        const qTrim = normalizeStatSearchQuery(exprSearch);
         if (activePopupId != null) {
           const res = await api.listPopupStats(
             activePopupId,
-            { q: exprSearch.trim() || undefined, limit: 100 },
+            { q: qTrim || undefined, limit: 100 },
             ctrl.signal
           );
           setPopupFormulaStats(res.stats);
         } else {
           setPopupFormulaStats([]);
         }
-        const qTrim = exprSearch.trim();
         if (qTrim.length >= 2) {
           const gRes = await api.searchAllPopupStats(
             { q: qTrim, exclude_popup_id: activePopupId ?? undefined, limit: 60 },
@@ -1798,7 +1799,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
 
   // Merge saved custom stats, popup H2N3 stats, and catalog for Formula mode autocomplete
   const formulaCatalog = useMemo(() => {
-    const q = exprSearch.trim().toLowerCase();
+    const q = normalizeStatSearchQuery(exprSearch);
     const tokens = q ? q.split(/\s+/).filter(Boolean) : [];
     const seen = new Set<string>();
     const combined: Array<{
@@ -1849,11 +1850,22 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       combined.push(c);
     }
     const filtered = tokens.length > 0
-      ? combined.filter((c) => {
-          if (c.fromServerSearch) return true;
-          const hay = `${c.id} ${c.group} ${c.description} ${c.formula ?? ''}`.toLowerCase();
-          return tokens.every((tok) => hay.includes(tok));
-        })
+      ? combined
+          .filter((c) => {
+            if (c.fromServerSearch) return true;
+            const hay = `${c.id} ${c.group} ${c.description} ${c.formula ?? ''}`.toLowerCase();
+            return tokens.every((tok) => hay.includes(tok));
+          })
+          .sort((a, b) => {
+            const rank = (id: string): number => {
+              const lo = id.toLowerCase();
+              const num = lo.replace(/^h2n_[ef]_/, '');
+              if (lo === q || num === q || lo === `h2n_f_${q}` || lo === `h2n_e_${q}`) return 2;
+              if (lo.startsWith(q) || num.startsWith(q)) return 1;
+              return 0;
+            };
+            return rank(b.id) - rank(a.id);
+          })
       : combined;
     return {
       items: filtered.slice(0, 60),

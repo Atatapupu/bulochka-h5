@@ -98,3 +98,57 @@ git remote -v
    git push -u origin feat/my-improvement
    gh pr create --repo Atatapupu/bulochka-h5 --base main --head <YOUR-GITHUB-LOGIN>:feat/my-improvement --fill
    ```
+
+## Reproducible Distribution QA (Isolated Temp Environment)
+
+Verify built release binaries and the production `ui/dist` bundle against an isolated temporary database and config directory so user AppData (`%LOCALAPPDATA%\Hand2Note 5`) and saved user DBs remain completely untouched:
+
+```powershell
+# 1. Build UI and release binaries
+npm --prefix ui run build
+cargo build --release -p pd-cli -p pd-server -p pd-ffi --jobs 4
+cargo build --release --manifest-path crates/pd-desktop/Cargo.toml --jobs 4
+
+# 2. Create isolated temporary workspace
+$TmpRoot = Join-Path $env:TEMP "pd_qa_$(Get-Random)"
+$TempDb  = Join-Path $TmpRoot "qa.pddb"
+$TempCfg = Join-Path $TmpRoot "cfg"
+New-Item -ItemType Directory -Force -Path $TempCfg | Out-Null
+
+# 3. Populate a fresh temporary .pddb database with sample hand histories (`import` creates .pddb if missing)
+.\target\release\pokerdesk.exe import $TempDb "<path-to-sample-hands>" --threads 4
+
+# 4. Bind a free dynamic loopback port (never hardcode a fixed port)
+$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$QaPort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+$listener.Stop()
+
+# 5. Launch isolated HTTP/UI server and verify health under try/finally (zero %LOCALAPPDATA% leakage)
+$srv = Start-Process -FilePath ".\target\release\pokerdesk.exe" `
+  -ArgumentList "serve", "`"$TempDb`"", "--port", "$QaPort", "--ui-dir", "ui\dist", "--config-dir", "`"$TempCfg`"" `
+  -PassThru -WindowStyle Hidden
+try {
+  $deadline = (Get-Date).AddSeconds(20)
+  $expectedDb = [IO.Path]::GetFullPath($TempDb)
+  do {
+    if ($srv.HasExited) { throw "pokerdesk serve exited early with code $($srv.ExitCode)" }
+    try {
+      $cand = Invoke-RestMethod "http://127.0.0.1:$QaPort/api/health" -TimeoutSec 2
+      if ($cand.active_db_path -and [IO.Path]::GetFullPath($cand.active_db_path) -eq $expectedDb) {
+        $health = $cand
+      } else {
+        $health = $null
+        Start-Sleep -Milliseconds 150
+      }
+    } catch { $health = $null; Start-Sleep -Milliseconds 150 }
+  } while (-not $health -and (Get-Date) -lt $deadline)
+  if (-not $health) { throw "Timed out waiting for http://127.0.0.1:$QaPort/api/health ($expectedDb)" }
+  $health | ConvertTo-Json -Depth 4
+} finally {
+  if ($srv -and -not $srv.HasExited) { Stop-Process -Id $srv.Id -Force }
+  Remove-Item -Recurse -Force $TmpRoot -ErrorAction SilentlyContinue
+}
+```
+
+When verifying the packaged Desktop launcher (`Bulochka-h5.exe`), ALSO isolate `$env:LOCALAPPDATA = $TmpRoot` (because `Bulochka-h5.exe --port $QaPort` still stores `config.sqlite`, `runtime-$QaPort.json`, and `WebView2-$QaPort` state under `%LOCALAPPDATA%\Hand2Note 5` otherwise — `runtime.json` is written only when `--port 0`!), pass `--port $QaPort --db $TempDb --ui-dir ui\dist --dll .\target\release\pokerdesk.dll`, wait on PID + `runtime-$QaPort.json` (confirming `$rt.pid -eq $proc.Id`) with `X-H2N5-Token` + `$health.active_db_path` match on `/api/*`, and restore `$env:LOCALAPPDATA` + stop the process inside `finally`.

@@ -1723,6 +1723,12 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   onActivePopupChangedRef.current = onActivePopupChanged;
   const onActivePageChangedRef = useRef(onActivePageChanged);
   onActivePageChangedRef.current = onActivePageChanged;
+  const onConsumedSelectPopupIdRef = useRef(onConsumedSelectPopupId);
+  onConsumedSelectPopupIdRef.current = onConsumedSelectPopupId;
+  const popupsRevRef = useRef(popupsRev);
+  popupsRevRef.current = popupsRev;
+  const lastLoadedPopupsRevRef = useRef<number | null>(null);
+  const authFailedRef = useRef(false);
 
   // Register coordinated LIFO Escape handler for inspected stat modal (AnchoredPopover handles toolbar popovers)
   useEffect(() => {
@@ -1777,8 +1783,11 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const loadPopupList = useCallback(
     async (selectId?: number, signal?: AbortSignal) => {
       try {
+        setPopupLoadError(null);
         const res = await api.listPopups(signal);
         if (signal?.aborted) return;
+        authFailedRef.current = false;
+        lastLoadedPopupsRevRef.current = popupsRevRef.current;
         setPopups(res.popups);
         if (selectId != null) {
           setActivePopupId(selectId);
@@ -1811,12 +1820,15 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         }
       } catch (err: unknown) {
         if (signal?.aborted) return;
-        onNotifyRef.current(
-          'bad',
+        if (err instanceof ApiError && err.status === 401) {
+          authFailedRef.current = true;
+        }
+        const msg =
           err instanceof Error
             ? err.message
-            : trRef.current('Не удалось загрузить список попапов', 'Failed to load popups list')
-        );
+            : trRef.current('Не удалось загрузить список попапов', 'Failed to load popups list');
+        setPopupLoadError(msg);
+        onNotifyRef.current('bad', msg);
       } finally {
         if (!signal?.aborted) setPopupsLoaded(true);
       }
@@ -1825,13 +1837,18 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   );
 
   useEffect(() => {
+    if (authFailedRef.current) return;
+    if (lastLoadedPopupsRevRef.current === popupsRev) return;
     const ac = new AbortController();
-    void loadPopupList(pendingSelectPopupId ?? undefined, ac.signal);
-    if (pendingSelectPopupId != null) {
-      onConsumedSelectPopupId?.();
-    }
+    void loadPopupList(undefined, ac.signal);
     return () => ac.abort();
-  }, [dbKey, popupsRev, pendingSelectPopupId, onConsumedSelectPopupId, loadPopupList]);
+  }, [popupsRev, loadPopupList]);
+
+  useEffect(() => {
+    if (pendingSelectPopupId == null) return;
+    setActivePopupId(pendingSelectPopupId);
+    onConsumedSelectPopupIdRef.current?.();
+  }, [pendingSelectPopupId]);
 
   const handleInstallStarter = async () => {
     setCreatingStarter(true);
@@ -3393,7 +3410,9 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                 </div>
               </div>
             </div>
-          ) : null}
+          ) : (
+            <div className="pop-toolbar" style={{ minHeight: 38, visibility: 'hidden' }} aria-hidden="true" />
+          )}
 
           {dbLoaded && totalHands === 0 && onOpenDatabase ? (
             <div
@@ -3503,9 +3522,14 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                   );
                 })}
               </nav>
+            ) : !popupDetail && (activePopupSummary?.page_count ?? 0) > 1 ? (
+              <div className="pop-h2n-subbar root-bar" style={{ visibility: 'hidden' }} aria-hidden="true" />
             ) : null}
 
-            <div className="pop-h2n-body">
+            <div
+              key={!popupsLoaded ? 'pop-body-list-loading' : `pop-body-${rootTabPlacement}`}
+              className="pop-h2n-body"
+            >
               {popupDetail &&
                 subTabLevels.map((lvl, idx) => (
                   <nav
@@ -3538,11 +3562,27 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                 }
               >
                 {!popupsLoaded ? (
-                  <div className="pd-empty" style={{ margin: 'auto' }}>
+                  <div key="pop-loading-list" className="pd-empty" style={{ margin: 'auto' }}>
                     {tr('Загрузка попапов...', 'Loading popups...')}
                   </div>
+                ) : popupLoadError && popups.length === 0 ? (
+                  <div key="pop-load-err" className="pop-canvas-empty">
+                    <div style={{ color: 'var(--a-allin)', fontSize: 13 }}>{popupLoadError}</div>
+                    <button
+                      type="button"
+                      className="pd-btn sm gold"
+                      onClick={() => {
+                        authFailedRef.current = false;
+                        setPopupLoadError(null);
+                        void loadPopupList();
+                      }}
+                    >
+                      <RotateCcw size={13} />
+                      {tr('Повторить', 'Retry')}
+                    </button>
+                  </div>
                 ) : popups.length === 0 ? (
-                  <div className="pop-canvas-empty">
+                  <div key="pop-no-popups" className="pop-canvas-empty">
                     <div className="pop-canvas-empty-icon">
                       <LayoutGrid size={22} />
                     </div>
@@ -3603,24 +3643,13 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                       </button>
                     </div>
                   </div>
-                ) : popupLoadError ? (
-                  <div className="pop-canvas-empty">
-                    <div style={{ color: 'var(--a-allin)', fontSize: 13 }}>{popupLoadError}</div>
-                    <button
-                      type="button"
-                      className="pd-btn sm gold"
-                      onClick={() => setLocalPopupRev((v) => v + 1)}
-                    >
-                      <RotateCcw size={13} />
-                      {tr('Повторить', 'Retry')}
-                    </button>
-                  </div>
                 ) : !activePage || !pageCanvas ? (
-                  <div className="pd-empty" style={{ margin: 'auto' }}>
+                  <div key="pop-loading-layout" className="pd-empty" style={{ margin: 'auto' }}>
                     {tr('Загрузка макета попапа...', 'Loading popup layout...')}
                   </div>
                 ) : (
                   <div
+                    key="pop-sheet-sizer"
                     ref={sheetSizerRef}
                     className="pop-sheet-sizer"
                     style={{

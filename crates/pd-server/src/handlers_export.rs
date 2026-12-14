@@ -201,6 +201,19 @@ enum ExportPlan {
         subject_label: String,
         has_vychitka_evals: bool,
     },
+    CountOnly {
+        count: u64,
+        subject_label: String,
+        source_mode: ExportSourceMode,
+        has_vychitka_evals: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum ExportPlanLimit {
+    Full,
+    Capped(usize),
+    CountOnly,
 }
 
 impl ExportPlan {
@@ -208,13 +221,14 @@ impl ExportPlan {
         match self {
             Self::Db { items, .. } => items.len() as u64,
             Self::Cabinet { items, .. } => items.len() as u64,
+            Self::CountOnly { count, .. } => *count,
         }
     }
 
     fn db_path(&self) -> Option<&PathBuf> {
         match self {
             Self::Db { db_path, .. } => Some(db_path),
-            Self::Cabinet { .. } => None,
+            Self::Cabinet { .. } | Self::CountOnly { .. } => None,
         }
     }
 
@@ -222,6 +236,12 @@ impl ExportPlan {
         let matched = self.len();
         let (subject_label, source_mode, has_vychitka_evals) = match self {
             Self::Db {
+                subject_label,
+                source_mode,
+                has_vychitka_evals,
+                ..
+            }
+            | Self::CountOnly {
                 subject_label,
                 source_mode,
                 has_vychitka_evals,
@@ -348,25 +368,28 @@ impl VychitkaDbMatcher {
     fn find_matching_seat_for_hand(
         &self,
         db: &Database,
+        seg: &pd_storage::SegmentReader,
         hand_uid: u64,
         dedup_key: u64,
         cf: &CompiledFilter,
         hand: &pd_model::HandRec,
         players: &[pd_model::PlayerHandRec],
-    ) -> Option<u64> {
+    ) -> ApiResult<Option<u64>> {
+        let need_player_or_dec =
+            cf.has_player_level_filters() || cf.has_decision_stack_filter();
         if let Some(&pid) = self.local_uid_best_pid.get(&hand_uid) {
             if let Some(p) = players.iter().find(|r| r.player_id == pid) {
-                if !cf.has_player_level_filters() || cf.matches_hand(hand, p) {
-                    return Some(pid);
+                if !need_player_or_dec || export_hand_matches_filter(seg, hand, p, cf)? {
+                    return Ok(Some(pid));
                 }
-            } else if !cf.has_player_level_filters() {
-                return Some(pid);
+            } else if !need_player_or_dec {
+                return Ok(Some(pid));
             }
         }
         if dedup_key != 0 {
             if let Some(nicks) = self.cab_by_dedup.get(&dedup_key) {
                 for p in players {
-                    if cf.has_player_level_filters() && !cf.matches_hand(hand, p) {
+                    if need_player_or_dec && !export_hand_matches_filter(seg, hand, p, cf)? {
                         continue;
                     }
                     let pname = db.player_name(p.player_id).map(|(_, n)| n);
@@ -389,12 +412,12 @@ impl VychitkaDbMatcher {
                         )
                         .is_some()
                     }) {
-                        return Some(p.player_id);
+                        return Ok(Some(p.player_id));
                     }
                 }
             }
         }
-        None
+        Ok(None)
     }
 }
 
@@ -536,17 +559,64 @@ fn cabinet_matches_optional_filter(
     true
 }
 
-fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiResult<ExportPlan> {
+fn export_hand_matches_filter(
+    seg: &pd_storage::SegmentReader,
+    hand: &pd_model::HandRec,
+    player: &pd_model::PlayerHandRec,
+    cf: &CompiledFilter,
+) -> ApiResult<bool> {
+    if !cf.matches_hand(hand, player) {
+        return Ok(false);
+    }
+    if cf.has_decision_stack_filter() {
+        let ok = seg.try_with_hand_events(hand, |evs| {
+            pd_stats::hand_matches_decision_stacks(hand, player, evs, cf)
+        })?;
+        if !ok {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn build_export_plan(
+    state: &AppState,
+    req: &ExportHandsFilterRequest,
+    limit: ExportPlanLimit,
+) -> ApiResult<ExportPlan> {
     let mode = ExportSourceMode::parse(req.source_mode.as_deref())?;
     let qf = build_query_filter(req.filter.as_ref())?;
+    let count_only = matches!(limit, ExportPlanLimit::CountOnly);
+    let max_cap = match limit {
+        ExportPlanLimit::Capped(c) => Some(c),
+        ExportPlanLimit::Full | ExportPlanLimit::CountOnly => None,
+    };
 
     if mode == ExportSourceMode::Cabinet {
         let scope_key = cabinet_scope_key_from_state(state, req.vychitka_player.as_deref())?;
+        let label = match req
+            .vychitka_hero_nick
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(nick) => format!("Вычитка · Кабинет ({nick})"),
+            None => "Вычитка · Кабинет".to_string(),
+        };
         let Some(scope) = scope_key else {
-            return Ok(ExportPlan::Cabinet {
-                items: Vec::new(),
-                subject_label: "Вычитка · Кабинет".to_string(),
-                has_vychitka_evals: false,
+            return Ok(if count_only {
+                ExportPlan::CountOnly {
+                    count: 0,
+                    subject_label: "Вычитка · Кабинет".to_string(),
+                    source_mode: mode,
+                    has_vychitka_evals: false,
+                }
+            } else {
+                ExportPlan::Cabinet {
+                    items: Vec::new(),
+                    subject_label: "Вычитка · Кабинет".to_string(),
+                    has_vychitka_evals: false,
+                }
             });
         };
         let zone = normalize_zone_param(req.vychitka_zone.as_deref()).unwrap_or("20");
@@ -556,10 +626,11 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
             .lock()
             .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
         let mut items = Vec::new();
+        let mut count = 0u64;
         let mut offset = 0usize;
         const PAGE: usize = 10_000;
         let mut any_total = 0u64;
-        loop {
+        'cab_loop: loop {
             let (total, rows) = store.list_cabinet_mistakes(
                 &scope,
                 Some(zone),
@@ -580,32 +651,42 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
                 if !cabinet_matches_optional_filter(&rec, &rooms_filter, &qf) {
                     continue;
                 }
-                let ts = if rec.timestamp_utc > 0 {
-                    rec.timestamp_utc
-                } else {
-                    rec.updated_at
-                };
-                items.push(CabinetMatchItem {
-                    remote_hand_id: rec.remote_hand_id,
-                    hero_nick: rec.hero_nick,
-                    timestamp_utc: ts,
-                    raw_text: rec.raw_text,
-                });
+                count += 1;
+                if !count_only {
+                    let ts = if rec.timestamp_utc > 0 {
+                        rec.timestamp_utc
+                    } else {
+                        rec.updated_at
+                    };
+                    items.push(CabinetMatchItem {
+                        remote_hand_id: rec.remote_hand_id,
+                        hero_nick: rec.hero_nick,
+                        timestamp_utc: ts,
+                        raw_text: rec.raw_text,
+                    });
+                }
+                if max_cap.is_some_and(|cap| count >= cap as u64) {
+                    break 'cab_loop;
+                }
             }
             offset += got;
             if got == 0 || (offset as u64) >= total {
                 break;
             }
         }
+        if count_only {
+            return Ok(ExportPlan::CountOnly {
+                count,
+                subject_label: label,
+                source_mode: mode,
+                has_vychitka_evals: any_total > 0,
+            });
+        }
         items.sort_by(|a, b| {
             a.timestamp_utc
                 .cmp(&b.timestamp_utc)
                 .then_with(|| a.remote_hand_id.cmp(&b.remote_hand_id))
         });
-        let label = match req.vychitka_hero_nick.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(nick) => format!("Вычитка · Кабинет ({nick})"),
-            None => "Вычитка · Кабинет".to_string(),
-        };
         return Ok(ExportPlan::Cabinet {
             items,
             subject_label: label,
@@ -630,14 +711,27 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
                 req_uids.len()
             )));
         }
-        let target_pids: Option<HashSet<u64>> = subject
-            .explicit_members()
-            .map(|m| m.into_iter().map(|x| x.player_id).collect());
+        let target_members: Option<HashMap<u64, Vec<pd_stats::AliasMember>>> =
+            subject.explicit_members().map(|members| {
+                let mut by_pid: HashMap<u64, Vec<pd_stats::AliasMember>> =
+                    HashMap::with_capacity(members.len());
+                for m in members {
+                    by_pid.entry(m.player_id).or_default().push(m);
+                }
+                by_pid
+            });
         let cf = qf.compile(&subject);
         let tombstoned = db.tombstoned_uploads();
         let overlays = db.card_overlay_view();
         let mut seen = HashSet::with_capacity(req_uids.len());
-        let mut items = Vec::with_capacity(req_uids.len());
+        let mut items = if count_only {
+            Vec::new()
+        } else {
+            Vec::with_capacity(max_cap.unwrap_or(req_uids.len()).min(req_uids.len()))
+        };
+        let mut count = 0u64;
+        let mut hp_blk_cache = HashMap::new();
+        let mut room_cache: HashMap<u64, u8> = HashMap::new();
         for &uid in req_uids {
             if uid == 0 || !seen.insert(uid) {
                 continue;
@@ -645,30 +739,63 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
             let Some((seg, local_idx, hand)) = find_live_hand_header(&db, tombstoned, uid) else {
                 continue;
             };
+            db.validate_segment_all_player_rooms_and_recs(seg)?;
+            seg.ensure_events_binding_valid()?;
             if !cf.matches_hand_header(&hand) {
                 continue;
             }
+            let mut players = seg.try_hand_players_cached(local_idx, &mut hp_blk_cache)?;
+            for p in &players {
+                db.validate_player_room_cached(
+                    &mut room_cache,
+                    p.player_id,
+                    hand.room_id,
+                    "export_preview",
+                )?;
+            }
             let mut target_pid = None;
-            if target_pids.is_some() || cf.has_player_level_filters() {
-                let mut players = seg.hand_players_ephemeral(local_idx);
+            if target_members.is_some()
+                || cf.has_player_level_filters()
+                || cf.has_decision_stack_filter()
+            {
                 for p in &mut players {
                     overlays.apply(p);
                 }
-                let matched = players.iter().find(|p| {
-                    target_pids
-                        .as_ref()
-                        .is_none_or(|set| set.contains(&p.player_id))
-                        && cf.matches_hand(&hand, p)
-                });
-                let Some(p) = matched else {
+                let mut matched_pid = None;
+                for p in &players {
+                    let member_ok = target_members.as_ref().is_none_or(|by_pid| {
+                        by_pid.get(&p.player_id).is_some_and(|ms| {
+                            ms.iter().any(|m| m.matches_timestamp(hand.timestamp_utc))
+                        })
+                    });
+                    if member_ok && export_hand_matches_filter(seg, &hand, p, &cf)? {
+                        matched_pid = Some(p.player_id);
+                        break;
+                    }
+                }
+                let Some(pid) = matched_pid else {
                     continue;
                 };
-                target_pid = Some(p.player_id);
+                target_pid = Some(pid);
             }
-            items.push(DbMatchItem {
-                hand_uid: uid,
-                target_player_id: target_pid,
-                timestamp_utc: hand.timestamp_utc,
+            count += 1;
+            if !count_only {
+                items.push(DbMatchItem {
+                    hand_uid: uid,
+                    target_player_id: target_pid,
+                    timestamp_utc: hand.timestamp_utc,
+                });
+            }
+            if max_cap.is_some_and(|cap| count >= cap as u64) {
+                break;
+            }
+        }
+        if count_only {
+            return Ok(ExportPlan::CountOnly {
+                count,
+                subject_label,
+                source_mode: mode,
+                has_vychitka_evals,
             });
         }
         items.sort_by(|a, b| {
@@ -689,13 +816,22 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
     // ExportSourceMode::Db
     let cf = qf.compile(&subject);
     if cf.impossible {
-        return Ok(ExportPlan::Db {
-            items: Vec::new(),
-            subject_label,
-            source_mode: mode,
-            has_vychitka_evals,
-            db_path,
-            db_arc: db_arc_for_plan,
+        return Ok(if count_only {
+            ExportPlan::CountOnly {
+                count: 0,
+                subject_label,
+                source_mode: mode,
+                has_vychitka_evals,
+            }
+        } else {
+            ExportPlan::Db {
+                items: Vec::new(),
+                subject_label,
+                source_mode: mode,
+                has_vychitka_evals,
+                db_path,
+                db_arc: db_arc_for_plan,
+            }
         });
     }
 
@@ -707,13 +843,22 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
             .map(|ms| ms.iter().map(|m| m.player_id).collect());
         let matcher = build_vychitka_db_matcher(state, &db, hero_pids.as_deref(), req, zone)?;
         if matcher.is_empty_eval_store() {
-            return Ok(ExportPlan::Db {
-                items: Vec::new(),
-                subject_label,
-                source_mode: mode,
-                has_vychitka_evals,
-                db_path,
-                db_arc: db_arc_for_plan,
+            return Ok(if count_only {
+                ExportPlan::CountOnly {
+                    count: 0,
+                    subject_label,
+                    source_mode: mode,
+                    has_vychitka_evals,
+                }
+            } else {
+                ExportPlan::Db {
+                    items: Vec::new(),
+                    subject_label,
+                    source_mode: mode,
+                    has_vychitka_evals,
+                    db_path,
+                    db_arc: db_arc_for_plan,
+                }
             });
         }
         Some(matcher)
@@ -721,12 +866,22 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
         None
     };
 
+    let track_seen = !count_only || members.as_ref().is_some_and(|m| m.len() > 1);
     let mut seen_uids: HashSet<u64> = HashSet::new();
     let mut items: Vec<DbMatchItem> = Vec::new();
+    let mut count = 0u64;
     let tombstoned = db.tombstoned_uploads();
     let overlays = db.card_overlay_view();
 
     if let Some(member_list) = members {
+        let mut member_rooms: HashMap<u64, Option<u8>> = HashMap::with_capacity(member_list.len());
+        for m in &member_list {
+            if !member_rooms.contains_key(&m.player_id) {
+                member_rooms.insert(m.player_id, db.player_room_id(m.player_id)?);
+            }
+        }
+        let mut hp_blk_cache = HashMap::new();
+        let mut room_cache: HashMap<u64, u8> = HashMap::new();
         let member_names: Vec<(&pd_stats::AliasMember, Option<String>)> = member_list
             .iter()
             .map(|m| {
@@ -735,34 +890,60 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
             })
             .collect();
         let has_tombstones = !tombstoned.is_empty();
-        for seg in db.segments() {
+        'members_seg: for seg in db.segments() {
             let hdr = seg.header();
             if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
                 continue;
             }
+            seg.ensure_csr_integrity()?;
             if !cf.segment_may_match(hdr) {
                 continue;
             }
+            let mut matched_any_member = false;
+            for (m, _) in &member_names {
+                if seg.checked_player_csr_entry(m.player_id)?.is_some() {
+                    matched_any_member = true;
+                }
+            }
+            if !matched_any_member {
+                continue;
+            }
+            db.validate_segment_csr_rooms(seg)?;
+            seg.ensure_events_binding_valid()?;
             let hands = seg.hands();
             for (m, player_name) in &member_names {
-                seg.for_each_player_hand_rec(m.player_id, |raw_rec| {
+                let mut inner_err: Option<ApiError> = None;
+                let mut cap_reached = false;
+                seg.try_for_each_player_hand_rec_while(m.player_id, |raw_rec| {
                     if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                        return;
+                        return Ok(true);
                     }
                     let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                        return;
+                        return Ok(true);
                     };
                     if !m.matches_timestamp(hand.timestamp_utc) {
-                        return;
+                        return Ok(true);
                     }
                     if !cf.matches_hand_non_card(hand, &raw_rec) {
-                        return;
+                        return Ok(true);
                     }
                     let mut rec = raw_rec;
                     if cf.only_with_hole_cards && rec.hole_len == 0 {
                         overlays.apply(&mut rec);
                         if rec.hole_len == 0 {
-                            return;
+                            return Ok(true);
+                        }
+                    }
+                    if cf.has_decision_stack_filter() {
+                        match seg.try_with_hand_events(hand, |evs| {
+                            pd_stats::hand_matches_decision_stacks(hand, &rec, evs, &cf)
+                        }) {
+                            Ok(true) => {}
+                            Ok(false) => return Ok(true),
+                            Err(e) => {
+                                inner_err = Some(e.into());
+                                return Ok(false);
+                            }
                         }
                     }
                     if let Some(ref vm) = vychitka_matcher {
@@ -775,72 +956,185 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
                             player_name.as_deref(),
                             is_hero,
                         ) {
-                            return;
+                            return Ok(true);
                         }
                     }
-                    if seen_uids.insert(hand.hand_uid) {
-                        items.push(DbMatchItem {
-                            hand_uid: hand.hand_uid,
-                            target_player_id: Some(m.player_id),
-                            timestamp_utc: hand.timestamp_utc,
-                        });
+                    let exp_room = member_rooms.get(&m.player_id).copied().flatten();
+                    if exp_room != Some(hand.room_id) {
+                        inner_err = Some(ApiError::internal(format!(
+                            "corrupt/cross-room PlayerHandRec: player_id={} room={:?} hand.room_id={}",
+                            m.player_id, exp_room, hand.room_id
+                        )));
+                        return Ok(false);
                     }
-                });
+                    match seg.try_hand_players_cached(rec.hand_local_idx, &mut hp_blk_cache) {
+                        Ok(hp_recs) => {
+                            for hp in &hp_recs {
+                                if let Err(e) = db.validate_player_room_cached(
+                                    &mut room_cache,
+                                    hp.player_id,
+                                    hand.room_id,
+                                    "export_preview",
+                                ) {
+                                    inner_err = Some(e.into());
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            inner_err = Some(e.into());
+                            return Ok(false);
+                        }
+                    }
+                    if !track_seen || seen_uids.insert(hand.hand_uid) {
+                        count += 1;
+                        if !count_only {
+                            items.push(DbMatchItem {
+                                hand_uid: hand.hand_uid,
+                                target_player_id: Some(m.player_id),
+                                timestamp_utc: hand.timestamp_utc,
+                            });
+                        }
+                        if max_cap.is_some_and(|cap| count >= cap as u64) {
+                            cap_reached = true;
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                })?;
+                if let Some(err) = inner_err {
+                    return Err(err);
+                }
+                if cap_reached {
+                    break 'members_seg;
+                }
             }
         }
     } else {
         let has_tombstones = !tombstoned.is_empty();
-        let need_players = cf.has_player_level_filters() || vychitka_matcher.is_some();
-        for seg in db.segments() {
+        let need_players = cf.has_player_level_filters()
+            || cf.has_decision_stack_filter()
+            || vychitka_matcher.is_some();
+        let mut all_hp_blk_cache = HashMap::new();
+        let mut all_room_cache: HashMap<u64, u8> = HashMap::new();
+        'all_seg: for seg in db.segments() {
             let hdr = seg.header();
             if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
                 continue;
             }
+            seg.ensure_csr_integrity()?;
             if !cf.segment_may_match(hdr) {
                 continue;
             }
-            for (idx, hand) in seg.hands().iter().enumerate() {
+            seg.ensure_legacy_csr_endpoints_valid()?;
+            db.validate_segment_csr_rooms(seg)?;
+            seg.ensure_events_binding_valid()?;
+            let hands = seg.hands();
+            let single_room = hands
+                .first()
+                .map(|h| h.room_id)
+                .filter(|&r| hands.iter().all(|h| h.room_id == r));
+            if !need_players && hands.len() > 2048 {
+                if let Some(_rid) = single_room {
+                    let _ = seg.checked_hand_players_index()?;
+                    seg.ensure_all_player_hands_valid_streaming()?;
+                    for hand in hands {
+                        if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                            continue;
+                        }
+                        if !cf.matches_hand_header(hand) {
+                            continue;
+                        }
+                        if !track_seen || seen_uids.insert(hand.hand_uid) {
+                            count += 1;
+                            if !count_only {
+                                items.push(DbMatchItem {
+                                    hand_uid: hand.hand_uid,
+                                    target_player_id: None,
+                                    timestamp_utc: hand.timestamp_utc,
+                                });
+                            }
+                            if max_cap.is_some_and(|cap| count >= cap as u64) {
+                                break 'all_seg;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            for (idx, hand) in hands.iter().enumerate() {
                 if has_tombstones && tombstoned.contains(&hand.upload_id) {
                     continue;
                 }
                 if !cf.matches_hand_header(hand) {
                     continue;
                 }
+                let mut players = seg.try_hand_players_cached(idx as u32, &mut all_hp_blk_cache)?;
+                for p in &players {
+                    db.validate_player_room_cached(
+                        &mut all_room_cache,
+                        p.player_id,
+                        hand.room_id,
+                        "export_preview",
+                    )?;
+                }
                 let target_pid = if need_players {
-                    let mut players = seg.hand_players_ephemeral(idx as u32);
                     for p in &mut players {
                         overlays.apply(p);
                     }
                     if let Some(ref vm) = vychitka_matcher {
                         let Some(pid) = vm.find_matching_seat_for_hand(
                             &db,
+                            seg,
                             hand.hand_uid,
                             hand.dedup_key,
                             &cf,
                             hand,
                             &players,
-                        ) else {
+                        )? else {
                             continue;
                         };
                         Some(pid)
                     } else {
-                        let Some(p) = players.iter().find(|p| cf.matches_hand(hand, p)) else {
+                        let mut matched_pid = None;
+                        for p in &players {
+                            if export_hand_matches_filter(seg, hand, p, &cf)? {
+                                matched_pid = Some(p.player_id);
+                                break;
+                            }
+                        }
+                        let Some(pid) = matched_pid else {
                             continue;
                         };
-                        Some(p.player_id)
+                        Some(pid)
                     }
                 } else {
                     None
                 };
-                if seen_uids.insert(hand.hand_uid) {
-                    items.push(DbMatchItem {
-                        hand_uid: hand.hand_uid,
-                        target_player_id: target_pid,
-                        timestamp_utc: hand.timestamp_utc,
-                    });
+                if !track_seen || seen_uids.insert(hand.hand_uid) {
+                    count += 1;
+                    if !count_only {
+                        items.push(DbMatchItem {
+                            hand_uid: hand.hand_uid,
+                            target_player_id: target_pid,
+                            timestamp_utc: hand.timestamp_utc,
+                        });
+                    }
+                    if max_cap.is_some_and(|cap| count >= cap as u64) {
+                        break 'all_seg;
+                    }
                 }
             }
         }
+    }
+
+    if count_only {
+        return Ok(ExportPlan::CountOnly {
+            count,
+            subject_label,
+            source_mode: mode,
+            has_vychitka_evals,
+        });
     }
 
     items.sort_by(|a, b| {
@@ -1068,6 +1362,7 @@ where
                 on_progress(&stats);
             }
         }
+        ExportPlan::CountOnly { .. } => {}
     }
 
     match sink {
@@ -1087,7 +1382,23 @@ where
     Ok(stats)
 }
 
-fn validate_export_output_path(raw: &str) -> ApiResult<(PathBuf, PathBuf, File, String)> {
+fn norm_path_cmp(p: &Path) -> String {
+    let cleaned = strip_windows_unc_prefix_str(&p.display().to_string());
+    let norm = cleaned.replace('/', "\\");
+    #[cfg(windows)]
+    {
+        norm.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        norm
+    }
+}
+
+fn validate_export_output_path(
+    raw: &str,
+    active_db_path: Option<&Path>,
+) -> ApiResult<(PathBuf, PathBuf, File, String)> {
     let no_nul = strip_nul(raw);
     let trimmed = no_nul.trim();
     if trimmed.is_empty() {
@@ -1115,6 +1426,27 @@ fn validate_export_output_path(raw: &str) -> ApiResult<(PathBuf, PathBuf, File, 
             parent.display()
         )));
     }
+    let canonical_target = parent
+        .canonicalize()
+        .map(|cp| cp.join(target.file_name().unwrap_or_default()))
+        .unwrap_or_else(|_| target.clone());
+    let inside_pddb = canonical_target.ancestors().any(|anc| {
+        anc.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pddb"))
+    });
+    let inside_active_db = active_db_path.is_some_and(|db_p| {
+        let db_canon = db_p.canonicalize().unwrap_or_else(|_| db_p.to_path_buf());
+        let db_norm = norm_path_cmp(&db_canon);
+        let tgt_norm = norm_path_cmp(&canonical_target);
+        let sep = if cfg!(windows) { '\\' } else { '/' };
+        tgt_norm == db_norm || tgt_norm.starts_with(&format!("{db_norm}{sep}"))
+    });
+    if inside_pddb || inside_active_db {
+        return Err(ApiError::bad_request(
+            "нельзя сохранять экспорт внутрь каталога базы данных (.pddb)",
+        ));
+    }
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1137,20 +1469,63 @@ fn validate_export_output_path(raw: &str) -> ApiResult<(PathBuf, PathBuf, File, 
     Ok((target, tmp_path, file, clean_str))
 }
 
+#[cfg(windows)]
+fn replace_file_atomic_win32(tmp_path: &Path, target: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let src_w: Vec<u16> = tmp_path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(format!(
+            "не удалось сохранить итог в '{}': {err}",
+            target.display()
+        ));
+    }
+    Ok(())
+}
+
 fn finalize_atomic_export_file(tmp_path: &Path, target: &Path) -> Result<u64, String> {
     let bytes = std::fs::metadata(tmp_path).map(|m| m.len()).unwrap_or(0);
     #[cfg(windows)]
-    if target.exists() {
-        std::fs::remove_file(target)
-            .map_err(|e| format!("не удалось перезаписать '{}': {e}", target.display()))?;
+    {
+        replace_file_atomic_win32(tmp_path, target)?;
     }
-    std::fs::rename(tmp_path, target).map_err(|e| {
-        let _ = std::fs::remove_file(tmp_path);
-        format!(
-            "не удалось сохранить итог в '{}': {e}",
-            target.display()
-        )
-    })?;
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp_path, target).map_err(|e| {
+            let _ = std::fs::remove_file(tmp_path);
+            format!(
+                "не удалось сохранить итог в '{}': {e}",
+                target.display()
+            )
+        })?;
+    }
     Ok(bytes)
 }
 
@@ -1162,7 +1537,7 @@ pub async fn preview_hands_export(
     let _ = parse_export_format(req.format.as_deref())?;
     let state_cl = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<ExportHandsPreviewResponse> {
-        let plan = build_export_plan(&state_cl, &req)?;
+        let plan = build_export_plan(&state_cl, &req, ExportPlanLimit::CountOnly)?;
         Ok(plan.preview_dto(MAX_BROWSER_DOWNLOAD_HANDS))
     })
     .await
@@ -1182,13 +1557,16 @@ pub async fn start_hands_export(
         anonymize: req.query.anonymize,
     };
 
+    let active_db = state.active_db().ok().map(|(p, _)| p);
     let (target_path, tmp_path, tmp_file, clean_target_str) =
-        validate_export_output_path(&req.output_path)?;
+        validate_export_output_path(&req.output_path, active_db.as_deref())?;
 
     let state_plan = Arc::clone(&state);
     let query_cl = req.query.clone();
-    let plan = match tokio::task::spawn_blocking(move || build_export_plan(&state_plan, &query_cl))
-        .await
+    let plan = match tokio::task::spawn_blocking(move || {
+        build_export_plan(&state_plan, &query_cl, ExportPlanLimit::Full)
+    })
+    .await
     {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => {
@@ -1338,7 +1716,11 @@ pub async fn download_hands_export(
 
     let state_cl = Arc::clone(&state);
     let (bytes, is_zip) = tokio::task::spawn_blocking(move || -> ApiResult<(Vec<u8>, bool)> {
-        let plan = build_export_plan(&state_cl, &req)?;
+        let plan = build_export_plan(
+            &state_cl,
+            &req,
+            ExportPlanLimit::Capped(MAX_BROWSER_DOWNLOAD_HANDS + 1),
+        )?;
         let n = plan.len();
         if n == 0 {
             return Err(ApiError::bad_request(
@@ -1347,7 +1729,7 @@ pub async fn download_hands_export(
         }
         if n > MAX_BROWSER_DOWNLOAD_HANDS as u64 {
             return Err(ApiError::bad_request(format!(
-                "слишком много раздач для браузерного скачивания: {n} (лимит {MAX_BROWSER_DOWNLOAD_HANDS}). Сузьте фильтры или используйте десктопное приложение."
+                "слишком много раздач для браузерного скачивания: более {MAX_BROWSER_DOWNLOAD_HANDS} (лимит {MAX_BROWSER_DOWNLOAD_HANDS}). Сузьте фильтры или используйте десктопное приложение."
             )));
         }
         let mut cursor = Cursor::new(Vec::<u8>::with_capacity((n as usize).saturating_mul(512).min(64 * 1024 * 1024)));
@@ -1473,6 +1855,327 @@ mod tests {
             m_alias.matches_player_hand(&db, uid, h.dedup_key, hero_pid, Some("Hero"), true),
             "cross-DB alias 'GarryKane' (not seated at table) MUST match Hero"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn p0_08_export_respects_decision_stack_filter_and_p1_03_capped_export_stops_early() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5100_export_plan_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = crate::state::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("cfg.sqlite")).unwrap();
+        let db_path = dir.join("test.pddb");
+        let (_p, db_arc) = state.open_or_create_db(&db_path, true, true).unwrap();
+
+        let mk_hh = |id: u64, eff_chips: u64| {
+            format!(
+                "PokerStars Hand #{id}: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 10:00:{id:02} UTC\n\
+                 Table 'T1' 6-max Seat #1 is the button\n\
+                 Seat 1: Hero (${eff_chips}.00 in chips)\n\
+                 Seat 2: Villain ($100.00 in chips)\n\
+                 Hero: posts small blind $0.50\n\
+                 Villain: posts big blind $1.00\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to Hero [As Ks]\n\
+                 Hero: raises $1.50 to $2.00\n\
+                 Villain: folds\n\
+                 Uncalled bet ($1.00) returned to Hero\n\
+                 Hero collected $2.00 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $2.00 | Rake $0\n"
+            )
+        };
+        let (canonical, q) = crate::importer::process_hand_chunk(
+            vec![mk_hh(1, 8), mk_hh(2, 50), mk_hh(3, 6)],
+            true,
+            1,
+        );
+        assert!(q.is_empty());
+        {
+            let mut db = db_arc.write().unwrap();
+            db.ingest_hands("exp.txt", canonical, vec![]).unwrap();
+        }
+
+        let hero_id = {
+            let db = db_arc.read().unwrap();
+            db.resolve_player_id(pd_model::Room::PokerStars, "Hero").unwrap().unwrap()
+        };
+        let stack_filter = FilterSpec {
+            stack_filters: vec![crate::dto::StackFilterDto {
+                basis: "eff_stack_at_decision".into(),
+                min_bb: None,
+                max_bb: Some(10.0),
+                max_exclusive: false,
+            }],
+            ..Default::default()
+        };
+
+        // P0-08: Both Player subject and AllPlayers honor `eff_at_decision <= 10 bb` -> 2 of 3 hands
+        for subj in [
+            Some(SubjectSpec::Player { player_id: hero_id }),
+            Some(SubjectSpec::All),
+        ] {
+            let req = ExportHandsFilterRequest {
+                source_mode: Some("db".into()),
+                subject: subj,
+                filter: Some(stack_filter.clone()),
+                ..Default::default()
+            };
+            let preview = build_export_plan(&state, &req, ExportPlanLimit::CountOnly).unwrap();
+            assert_eq!(preview.len(), 2, "P0-08 decision-stack filter must yield 2 hands");
+        }
+
+        // P1-03: Capped limit stops cleanly at cap (1)
+        let req_all = ExportHandsFilterRequest {
+            source_mode: Some("db".into()),
+            subject: Some(SubjectSpec::Player { player_id: hero_id }),
+            ..Default::default()
+        };
+        let capped = build_export_plan(&state, &req_all, ExportPlanLimit::Capped(1)).unwrap();
+        assert_eq!(capped.len(), 1);
+
+        // R5-B2-PREVIEW parity: cross-room mismatch in `All` & `Player` fails BOTH preview & download identically
+        fn copy_dir_recursive(src: &Path, dst: &Path) {
+            std::fs::create_dir_all(dst).unwrap();
+            for entry in std::fs::read_dir(src).unwrap().flatten() {
+                let sp = entry.path();
+                let dp = dst.join(entry.file_name());
+                if sp.is_dir() {
+                    copy_dir_recursive(&sp, &dp);
+                } else {
+                    std::fs::copy(&sp, &dp).unwrap();
+                }
+            }
+        }
+        drop(db_arc);
+        let bad_db_path = dir.join("test_bad.pddb");
+        copy_dir_recursive(&db_path, &bad_db_path);
+        let mut seg_dir_opt = None;
+        for entry in std::fs::read_dir(bad_db_path.join("segments")).unwrap().flatten() {
+            if entry.path().join("hands.bin").is_file() {
+                seg_dir_opt = Some(entry.path());
+                break;
+            }
+        }
+        let seg_dir = seg_dir_opt.expect("segment dir");
+        let mut hands_bytes = std::fs::read(seg_dir.join("hands.bin")).unwrap();
+        let rec_sz = std::mem::size_of::<pd_model::HandRec>();
+        assert!(hands_bytes.len() >= rec_sz);
+        unsafe {
+            let mut rec0: pd_model::HandRec = std::ptr::read_unaligned(hands_bytes.as_ptr().cast());
+            rec0.room_id = pd_model::Room::GGPoker as u8;
+            std::ptr::write_unaligned(hands_bytes.as_mut_ptr().cast(), rec0);
+        }
+        std::fs::write(seg_dir.join("hands.bin"), hands_bytes).unwrap();
+        state.set_active_db(&bad_db_path).unwrap();
+        for subj in [
+            Some(SubjectSpec::Player { player_id: hero_id }),
+            Some(SubjectSpec::All),
+        ] {
+            let req_p = ExportHandsFilterRequest {
+                source_mode: Some("db".into()),
+                subject: subj.clone(),
+                ..Default::default()
+            };
+            assert!(
+                build_export_plan(&state, &req_p, ExportPlanLimit::CountOnly).is_err(),
+                "R5-B2-PREVIEW: preview must reject cross-room hand instead of returning 3 while download 500s (subj={subj:?})"
+            );
+            assert!(
+                build_export_plan(&state, &req_p, ExportPlanLimit::Full).is_err(),
+                "R5-B2-PREVIEW: full download plan must also reject cross-room hand (subj={subj:?})"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5100_wave5b_export_room2049_dupe_and_base513_gap_legacy_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5100_exp_b2_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mk_hu = |id: u64, seat3: Option<&str>| {
+            let s3_h = seat3
+                .map(|n| format!("Seat 3: {n} ($100.00 in chips)\n"))
+                .unwrap_or_default();
+            let s3_f = seat3
+                .map(|n| format!("{n}: folds\n"))
+                .unwrap_or_default();
+            format!(
+                "PokerStars Hand #{}: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 11:{:02}:{:02} UTC\n\
+                 Table 'E{id}' 6-max Seat #1 is the button\n\
+                 Seat 1: Alpha ($100.00 in chips)\n\
+                 Seat 2: Bravo ($100.00 in chips)\n\
+                 {s3_h}\
+                 Alpha: posts small blind $0.50\n\
+                 Bravo: posts big blind $1.00\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to Alpha [As Ks]\n\
+                 {s3_f}Alpha: raises $1.50 to $2.00\n\
+                 Bravo: folds\n\
+                 Uncalled bet ($1.00) returned to Alpha\n\
+                 Alpha collected $2.00 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $2.00 | Rake $0\n",
+                900_000 + id,
+                (id / 60) % 60,
+                id % 60
+            )
+        };
+
+        // 1. `room2049-dupe`: All-players export >2048 fast path rejects duplicate seat_no on BOTH preview and download
+        let cfg = crate::state::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("cfg.sqlite")).unwrap();
+        let close_all_dbs = || {
+            let mut mgr = state.db_mgr.write().unwrap();
+            mgr.active_path = None;
+            mgr.databases.clear();
+        };
+        let db2049_path = dir.join("room2049_dupe.pddb");
+        {
+            let (_p, db_arc) = state.open_or_create_db(&db2049_path, true, true).unwrap();
+            let raws: Vec<String> = (1..=2049).map(|i| mk_hu(i, None)).collect();
+            let (canon, q) = crate::importer::process_hand_chunk(raws, true, 1);
+            assert!(q.is_empty());
+            db_arc.write().unwrap().ingest_hands("h2049.txt", canon, vec![]).unwrap();
+        }
+        close_all_dbs();
+
+        let seg_dir = std::fs::read_dir(db2049_path.join("segments"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.join("hands.bin").is_file())
+            .unwrap();
+        {
+            let mut recs = {
+                let seg = pd_storage::SegmentReader::open(&seg_dir).unwrap();
+                seg.read_all_player_hands_ephemeral().unwrap()
+            };
+            let s1_p = recs.iter().find(|r| r.hand_local_idx == 0).unwrap().seat_no;
+            let idx_second = recs
+                .iter()
+                .position(|r| r.hand_local_idx == 0 && r.seat_no != s1_p)
+                .unwrap();
+            recs[idx_second].seat_no = s1_p;
+            let mut zst_out = Vec::new();
+            let mut blks = Vec::new();
+            let mut off = 0u64;
+            for (bi, ch) in recs.chunks(pd_storage::PLAYER_BLOCK_RECS).enumerate() {
+                let comp = pd_storage::segment::compress_block(bytemuck::cast_slice(ch), 1).unwrap();
+                blks.push(pd_storage::segment::PlayerBlockEntry {
+                    first_rec_idx: (bi * pd_storage::PLAYER_BLOCK_RECS) as u64,
+                    rec_count: ch.len() as u32,
+                    compressed_len: comp.len() as u32,
+                    block_offset: off,
+                });
+                off += comp.len() as u64;
+                zst_out.extend_from_slice(&comp);
+            }
+            std::fs::write(seg_dir.join("player_hands.zst"), &zst_out).unwrap();
+            std::fs::write(seg_dir.join("player_blocks.idx"), bytemuck::cast_slice(&blks)).unwrap();
+        }
+        state.set_active_db(&db2049_path).unwrap();
+        let req_all = ExportHandsFilterRequest {
+            source_mode: Some("db".into()),
+            subject: Some(SubjectSpec::All),
+            ..Default::default()
+        };
+        assert!(build_export_plan(&state, &req_all, ExportPlanLimit::CountOnly).is_err());
+        assert!(build_export_plan(&state, &req_all, ExportPlanLimit::Full).is_err());
+        close_all_dbs();
+
+        // 2. `base513-gap-L1H1`: Apreview/Adownload, Ppreview/Pdownload, and Upreview/Udownload all fail closed
+        let db513_path = dir.join("base513_gap.pddb");
+        let (bravo_pid, charlie_pid) = {
+            let (_p, db_arc) = state.open_or_create_db(&db513_path, true, true).unwrap();
+            let (c1, q1) = crate::importer::process_hand_chunk(vec![mk_hu(1, Some("CharlieGap"))], true, 1);
+            assert!(q1.is_empty());
+            let (c2, q2) = crate::importer::process_hand_chunk(
+                (2..=514u64)
+                    .map(|i| {
+                        let s3 = if i <= 4 {
+                            "Delta".to_string()
+                        } else {
+                            format!("O{i}")
+                        };
+                        mk_hu(i, Some(&s3))
+                    })
+                    .collect(),
+                true,
+                2,
+            );
+            assert!(q2.is_empty());
+            let mut db = db_arc.write().unwrap();
+            db.ingest_hands("s1.txt", c1, vec![]).unwrap();
+            db.ingest_hands("s2.txt", c2, vec![]).unwrap();
+            (
+                db.resolve_player_id(pd_model::Room::PokerStars, "Bravo").unwrap().unwrap(),
+                db.resolve_player_id(pd_model::Room::PokerStars, "CharlieGap").unwrap().unwrap(),
+            )
+        };
+        close_all_dbs();
+        let mut sdirs: Vec<_> = std::fs::read_dir(db513_path.join("segments"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("hands.bin").is_file())
+            .collect();
+        sdirs.sort();
+        assert_eq!(sdirs.len(), 2);
+        let s2_dir = &sdirs[1];
+        let mut csr_b = std::fs::read(s2_dir.join("player_csr.idx")).unwrap();
+        let entries: &mut [pd_model::PlayerCsrEntry] = bytemuck::cast_slice_mut(&mut csr_b);
+        assert_eq!(entries.len(), 513);
+        let b_idx = entries.iter().position(|e| e.player_id == bravo_pid).unwrap();
+        entries[b_idx].player_id = charlie_pid;
+        std::fs::write(s2_dir.join("player_csr.idx"), &csr_b).unwrap();
+        std::fs::remove_file(s2_dir.join("csr_integrity.bin")).unwrap();
+
+        state.set_active_db(&db513_path).unwrap();
+        for req in [
+            ExportHandsFilterRequest {
+                source_mode: Some("db".into()),
+                subject: Some(SubjectSpec::All),
+                ..Default::default()
+            },
+            ExportHandsFilterRequest {
+                source_mode: Some("db".into()),
+                subject: Some(SubjectSpec::Player { player_id: bravo_pid }),
+                ..Default::default()
+            },
+            ExportHandsFilterRequest {
+                source_mode: Some("hand_uids".into()),
+                hand_uids: Some(vec![2]),
+                ..Default::default()
+            },
+        ] {
+            assert!(build_export_plan(&state, &req, ExportPlanLimit::CountOnly).is_err());
+            assert!(build_export_plan(&state, &req, ExportPlanLimit::Full).is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

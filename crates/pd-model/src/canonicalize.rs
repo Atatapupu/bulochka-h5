@@ -2,7 +2,7 @@ use crate::binary::{EventV2Rec, HandRec, PlayerHandRec};
 use crate::card::{Card, NO_CARD};
 use crate::event::{ev_flags, ActionKind, Street};
 use crate::hand::{hand_flags, pf_flags, HandAccounting, Position, QuarantineReason, RawParsedHand};
-use crate::room::{compute_hand_dedup_key, GameFormat, Units};
+use crate::room::{compute_hand_dedup_key, GameFormat, Room, Units};
 
 /// Fully verified and enriched canonical hand ready for storage and EV calculation.
 #[derive(Clone, Debug)]
@@ -312,6 +312,8 @@ pub fn canonicalize_and_verify(
     // Track dynamic state across the hand
     let mut stacks: Vec<Units> = raw.seats.iter().map(|s| s.starting_stack.max(0)).collect();
     let mut invested_total: Vec<Units> = vec![0; n];
+    let mut ante_in: Vec<Units> = vec![0; n];
+    let mut dead_blind_in: Vec<Units> = vec![0; n];
     let mut invested_street: Vec<Units> = vec![0; n];
     let mut returned_total: Vec<Units> = vec![0; n];
     let mut collected_total: Vec<Units> = vec![0; n];
@@ -362,7 +364,7 @@ pub fn canonicalize_and_verify(
     let mut street_last_aggr_ev_idx: [Option<usize>; 4] = [None; 4];
 
     let h2n_allin_threshold = (raw.bb_units * 3) / 2; // 1.5 bb exact integer
-    let chip_tolerance = 100.max(raw.bb_units / 100);
+    let chip_tolerance = raw.format.chip_tolerance(raw.bb_units);
 
     let mut out_events: Vec<EventV2Rec> = Vec::with_capacity(raw.events.len());
 
@@ -663,16 +665,29 @@ pub fn canonicalize_and_verify(
                 chips_added = ev.amount.max(0).min(stacks[idx]);
                 stacks[idx] -= chips_added;
                 invested_total[idx] += chips_added;
+                if ev.action == ActionKind::PostAnte {
+                    ante_in[idx] += chips_added;
+                } else {
+                    dead_blind_in[idx] += chips_added;
+                }
                 if chips_added > 0 {
                     participated[idx] = true;
                 }
                 pot += chips_added;
                 effective_amount = chips_added;
-                if (stacks[idx] == 0 && chips_added > 0) || ev.is_allin_marked {
+                if ev.is_allin_marked {
+                    flags |= ev_flags::ROOM_ALLIN_MARKED;
+                }
+                if (stacks[idx] == 0 && chips_added > 0)
+                    || (is_cap_table && ev.is_allin_marked)
+                {
                     is_allin_seat[idx] = true;
                     allin_on_post[idx] = true;
                     allin_street[idx].get_or_insert(current_street);
                     flags |= ev_flags::STRICT_ALLIN | ev_flags::ALLIN_ON_POST;
+                } else if ev.is_allin_marked && stacks[idx] <= h2n_allin_threshold {
+                    allin_on_post[idx] = true;
+                    flags |= ev_flags::ALLIN_ON_POST | ev_flags::H2N_ALLIN_15BB;
                 }
             }
             ActionKind::PostSb | ActionKind::PostBb | ActionKind::PostStraddle | ActionKind::PostAutoAllin => {
@@ -691,11 +706,20 @@ pub fn canonicalize_and_verify(
                     pf_bits[idx] |= pf_flags::POSTED_STRADDLE;
                 }
                 effective_amount = chips_added;
-                if (stacks[idx] == 0 && chips_added > 0) || ev.is_allin_marked {
+                if ev.is_allin_marked {
+                    flags |= ev_flags::ROOM_ALLIN_MARKED;
+                }
+                if (stacks[idx] == 0 && chips_added > 0)
+                    || (ev.action == ActionKind::PostAutoAllin)
+                    || (is_cap_table && ev.is_allin_marked)
+                {
                     is_allin_seat[idx] = true;
                     allin_on_post[idx] = true;
                     allin_street[idx].get_or_insert(current_street);
                     flags |= ev_flags::STRICT_ALLIN | ev_flags::ALLIN_ON_POST;
+                } else if ev.is_allin_marked && stacks[idx] <= h2n_allin_threshold {
+                    allin_on_post[idx] = true;
+                    flags |= ev_flags::ALLIN_ON_POST | ev_flags::H2N_ALLIN_15BB;
                 }
             }
             ActionKind::Fold => {
@@ -789,20 +813,32 @@ pub fn canonicalize_and_verify(
                 }
                 acted_at_bet[idx] = Some(current_bet);
                 flags |= ev_flags::IS_VOLUNTARY;
-                if stacks[idx] == 0 || ev.is_allin_marked {
-                    if !is_cap_table && ev.is_allin_marked && stacks[idx] > raw.bb_units.max(100) * 2
-                    {
+                let coinpoker_quirk = raw.room == Room::CoinPoker
+                    && ev.is_allin_marked
+                    && stacks[idx] <= raw.bb_units.max(100) * 2;
+                if ev.is_allin_marked {
+                    flags |= ev_flags::ROOM_ALLIN_MARKED;
+                    if !is_cap_table && !coinpoker_quirk && stacks[idx] > h2n_allin_threshold {
                         return Err(QuarantineReason::InvalidAction(format!(
-                            "corrupted starting stack: seat {} marked all-in on call with {} units remaining",
+                            "corrupted starting stack: seat {} marked all-in on call with {} units remaining (>1.5bb)",
                             raw.seats[idx].seat_no, stacks[idx]
                         )));
                     }
+                }
+                if stacks[idx] == 0 || (is_cap_table && ev.is_allin_marked) {
                     is_allin_seat[idx] = true;
                     allin_street[idx].get_or_insert(current_street);
                     pf_bits[idx] |= pf_flags::HAD_ALLIN;
                     flags |= ev_flags::STRICT_ALLIN | ev_flags::H2N_ALLIN_15BB;
-                } else if stacks[idx] <= h2n_allin_threshold {
-                    flags |= ev_flags::H2N_ALLIN_15BB;
+                } else {
+                    if stacks[idx] <= h2n_allin_threshold {
+                        flags |= ev_flags::H2N_ALLIN_15BB;
+                    }
+                    if coinpoker_quirk || (ev.is_allin_marked && stacks[idx] <= chip_tolerance) {
+                        is_allin_seat[idx] = true;
+                        allin_street[idx].get_or_insert(current_street);
+                        pf_bits[idx] |= pf_flags::HAD_ALLIN;
+                    }
                 }
             }
             ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn => {
@@ -873,21 +909,33 @@ pub fn canonicalize_and_verify(
                 }
                 flags |= ev_flags::IS_VOLUNTARY;
 
-                let is_strict_ai = stacks[idx] == 0 || ev.is_allin_marked;
-                if is_strict_ai {
-                    if !is_cap_table && ev.is_allin_marked && stacks[idx] > raw.bb_units.max(100) * 2
-                    {
+                let coinpoker_quirk = raw.room == Room::CoinPoker
+                    && ev.is_allin_marked
+                    && stacks[idx] <= raw.bb_units.max(100) * 2;
+                if ev.is_allin_marked {
+                    flags |= ev_flags::ROOM_ALLIN_MARKED;
+                    if !is_cap_table && !coinpoker_quirk && stacks[idx] > h2n_allin_threshold {
                         return Err(QuarantineReason::InvalidAction(format!(
-                            "corrupted starting stack: seat {} marked all-in on bet/raise with {} units remaining",
+                            "corrupted starting stack: seat {} marked all-in on bet/raise with {} units remaining (>1.5bb)",
                             raw.seats[idx].seat_no, stacks[idx]
                         )));
                     }
+                }
+                let is_strict_ai = stacks[idx] == 0 || (is_cap_table && ev.is_allin_marked);
+                if is_strict_ai {
                     is_allin_seat[idx] = true;
                     allin_street[idx].get_or_insert(current_street);
                     pf_bits[idx] |= pf_flags::HAD_ALLIN;
                     flags |= ev_flags::STRICT_ALLIN | ev_flags::H2N_ALLIN_15BB;
-                } else if stacks[idx] <= h2n_allin_threshold {
-                    flags |= ev_flags::H2N_ALLIN_15BB;
+                } else {
+                    if stacks[idx] <= h2n_allin_threshold {
+                        flags |= ev_flags::H2N_ALLIN_15BB;
+                    }
+                    if coinpoker_quirk || (ev.is_allin_marked && stacks[idx] <= chip_tolerance) {
+                        is_allin_seat[idx] = true;
+                        allin_street[idx].get_or_insert(current_street);
+                        pf_bits[idx] |= pf_flags::HAD_ALLIN;
+                    }
                 }
                 if new_street_bet >= max_other_behind_total && max_other_behind_total > 0 {
                     flags |= ev_flags::EFFECTIVE_ALLIN;
@@ -1104,7 +1152,18 @@ pub fn canonicalize_and_verify(
         }
     }
 
-    // Strict chip conservation accounting check
+    if raw.rake_units < 0
+        || raw.splash_fee_units < 0
+        || raw.jackpot_units < 0
+        || raw.splash_dropped_units < 0
+    {
+        return Err(QuarantineReason::InvalidAction(format!(
+            "negative fee/splash amount (rake={}, splash_fee={}, jackpot={}, splash_dropped={})",
+            raw.rake_units, raw.splash_fee_units, raw.jackpot_units, raw.splash_dropped_units
+        )));
+    }
+
+    // Strict chip conservation & payout-layer entitlement verification
     let total_put_in: Units = invested_total.iter().sum();
     let total_returned: Units = returned_total.iter().sum();
     let total_collected: Units = collected_total.iter().sum();
@@ -1116,12 +1175,86 @@ pub fn canonicalize_and_verify(
         - raw.jackpot_units
         - raw.cashout_fee_units;
 
-    // Allow <= 1 cent (100 units) for minor split-pot odd-cent rounding; quarantine anything larger.
-    if imbalance_units.abs() > chip_tolerance {
+    let fees_total = raw.rake_units + raw.splash_fee_units + raw.jackpot_units;
+    let is_single_board_non_cashout = !raw.is_rit
+        && !raw.is_two_boards
+        && raw.boards.num_boards <= 1
+        && raw.cashout_fee_units == 0
+        && !raw.events.iter().any(|e| e.action == ActionKind::CashOut);
+    let exact_layers = if is_single_board_non_cashout {
+        let mut folded_mask = 0u32;
+        let mut live_in = vec![0 as Units; n];
+        for i in 0..n.min(32) {
+            if folded[i] {
+                folded_mask |= 1u32 << i;
+            }
+            live_in[i] =
+                (invested_total[i] - returned_total[i] - ante_in[i] - dead_blind_in[i]).max(0);
+        }
+        crate::pot_layers::compute_exact_pot_layers(
+            n.min(32),
+            &ante_in,
+            &dead_blind_in,
+            &live_in,
+            folded_mask,
+        )
+    } else {
+        Vec::new()
+    };
+
+    let winners_collected: Vec<Units> = collected_total.iter().copied().filter(|&c| c > 0).collect();
+    let winners_count = winners_collected.len();
+    let has_split_pot = match raw_text_collect_has_same_pot_split(&raw.raw_text) {
+        Some((explicit_split, has_untagged)) => {
+            explicit_split
+                || (has_untagged
+                    && winners_count >= 2
+                    && (!is_single_board_non_cashout
+                        || crate::pot_layers::untagged_collects_indicate_split(
+                            &exact_layers,
+                            &winners_collected,
+                            fees_total,
+                            raw.splash_dropped_units,
+                            chip_tolerance,
+                        )))
+        }
+        None => {
+            winners_count >= 2
+                && (!is_single_board_non_cashout
+                    || crate::pot_layers::untagged_collects_indicate_split(
+                        &exact_layers,
+                        &winners_collected,
+                        fees_total,
+                        raw.splash_dropped_units,
+                        chip_tolerance,
+                    ))
+        }
+    };
+    let allow_rounding = (has_split_pot && fees_total > 0)
+        || raw.is_rit
+        || raw.is_two_boards
+        || raw.boards.num_boards > 1
+        || raw.cashout_fee_units > 0
+        || raw.splash_dropped_units > 0;
+    let effective_chip_tol = if allow_rounding { chip_tolerance } else { 0 };
+    if imbalance_units.abs() > effective_chip_tol {
         return Err(QuarantineReason::ChipImbalance {
             imbalance_units,
             bb_units: raw.bb_units,
         });
+    }
+    if is_single_board_non_cashout && !exact_layers.is_empty() {
+        if let Err(excess) = crate::pot_layers::check_payout_allocation_feasible(
+            &exact_layers,
+            &collected_total,
+            raw.splash_dropped_units,
+            effective_chip_tol,
+        ) {
+            return Err(QuarantineReason::ChipImbalance {
+                imbalance_units: excess,
+                bb_units: raw.bb_units,
+            });
+        }
     }
 
     let accounting = HandAccounting {
@@ -1344,5 +1477,65 @@ fn record_decision_opportunities(
             }
         }
         _ => {}
+    }
+}
+
+/// Inspects raw hand text `" collected ... from ..."` lines and returns
+/// `Some((explicit_same_pot_split, saw_untagged))` when collect lines are present.
+fn raw_text_collect_has_same_pot_split(raw_text: &str) -> Option<(bool, bool)> {
+    if raw_text.is_empty() {
+        return None;
+    }
+    let mut buckets: Vec<((u8, u16), &str)> = Vec::new();
+    let mut saw_collect = false;
+    let mut explicit_split = false;
+    let mut saw_untagged = false;
+    for raw_line in raw_text.lines() {
+        let l = raw_line.trim_end();
+        if l == "*** SUMMARY ***" {
+            break;
+        }
+        let Some(col_pos) = l.find(" collected ") else {
+            continue;
+        };
+        let actor = l[..col_pos].trim_end();
+        let tail = &l[col_pos + " collected ".len()..];
+        let Some(from_pos) = tail.find(" from ") else {
+            continue;
+        };
+        saw_collect = true;
+        let low = tail[from_pos + " from ".len()..].to_ascii_lowercase();
+        let is_side = low.contains("side pot");
+        let bidx: u8 = if low.contains("board 3") || (!is_side && low.contains("pot-3")) {
+            2
+        } else if low.contains("board 2") || (!is_side && low.contains("pot-2")) {
+            1
+        } else {
+            0
+        };
+        if is_side || low.contains("main pot") {
+            let pot_key: u16 = if is_side {
+                let after = low.find("side pot").map(|i| &low[i + "side pot".len()..]).unwrap_or("");
+                let trimmed = after.trim_start_matches(|c: char| matches!(c, '-' | '(' | ' '));
+                let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+                100 + digits.parse::<u16>().ok().filter(|&n| n > 0).unwrap_or(1)
+            } else {
+                1
+            };
+            if let Some((_, first_actor)) = buckets.iter().find(|&&(k, _)| k == (bidx, pot_key)) {
+                if *first_actor != actor {
+                    explicit_split = true;
+                }
+            } else {
+                buckets.push(((bidx, pot_key), actor));
+            }
+        } else {
+            saw_untagged = true;
+        }
+    }
+    if saw_collect {
+        Some((explicit_split, saw_untagged))
+    } else {
+        None
     }
 }

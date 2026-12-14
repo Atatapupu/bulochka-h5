@@ -211,7 +211,7 @@ export const RangeMatrix13x13: React.FC<RangeMatrix13x13Props> = ({
 }) => {
   const { tr } = useI18n();
   const { theme } = useTheme();
-  const [displayMode, setDisplayMode] = useState<MatrixDisplayMode>('pct');
+  const [displayMode, setDisplayMode] = useState<MatrixDisplayMode>('hands');
   const [hovered, setHovered] = useState<ComputedMatrixCell | null>(null);
   const [copyMenuOpen, setCopyMenuOpen] = useState(false);
   const [copiedFeedback, setCopiedFeedback] = useState<string | null>(null);
@@ -603,17 +603,6 @@ export const RangeMatrix13x13: React.FC<RangeMatrix13x13Props> = ({
           >
             <button
               type="button"
-              aria-pressed={displayMode === 'pct'}
-              onClick={() => setDisplayMode('pct')}
-              title={tr(
-                'Присутствие руки в % относительно самой частой руки (с учётом 6 / 4 / 12 комб)',
-                'Hand presence % normalized to the most frequent hand per combo (6 / 4 / 12 combos)'
-              )}
-            >
-              %
-            </button>
-            <button
-              type="button"
               aria-pressed={displayMode === 'hands'}
               onClick={() => setDisplayMode('hands')}
               title={tr(
@@ -622,6 +611,17 @@ export const RangeMatrix13x13: React.FC<RangeMatrix13x13Props> = ({
               )}
             >
               {tr('Руки', 'Hands')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={displayMode === 'pct'}
+              onClick={() => setDisplayMode('pct')}
+              title={tr(
+                'Вес руки в диапазоне (%) относительно самой частой руки с учётом 6 / 4 / 12 комб (не частота действия)',
+                'Range density weight (%) normalized to the most frequent hand per 6 / 4 / 12 combos (not action frequency)'
+              )}
+            >
+              {tr('Вес %', 'Weight %')}
             </button>
             <button
               type="button"

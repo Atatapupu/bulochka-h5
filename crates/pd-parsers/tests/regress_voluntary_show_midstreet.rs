@@ -307,6 +307,8 @@ Hero: checks
 Hero: shows [Ah Kd]
 Villain: mucks hand
 Hero collected $4.75 from pot
+*** SUMMARY ***
+Total pot $5.00 | Rake $0.25
 ";
     let mut raw = parse_hand_auto(corrupt).expect("parse base corrupt hand");
     // Append a bogus Turn betting action AFTER Showdown Collect

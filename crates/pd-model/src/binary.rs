@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 
 /// Fixed-size `#[repr(C)]` binary record stored in `segments/seg_XXXXXX/hands.bin` (`mmap`-ready).
-/// Size: 128 bytes, naturally aligned to 8 bytes.
+/// Size: 136 bytes, naturally aligned to 8 bytes.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct HandRec {

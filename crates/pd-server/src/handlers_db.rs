@@ -25,6 +25,8 @@ pub struct HealthResponse {
     pub version: &'static str,
     pub active_db_path: Option<String>,
     pub active_db_hands: u64,
+    #[serde(default)]
+    pub active_db_uuid: Option<String>,
     pub active_db_snapshot_sig: Option<String>,
     pub uptime_secs: u64,
     pub opening_db_path: Option<String>,
@@ -39,36 +41,39 @@ pub struct HealthResponse {
 pub async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<HealthResponse>> {
     let uptime_secs = state.started_at.elapsed().as_secs();
     let active = state.active_db().ok();
-    let (active_db_path, active_db_hands, active_db_snapshot_sig) = match active {
+    let (active_db_path, active_db_hands, active_db_uuid, active_db_snapshot_sig) = match active {
         Some((p, db_arc)) => {
             let p_cl = p.clone();
             let st_cl = state.clone();
-            let (hands, sig) = tokio::task::spawn_blocking(move || {
+            let (hands, uuid, sig) = tokio::task::spawn_blocking(move || {
                 // Non-blocking try_read + O(S) header sum (zero SQLite, zero FS walk) so /api/health
                 // ALWAYS responds in < 1 ms and never flashes `0` during a brief write lock!
                 if let Ok(db) = db_arc.try_read() {
                     let h = db.fast_live_hand_count();
+                    let u = db.db_uuid().to_string();
                     let s = st_cl
                         .get_cached_db_sig(&p_cl)
                         .unwrap_or_else(|| db.db_snapshot_sig());
                     st_cl.update_cached_db_meta(&p_cl, h, Some(s.clone()));
-                    (h, Some(s))
+                    (h, Some(u), Some(s))
                 } else {
                     (
                         st_cl.get_cached_db_hands(&p_cl),
+                        None,
                         st_cl.get_cached_db_sig(&p_cl),
                     )
                 }
             })
             .await
-            .unwrap_or((0, None));
+            .unwrap_or((0, None, None));
             (
                 Some(strip_windows_unc_prefix_str(&p.display().to_string())),
                 hands,
+                uuid,
                 sig,
             )
         }
-        None => (None, 0, None),
+        None => (None, 0, None, None),
     };
 
     let (opening_db_path, opening_segments_done, opening_segments_total, opening_db_error) = state
@@ -102,6 +107,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Health
         version: env!("H2N5_APP_VERSION"),
         active_db_path,
         active_db_hands,
+        active_db_uuid,
         active_db_snapshot_sig,
         uptime_secs,
         opening_db_path,
@@ -150,6 +156,8 @@ pub struct DatabaseInfoDto {
     pub max_timestamp_utc: Option<i64>,
     pub disk_bytes: u64,
     pub bytes_per_hand: Option<f64>,
+    #[serde(default)]
+    pub db_uuid: String,
     pub db_snapshot_sig: String,
     pub game_types: Vec<GameTypeCountDto>,
     pub game_formats: Vec<GameFormatCountDto>,
@@ -284,6 +292,7 @@ fn summarize_db(db: &Database, path: &Path, is_active: bool) -> ApiResult<Databa
         max_timestamp_utc: s.max_timestamp_utc,
         disk_bytes: s.disk_bytes,
         bytes_per_hand,
+        db_uuid: db.db_uuid().to_string(),
         db_snapshot_sig: db.db_snapshot_sig(),
         game_types,
         game_formats,
@@ -375,6 +384,7 @@ fn summarize_lightweight_db(
         max_timestamp_utc: s.max_timestamp_utc,
         disk_bytes: s.disk_bytes,
         bytes_per_hand,
+        db_uuid: lw.db_uuid,
         db_snapshot_sig: lw.db_snapshot_sig,
         game_types,
         game_formats,
@@ -384,7 +394,7 @@ fn summarize_lightweight_db(
     }
 }
 
-pub(crate) const DB_SUMMARY_CACHE_SCHEMA_V: u32 = 2;
+pub(crate) const DB_SUMMARY_CACHE_SCHEMA_V: u32 = 4;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PersistedDbSummaryEntry {
@@ -406,6 +416,8 @@ pub(crate) struct PersistedDbSummaryEntry {
     pub max_timestamp_utc: Option<i64>,
     pub disk_bytes: u64,
     pub bytes_per_hand: Option<f64>,
+    #[serde(default)]
+    pub db_uuid: String,
     pub db_snapshot_sig: String,
     pub game_types: Vec<(String, u64)>,
     pub game_formats: Vec<(String, u64)>,
@@ -464,6 +476,7 @@ impl PersistedDbSummaryEntry {
             max_timestamp_utc: d.max_timestamp_utc,
             disk_bytes: d.disk_bytes,
             bytes_per_hand: d.bytes_per_hand,
+            db_uuid: d.db_uuid.clone(),
             db_snapshot_sig: d.db_snapshot_sig.clone(),
             game_types: d
                 .game_types
@@ -501,6 +514,7 @@ impl PersistedDbSummaryEntry {
             max_timestamp_utc: self.max_timestamp_utc,
             disk_bytes: self.disk_bytes,
             bytes_per_hand: self.bytes_per_hand,
+            db_uuid: self.db_uuid.clone(),
             db_snapshot_sig: self.db_snapshot_sig.clone(),
             game_types: self
                 .game_types
@@ -564,7 +578,7 @@ fn patch_persisted_db_summaries(
     }
 }
 
-const INSTANT_SUMMARY_MAX_SEGMENTS: usize = 8;
+const INSTANT_SUMMARY_MAX_SEGMENTS: usize = 32;
 
 fn make_manifest_stub_dto(
     p: &Path,
@@ -590,6 +604,7 @@ fn make_manifest_stub_dto(
         max_timestamp_utc: None,
         disk_bytes: 0,
         bytes_per_hand: None,
+        db_uuid: String::new(),
         db_snapshot_sig: String::new(),
         game_types: Vec::new(),
         game_formats: Vec::new(),
@@ -849,6 +864,9 @@ pub async fn list_databases(
                     e.schema_v != DB_SUMMARY_CACHE_SCHEMA_V
                         || e.stamp != stamp
                         || e.total_hands != dto.total_hands
+                        || e.card_overlays_live != dto.card_overlays_live
+                        || e.db_snapshot_sig != dto.db_snapshot_sig
+                        || e.db_uuid != dto.db_uuid
                         || e.summary_dirty != dto.summary_dirty
                         || e.needs_formats_backfill != dto.needs_formats_backfill
                 }) {
@@ -889,27 +907,55 @@ pub async fn list_databases(
                     continue;
                 }
                 if let Some(entry) = persisted_cache.get(&key).cloned() {
-                    let mut dto = entry.to_dto();
-                    if entry.stamp == stamp && entry.schema_v < DB_SUMMARY_CACHE_SCHEMA_V {
+                    if entry.schema_v < DB_SUMMARY_CACHE_SCHEMA_V {
                         if let Ok(meta) = Database::peek_manifest_meta(p) {
-                            if meta.header_backfill_version
-                                >= pd_storage::CURRENT_HEADER_BACKFILL_VERSION
-                            {
-                                dto.needs_formats_backfill = false;
-                                state_cl.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
-                                persisted_upserts.push((
-                                    key.clone(),
-                                    PersistedDbSummaryEntry::from_dto(stamp, &dto),
-                                ));
-                                by_key.insert(key, dto);
-                                continue;
+                            let failed = state_cl.is_inactive_db_failed_cached(p, stamp);
+                            if meta.active_segments <= INSTANT_SUMMARY_MAX_SEGMENTS && !failed {
+                                if let Ok(lw) = Database::read_lightweight_summary(p) {
+                                    let fresh_stamp = db_dir_stamp(p);
+                                    let fresh_dto = summarize_lightweight_db(lw, p, false);
+                                    if fresh_stamp == stamp {
+                                        state_cl.cache_inactive_db_summary(
+                                            p.clone(),
+                                            fresh_stamp,
+                                            fresh_dto.clone(),
+                                        );
+                                        persisted_upserts.push((
+                                            key.clone(),
+                                            PersistedDbSummaryEntry::from_dto(fresh_stamp, &fresh_dto),
+                                        ));
+                                    }
+                                    by_key.insert(key, fresh_dto);
+                                    continue;
+                                }
                             }
+                            let loading = !failed;
+                            if loading {
+                                stale_for_bg_refresh.push((p.clone(), stamp));
+                            }
+                            by_key.insert(key, make_manifest_stub_dto(p, &meta, loading));
+                            continue;
                         }
+                        // Unreadable/corrupt manifest under incompatible schema: fail closed without leaking stale v<4 fields.
+                        let loading = !state_cl.is_inactive_db_failed_cached(p, stamp);
+                        if loading {
+                            stale_for_bg_refresh.push((p.clone(), stamp));
+                        }
+                        let zero_meta = pd_storage::ManifestQuickMeta {
+                            format_version: entry.format_version,
+                            active_segments: entry.active_segments,
+                            summary_dirty: entry.summary_dirty,
+                            header_backfill_version: 0,
+                        };
+                        by_key.insert(key, make_manifest_stub_dto(p, &zero_meta, loading));
+                        continue;
                     }
-                    by_key.insert(key, dto);
+                    let mut dto = entry.to_dto();
                     if !state_cl.is_inactive_db_failed_cached(p, stamp) {
+                        dto.summary_loading = true;
                         stale_for_bg_refresh.push((p.clone(), stamp));
                     }
+                    by_key.insert(key, dto);
                     continue;
                 }
                 if let Ok(meta) = Database::peek_manifest_meta(p) {
@@ -1026,7 +1072,15 @@ pub async fn open_or_create_database(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        summarize_db(&db, &norm, is_active)
+        let dto = summarize_db(&db, &norm, is_active)?;
+        let key = db_path_key(&norm);
+        let stamp = db_dir_stamp(&norm);
+        patch_persisted_db_summaries(
+            &state_cl,
+            &[(key, PersistedDbSummaryEntry::from_dto(stamp, &dto))],
+            &[],
+        );
+        Ok(dto)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1055,7 +1109,15 @@ pub async fn set_active_database(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        summarize_db(&db, &norm, true)
+        let dto = summarize_db(&db, &norm, true)?;
+        let key = db_path_key(&norm);
+        let stamp = db_dir_stamp(&norm);
+        patch_persisted_db_summaries(
+            &state_cl,
+            &[(key, PersistedDbSummaryEntry::from_dto(stamp, &dto))],
+            &[],
+        );
+        Ok(dto)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1837,6 +1899,12 @@ pub struct ImportResponse {
     pub db_size_bytes: u64,
     #[serde(default)]
     pub summaries_imported: usize,
+    #[serde(default)]
+    pub files_scanned: u64,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub no_hands_recognised: Option<String>,
 }
 
 /// Synchronous streaming import using the exact same 50,000-hand chunked streaming engine
@@ -1883,17 +1951,60 @@ pub async fn import_hands(
             (id, Arc::new(prefilter), known)
         };
 
-        struct NoopObs;
-        impl ImportLiveObserver for NoopObs {
+        struct SyncImportObs {
+            files_scanned: AtomicU64,
+            warnings: std::sync::Mutex<Vec<String>>,
+            no_hands_recognised: std::sync::Mutex<Option<String>>,
+        }
+        impl SyncImportObs {
+            fn new() -> Self {
+                Self {
+                    files_scanned: AtomicU64::new(0),
+                    warnings: std::sync::Mutex::new(Vec::new()),
+                    no_hands_recognised: std::sync::Mutex::new(None),
+                }
+            }
+            fn push_warning(&self, msg: String) {
+                if let Ok(mut w) = self.warnings.lock() {
+                    if w.len() < 50 && !w.iter().any(|existing| existing == &msg) {
+                        w.push(msg);
+                    }
+                }
+            }
+        }
+        impl ImportLiveObserver for SyncImportObs {
             fn on_phase(&self, _: &str, _: Option<&str>) {}
-            fn on_discovered(&self, _: u64, _: u64) {}
+            fn on_discovered(&self, files_total: u64, _: u64) {
+                self.files_scanned.fetch_max(files_total, Ordering::Relaxed);
+            }
             fn on_file_started(&self, _: &str) {}
-            fn on_file_finished(&self, _: u64) {}
-            fn on_warning(&self, _: String) {}
+            fn on_file_finished(&self, files_done: u64) {
+                self.files_scanned.fetch_max(files_done, Ordering::Relaxed);
+            }
+            fn on_warning(&self, msg: String) {
+                self.push_warning(msg);
+            }
+            fn on_no_hands_recognised(&self, msg: &str) {
+                if let Ok(mut g) = self.no_hands_recognised.lock() {
+                    if g.is_none() {
+                        *g = Some(msg.to_string());
+                    }
+                }
+            }
+            fn on_archive_entry_failed(&self, msg: &str) {
+                self.push_warning(msg.to_string());
+            }
+            fn on_entry_error(&self, source: &str, msg: &str) {
+                if source.is_empty() {
+                    self.push_warning(msg.to_string());
+                } else {
+                    self.push_warning(format!("{source}: {msg}"));
+                }
+            }
         }
 
-        let noop_obs = NoopObs;
-        let obs = crate::importer::SummaryCollector::new(&noop_obs);
+        let sync_obs = SyncImportObs::new();
+        let obs = crate::importer::SummaryCollector::new(&sync_obs);
         let cancel = Arc::new(AtomicBool::new(false));
         let bytes_counter = Arc::new(AtomicU64::new(0));
         let tmp_guard = DbImportTmpGuard::for_db(&db_path);
@@ -1979,6 +2090,18 @@ pub async fn import_hands(
         };
         let db_size_bytes = dir_size_bytes(&db_path);
 
+        let files_scanned = sync_obs.files_scanned.load(Ordering::Relaxed);
+        let warnings = sync_obs
+            .warnings
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let no_hands_recognised = sync_obs
+            .no_hands_recognised
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+
         Ok(ImportResponse {
             upload_id: receipt.upload_id,
             segment_id: receipt.segment_id,
@@ -1995,6 +2118,9 @@ pub async fn import_hands(
             hands_per_sec,
             db_size_bytes,
             summaries_imported,
+            files_scanned,
+            warnings,
+            no_hands_recognised,
         })
     })
     .await

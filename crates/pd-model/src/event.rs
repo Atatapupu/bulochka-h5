@@ -136,6 +136,9 @@ pub mod ev_flags {
     pub const FACING_ALLIN: u32 = 1 << 16;
     pub const SYNTHESIZED_FOLD: u32 = 1 << 17;
     pub const ALLIN_ON_POST: u32 = 1 << 18;
+    /// Set whenever the room's raw hand history text explicitly marked the action as all-in
+    /// (independent of strict `remaining_stack == 0` and H2N `<= 1.5 bb`).
+    pub const ROOM_ALLIN_MARKED: u32 = 1 << 19;
 }
 
 /// Raw action emitted by a room parser before canonical enrichment.

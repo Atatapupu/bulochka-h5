@@ -55,7 +55,7 @@ pub async fn stats_catalog(
 ) -> ApiResult<Json<StatsCatalogResponse>> {
     let resp = tokio::task::spawn_blocking(move || -> StatsCatalogResponse {
         let reg = state.build_registry_with_custom_stats();
-        // Expose ONLY the 17 minimal core built-in stats + user's saved custom stats
+        // Expose ONLY the 53 core built-in stats + user's saved custom stats
         // (internal legacy/AntiFraud aliases remain resolvable in `default_registry` for saved popups/AntiFraud).
         let custom_ids: std::collections::HashSet<String> = state
             .global_config
@@ -436,7 +436,7 @@ fn action_kind_slug(a: ActionKind) -> &'static str {
     }
 }
 
-fn enrich_drilldown_entry(db: &Database, e: DrilldownEntry) -> DrilldownHandDto {
+fn enrich_drilldown_entry(db: &Database, e: DrilldownEntry) -> ApiResult<DrilldownHandDto> {
     let player_name = db
         .player_name_owned(e.player_id)
         .map(|(_, n)| n)
@@ -451,7 +451,7 @@ fn enrich_drilldown_entry(db: &Database, e: DrilldownEntry) -> DrilldownHandDto 
     }
 
     // Read board cards + compact H2N3 one-line action timeline via O(1) segment lookup & bounded-LRU
-    // event reader (`with_hand_events` — ZERO permanent OnceLock RAM pinning at 500M scale!)
+    // event reader (`try_with_hand_events` — ZERO permanent OnceLock RAM pinning at 500M scale!)
     let mut board_cards = Vec::new();
     let mut timeline = Vec::new();
     if let Some(seg) = db.segment_by_id(e.segment_id) {
@@ -464,13 +464,13 @@ fn enrich_drilldown_entry(db: &Database, e: DrilldownEntry) -> DrilldownHandDto 
                 }
             }
             let bc_ref = &board_cards;
-            timeline = seg.with_hand_events(h, |events| {
+            timeline = seg.try_with_hand_events(h, |events| {
                 build_hand_strip_timeline(h, events, e.seat_idx, bc_ref)
-            });
+            })?;
         }
     }
 
-    DrilldownHandDto {
+    Ok(DrilldownHandDto {
         hand_uid: e.hand_uid,
         player_id: e.player_id,
         player_name,
@@ -489,7 +489,7 @@ fn enrich_drilldown_entry(db: &Database, e: DrilldownEntry) -> DrilldownHandDto 
         ev_from_node_bb: e.ev_from_node_bb,
         is_action: e.is_action,
         timeline,
-    }
+    })
 }
 
 // ============================================================================
@@ -1246,7 +1246,7 @@ pub async fn inspect_stat(
                 .hands
                 .into_iter()
                 .map(|e| enrich_drilldown_entry(&db, e))
-                .collect();
+                .collect::<ApiResult<Vec<_>>>()?;
             let hands_only_scope = match registry.get(&resolved_stat_id) {
                 Some(StatDef::Plain(p)) => stat_scope_slug(p.scope),
                 Some(StatDef::Expression(_)) => "expression",
@@ -1634,7 +1634,7 @@ pub async fn inspect_stat(
             .hands
             .into_iter()
             .map(|e| enrich_drilldown_entry(&db, e))
-            .collect();
+            .collect::<ApiResult<Vec<_>>>()?;
 
         let postflop_diagram_dto = build_postflop_diagram_dto(&dist.postflop_diagram);
 
@@ -1846,12 +1846,12 @@ pub async fn preview_stat(
                     .hands
                     .into_iter()
                     .map(|e| enrich_drilldown_entry(&db, e))
-                    .collect();
+                    .collect::<ApiResult<Vec<_>>>()?;
                 let miss_items = miss_dd
                     .hands
                     .into_iter()
                     .map(|e| enrich_drilldown_entry(&db, e))
-                    .collect();
+                    .collect::<ApiResult<Vec<_>>>()?;
                 let (act_tot, miss_tot) = if is_expr_mode {
                     (act_dd.total_count, miss_dd.total_count)
                 } else {
@@ -2189,10 +2189,11 @@ pub async fn get_stat_definition(
 
 // ============================================================================
 // POST /api/stats/by-player — Evaluate any built-in/custom/H2N3 popup stats
-// across ALL eligible players in one bounded-RAM parallel pass (~3–5s on 10M).
+// across ALL eligible players in one bounded-RAM parallel pass (or bounded
+// multi-batch player-group passes when working accumulators exceed 512 MiB).
 // ============================================================================
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct StatsByPlayerRequest {
     #[serde(default)]
     pub popup_id: Option<i64>,
@@ -2203,6 +2204,10 @@ pub struct StatsByPlayerRequest {
     pub player_ids: Option<Vec<u64>>,
     #[serde(default)]
     pub filter: Option<FilterSpec>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -2228,6 +2233,12 @@ pub struct PlayerStatsRowDto {
 pub struct StatsByPlayerResponse {
     pub eval_ms: f64,
     pub total_players: usize,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    pub offset: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
     pub players: Vec<PlayerStatsRowDto>,
 }
 
@@ -2258,12 +2269,14 @@ fn try_stats_by_player_summary_fast_path(
     query_filter: &pd_stats::QueryFilter,
     min_hands: u64,
     only_pids: Option<&std::collections::HashSet<u64>>,
-) -> Option<Vec<PlayerStatsRowDto>> {
+    limit: usize,
+    offset: usize,
+) -> ApiResult<Option<(usize, Vec<PlayerStatsRowDto>)>> {
     if db.is_summary_dirty()
         || !query_filter.is_unfiltered_for_summary()
         || db.count_player_summaries().unwrap_or(0) == 0
     {
-        return None;
+        return Ok(None);
     }
     let all_supported = resolved_ids.iter().all(|(_, rid)| {
         rid.eq_ignore_ascii_case("HANDS")
@@ -2271,11 +2284,11 @@ fn try_stats_by_player_summary_fast_path(
             || rid.eq_ignore_ascii_case("EV_BB_PER_100")
     });
     if !all_supported {
-        return None;
+        return Ok(None);
     }
+    db.warm_player_rooms_lookup()?;
 
-    let make_row = |pid, s: PlayerSummaryRecord, label| {
-        let (room, name) = player_label(db, pid, label);
+    let build_row = |pid: u64, s: PlayerSummaryRecord, room: pd_model::Room, name: String| {
         let mut stats_out = std::collections::BTreeMap::new();
         for (raw_key, rid) in resolved_ids {
             let val = if rid.eq_ignore_ascii_case("HANDS") {
@@ -2299,49 +2312,71 @@ fn try_stats_by_player_summary_fast_path(
         }
         PlayerStatsRowDto {
             player_id: pid,
-            room,
+            room: room.as_str().to_string(),
             name,
             hands: s.hands,
             stats: stats_out,
         }
     };
 
+    db.check_no_orphan_player_summaries()?;
+
     if let Some(pids) = only_pids {
         let ids: Vec<_> = pids.iter().copied().collect();
         let mut rows = Vec::new();
         for batch in ids.chunks(2_000) {
-            let mut summaries = selected_summaries(db, batch);
+            let mut summaries = db.get_player_summaries_batch(batch)?;
             summaries.retain(|_, s| s.hands > 0 && s.hands >= min_hands);
             let selected: Vec<_> = summaries.keys().copied().collect();
             let mut names = db.player_names_batch(&selected);
             for (pid, s) in summaries {
-                rows.push(make_row(pid, s, names.remove(&pid)));
+                let Some((room, name)) = names.remove(&pid).or_else(|| db.player_name_owned(pid))
+                else {
+                    return Err(ApiError::internal(format!(
+                        "corrupt player_summary: player_id {pid} missing from meta.sqlite::players"
+                    )));
+                };
+                if room == pd_model::Room::Unknown {
+                    return Err(ApiError::internal(format!(
+                        "corrupt player record: player_id {pid} has invalid room"
+                    )));
+                }
+                rows.push(build_row(pid, s, room, name));
             }
         }
         rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
-        return Some(rows);
+        let total = rows.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        return Ok(Some((total, rows.drain(start..end).collect())));
     }
 
     // The join already supplies the name and room, in hands DESC, player_id ASC
     // order. Do not throw them away and perform another SQLite read per player.
-    let page = db
-        .query_player_summaries(&pd_storage::PlayerSummaryQuery {
-            room_id: None,
-            name_contains: None,
-            min_hands: Some(min_hands.max(1)),
-            sort_by: "hands",
-            limit: 5_000_000,
-            offset: 0,
-        })
-        .ok()?;
-    let rows = page.rows.into_iter()
-        .filter(|r| r.summary.hands > 0 && r.summary.hands >= min_hands)
-        .map(|r| {
-            let label = (pd_model::Room::from_u8(r.room_id), r.name);
-            make_row(r.player_id, r.summary, Some(label))
-        })
-        .collect();
-    Some(rows)
+    let page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
+        room_id: None,
+        name_contains: None,
+        min_hands: Some(min_hands.max(1)),
+        sort_by: "hands",
+        limit,
+        offset,
+    })?;
+    let total = page.total as usize;
+    let mut rows = Vec::with_capacity(page.rows.len());
+    for r in page.rows {
+        if r.summary.hands == 0 || r.summary.hands < min_hands {
+            continue;
+        }
+        let room = pd_model::Room::from_u8(r.room_id);
+        if room == pd_model::Room::Unknown {
+            return Err(ApiError::internal(format!(
+                "corrupt player record: player_id {} has invalid room",
+                r.player_id
+            )));
+        }
+        rows.push(build_row(r.player_id, r.summary, room, r.name));
+    }
+    Ok(Some((total, rows)))
 }
 
 pub async fn stats_by_player(
@@ -2416,23 +2451,36 @@ pub async fn stats_by_player(
         }
         let query_filter = build_query_filter(req.filter.as_ref())?;
         let min_hands = req.min_hands.unwrap_or(0);
+        let eff_limit = req.limit.unwrap_or(5_000_000).clamp(1, 5_000_000);
+        let eff_offset = req.offset.unwrap_or(0);
         let only_pids: Option<std::collections::HashSet<u64>> = req
             .player_ids
             .as_ref()
             .filter(|v| !v.is_empty())
             .map(|v| v.iter().copied().collect());
 
-        if let Some(rows) = try_stats_by_player_summary_fast_path(
+        if let Some((total_players, rows)) = try_stats_by_player_summary_fast_path(
             &db,
             &resolved_ids,
             &query_filter,
             min_hands,
             only_pids.as_ref(),
-        ) {
-            let total_players = rows.len();
+            eff_limit,
+            eff_offset,
+        )? {
+            let truncated = eff_offset.saturating_add(rows.len()) < total_players;
+            let next_offset = if truncated {
+                Some(eff_offset.saturating_add(rows.len()))
+            } else {
+                None
+            };
             return Ok(StatsByPlayerResponse {
                 eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 total_players,
+                truncated,
+                limit: Some(eff_limit),
+                offset: eff_offset,
+                next_offset,
                 players: rows,
             });
         }
@@ -2485,20 +2533,27 @@ pub async fn stats_by_player(
                 push_row(pid, hands, names.remove(&pid), smap);
             }
         } else {
-            let sum_page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
-                room_id: None,
-                name_contains: None,
-                min_hands: if min_hands > 0 { Some(min_hands) } else { None },
-                sort_by: "hands",
-                limit: 5_000_000,
-                offset: 0,
-            })?;
-            // Consume the joined rows directly instead of building a second,
-            // potentially multi-million-entry map and fetching all names again.
-            for r in sum_page.rows {
-                if let Some(smap) = by_player.remove(&r.player_id) {
-                    let label = (pd_model::Room::from_u8(r.room_id), r.name);
-                    push_row(r.player_id, r.summary.hands, Some(label), smap);
+            const PAGE: usize = 500_000;
+            let mut sum_off = 0usize;
+            loop {
+                let sum_page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
+                    room_id: None,
+                    name_contains: None,
+                    min_hands: if min_hands > 0 { Some(min_hands) } else { None },
+                    sort_by: "hands",
+                    limit: PAGE,
+                    offset: sum_off,
+                })?;
+                let got = sum_page.rows.len();
+                for r in sum_page.rows {
+                    if let Some(smap) = by_player.remove(&r.player_id) {
+                        let label = (pd_model::Room::from_u8(r.room_id), r.name);
+                        push_row(r.player_id, r.summary.hands, Some(label), smap);
+                    }
+                }
+                sum_off += got;
+                if got < PAGE || by_player.is_empty() {
+                    break;
                 }
             }
             // A legacy or incomplete summary can omit players found by the scan.
@@ -2508,11 +2563,24 @@ pub async fn stats_by_player(
         }
         rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
         let total_players = rows.len();
+        let start = eff_offset.min(total_players);
+        let end = start.saturating_add(eff_limit).min(total_players);
+        let paged: Vec<PlayerStatsRowDto> = rows.drain(start..end).collect();
+        let truncated = eff_offset.saturating_add(paged.len()) < total_players;
+        let next_offset = if truncated {
+            Some(eff_offset.saturating_add(paged.len()))
+        } else {
+            None
+        };
 
         Ok(StatsByPlayerResponse {
             eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
             total_players,
-            players: rows,
+            truncated,
+            limit: Some(eff_limit),
+            offset: eff_offset,
+            next_offset,
+            players: paged,
         })
     })
     .await

@@ -1925,19 +1925,24 @@ Seat 3: VillainBB (big blind) collected ($1.00)
         let py_file = tmp.0.join("test_research.py");
         fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
 
-        // Python script reading POKERDESK_DB, saving a research_run row to meta.sqlite, printing JSON
+        // Python script reading POKERDESK_DB & staging a research_run JSON in POKERDESK_RUN_OUTPUT_DIR, printing marker
         fs::write(
             &py_file,
-            r#"import os, sqlite3, json, time, sys
-db_dir = os.environ["POKERDESK_DB"]
-conn = sqlite3.connect(os.path.join(db_dir, "meta.sqlite"))
+            r#"import os, json, sys
+stage_dir = os.environ["POKERDESK_RUN_OUTPUT_DIR"]
+exec_id = os.environ["POKERDESK_EXECUTION_ID"]
 payload = {"rows": [{"label": "Flop CBet", "mean": 50.0, "n": 2, "min": 0.0, "max": 100.0, "sigma": 50.0}]}
-conn.execute(
-    "INSERT INTO research_runs (title, kind, script_path, script_hash, params_json, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    ("Py Script Audit", "table", __file__, "hash123", json.dumps({"args": sys.argv[1:]}), json.dumps(payload), int(time.time()))
-)
-conn.commit()
-conn.close()
+staged = {
+    "execution_id": exec_id,
+    "title": "Py Script Audit",
+    "kind": "table",
+    "script_path": __file__,
+    "script_hash": "hash123",
+    "params": {"args": sys.argv[1:]},
+    "payload": payload,
+}
+with open(os.path.join(stage_dir, f"{exec_id}_001.json"), "w", encoding="utf-8") as f:
+    json.dump(staged, f)
 print("PY_RESEARCH_OK", " ".join(sys.argv[1:]))
 "#,
         )
@@ -2136,16 +2141,21 @@ print("PY_RESEARCH_OK", " ".join(sys.argv[1:]))
 
         fs::write(
             &py_file,
-            r#"import os, sqlite3, json, time, sys
-db_dir = os.environ["POKERDESK_DB"]
-conn = sqlite3.connect(os.path.join(db_dir, "meta.sqlite"))
+            r#"import os, json, sys
+stage_dir = os.environ["POKERDESK_RUN_OUTPUT_DIR"]
+exec_id = os.environ["POKERDESK_EXECUTION_ID"]
 payload = {"rows": [{"label": "Portable Template", "mean": 42.0, "n": 3}]}
-conn.execute(
-    "INSERT INTO research_runs (title, kind, script_path, script_hash, params_json, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    ("Portable Preset Output", "table", __file__, "h_portable", json.dumps({"args": sys.argv[1:]}), json.dumps(payload), int(time.time()))
-)
-conn.commit()
-conn.close()
+staged = {
+    "execution_id": exec_id,
+    "title": "Portable Preset Output",
+    "kind": "table",
+    "script_path": __file__,
+    "script_hash": "h_portable",
+    "params": {"args": sys.argv[1:]},
+    "payload": payload,
+}
+with open(os.path.join(stage_dir, f"{exec_id}_001.json"), "w", encoding="utf-8") as f:
+    json.dump(staged, f)
 print("PORTABLE_PRESET_OK", " ".join(sys.argv[1:]))
 "#,
         )
@@ -11923,7 +11933,7 @@ MixedHero: checks
 VillB: checks
 MixedHero: checks
 *** SHOW DOWN ***
-VillB: shows [Jd Td] (high card Ace)
+VillB: shows [Jd 9d] (high card Ace)
 MixedHero: shows [Ah Qh] (two pair, Aces and Queens)
 MixedHero collected $40.50 from pot
 *** SUMMARY ***
@@ -13811,7 +13821,7 @@ Total pot 200 | Rake 0
                         pd_model::RawSeat {
                             seat_no: 2,
                             player_name: "Villain".into(),
-                            starting_stack: 108_190 * U,
+                            starting_stack: 108_189 * U,
                             bounty: 0,
                             hole_cards: pd_model::HoleCards::parse_tokens("Qh Qd"),
                             is_hero: false,
@@ -13824,8 +13834,8 @@ Total pot 200 | Rake 0
                         pd_model::RawEvent::simple(1, pd_model::Street::Preflop, pd_model::ActionKind::PostSb, 5_000 * U),
                         pd_model::RawEvent::simple(2, pd_model::Street::Preflop, pd_model::ActionKind::PostBb, 10_000 * U),
                         pd_model::RawEvent::simple(1, pd_model::Street::Preflop, pd_model::ActionKind::AllIn, 103_189 * U),
-                        pd_model::RawEvent::simple(2, pd_model::Street::Preflop, pd_model::ActionKind::Call, 98_190 * U),
-                        pd_model::RawEvent::simple(1, pd_model::Street::Showdown, pd_model::ActionKind::Collect, 171_123 * U),
+                        pd_model::RawEvent::simple(2, pd_model::Street::Preflop, pd_model::ActionKind::Call, 98_189 * U),
+                        pd_model::RawEvent::simple(1, pd_model::Street::Showdown, pd_model::ActionKind::Collect, 171_122 * U),
                         pd_model::RawEvent::simple(1, pd_model::Street::Showdown, pd_model::ActionKind::Collect, 45_256 * U),
                     ],
                     boards: pd_model::BoardSet::EMPTY,
@@ -13868,9 +13878,9 @@ Hero: posts big blind 10,000
 Dealt to Hero [As Ks]
 Op1: raises 235,921 to 245,921 and is all-in
 Hero: calls 235,921 and is all-in
-*** FLOP *** [2c 7d 9h]
-*** TURN *** [2c 7d 9h] [Jc]
-*** RIVER *** [2c 7d 9h Jc] [Qs]
+*** FLOP *** [Tc 7d 9h]
+*** TURN *** [Tc 7d 9h] [Jc]
+*** RIVER *** [Tc 7d 9h Jc] [Qs]
 *** SHOWDOWN ***
 Op1: shows [Qh Qd]
 Hero: shows [As Ks]
@@ -13878,7 +13888,7 @@ Hero collected 426,534 from main pot
 Hero collected 65,308 from side pot
 *** SUMMARY ***
 Total pot 491,842 | Rake 0
-Board [2c 7d 9h Jc Qs]
+Board [Tc 7d 9h Jc Qs]
 Seat 1: Hero (button) (big blind) showed [As Ks] and won (491,842)
 Seat 2: Op1 (small blind) showed [Qh Qd] and lost
 
@@ -13949,7 +13959,7 @@ Seat 3: VillBB (big blind) folded on the River
         assert_eq!(uids.len(), 3);
 
         // Verify BOTH legacy and fresh multi-collect hands accumulate own_stack_after cleanly!
-        for (uid, expected_after) in [(uids[0], 216_379.0), (uids[1], 491_842.0)] {
+        for (uid, expected_after) in [(uids[0], 216_378.0), (uids[1], 491_842.0)] {
             let det = http_request(addr, "GET", &format!("/api/hands/{uid}"), None).await;
             assert_eq!(det.status, 200);
             let det_json = det.json();
@@ -16526,6 +16536,7 @@ Total pot $4.00 | Rake $0
                 max_timestamp_utc: Some(2000),
                 disk_bytes: 4096,
                 bytes_per_hand: Some(372.0),
+                db_uuid: "audit-db-uuid".to_string(),
                 db_snapshot_sig: "1".to_string(),
                 game_types: vec![("nlh".to_string(), 11)],
                 game_formats: all_formats

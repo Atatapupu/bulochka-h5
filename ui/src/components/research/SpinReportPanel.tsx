@@ -6,7 +6,7 @@ import {
   Search,
   TrendingUp,
 } from 'lucide-react';
-import { api } from '../../api/client';
+import { api, formatSaveResearchError } from '../../api/client';
 import type {
   FilterSpec,
   OpenHandFn,
@@ -18,7 +18,7 @@ import type {
 } from '../../api/types';
 import { Modal } from '../Modal';
 import { useI18n } from '../../i18n';
-import { fmtDateCompact, fmtInt, fmtNum, fmtPct, fmtSigned, roomLabel } from '../../utils/format';
+import { filtersStructurallyEqual, fmtDateCompact, fmtInt, fmtNum, fmtPct, fmtSigned, roomLabel } from '../../utils/format';
 
 interface SpinReportPanelProps {
   visible?: boolean;
@@ -96,6 +96,13 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
     dbSig?: string | null;
     isStale?: boolean;
   } | null>(null);
+  const [computedSnap, setComputedSnap] = useState<{
+    subject: SubjectSpec;
+    subjectLabel: string;
+    filter: FilterSpec;
+    dbUuid: string | null;
+    dbSig: string | null;
+  } | null>(null);
   const [hydratedSubject, setHydratedSubject] = useState<{ spec: SubjectSpec; label: string } | null>(null);
   const hydratedFilterRef = useRef<{ has: boolean; value: FilterSpec | null }>({ has: false, value: null });
   const [saveModalOpen, setSaveModalOpen] = useState(false);
@@ -116,11 +123,20 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
     [stableDb, subject, filter]
   );
 
+  const localizePoolLabel = (lbl: string | undefined | null): string => {
+    const trimmed = lbl?.trim() ?? '';
+    if (!trimmed) return '';
+    return trimmed === 'All Players' ? tr('Вся база (пул)', 'All Hands (Pool)') : trimmed;
+  };
   const headerSubjectLabel =
     subject.kind === 'all' ? tr('Вся база (пул)', 'All Hands (Pool)') : subjectLabel;
   const effectiveSubject = hydratedSubject?.spec ?? subject;
   const effectiveSubjectLabel =
-    hydratedSubject?.label || data?.subject_label?.trim() || headerSubjectLabel;
+    effectiveSubject.kind === 'all'
+      ? tr('Вся база (пул)', 'All Hands (Pool)')
+      : localizePoolLabel(hydratedSubject?.label) ||
+        localizePoolLabel(data?.subject_label) ||
+        headerSubjectLabel;
   const targetPlayerId = effectiveSubject.kind === 'player' ? effectiveSubject.player_id : null;
   const targetAliasId = effectiveSubject.kind === 'alias' ? effectiveSubject.alias_id : null;
 
@@ -128,6 +144,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
     if (!dbKey || !subjectReady) {
       setData(null);
       setSavedMeta(null);
+      setComputedSnap(null);
       setHydratedSubject(null);
       hydratedFilterRef.current = { has: false, value: null };
       return;
@@ -141,16 +158,29 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
     setLoading(true);
     setError(null);
     lastLoadedKeyRef.current = scopeKey;
+    const snapSubject = subject;
+    const snapSubjectLabel = headerSubjectLabel;
     try {
       const res = await api.getSpinReport(
         {
-          subject,
+          subject: snapSubject,
           filter,
           max_games_listed: 200,
         },
         ac.signal
       );
       if (ac.signal.aborted || seq !== seqRef.current) return;
+      const serverEffectiveFilter: FilterSpec = res.effective_filter ?? {
+        ...(filter ?? {}),
+        game_formats: ['blast_spin'],
+      };
+      setComputedSnap({
+        subject: snapSubject,
+        subjectLabel: res.subject_label?.trim() || snapSubjectLabel,
+        filter: serverEffectiveFilter,
+        dbUuid: res.db_uuid ?? null,
+        dbSig: res.db_snapshot_sig ?? null,
+      });
       setData(res);
       setSavedMeta(null);
     } catch (err: unknown) {
@@ -178,6 +208,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
       lastLoadedKeyRef.current = '';
       setData(null);
       setSavedMeta(null);
+      setComputedSnap(null);
       setHydratedSubject(null);
       hydratedFilterRef.current = { has: false, value: null };
       setLoading(false);
@@ -214,10 +245,30 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
       rawPayload.subject_label?.trim() ||
       (typeof params.subject_label === 'string' ? params.subject_label.trim() : '') ||
       headerSubjectLabel;
+    const rawSavedFilter =
+      params.filter && typeof params.filter === 'object' ? (params.filter as FilterSpec) : null;
     hydratedFilterRef.current = {
       has: 'filter' in params,
-      value: params.filter && typeof params.filter === 'object' ? (params.filter as FilterSpec) : null,
+      value: rawSavedFilter,
     };
+    const restoredDbUuid =
+      loadedRun.db_uuid ??
+      rawPayload.db_uuid ??
+      (typeof params.db_uuid === 'string' ? params.db_uuid : null);
+    const restoredDbSig =
+      loadedRun.db_snapshot_sig ??
+      rawPayload.db_snapshot_sig ??
+      (typeof params.db_snapshot_sig === 'string' ? params.db_snapshot_sig : null);
+    setComputedSnap({
+      subject: savedSpec,
+      subjectLabel: savedLabel,
+      filter: {
+        ...(rawSavedFilter ?? {}),
+        game_formats: ['blast_spin'],
+      },
+      dbUuid: restoredDbUuid,
+      dbSig: restoredDbSig,
+    });
     setError(null);
     setLoading(false);
     setHydratedSubject({ spec: savedSpec, label: savedLabel });
@@ -226,7 +277,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
       runId: loadedRun.run_id,
       title: loadedRun.title,
       createdAt: loadedRun.created_at,
-      dbSig: loadedRun.db_snapshot_sig ?? rawPayload.db_snapshot_sig ?? null,
+      dbSig: restoredDbSig,
       isStale: loadedRun.is_stale,
     });
     onConsumedLoadedRun?.();
@@ -254,22 +305,24 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
         title: saveTitle.trim(),
         kind: 'spin_report',
         folder: saveFolder.trim(),
+        expected_db_uuid: computedSnap?.dbUuid ?? data.db_uuid ?? undefined,
         params: {
-          subject: effectiveSubject,
-          subject_label: effectiveSubjectLabel,
-          filter: hydratedFilterRef.current.has ? hydratedFilterRef.current.value : filter,
+          subject: computedSnap?.subject ?? effectiveSubject,
+          subject_label: computedSnap?.subjectLabel ?? effectiveSubjectLabel,
+          filter: computedSnap?.filter ?? (hydratedFilterRef.current.has ? hydratedFilterRef.current.value : filter),
           eval_ms: data.eval_ms,
-          db_snapshot_sig: data.db_snapshot_sig ?? savedMeta?.dbSig ?? null,
+          db_uuid: computedSnap?.dbUuid ?? data.db_uuid ?? undefined,
+          db_snapshot_sig: computedSnap?.dbSig ?? data.db_snapshot_sig ?? savedMeta?.dbSig ?? null,
         },
         payload: data as unknown as Record<string, unknown>,
       });
-      setSavedMeta({
+      setSavedMeta((prev) => ({
         runId: saved.run_id,
         title: saved.title,
         createdAt: saved.created_at,
         dbSig: saved.db_snapshot_sig ?? data.db_snapshot_sig ?? null,
-        isStale: false,
-      });
+        isStale: saved.is_stale ?? prev?.isStale ?? false,
+      }));
       setSaveModalOpen(false);
       onNotify(
         'good',
@@ -280,10 +333,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
       );
       onSavedRun?.(saved.run_id);
     } catch (err: unknown) {
-      onNotify(
-        'bad',
-        err instanceof Error ? err.message : tr('Ошибка сохранения отчёта', 'Failed to save report')
-      );
+      onNotify('bad', formatSaveResearchError(err, tr));
     } finally {
       setSaving(false);
     }
@@ -415,6 +465,29 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                   {savedMeta.createdAt ? ` · ${fmtDateCompact(savedMeta.createdAt)}` : ''}
                 </span>
               ) : null}
+              {data &&
+              computedSnap &&
+              !filtersStructurallyEqual(computedSnap.filter, {
+                ...(filter ?? {}),
+                game_formats: ['blast_spin'],
+              }) ? (
+                <span
+                  className="pd-badge"
+                  data-testid="spin-filter-mismatch-badge"
+                  title={tr(
+                    'Фильтр в шапке изменился после расчёта отчёта по Спинам — сохранение фиксирует исходный фильтр расчёта',
+                    'Header filter changed since this Spin report was computed — saving preserves the original filter'
+                  )}
+                  style={{
+                    fontSize: 10.5,
+                    borderColor: 'rgba(245, 179, 66, 0.55)',
+                    color: '#f5b342',
+                    background: 'rgba(245, 179, 66, 0.12)',
+                  }}
+                >
+                  {tr('Фильтр изменён', 'Filter changed')}
+                </span>
+              ) : null}
               {savedMeta?.isStale ? (
                 <span
                   className="pd-badge"
@@ -515,9 +588,14 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                 <span className="pots-kpi-label">{tr('Турниры', 'Tournaments')}</span>
                 <b className="pots-kpi-val">{fmtInt(data.tournaments_count, lang)}</b>
                 <span className="dim" style={{ fontSize: 11, fontVariantNumeric: 'tabular-nums' }}>
-                  {fmtInt(data.total_hands, lang)} {tr('раздач', 'hands')}
+                  {fmtInt(data.total_hands, lang)}{' '}
+                  {data.is_pool_mode ? tr('игрок-рук', 'player-hands') : tr('раздач', 'hands')}
                   {data.hands_per_game_mean != null
-                    ? ` · ${fmtNum(data.hands_per_game_mean, 1)}/${tr('игру', 'g')}`
+                    ? ` · ${fmtNum(data.hands_per_game_mean, 1)}${
+                        data.is_pool_mode
+                          ? `/${tr('турнир', 'game')} (${tr('зап.', 'rows')})`
+                          : `/${tr('игру', 'g')}`
+                      }`
                     : ''}
                 </span>
               </div>
@@ -612,7 +690,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                 >
                   {data.financial.full_results_matched > 0
                     ? `ITM ${fmtPct(data.financial.itm_pct, 1)} · ${tr('Поб.', 'Win')} ${fmtPct(data.financial.win_pct, 1)} (${fmtUsdSigned(data.financial.net_profit_usd)})`
-                    : tr('Нужны summaries с местом', 'Needs full finish summaries')}
+                    : tr('Нужны файлы итогов турнира с занятым местом', 'Needs tournament summary files with finish positions')}
                 </span>
               </div>
 
@@ -637,7 +715,8 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                   <div className="spin-phase-head">
                     <span style={{ fontWeight: 700, fontSize: 13 }}>{item.title}</span>
                     <span className="pd-badge">
-                      {fmtInt(item.split.hands, lang)} {tr('раздач', 'hands')}
+                      {fmtInt(item.split.hands, lang)}{' '}
+                      {data.is_pool_mode ? tr('игрок-рук', 'player-hands') : tr('раздач', 'hands')}
                     </span>
                   </div>
                   <div className="spin-phase-metrics">
@@ -795,7 +874,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                         <th>{tr('Множитель', 'Multiplier')}</th>
                         <th className="num">{tr('Турниры', 'Games')}</th>
                         <th className="num">{tr('Доля %', 'Share %')}</th>
-                        <th className="num">{tr('Раздач', 'Hands')}</th>
+                        <th className="num">{data.is_pool_mode ? tr('Игрок-рук', 'Player-hands') : tr('Раздач', 'Hands')}</th>
                         <th className="num">{tr('cEV / игру', 'cEV / game')}</th>
                         <th className="num">{tr('Фишки / игру', 'Chips / game')}</th>
                         <th className="num">{tr('Побед %', 'Win %')}</th>
@@ -867,7 +946,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                       <tr>
                         <th>{tr('Бай-ин', 'Buy-in')}</th>
                         <th className="num">{tr('Турниры', 'Games')}</th>
-                        <th className="num">{tr('Раздач', 'Hands')}</th>
+                        <th className="num">{data.is_pool_mode ? tr('Игрок-рук', 'Player-hands') : tr('Раздач', 'Hands')}</th>
                         <th className="num">{tr('cEV / игру', 'cEV / game')}</th>
                         <th className="num">{tr('Фишки / игру', 'Chips / game')}</th>
                         <th className="num">{tr('Итогов (summary)', 'Full Summaries')}</th>
@@ -1021,7 +1100,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                         <th className="num">{tr('Множ.', 'Mult')}</th>
                         <th className="num">{tr('Место', 'Place')}</th>
                         <th className="num">{tr('Приз', 'Prize')}</th>
-                        <th className="num">{tr('Раздач', 'Hands')}</th>
+                        <th className="num">{data.is_pool_mode ? tr('Игрок-рук', 'Player-hands') : tr('Раздач', 'Hands')}</th>
                         <th className="num">{tr('Фишки', 'Net')}</th>
                         <th className="num">cEV</th>
                       </tr>

@@ -98,6 +98,7 @@ pub mod hand_flags {
     pub const FIXED_SHORT_BB: u32 = 1 << 11;
     pub const HAS_TIMINGS: u32 = 1 << 12;
     pub const BUYIN_KNOWN: u32 = 1 << 13;
+    pub const ALLIN_EV_CONFLICTING_POT: u32 = 1 << 14;
 }
 
 /// Seat/PlayerHand position & quick-filter bitflags (`u64`).

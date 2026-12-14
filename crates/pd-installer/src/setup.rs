@@ -256,10 +256,18 @@ where
         }
     })?;
 
-    // Write manifest for safe, exact uninstall
+    // Write manifest atomically so an interrupted install cannot corrupt the previous manifest
     on_progress(92, lang.t("Запись манифеста...", "Writing install manifest..."));
     let manifest_body = summary.files.join("\n") + "\n";
-    fs::write(&manifest_path, manifest_body).map_err(|e| format!("write manifest: {e}"))?;
+    let manifest_tmp = manifest_path.with_extension("txt.tmp");
+    {
+        use std::io::Write as _;
+        let mut mf = fs::File::create(&manifest_tmp).map_err(|e| format!("write manifest tmp: {e}"))?;
+        mf.write_all(manifest_body.as_bytes()).map_err(|e| format!("write manifest tmp: {e}"))?;
+        mf.sync_data().map_err(|e| format!("sync manifest tmp: {e}"))?;
+    }
+    bundle::replace_file_atomic(&manifest_tmp, &manifest_path)
+        .map_err(|e| format!("write manifest: {e}"))?;
 
     // Remove obsolete files from previous version (e.g. old Vite hashed JS/CSS chunks)
     if !prev_manifest_files.is_empty() {

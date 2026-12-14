@@ -2,9 +2,14 @@
 //! GGPoker PokerCraft/H2N4/H2N3, and CoinPoker native/H2N4/H2N3).
 
 use chrono::{NaiveDate, NaiveTime};
+use pd_model::pot_layers::{
+    check_joint_payout_feasibility, compute_exact_pot_layers, eval_nlh_7, DeclaredPotBreakdown,
+    ExactPotLayer,
+};
+pub use pd_model::pot_layers::{parse_summary_pot_line_strict, SummaryPotLine};
 use pd_model::{
-    parse_units, BoardSet, Card, Currency, GameFormat, GameType, HoleCards, QuarantineReason,
-    RawSeat, Street, Units, UNIT_SCALE,
+    parse_units, ActionKind, BoardSet, Card, Currency, GameFormat, GameType, HoleCards,
+    QuarantineReason, RawEvent, RawSeat, Street, Units, UNIT_SCALE,
 };
 
 /// Zero-allocation ASCII case-insensitive substring match (`needle_lower` must be lowercase ASCII).
@@ -613,7 +618,10 @@ fn take_amount(words: &mut std::str::SplitWhitespace<'_>) -> Option<Units> {
         }
         _ => first,
     };
-    parse_units(amount)
+    let cleaned = amount.trim_end_matches(|c: char| {
+        matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '|')
+    });
+    parse_units(cleaned)
 }
 
 /// Parse stakes `(sb/bb[/ante])` or `(sb/bb(ante))` or `(sb/bb ante X ...)` from inside parentheses.
@@ -742,32 +750,404 @@ pub fn parse_stakes_parens(inside: &str) -> Option<(Units, Units, Units)> {
     Some((sb, bb, ante_units))
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum CollectPotBucket {
+    Main,
+    Side(u8),
+    Untagged,
+}
+
+/// Classify a `"collected X from ..."` tail into `(Main | Side(idx) | Untagged)`.
+pub fn classify_collect_pot_bucket(rest: &str) -> CollectPotBucket {
+    let low = rest.to_ascii_lowercase();
+    if let Some(idx) = low.find("side pot") {
+        let after = &low[idx + "side pot".len()..];
+        let trimmed = after.trim_start_matches(|c: char| matches!(c, '-' | '(' | ' '));
+        let num_str: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let pot_idx = num_str.parse::<u8>().ok().filter(|&n| n > 0).unwrap_or(1);
+        CollectPotBucket::Side(pot_idx)
+    } else if low.contains("main pot") {
+        CollectPotBucket::Main
+    } else {
+        CollectPotBucket::Untagged
+    }
+}
+
+pub fn record_collect_bucket(
+    buckets: &mut Vec<((u8, CollectPotBucket), Units, u32)>,
+    bidx: u8,
+    bucket: CollectPotBucket,
+    amt: Units,
+    seat_idx: usize,
+) {
+    let seat_bit = if seat_idx < 32 { 1u32 << (seat_idx as u32) } else { 0 };
+    if let Some((_, sum, mask)) = buckets.iter_mut().find(|(k, _, _)| *k == (bidx, bucket)) {
+        *sum += amt;
+        *mask |= seat_bit;
+    } else {
+        buckets.push(((bidx, bucket), amt, seat_bit));
+    }
+}
+
+/// Build exact structural pot layers and per-seat collected amounts (indexed by original `seats` slice).
+pub fn build_exact_layers_and_collected(
+    seats: &[RawSeat],
+    events: &[RawEvent],
+    total_put: &[Units],
+) -> (Vec<ExactPotLayer>, Vec<Units>) {
+    let n = seats.len().min(32);
+    let mut seat_no_to_idx = [0xFFu8; 32];
+    for (i, s) in seats.iter().take(n).enumerate() {
+        let sno = s.seat_no as usize;
+        if sno < seat_no_to_idx.len() {
+            seat_no_to_idx[sno] = i as u8;
+        }
+    }
+    let mut ante_in = vec![0 as Units; n];
+    let mut dead_blind_in = vec![0 as Units; n];
+    let mut returned = vec![0 as Units; n];
+    let mut collected = vec![0 as Units; n];
+    let mut folded_mask: u32 = 0;
+
+    for ev in events {
+        let sno = ev.actor_seat as usize;
+        if sno >= seat_no_to_idx.len() {
+            continue;
+        }
+        let idx = seat_no_to_idx[sno] as usize;
+        if idx >= n {
+            continue;
+        }
+        match ev.action {
+            ActionKind::PostAnte => ante_in[idx] += ev.amount.max(0),
+            ActionKind::PostDead => dead_blind_in[idx] += ev.amount.max(0),
+            ActionKind::UncalledReturn => returned[idx] += ev.amount.max(0),
+            ActionKind::Fold => folded_mask |= 1u32 << idx,
+            ActionKind::Collect => collected[idx] += ev.amount.max(0),
+            _ => {}
+        }
+    }
+    let mut live_in = vec![0 as Units; n];
+    for i in 0..n {
+        let tp = total_put.get(i).copied().unwrap_or(0);
+        let net_put = (tp - returned[i]).max(0);
+        if ante_in[i] > net_put {
+            ante_in[i] = net_put;
+        }
+        let rem_after_ante = (net_put - ante_in[i]).max(0);
+        if dead_blind_in[i] > rem_after_ante {
+            dead_blind_in[i] = rem_after_ante;
+        }
+        live_in[i] = (rem_after_ante - dead_blind_in[i]).max(0);
+    }
+    let layers = compute_exact_pot_layers(n, &ante_in, &dead_blind_in, &live_in, folded_mask);
+    (layers, collected)
+}
+
+/// Computes per-seat 7-card NLH showdown hand ranks when single-board NLH reaches river with revealed hole cards.
+pub fn compute_nlh_showdown_ranks(
+    game_type: GameType,
+    seats: &[RawSeat],
+    boards: &BoardSet,
+    is_rit: bool,
+) -> Option<Vec<Option<u32>>> {
+    if game_type != GameType::Nlh || is_rit || boards.lens[1] != 0 || boards.lens[0] != 5 {
+        return None;
+    }
+    let board = boards.boards[0];
+    let ranks: Vec<Option<u32>> = seats
+        .iter()
+        .map(|s| {
+            if s.hole_cards.len == 2 {
+                eval_nlh_7([s.hole_cards.cards[0], s.hole_cards.cards[1]], board)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if ranks.iter().any(Option::is_some) {
+        Some(ranks)
+    } else {
+        None
+    }
+}
+
+/// Validate declared summary pot fields (`Total pot`, `Main pot`, `Side pot`), per-pot payout caps,
+/// per-layer eligibility, joint multi-layer payout feasibility, and strict split-pot rounding tolerance.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_reported_pot_and_buckets(
+    summary_pot: &SummaryPotLine,
+    exact_layers: &[ExactPotLayer],
+    collected_per_seat: &[Units],
+    base_net_pot: Units,
+    rake_units: Units,
+    splash_fee_units: Units,
+    jackpot_units: Units,
+    splash_dropped_units: Units,
+    is_rit: bool,
+    extra_boards_present: bool,
+    chip_tolerance: Units,
+    bb_units: Units,
+    collect_buckets: &[((u8, CollectPotBucket), Units, u32)],
+    seat_collects: &[(u8, CollectPotBucket, usize, Units)],
+    nlh_showdown_ranks: Option<&[Option<u32>]>,
+    allow_gg_single_layer_side_split: bool,
+) -> Result<(), pd_model::QuarantineReason> {
+    if let Some(err_msg) = summary_pot.first_error() {
+        return Err(pd_model::QuarantineReason::ParseError(err_msg));
+    }
+    let reported_pot = summary_pot.total_pot.as_ref();
+    let declared_main_pot = summary_pot.main_pot;
+    let declared_side_pots = &summary_pot.side_pots;
+    let fees = rake_units + splash_fee_units + jackpot_units;
+
+    let has_explicit_same_pot_split = collect_buckets
+        .iter()
+        .any(|&((_, b), _, mask)| !matches!(b, CollectPotBucket::Untagged) && mask.count_ones() >= 2);
+    let mut joint_split = false;
+
+    if !is_rit && !extra_boards_present {
+        let mut has_untagged = false;
+        let mut main_collected: Units = 0;
+        let mut main_mask: u32 = 0;
+        let mut side_collected: Units = 0;
+        let mut side_mask: u32 = 0;
+        let mut any_side_split = false;
+        let mut used_single_layer_side1_fallback = false;
+
+        for &((bidx, bucket), amt, mask) in collect_buckets {
+            if bidx != 0 {
+                continue;
+            }
+            match bucket {
+                CollectPotBucket::Untagged => {
+                    has_untagged = true;
+                }
+                CollectPotBucket::Main => {
+                    if exact_layers.is_empty() {
+                        return Err(pd_model::QuarantineReason::InvalidAction(
+                            "collected from main pot without active pot layer".to_string(),
+                        ));
+                    }
+                    if (mask & !exact_layers[0].eligible_mask) != 0 {
+                        return Err(pd_model::QuarantineReason::InvalidAction(
+                            "ineligible player collected from main pot".to_string(),
+                        ));
+                    }
+                    let m_tol = if (mask.count_ones() >= 2 && fees > 0) || splash_dropped_units > 0 {
+                        chip_tolerance
+                    } else {
+                        0
+                    };
+                    if amt > exact_layers[0].gross_units + splash_dropped_units + m_tol {
+                        return Err(pd_model::QuarantineReason::ChipImbalance {
+                            imbalance_units: amt - exact_layers[0].gross_units,
+                            bb_units,
+                        });
+                    }
+                    main_collected += amt;
+                    main_mask |= mask;
+                }
+                CollectPotBucket::Side(k) => {
+                    if !declared_side_pots.is_empty()
+                        && (k == 0 || (k as usize) > declared_side_pots.len())
+                    {
+                        return Err(pd_model::QuarantineReason::ParseError(format!(
+                            "collected from missing side pot {k}"
+                        )));
+                    }
+                    let Some(layer) = exact_layers.get(k as usize) else {
+                        // Real GGPoker Tournament / PKO hands can split a single structural pot into
+                        // `from main pot` + `from side pot` without declaring side pots in SUMMARY.
+                        if allow_gg_single_layer_side_split
+                            && k == 1
+                            && exact_layers.len() == 1
+                            && declared_main_pot.is_none()
+                            && declared_side_pots.is_empty()
+                            && collect_buckets
+                                .iter()
+                                .any(|&((b, bkt), _, _)| b == 0 && bkt == CollectPotBucket::Main)
+                        {
+                            let layer0 = &exact_layers[0];
+                            if (mask & !layer0.eligible_mask) != 0 {
+                                return Err(pd_model::QuarantineReason::InvalidAction(format!(
+                                    "ineligible player collected from side pot {k}"
+                                )));
+                            }
+                            used_single_layer_side1_fallback = true;
+                            side_mask |= mask;
+                            side_collected += amt;
+                            if mask.count_ones() >= 2 {
+                                any_side_split = true;
+                            }
+                            continue;
+                        }
+                        return Err(pd_model::QuarantineReason::ParseError(format!(
+                            "collected from non-existent side pot {k}"
+                        )));
+                    };
+                    if (mask & !layer.eligible_mask) != 0 {
+                        return Err(pd_model::QuarantineReason::InvalidAction(format!(
+                            "ineligible player collected from side pot {k}"
+                        )));
+                    }
+                    let k_tol = if mask.count_ones() >= 2 && fees > 0 { chip_tolerance } else { 0 };
+                    if amt > layer.gross_units + k_tol {
+                        return Err(pd_model::QuarantineReason::ChipImbalance {
+                            imbalance_units: amt - layer.gross_units,
+                            bb_units,
+                        });
+                    }
+                    if let Some(&declared_k) =
+                        k.checked_sub(1).and_then(|idx| declared_side_pots.get(idx as usize))
+                    {
+                        if amt > declared_k + k_tol {
+                            return Err(pd_model::QuarantineReason::ChipImbalance {
+                                imbalance_units: amt - declared_k,
+                                bb_units,
+                            });
+                        }
+                    }
+                    side_collected += amt;
+                    side_mask |= mask;
+                    if mask.count_ones() >= 2 {
+                        any_side_split = true;
+                    }
+                }
+            }
+        }
+
+        if used_single_layer_side1_fallback {
+            let combined_tol =
+                if ((main_mask | side_mask).count_ones() >= 2 && fees > 0) || splash_dropped_units > 0 {
+                    chip_tolerance
+                } else {
+                    0
+                };
+            if main_collected + side_collected
+                > exact_layers[0].gross_units + splash_dropped_units + combined_tol
+            {
+                return Err(pd_model::QuarantineReason::ChipImbalance {
+                    imbalance_units: main_collected + side_collected - exact_layers[0].gross_units,
+                    bb_units,
+                });
+            }
+        }
+
+        if !has_untagged {
+            if let Some(mp) = declared_main_pot {
+                let main_tol = if (main_mask.count_ones() >= 2 && fees > 0) || splash_dropped_units > 0 {
+                    chip_tolerance
+                } else {
+                    0
+                };
+                if main_collected > mp + splash_dropped_units + main_tol {
+                    return Err(pd_model::QuarantineReason::ChipImbalance {
+                        imbalance_units: main_collected - mp,
+                        bb_units,
+                    });
+                }
+                if !declared_side_pots.is_empty() {
+                    let declared_side_sum: Units = declared_side_pots.iter().sum();
+                    let side_tol = if any_side_split && fees > 0 { chip_tolerance } else { 0 };
+                    if side_collected > declared_side_sum + side_tol {
+                        return Err(pd_model::QuarantineReason::ChipImbalance {
+                            imbalance_units: side_collected - declared_side_sum,
+                            bb_units,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut explicit_seat_layer: Vec<(usize, usize, Units)> = Vec::new();
+        for &(bidx, bucket, sidx, amt) in seat_collects {
+            if bidx != 0 || amt <= 0 {
+                continue;
+            }
+            match bucket {
+                CollectPotBucket::Main => explicit_seat_layer.push((sidx, 0, amt)),
+                CollectPotBucket::Side(k) => {
+                    let layer_idx = if used_single_layer_side1_fallback && k == 1 {
+                        0
+                    } else {
+                        k as usize
+                    };
+                    explicit_seat_layer.push((sidx, layer_idx, amt));
+                }
+                CollectPotBucket::Untagged => {}
+            }
+        }
+
+        joint_split = check_joint_payout_feasibility(
+            exact_layers,
+            collected_per_seat,
+            &explicit_seat_layer,
+            fees,
+            splash_dropped_units,
+            chip_tolerance,
+            Some(DeclaredPotBreakdown {
+                main_pot: declared_main_pot,
+                side_pots: declared_side_pots,
+            }),
+            nlh_showdown_ranks,
+        )
+        .map_err(|excess| pd_model::QuarantineReason::ChipImbalance {
+            imbalance_units: excess,
+            bb_units,
+        })?;
+    }
+
+    let has_same_pot_split = has_explicit_same_pot_split || joint_split;
+    let chip_tol = if (has_same_pot_split && fees > 0)
+        || is_rit
+        || extra_boards_present
+        || splash_dropped_units > 0
+    {
+        chip_tolerance
+    } else {
+        0
+    };
+    let actual_gross = base_net_pot + splash_dropped_units;
+    if let Some(Ok(reported_ref)) = reported_pot {
+        let reported = *reported_ref;
+        if (actual_gross - reported).abs() > chip_tol
+            && (splash_dropped_units == 0 || (base_net_pot - reported).abs() > chip_tol)
+        {
+            return Err(pd_model::QuarantineReason::ChipImbalance {
+                imbalance_units: reported - actual_gross,
+                bb_units,
+            });
+        }
+        if !is_rit && !extra_boards_present {
+            if let Some(mp) = declared_main_pot {
+                if !declared_side_pots.is_empty() {
+                    let parts_sum = mp + declared_side_pots.iter().sum::<Units>();
+                    if (reported - parts_sum).abs() > chip_tol
+                        && (reported - fees - parts_sum).abs() > chip_tol
+                    {
+                        return Err(pd_model::QuarantineReason::ChipImbalance {
+                            imbalance_units: parts_sum - reported,
+                            bb_units,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parse `"Total pot X ... | Rake Y | ..."` summary line.
 /// Returns `(total_pot, rake, splash_fee, jackpot_plus_extras)`.
 pub fn parse_summary_pot_line(line: &str) -> (Option<Units>, Units, Units, Units) {
-    let mut total_pot = None;
-    let mut rake = 0;
-    let mut splash_fee = 0;
-    let mut jackpot = 0;
-
-    for seg in line.split('|') {
-        let s = seg.trim();
-        if let Some(rest) = s.strip_prefix("Total pot ") {
-            total_pot = parse_leading_units(rest);
-        } else if let Some(rest) = s.strip_prefix("Rake ") {
-            rake = parse_leading_units(rest).unwrap_or(0);
-        } else if let Some(rest) = s.strip_prefix("Splash Fee ") {
-            splash_fee = parse_leading_units(rest).unwrap_or(0);
-        } else if let Some(rest) = s
-            .strip_prefix("Jackpot ")
-            .or_else(|| s.strip_prefix("Bingo "))
-            .or_else(|| s.strip_prefix("Fortune "))
-            .or_else(|| s.strip_prefix("Tax "))
-        {
-            jackpot += parse_leading_units(rest).unwrap_or(0);
-        }
-    }
-    (total_pot, rake, splash_fee, jackpot)
+    let strict = parse_summary_pot_line_strict(line);
+    (
+        strict.total_pot.and_then(|res| res.ok()),
+        strict.rake,
+        strict.splash_fee,
+        strict.jackpot,
+    )
 }
 
 /// Prefixes recognized by Group B for converted PokerStars/GG headers. These

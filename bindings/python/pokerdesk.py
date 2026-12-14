@@ -12,14 +12,19 @@ Honesty rules enforced throughout:
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
+import itertools
 import json
 import math
 import os
 import queue
 import sys
+import tempfile
 import threading
+import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
@@ -188,6 +193,21 @@ POS_LJ = 6
 POS_HJ = 7
 POS_CO = 8
 POS_BTN = 9
+POS_EP = 11
+
+POSITION_NAMES: Dict[int, str] = {
+    POS_UNK: "UNK",
+    POS_SB: "SB",
+    POS_BB: "BB",
+    POS_UTG: "EP1",
+    POS_UTG1: "EP2",
+    POS_UTG2: "MP",
+    POS_LJ: "LJ",
+    POS_HJ: "HJ",
+    POS_CO: "CO",
+    POS_BTN: "BTN",
+    POS_EP: "EP",
+}
 
 # Room constants matching `pd_model::Room`
 ROOM_UNKNOWN = 0
@@ -454,6 +474,10 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.pd_db_summary_json.argtypes = [c_p]
     lib.pd_db_summary_json.restype = c_p
 
+    if hasattr(lib, "pd_db_identity_json"):
+        lib.pd_db_identity_json.argtypes = [c_p]
+        lib.pd_db_identity_json.restype = c_p
+
     lib.pd_list_players_json.argtypes = [c_p, c_i32, c_cp, c_u32, c_u32]
     lib.pd_list_players_json.restype = c_p
 
@@ -568,10 +592,20 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         lib.pd_resolve_alias_json.argtypes = [c_p, c_cp]
         lib.pd_resolve_alias_json.restype = c_p
 
+    if hasattr(lib, "pd_canonical_position"):
+        lib.pd_canonical_position.argtypes = [
+            ctypes.c_uint8,
+            ctypes.c_uint8,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+        ]
+        lib.pd_canonical_position.restype = ctypes.c_uint8
+
     return lib
 
 
 _LOADED_LIBS: Dict[Path, ctypes.CDLL] = {}
+_DEFAULT_CANON_POS_FN: Optional[Any] = None
 
 
 def load_library(dll_path: Optional[str | Path] = None) -> ctypes.CDLL:
@@ -629,6 +663,20 @@ def _consume_json(lib: ctypes.CDLL, ptr: Any) -> Dict[str, Any]:
     return data
 
 
+def _validate_uint(name: str, val: Any, max_val: int) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be an integer, got {val!r}")
+    if val < 0 or val > max_val:
+        raise ValueError(f"{name} must be in 0..{max_val}, got {val!r}")
+    return val
+
+
+def _validate_non_empty_str(name: str, val: Any) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{name} must be a non-empty string, got {val!r}")
+    return val
+
+
 def _file_sha256_short(script_path: Optional[str | Path]) -> Tuple[str, str]:
     if not script_path:
         return "", ""
@@ -644,6 +692,21 @@ def _file_sha256_short(script_path: Optional[str | Path]) -> Tuple[str, str]:
 _ITER_SENTINEL = object()
 
 
+class _AtomicFlag:
+    """Lock-free boolean flag supporting `.set()` and `.is_set()` without locks or `Condition`."""
+
+    __slots__ = ("_v",)
+
+    def __init__(self) -> None:
+        self._v = False
+
+    def set(self) -> None:
+        self._v = True
+
+    def is_set(self) -> bool:
+        return self._v
+
+
 class PokerDesk:
     """High-performance Python interface to a local `.pddb` PokerDesk database."""
 
@@ -651,70 +714,152 @@ class PokerDesk:
         self,
         db_path: str | Path,
         *,
-        read_only: bool = False,
+        read_only: Optional[bool] = None,
         dll_path: Optional[str | Path] = None,
         config_path: Optional[str | Path] = None,
     ) -> None:
         self._lib = load_library(dll_path)
         self.db_path = Path(db_path)
-        self.read_only = read_only
+        if read_only is None:
+            effective_ro = os.environ.get("POKERDESK_READ_ONLY", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+        else:
+            effective_ro = bool(read_only)
+        self.read_only = effective_ro
         self.config_path = Path(config_path) if config_path is not None else None
         handle = self._lib.pd_open_db(
             str(self.db_path).encode("utf-8"),
-            1 if read_only else 0,
+            1 if effective_ro else 0,
         )
         if not handle:
             err = self._lib.pd_last_error()
             msg = err.decode("utf-8", errors="replace") if err else "pd_open_db returned NULL"
             raise PokerDeskError(msg)
-        self._iter_lock = threading.Lock()
-        self._closing = False
+        self._handle_cond = threading.Condition()
+        self._active_ops = 0
+        self._close_ticket_gen = itertools.count(1)
+        self._close_hint = False
+        self._active_scans = 0
         self._active_iters: set[
-            Tuple[threading.Event, threading.Event, "queue.Queue[Any]", threading.Thread]
+            Tuple[_AtomicFlag, _AtomicFlag, "queue.Queue[Any]", threading.Thread]
         ] = set()
         self._handle = handle
+        self._open_db_uuid = ""
+        self._open_db_snapshot_sig = ""
+        try:
+            if hasattr(self._lib, "pd_db_identity_json"):
+                ident = _consume_json(self._lib, self._lib.pd_db_identity_json(handle))
+                self._open_db_uuid = str(ident.get("db_uuid") or "").strip()
+                self._open_db_snapshot_sig = str(ident.get("db_snapshot_sig") or "").strip()
+            else:
+                summ = _consume_json(self._lib, self._lib.pd_db_summary_json(handle))
+                self._open_db_snapshot_sig = str(summ.get("db_snapshot_sig") or "").strip()
+        except BaseException:
+            self._handle = None
+            self._lib.pd_close_db(handle)
+            raise
 
     def _stop_active_iterators(self) -> None:
-        with self._iter_lock:
-            entries = list(self._active_iters)
-        for stop_ev, aborted_ev, _q, _t in entries:
-            aborted_ev.set()
-            stop_ev.set()
-        for _stop_ev, _aborted_ev, q, t in entries:
-            while t.is_alive() and t is not threading.current_thread():
-                while True:
-                    try:
-                        q.get_nowait()
-                    except queue.Empty:
-                        break
-                t.join(timeout=0.05)
+        # Completely lock-free & Condition-free so interrupting close() at any
+        # bytecode inside _stop_active_iterators() can never orphan a lock.
+        while True:
             while True:
                 try:
-                    q.get_nowait()
-                except queue.Empty:
+                    entries = list(self._active_iters)
                     break
-            try:
-                q.put_nowait(_ITER_SENTINEL)
-            except queue.Full:
-                pass
-        with self._iter_lock:
-            self._active_iters.clear()
+                except RuntimeError:
+                    continue
+            if not entries:
+                break
+            for stop_ev, aborted_ev, _q, _t in entries:
+                aborted_ev.set()
+                stop_ev.set()
+            cur = threading.current_thread()
+            for entry in entries:
+                t = entry[3]
+                while t.is_alive() and t is not cur:
+                    time.sleep(0.005)
+                self._active_iters.discard(entry)
 
     def _require_no_active_iterators(self, op_name: str) -> None:
-        with self._iter_lock:
-            n = len(self._active_iters)
-        if n > 0:
+        with self._handle_cond:
+            n_iters = len(self._active_iters)
+            n_scans = self._active_scans
+        if n_iters > 0 or n_scans > 0:
             raise PokerDeskError(
-                f"{op_name}() cannot acquire database write lock while {n} iter_player_hands() generator(s) remain active; finish or close() the iterator first"
+                f"{op_name}() cannot acquire database write lock while {n_iters} iter_player_hands() generator(s) and {n_scans} active raw scan(s) remain active; finish or close() them first"
             )
 
+    def _has_outer_close_frame(self) -> bool:
+        close_code = PokerDesk.close.__code__
+        f = sys._getframe(2)
+        while f is not None:
+            if f.f_code is close_code and f.f_locals.get("self") is self:
+                return True
+            f = f.f_back
+        return False
+
+    def _has_earlier_close_ticket(self, my_ticket: int, cur_tid: int) -> bool:
+        close_code = PokerDesk.close.__code__
+        for tid, top in sys._current_frames().items():
+            if tid == cur_tid:
+                continue
+            f = top
+            while f is not None:
+                if f.f_code is close_code and f.f_locals.get("self") is self:
+                    tk = f.f_locals.get("_close_ticket")
+                    if isinstance(tk, int) and tk < my_ticket:
+                        return True
+                f = f.f_back
+        return False
+
+    @property
+    def _closing(self) -> bool:
+        if not getattr(self, "_close_hint", False):
+            return False
+        close_code = PokerDesk.close.__code__
+        for top in sys._current_frames().values():
+            f = top
+            while f is not None:
+                if f.f_code is close_code and f.f_locals.get("self") is self:
+                    if isinstance(f.f_locals.get("_close_ticket"), int):
+                        return True
+                f = f.f_back
+        return False
+
     def close(self) -> None:
-        lock = getattr(self, "_iter_lock", None)
-        if lock is not None:
-            with lock:
-                self._closing = True
-            self._stop_active_iterators()
-        handle = getattr(self, "_handle", None)
+        _close_ticket = None
+        if self._has_outer_close_frame():
+            raise PokerDeskError(
+                "Cannot recursively close PokerDesk database from the same thread"
+            )
+        ticket_gen = getattr(self, "_close_ticket_gen", None)
+        cond = getattr(self, "_handle_cond", None)
+        if ticket_gen is None or cond is None:
+            handle = getattr(self, "_handle", None)
+            if handle:
+                self._lib.pd_close_db(handle)
+                self._handle = None
+            return
+        self._close_hint = True
+        _close_ticket = next(ticket_gen)
+        cur_tid = threading.get_ident()
+        while self._has_earlier_close_ticket(_close_ticket, cur_tid):
+            time.sleep(0.005)
+        if not self._handle:
+            return
+        self._stop_active_iterators()
+        active_scans = self._active_scans
+        if active_scans > 0:
+            raise PokerDeskError(
+                f"Cannot close PokerDesk database while {active_scans} raw scan(s) are active"
+            )
+        while self._active_ops > 0:
+            time.sleep(0.005)
+        handle = self._handle
         if handle:
             self._lib.pd_close_db(handle)
             self._handle = None
@@ -726,12 +871,31 @@ class PokerDesk:
         self.close()
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @contextlib.contextmanager
+    def _use_handle(self) -> Iterator[Any]:
+        with self._handle_cond:
+            if self._closing or not self._handle:
+                raise PokerDeskError("PokerDesk database handle is closed")
+            h = self._handle
+            self._active_ops += 1
+        try:
+            yield h
+        finally:
+            with self._handle_cond:
+                self._active_ops -= 1
+                if self._active_ops == 0:
+                    self._handle_cond.notify_all()
 
     def _require_open(self) -> Any:
-        if not self._handle:
-            raise PokerDeskError("PokerDesk database handle is closed")
-        return self._handle
+        with self._handle_cond:
+            if self._closing or not self._handle:
+                raise PokerDeskError("PokerDesk database handle is closed")
+            return self._handle
 
     def _effective_config_path(self, config_path: Optional[str | Path]) -> Optional[str | Path]:
         return config_path if config_path is not None else self.config_path
@@ -752,34 +916,67 @@ class PokerDesk:
         popup_name: Optional[str] = None,
     ) -> None:
         if player_id is not None:
-            req["player_id"] = int(player_id)
+            req["player_id"] = _validate_uint("player_id", player_id, 0xFFFF_FFFF_FFFF_FFFF)
         if player_name is not None:
-            req["player_name"] = player_name
+            req["player_name"] = _validate_non_empty_str("player_name", player_name)
         if room is not None:
-            req["room"] = room
+            req["room"] = _validate_non_empty_str("room", room)
         if alias_name is not None:
-            req["alias_name"] = alias_name
+            req["alias_name"] = _validate_non_empty_str("alias_name", alias_name)
         if alias_id is not None:
-            req["alias_id"] = int(alias_id)
+            req["alias_id"] = _validate_uint("alias_id", alias_id, 0x7FFF_FFFF_FFFF_FFFF)
         if cohort_name is not None:
-            req["cohort_name"] = cohort_name
+            req["cohort_name"] = _validate_non_empty_str("cohort_name", cohort_name)
         if query is not None:
             req["query"] = query
         eff_cfg = self._effective_config_path(config_path)
         if eff_cfg is not None:
             req["config_path"] = str(eff_cfg)
         if popup_id is not None:
-            req["popup_id"] = int(popup_id)
+            req["popup_id"] = _validate_uint("popup_id", popup_id, 0x7FFF_FFFF_FFFF_FFFF)
         if popup_name is not None:
-            req["popup_name"] = popup_name
+            req["popup_name"] = _validate_non_empty_str("popup_name", popup_name)
 
     @property
     def abi_version(self) -> int:
         return int(self._lib.pd_abi_version())
 
+    def canonical_position(
+        self,
+        raw_position: int,
+        n_players: int,
+        preflop_flags: int = 0,
+        hand_flags: int = 0,
+    ) -> int:
+        """Resolve canonical table position code using this instance's loaded `pokerdesk.dll`."""
+        raw_p = _validate_uint("raw_position", raw_position, 255)
+        n_p = _validate_uint("n_players", n_players, 255)
+        pf_f = _validate_uint("preflop_flags", preflop_flags, 0xFFFF_FFFF_FFFF_FFFF)
+        h_f = _validate_uint("hand_flags", hand_flags, 0xFFFF_FFFF)
+        fn = getattr(self, "_canon_pos_fn", None)
+        if fn is None:
+            if not hasattr(self._lib, "pd_canonical_position"):
+                raise PokerDeskError(
+                    "Loaded pokerdesk library does not export pd_canonical_position (rebuild pd-ffi)"
+                )
+            fn = self._lib.pd_canonical_position
+            self._canon_pos_fn = fn
+        return int(fn(raw_p, n_p, pf_f, h_f))
+
+    def canonical_position_name(
+        self,
+        raw_position: int,
+        n_players: int,
+        preflop_flags: int = 0,
+        hand_flags: int = 0,
+    ) -> str:
+        """Resolve canonical table position label (`EP`, `EP1`, `EP2`, `MP`, `LJ`, `HJ`, `CO`, `BTN`, `SB`, `BB`)."""
+        code = self.canonical_position(raw_position, n_players, preflop_flags, hand_flags)
+        return POSITION_NAMES.get(code, "UNK")
+
     def summary(self) -> Dict[str, Any]:
-        h = self._require_open()
-        return _consume_json(self._lib, self._lib.pd_db_summary_json(h))
+        with self._use_handle() as h:
+            return _consume_json(self._lib, self._lib.pd_db_summary_json(h))
 
     def list_players(
         self,
@@ -789,13 +986,17 @@ class PokerDesk:
         limit: int = 100,
         offset: int = 0,
     ) -> List[Dict[str, Any]]:
-        h = self._require_open()
+        if isinstance(room_id, bool) or not isinstance(room_id, int) or room_id < -1 or room_id > 255:
+            raise ValueError(f"room_id must be in -1..255, got {room_id!r}")
+        lim = _validate_uint("limit", limit, 0xFFFF_FFFF)
+        off = _validate_uint("offset", offset, 0xFFFF_FFFF)
         q_bytes = query.encode("utf-8") if query else None
-        res = _consume_json(
-            self._lib,
-            self._lib.pd_list_players_json(h, room_id, q_bytes, limit, offset),
-        )
-        return list(res.get("players", []))
+        with self._use_handle() as h:
+            res = _consume_json(
+                self._lib,
+                self._lib.pd_list_players_json(h, room_id, q_bytes, lim, off),
+            )
+            return list(res.get("players", []))
 
     def import_path(
         self,
@@ -804,33 +1005,35 @@ class PokerDesk:
         compute_allin_ev: bool = True,
         threads: int = 4,
     ) -> Dict[str, Any]:
-        h = self._require_open()
-        self._require_no_active_iterators("import_path")
-        res = _consume_json(
-            self._lib,
-            self._lib.pd_import_path_json(
-                h,
-                str(path).encode("utf-8"),
-                1 if compute_allin_ev else 0,
-                threads,
-            ),
-        )
-        return dict(res["report"])
+        th = _validate_uint("threads", threads, 0xFFFF_FFFF)
+        with self._use_handle() as h:
+            self._require_no_active_iterators("import_path")
+            res = _consume_json(
+                self._lib,
+                self._lib.pd_import_path_json(
+                    h,
+                    str(path).encode("utf-8"),
+                    1 if compute_allin_ev else 0,
+                    th,
+                ),
+            )
+            return dict(res["report"])
 
     def rollback_upload(self, upload_id: int) -> bool:
-        h = self._require_open()
-        self._require_no_active_iterators("rollback_upload")
-        rc = int(self._lib.pd_rollback_upload(h, upload_id))
-        if rc < 0:
-            err = self._lib.pd_last_error()
-            raise PokerDeskError(err.decode("utf-8", errors="replace") if err else "rollback failed")
-        return rc == 1
+        uid = _validate_uint("upload_id", upload_id, 0xFFFF_FFFF)
+        with self._use_handle() as h:
+            self._require_no_active_iterators("rollback_upload")
+            rc = int(self._lib.pd_rollback_upload(h, uid))
+            if rc < 0:
+                err = self._lib.pd_last_error()
+                raise PokerDeskError(err.decode("utf-8", errors="replace") if err else "rollback failed")
+            return rc == 1
 
     def compact(self) -> Dict[str, Any]:
-        h = self._require_open()
-        self._require_no_active_iterators("compact")
-        res = _consume_json(self._lib, self._lib.pd_compact_db_json(h))
-        return dict(res["report"])
+        with self._use_handle() as h:
+            self._require_no_active_iterators("compact")
+            res = _consume_json(self._lib, self._lib.pd_compact_db_json(h))
+            return dict(res["report"])
 
     def scan_player_hands_raw(
         self,
@@ -845,7 +1048,8 @@ class PokerDesk:
         `on_batch(items_ptr, count)` receives a ctypes pointer to `PdPlayerHandBatchItem[count]`.
         Return truthy (`True` / non-zero) from `on_batch` to stop early.
         """
-        h = self._require_open()
+        pid = _validate_uint("player_id", player_id, 0xFFFF_FFFF_FFFF_FFFF)
+        bs = _validate_uint("batch_size", batch_size, 0xFFFF_FFFF)
         exc_box: List[BaseException] = []
 
         @BATCH_CB_TYPE
@@ -857,9 +1061,21 @@ class PokerDesk:
                 exc_box.append(exc)
                 return 1
 
-        visited = int(
-            self._lib.pd_iter_player_hands(h, int(player_id), int(batch_size), _trampoline, None)
-        )
+        with self._handle_cond:
+            if self._closing or not self._handle:
+                raise PokerDeskError("PokerDesk database handle is closed")
+            h = self._handle
+            self._active_scans += 1
+            self._active_ops += 1
+        try:
+            visited = int(
+                self._lib.pd_iter_player_hands(h, pid, bs, _trampoline, None)
+            )
+        finally:
+            with self._handle_cond:
+                self._active_scans -= 1
+                self._active_ops -= 1
+                self._handle_cond.notify_all()
         if exc_box:
             raise exc_box[0]
         if visited < 0:
@@ -890,19 +1106,21 @@ class PokerDesk:
         - `on_batch(items_ptr, count)` receives `PdHandBatchItemV2[count]` (or `PdHandBatchItem[count]` on legacy DLL).
           Return truthy to stop early.
         """
-        if isinstance(shard_index, bool) or isinstance(shard_count, bool):
-            raise ValueError("shard_index and shard_count must be integers, not bool")
-        s_idx = int(shard_index)
-        s_cnt = int(shard_count)
-        if s_cnt < 1 or s_cnt > 0xFFFF_FFFF:
+        s_cnt = _validate_uint("shard_count", shard_count, 0xFFFF_FFFF)
+        if s_cnt < 1:
             raise ValueError(f"shard_count must be in 1..4294967295, got {shard_count!r}")
-        if s_idx < 0 or s_idx >= s_cnt:
+        s_idx = _validate_uint("shard_index", shard_index, 0xFFFF_FFFF)
+        if s_idx >= s_cnt:
             raise ValueError(
                 f"shard_index ({s_idx}) must satisfy 0 <= shard_index < shard_count ({s_cnt})"
             )
+        if isinstance(game_type, bool) or not isinstance(game_type, int) or game_type < -1 or game_type > 255:
+            raise ValueError(f"game_type must be an integer in -1..255, got {game_type!r}")
+        min_p = _validate_uint("min_players", min_players, 255)
+        bs = _validate_uint("batch_size", batch_size, 0xFFFF_FFFF)
+        pid = _validate_uint("player_id", player_id, 0xFFFF_FFFF_FFFF_FFFF)
 
-        h = self._require_open()
-        pid = int(player_id)
+        self._require_open()
         use_v2 = hasattr(self._lib, "pd_iter_hands_filtered")
         if s_cnt > 1 and not hasattr(self._lib, "pd_iter_hands_sharded"):
             raise PokerDeskError(
@@ -927,43 +1145,55 @@ class PokerDesk:
                 exc_box.append(exc)
                 return 1
 
-        if s_cnt > 1:
-            visited = int(
-                self._lib.pd_iter_hands_sharded(
-                    h,
-                    pid,
-                    int(game_type),
-                    int(min_players),
-                    int(batch_size),
-                    s_idx,
-                    s_cnt,
-                    _trampoline,
-                    None,
+        with self._handle_cond:
+            if self._closing or not self._handle:
+                raise PokerDeskError("PokerDesk database handle is closed")
+            h = self._handle
+            self._active_scans += 1
+            self._active_ops += 1
+        try:
+            if s_cnt > 1:
+                visited = int(
+                    self._lib.pd_iter_hands_sharded(
+                        h,
+                        pid,
+                        int(game_type),
+                        min_p,
+                        bs,
+                        s_idx,
+                        s_cnt,
+                        _trampoline,
+                        None,
+                    )
                 )
-            )
-        elif use_v2:
-            visited = int(
-                self._lib.pd_iter_hands_filtered(
-                    h,
-                    pid,
-                    int(game_type),
-                    int(min_players),
-                    int(batch_size),
-                    _trampoline,
-                    None,
+            elif use_v2:
+                visited = int(
+                    self._lib.pd_iter_hands_filtered(
+                        h,
+                        pid,
+                        int(game_type),
+                        min_p,
+                        bs,
+                        _trampoline,
+                        None,
+                    )
                 )
-            )
-        else:
-            visited = int(
-                self._lib.pd_iter_hands(
-                    h,
-                    int(game_type),
-                    int(min_players),
-                    int(batch_size),
-                    _trampoline,
-                    None,
+            else:
+                visited = int(
+                    self._lib.pd_iter_hands(
+                        h,
+                        int(game_type),
+                        min_p,
+                        bs,
+                        _trampoline,
+                        None,
+                    )
                 )
-            )
+        finally:
+            with self._handle_cond:
+                self._active_scans -= 1
+                self._active_ops -= 1
+                self._handle_cond.notify_all()
         if exc_box:
             raise exc_box[0]
         if visited < 0:
@@ -981,12 +1211,14 @@ class PokerDesk:
 
         For maximum throughput over millions of hands, prefer [`scan_player_hands_raw`].
         """
+        pid = _validate_uint("player_id", player_id, 0xFFFF_FFFF_FFFF_FFFF)
+        bs = _validate_uint("batch_size", batch_size, 0xFFFF_FFFF)
         self._require_open()
 
         def _gen() -> Iterator[Tuple[HandRec, PlayerHandRec, List[EventV2Rec]]]:
             q: queue.Queue[Any] = queue.Queue(maxsize=4)
-            stop_ev = threading.Event()
-            aborted_by_close_ev = threading.Event()
+            stop_ev = _AtomicFlag()
+            aborted_by_close_ev = _AtomicFlag()
             worker_err: List[BaseException] = []
 
             def _on_batch(items_ptr: Any, count: int) -> bool:
@@ -1027,15 +1259,16 @@ class PokerDesk:
 
             t = threading.Thread(target=_worker, daemon=True)
             entry = (stop_ev, aborted_by_close_ev, q, t)
-            with self._iter_lock:
+            with self._handle_cond:
                 if self._closing or not self._handle:
                     raise PokerDeskError("PokerDesk database handle is closed")
                 self._active_iters.add(entry)
             try:
                 t.start()
             except BaseException:
-                with self._iter_lock:
+                with self._handle_cond:
                     self._active_iters.discard(entry)
+                    self._handle_cond.notify_all()
                 raise
 
             try:
@@ -1076,8 +1309,9 @@ class PokerDesk:
                         q.get_nowait()
                     except queue.Empty:
                         break
-                with self._iter_lock:
+                with self._handle_cond:
                     self._active_iters.discard(entry)
+                    self._handle_cond.notify_all()
 
         return _gen()
 
@@ -1097,7 +1331,6 @@ class PokerDesk:
         popup_id: Optional[int] = None,
         popup_name: Optional[str] = None,
     ) -> Dict[str, Dict[str, Any]]:
-        h = self._require_open()
         req: Dict[str, Any] = {}
         self._fill_subject_and_context(
             req,
@@ -1116,11 +1349,12 @@ class PokerDesk:
             req["stat_ids"] = list(stat_ids)
         if pack is not None:
             req["pack"] = pack
-        res = _consume_json(
-            self._lib,
-            self._lib.pd_eval_stats_json(h, json.dumps(req).encode("utf-8")),
-        )
-        return dict(res["stats"])
+        with self._use_handle() as h:
+            res = _consume_json(
+                self._lib,
+                self._lib.pd_eval_stats_json(h, json.dumps(req).encode("utf-8")),
+            )
+            return dict(res["stats"])
 
     def inspect_cell(
         self,
@@ -1142,13 +1376,14 @@ class PokerDesk:
         popup_id: Optional[int] = None,
         popup_name: Optional[str] = None,
     ) -> Dict[str, Any]:
-        h = self._require_open()
+        lim = _validate_uint("limit", limit, 0xFFFF_FFFF)
+        off = _validate_uint("offset", offset, 0xFFFF_FFFF)
         req: Dict[str, Any] = {
             "stat_id": stat_id,
             "include_hands": include_hands,
             "hand_set": hand_set,
-            "limit": limit,
-            "offset": offset,
+            "limit": lim,
+            "offset": off,
         }
         self._fill_subject_and_context(
             req,
@@ -1165,10 +1400,11 @@ class PokerDesk:
         )
         if minus_stat_id is not None:
             req["minus_stat_id"] = minus_stat_id
-        return _consume_json(
-            self._lib,
-            self._lib.pd_inspect_cell_json(h, json.dumps(req).encode("utf-8")),
-        )
+        with self._use_handle() as h:
+            return _consume_json(
+                self._lib,
+                self._lib.pd_inspect_cell_json(h, json.dumps(req).encode("utf-8")),
+            )
 
     def preview_stat(
         self,
@@ -1190,12 +1426,12 @@ class PokerDesk:
         popup_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Compile and evaluate a draft Plain or Expression stat directly against `.pddb`."""
-        h = self._require_open()
+        s_lim = _validate_uint("sample_limit", sample_limit, 0xFFFF_FFFF)
         if not hasattr(self._lib, "pd_preview_stat_json"):
             raise PokerDeskError("Loaded pokerdesk library does not export pd_preview_stat_json")
         req: Dict[str, Any] = {
             "mode": kind or mode,
-            "sample_limit": int(sample_limit),
+            "sample_limit": s_lim,
         }
         if plain is not None:
             req["plain"] = plain
@@ -1214,10 +1450,11 @@ class PokerDesk:
             popup_id=popup_id,
             popup_name=popup_name,
         )
-        return _consume_json(
-            self._lib,
-            self._lib.pd_preview_stat_json(h, json.dumps(req, ensure_ascii=False).encode("utf-8")),
-        )
+        with self._use_handle() as h:
+            return _consume_json(
+                self._lib,
+                self._lib.pd_preview_stat_json(h, json.dumps(req, ensure_ascii=False).encode("utf-8")),
+            )
 
     def stats_catalog(
         self,
@@ -1310,20 +1547,20 @@ class PokerDesk:
         config_path: Optional[str | Path] = None,
     ) -> Dict[str, Any]:
         """Resolve a global (or DB-local legacy) alias into concrete `player_ids` in this `.pddb`."""
-        h = self._require_open()
         if not hasattr(self._lib, "pd_resolve_alias_json"):
             raise PokerDeskError("Loaded pokerdesk library does not export pd_resolve_alias_json")
         req: Dict[str, Any] = {}
         if alias_name is not None:
             req["alias_name"] = alias_name
         if alias_id is not None:
-            req["alias_id"] = int(alias_id)
+            req["alias_id"] = _validate_uint("alias_id", alias_id, 0x7FFF_FFFF_FFFF_FFFF)
         eff_cfg = self._effective_config_path(config_path)
         _with_config_path(req, eff_cfg)
-        return _consume_json(
-            self._lib,
-            self._lib.pd_resolve_alias_json(h, json.dumps(req, ensure_ascii=False).encode("utf-8")),
-        )
+        with self._use_handle() as h:
+            return _consume_json(
+                self._lib,
+                self._lib.pd_resolve_alias_json(h, json.dumps(req, ensure_ascii=False).encode("utf-8")),
+            )
 
     def get_popup(
         self,
@@ -1400,9 +1637,10 @@ class PokerDesk:
         )
 
     def get_hand(self, hand_uid: int) -> Dict[str, Any]:
-        h = self._require_open()
-        res = _consume_json(self._lib, self._lib.pd_get_hand_json(h, int(hand_uid)))
-        return dict(res["hand"])
+        uid = _validate_uint("hand_uid", hand_uid, 0xFFFF_FFFF_FFFF_FFFF)
+        with self._use_handle() as h:
+            res = _consume_json(self._lib, self._lib.pd_get_hand_json(h, uid))
+            return dict(res["hand"])
 
     def save_research_run(
         self,
@@ -1412,29 +1650,78 @@ class PokerDesk:
         *,
         params: Optional[Dict[str, Any]] = None,
         script_path: Optional[str | Path] = None,
+        folder: str = "",
     ) -> Dict[str, Any]:
         """Persist a custom research run directly into `meta.sqlite::research_runs`.
 
         Saved runs appear immediately in the PokerDesk UI Research & Scripts Hub with
         clickable `hand_uids` into the Hand Viewer and Replayer.
         """
-        h = self._require_open()
         sp, sh = _file_sha256_short(script_path)
-        params_str = json.dumps(params or {}, ensure_ascii=False)
-        payload_str = json.dumps(payload, ensure_ascii=False)
-        res = _consume_json(
-            self._lib,
-            self._lib.pd_save_research_run_json(
-                h,
-                title.encode("utf-8"),
-                kind.encode("utf-8"),
-                sp.encode("utf-8"),
-                sh.encode("utf-8"),
-                params_str.encode("utf-8"),
-                payload_str.encode("utf-8"),
-            ),
-        )
-        return dict(res["run"])
+        params_dict = dict(params or {})
+        open_uuid = getattr(self, "_open_db_uuid", "")
+        open_sig = getattr(self, "_open_db_snapshot_sig", "")
+        if open_uuid and not str(params_dict.get("db_uuid") or "").strip():
+            params_dict["db_uuid"] = open_uuid
+        if open_sig and not str(params_dict.get("db_snapshot_sig") or "").strip():
+            params_dict["db_snapshot_sig"] = open_sig
+        with self._use_handle() as h:
+            stage_dir_raw = os.environ.get("POKERDESK_RUN_OUTPUT_DIR", "").strip()
+            execution_id = os.environ.get("POKERDESK_EXECUTION_ID", "").strip()
+            if stage_dir_raw and execution_id:
+                stage_dir = Path(stage_dir_raw)
+                stage_dir.mkdir(parents=True, exist_ok=True)
+                staged_record = {
+                    "execution_id": execution_id,
+                    "title": title,
+                    "kind": kind,
+                    "script_path": sp,
+                    "script_hash": sh,
+                    "folder": folder,
+                    "params": params_dict,
+                    "payload": payload,
+                }
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".stage_", suffix=".json.tmp", dir=str(stage_dir)
+                )
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump(staged_record, fh, ensure_ascii=False)
+                    target_name = f"run_{uuid.uuid4().hex}.json"
+                    os.replace(tmp_name, stage_dir / target_name)
+                except BaseException:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
+                return {
+                    "id": 0,
+                    "staged": True,
+                    "execution_id": execution_id,
+                    "title": title,
+                    "kind": kind,
+                    "script_path": sp,
+                    "script_hash": sh,
+                    "folder": folder,
+                    "params": params_dict,
+                    "payload": payload,
+                }
+            params_str = json.dumps(params_dict, ensure_ascii=False)
+            payload_str = json.dumps(payload, ensure_ascii=False)
+            res = _consume_json(
+                self._lib,
+                self._lib.pd_save_research_run_json(
+                    h,
+                    title.encode("utf-8"),
+                    kind.encode("utf-8"),
+                    sp.encode("utf-8"),
+                    sh.encode("utf-8"),
+                    params_str.encode("utf-8"),
+                    payload_str.encode("utf-8"),
+                ),
+            )
+            return dict(res["run"])
 
     def list_research_runs(
         self,
@@ -1443,13 +1730,15 @@ class PokerDesk:
         limit: int = 50,
         offset: int = 0,
     ) -> List[Dict[str, Any]]:
-        h = self._require_open()
+        lim = _validate_uint("limit", limit, 0xFFFF_FFFF)
+        off = _validate_uint("offset", offset, 0xFFFF_FFFF)
         k_bytes = kind.encode("utf-8") if kind else None
-        res = _consume_json(
-            self._lib,
-            self._lib.pd_list_research_runs_json(h, k_bytes, limit, offset),
-        )
-        return list(res.get("runs", []))
+        with self._use_handle() as h:
+            res = _consume_json(
+                self._lib,
+                self._lib.pd_list_research_runs_json(h, k_bytes, lim, off),
+            )
+            return list(res.get("runs", []))
 
     @classmethod
     def scan_h2n_config(
@@ -1468,31 +1757,31 @@ class PokerDesk:
         *,
         config_path: Optional[str | Path] = None,
     ) -> Dict[str, Any]:
-        h = self._require_open()
         eff_cfg = self._effective_config_path(config_path)
-        if hasattr(self._lib, "pd_import_h2n_popup_with_config_json"):
-            cfg_bytes = str(eff_cfg).encode("utf-8") if eff_cfg is not None else None
+        with self._use_handle() as h:
+            if hasattr(self._lib, "pd_import_h2n_popup_with_config_json"):
+                cfg_bytes = str(eff_cfg).encode("utf-8") if eff_cfg is not None else None
+                return _consume_json(
+                    self._lib,
+                    self._lib.pd_import_h2n_popup_with_config_json(
+                        h,
+                        str(config_dir).encode("utf-8"),
+                        popup_name_or_all.encode("utf-8"),
+                        cfg_bytes,
+                    ),
+                )
+            if eff_cfg is not None:
+                raise PokerDeskError(
+                    "Loaded pokerdesk library does not export pd_import_h2n_popup_with_config_json for isolated config_path (rebuild pd-ffi)"
+                )
             return _consume_json(
                 self._lib,
-                self._lib.pd_import_h2n_popup_with_config_json(
+                self._lib.pd_import_h2n_popup_json(
                     h,
                     str(config_dir).encode("utf-8"),
                     popup_name_or_all.encode("utf-8"),
-                    cfg_bytes,
                 ),
             )
-        if eff_cfg is not None:
-            raise PokerDeskError(
-                "Loaded pokerdesk library does not export pd_import_h2n_popup_with_config_json for isolated config_path (rebuild pd-ffi)"
-            )
-        return _consume_json(
-            self._lib,
-            self._lib.pd_import_h2n_popup_json(
-                h,
-                str(config_dir).encode("utf-8"),
-                popup_name_or_all.encode("utf-8"),
-            ),
-        )
 
     def run_antifraud(
         self,
@@ -1501,16 +1790,16 @@ class PokerDesk:
         min_hands: Optional[int] = None,
         options: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        h = self._require_open()
         opts = dict(options or {})
         if min_hands is not None:
-            opts["min_hands"] = int(min_hands)
+            opts["min_hands"] = _validate_uint("min_hands", min_hands, 0xFFFF_FFFF_FFFF_FFFF)
         req = {"profile": profile, "options": opts}
-        res = _consume_json(
-            self._lib,
-            self._lib.pd_run_antifraud_json(h, json.dumps(req).encode("utf-8")),
-        )
-        return dict(res["report"])
+        with self._use_handle() as h:
+            res = _consume_json(
+                self._lib,
+                self._lib.pd_run_antifraud_json(h, json.dumps(req).encode("utf-8")),
+            )
+            return dict(res["report"])
 
     def player_portrait(
         self,
@@ -1518,13 +1807,14 @@ class PokerDesk:
         *,
         query: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        h = self._require_open()
+        pid = _validate_uint("player_id", player_id, 0xFFFF_FFFF_FFFF_FFFF)
         q_bytes = json.dumps(query).encode("utf-8") if query else None
-        res = _consume_json(
-            self._lib,
-            self._lib.pd_player_portrait_json(h, int(player_id), q_bytes),
-        )
-        return dict(res["portrait"])
+        with self._use_handle() as h:
+            res = _consume_json(
+                self._lib,
+                self._lib.pd_player_portrait_json(h, pid, q_bytes),
+            )
+            return dict(res["portrait"])
 
     def compare_players(
         self,
@@ -1534,18 +1824,20 @@ class PokerDesk:
         config: Optional[Dict[str, Any]] = None,
         preset: Optional[str] = None,
     ) -> Dict[str, Any]:
-        h = self._require_open()
+        pid_a = _validate_uint("player_a_id", player_a_id, 0xFFFF_FFFF_FFFF_FFFF)
+        pid_b = _validate_uint("player_b_id", player_b_id, 0xFFFF_FFFF_FFFF_FFFF)
         eff_cfg: Optional[Dict[str, Any]] = dict(config) if config is not None else None
         if preset is not None:
             if eff_cfg is None:
                 eff_cfg = {}
             eff_cfg["preset"] = str(preset)
         c_bytes = json.dumps(eff_cfg).encode("utf-8") if eff_cfg is not None else None
-        res = _consume_json(
-            self._lib,
-            self._lib.pd_compare_players_json(h, int(player_a_id), int(player_b_id), c_bytes),
-        )
-        return dict(res["similarity"])
+        with self._use_handle() as h:
+            res = _consume_json(
+                self._lib,
+                self._lib.pd_compare_players_json(h, pid_a, pid_b, c_bytes),
+            )
+            return dict(res["similarity"])
 
     def spin_blast_report(
         self,
@@ -1553,17 +1845,18 @@ class PokerDesk:
         *,
         config: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        h = self._require_open()
+        pid = _validate_uint("player_id", player_id, 0xFFFF_FFFF_FFFF_FFFF)
         if not hasattr(self._lib, "pd_spin_blast_report_json"):
             raise PokerDeskError(
                 "Loaded pokerdesk.dll does not export pd_spin_blast_report_json (rebuild pd-ffi)"
             )
         c_bytes = json.dumps(config).encode("utf-8") if config is not None else None
-        res = _consume_json(
-            self._lib,
-            self._lib.pd_spin_blast_report_json(h, int(player_id), c_bytes),
-        )
-        return dict(res["report"])
+        with self._use_handle() as h:
+            res = _consume_json(
+                self._lib,
+                self._lib.pd_spin_blast_report_json(h, pid, c_bytes),
+            )
+            return dict(res["report"])
 
     def eval_dynamic_cohort(
         self,
@@ -1575,9 +1868,6 @@ class PokerDesk:
         query: Optional[Dict[str, Any]] = None,
         config_path: Optional[str | Path] = None,
     ) -> Dict[str, Any]:
-        h = self._require_open()
-        if save:
-            self._require_no_active_iterators("eval_dynamic_cohort(save=True)")
         req: Dict[str, Any] = {"name": name, "save": bool(save)}
         if rule_expr is not None:
             req["rule_expr"] = rule_expr
@@ -1588,11 +1878,14 @@ class PokerDesk:
         eff_cfg = self._effective_config_path(config_path)
         if eff_cfg is not None:
             req["config_path"] = str(eff_cfg)
-        res = _consume_json(
-            self._lib,
-            self._lib.pd_eval_dynamic_cohort_json(h, json.dumps(req).encode("utf-8")),
-        )
-        return dict(res["cohort"])
+        with self._use_handle() as h:
+            if save:
+                self._require_no_active_iterators("eval_dynamic_cohort(save=True)")
+            res = _consume_json(
+                self._lib,
+                self._lib.pd_eval_dynamic_cohort_json(h, json.dumps(req).encode("utf-8")),
+            )
+            return dict(res["cohort"])
 
     def detect_behavioral(
         self,
@@ -1601,18 +1894,20 @@ class PokerDesk:
         config: Optional[Dict[str, Any]] = None,
         target_player_id: Optional[int] = None,
     ) -> Dict[str, Any]:
-        h = self._require_open()
         eff_cfg: Optional[Dict[str, Any]] = dict(config) if config is not None else None
         if target_player_id is not None:
             if eff_cfg is None:
                 eff_cfg = {}
-            eff_cfg["target_player_id"] = int(target_player_id)
+            eff_cfg["target_player_id"] = _validate_uint(
+                "target_player_id", target_player_id, 0xFFFF_FFFF_FFFF_FFFF
+            )
         c_bytes = json.dumps(eff_cfg).encode("utf-8") if eff_cfg is not None else None
-        res = _consume_json(
-            self._lib,
-            self._lib.pd_detect_behavioral_json(h, detector.encode("utf-8"), c_bytes),
-        )
-        return dict(res["report"])
+        with self._use_handle() as h:
+            res = _consume_json(
+                self._lib,
+                self._lib.pd_detect_behavioral_json(h, detector.encode("utf-8"), c_bytes),
+            )
+            return dict(res["report"])
 
 
 def _call_config_json(lib: ctypes.CDLL, fn_name: str, req: Dict[str, Any]) -> Dict[str, Any]:
@@ -1637,7 +1932,7 @@ def _stats_catalog_impl(
 ) -> Dict[str, Any]:
     req: Dict[str, Any] = {}
     if popup_id is not None:
-        req["popup_id"] = int(popup_id)
+        req["popup_id"] = _validate_uint("popup_id", popup_id, 0x7FFF_FFFF_FFFF_FFFF)
     if popup_name is not None:
         req["popup_name"] = popup_name
     res = _call_config_json(lib, "pd_stats_catalog_json", _with_config_path(req, config_path))
@@ -1727,7 +2022,7 @@ def _get_popup_impl(
 ) -> Dict[str, Any]:
     req: Dict[str, Any] = {}
     if popup_id is not None:
-        req["popup_id"] = int(popup_id)
+        req["popup_id"] = _validate_uint("popup_id", popup_id, 0x7FFF_FFFF_FFFF_FFFF)
     if name is not None:
         req["name"] = name
     res = _call_config_json(lib, "pd_get_popup_json", _with_config_path(req, config_path))
@@ -1750,7 +2045,7 @@ def _save_popup_impl(
         "overwrite": bool(overwrite),
     }
     if popup_id is not None:
-        req["popup_id"] = int(popup_id)
+        req["popup_id"] = _validate_uint("popup_id", popup_id, 0x7FFF_FFFF_FFFF_FFFF)
     if name is not None:
         req["name"] = name
     if source is not None:
@@ -1774,7 +2069,7 @@ def _add_stat_to_popup_impl(
 ) -> Dict[str, Any]:
     req: Dict[str, Any] = {"stat_id": stat_id}
     if popup_id is not None:
-        req["popup_id"] = int(popup_id)
+        req["popup_id"] = _validate_uint("popup_id", popup_id, 0x7FFF_FFFF_FFFF_FFFF)
     if new_popup_name is not None:
         req["new_popup_name"] = new_popup_name
     if page_id is not None:
@@ -1797,7 +2092,7 @@ def _delete_popup_impl(
 ) -> Dict[str, Any]:
     req: Dict[str, Any] = {}
     if popup_id is not None:
-        req["popup_id"] = int(popup_id)
+        req["popup_id"] = _validate_uint("popup_id", popup_id, 0x7FFF_FFFF_FFFF_FFFF)
     if name is not None:
         req["name"] = name
     return _call_config_json(lib, "pd_delete_popup_json", _with_config_path(req, config_path))
@@ -1957,6 +2252,52 @@ def add_stat_to_popup(
     )
 
 
+def canonical_position(
+    raw_position: int,
+    n_players: int,
+    preflop_flags: int = 0,
+    hand_flags: int = 0,
+    *,
+    dll_path: Optional[str | Path] = None,
+) -> int:
+    """Resolve canonical table position code (SB/BB/EP/EP1/EP2/MP/LJ/HJ/CO/BTN) via `pokerdesk.dll`."""
+    global _DEFAULT_CANON_POS_FN
+    raw_p = _validate_uint("raw_position", raw_position, 255)
+    n_p = _validate_uint("n_players", n_players, 255)
+    pf_f = _validate_uint("preflop_flags", preflop_flags, 0xFFFF_FFFF_FFFF_FFFF)
+    h_f = _validate_uint("hand_flags", hand_flags, 0xFFFF_FFFF)
+    fn = _DEFAULT_CANON_POS_FN if dll_path is None else None
+    if fn is None:
+        lib = load_library(dll_path)
+        if not hasattr(lib, "pd_canonical_position"):
+            raise PokerDeskError(
+                "Loaded pokerdesk library does not export pd_canonical_position (rebuild pd-ffi)"
+            )
+        fn = lib.pd_canonical_position
+        if dll_path is None:
+            _DEFAULT_CANON_POS_FN = fn
+    return int(fn(raw_p, n_p, pf_f, h_f))
+
+
+def canonical_position_name(
+    raw_position: int,
+    n_players: int,
+    preflop_flags: int = 0,
+    hand_flags: int = 0,
+    *,
+    dll_path: Optional[str | Path] = None,
+) -> str:
+    """Resolve canonical table position label (`EP`, `EP1`, `EP2`, `MP`, `LJ`, `HJ`, `CO`, `BTN`, `SB`, `BB`)."""
+    code = canonical_position(
+        raw_position,
+        n_players,
+        preflop_flags,
+        hand_flags,
+        dll_path=dll_path,
+    )
+    return POSITION_NAMES.get(code, "UNK")
+
+
 def delete_popup(
     popup_id: Optional[int] = None,
     *,
@@ -2074,6 +2415,7 @@ __all__ = [
     "POS_BB",
     "POS_BTN",
     "POS_CO",
+    "POS_EP",
     "POS_HJ",
     "POS_LJ",
     "POS_SB",
@@ -2081,6 +2423,9 @@ __all__ = [
     "POS_UTG",
     "POS_UTG1",
     "POS_UTG2",
+    "POSITION_NAMES",
+    "canonical_position",
+    "canonical_position_name",
     "HandRec",
     "PdHandBatchItem",
     "PdHandBatchItemV2",

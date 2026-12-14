@@ -36,6 +36,7 @@ import {
   fmtDateCompact,
   fmtDurationSec,
   fmtInt,
+  formatQuarantineReason,
   gameTypeLabel,
   roomLabel,
 } from '../utils/format';
@@ -1814,9 +1815,28 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   </button>
                 </div>
               ) : null}
-              <span className="dim" style={{ fontSize: 11.5 }}>
-                {tr('0 тихих потерь', 'Zero silent drops')}
-              </span>
+              {(() => {
+                const liveUploads = uploads.filter((u) => !u.tombstoned);
+                const confirmedHands = liveUploads.reduce((acc, u) => acc + u.hands_inserted, 0);
+                const dedupedHands = liveUploads.reduce((acc, u) => acc + u.hands_deduped, 0);
+                const jobWarnings = visibleJob?.warnings?.length ?? 0;
+                return (
+                  <span
+                    className="dim"
+                    data-testid="quarantine-reconcile-summary"
+                    style={{ fontSize: 11.5, fontVariantNumeric: 'tabular-nums' }}
+                    title={tr(
+                      'Сверка по активным заливкам текущей базы: подтверждённые руки, дубликаты, карантин и предупреждения',
+                      'Reconciliation across live uploads: confirmed hands, duplicates, quarantine, and import warnings'
+                    )}
+                  >
+                    {tr(
+                      `Сверка: подтверждено ${fmtInt(confirmedHands)} · дублей ${fmtInt(dedupedHands)} · карантин ${fmtInt(quarantineTotal)}${jobWarnings > 0 ? ` · предупреждений ${fmtInt(jobWarnings)}` : ''}`,
+                      `Reconciled: ${fmtInt(confirmedHands)} saved · ${fmtInt(dedupedHands)} dupes · ${fmtInt(quarantineTotal)} quarantined${jobWarnings > 0 ? ` · ${fmtInt(jobWarnings)} warnings` : ''}`
+                    )}
+                  </span>
+                );
+              })()}
             </div>
           </div>
           <div className="scroll-body">
@@ -1828,6 +1848,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
               <div style={{ display: 'grid', gap: 8 }}>
                 {filteredQuarantine.map((q) => {
                   const open = expandedQId === q.id;
+                  const formattedReason = formatQuarantineReason(q.reason, lang, q.raw_snippet);
                   return (
                     <div
                       key={q.id}
@@ -1840,9 +1861,16 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       }}
                     >
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minWidth: 0 }}>
-                          <span className="pd-badge red">{roomLabel(q.room_hint || 'unknown')}</span>
-                          <b style={{ fontSize: 13 }}>{q.reason}</b>
+                        <div style={{ display: 'grid', gap: 2, minWidth: 0 }}>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flexWrap: 'wrap', minWidth: 0 }}>
+                            <span className="pd-badge red">{roomLabel(q.room_hint || 'unknown')}</span>
+                            <b style={{ fontSize: 13 }}>{formattedReason.headline}</b>
+                          </div>
+                          {formattedReason.technical ? (
+                            <span className="mono dim" style={{ fontSize: 11 }}>
+                              {formattedReason.technical}
+                            </span>
+                          ) : null}
                         </div>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
                           <span className="dim" style={{ fontSize: 12 }}>

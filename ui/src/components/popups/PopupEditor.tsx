@@ -48,6 +48,7 @@ import type {
 } from '../../api/types';
 import { useI18n } from '../../i18n';
 import { StatBuilderView } from '../../views/StatBuilderView';
+import { normalizeStatSearchQuery } from '../../utils/format';
 import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
 import {
@@ -391,7 +392,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
 
   // Debounced lookup of native H2N3/popup stats (active popup + cross-popup search)
   useEffect(() => {
-    const qTrim = statSearch.trim();
+    const qTrim = normalizeStatSearchQuery(statSearch);
     if (!savedPopupId && qTrim.length < 2) {
       setPopupStats([]);
       setGlobalPopupStats([]);
@@ -1052,15 +1053,28 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   );
 
   const filteredStatGroups = useMemo(() => {
-    const q = statSearch.trim().toLowerCase();
+    const q = normalizeStatSearchQuery(statSearch);
+    const exactIdScore = (id: string): number => {
+      if (!q) return 0;
+      const lo = id.toLowerCase();
+      const num = lo.replace(/^h2n_[ef]_/, '');
+      if (lo === q || num === q || lo === `h2n_f_${q}` || lo === `h2n_e_${q}`) return 2;
+      if (lo.startsWith(q) || num.startsWith(q)) return 1;
+      return 0;
+    };
     const customMatches = customStats
-      .filter(
-        (s) =>
-          !q ||
-          s.stat_id.toLowerCase().includes(q) ||
+      .filter((s) => {
+        if (!q) return true;
+        const idLo = s.stat_id.toLowerCase();
+        const num = idLo.replace(/^h2n_[ef]_/, '');
+        return (
+          idLo.includes(q) ||
+          num.includes(q) ||
           s.name.toLowerCase().includes(q) ||
           s.group.toLowerCase().includes(q)
-      )
+        );
+      })
+      .sort((a, b) => exactIdScore(b.stat_id) - exactIdScore(a.stat_id))
       .slice(0, 25);
 
     const builtinMatches = catalog
@@ -1072,17 +1086,20 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
             s.group.toLowerCase().includes(q) ||
             s.description.toLowerCase().includes(q))
       )
+      .sort((a, b) => exactIdScore(b.id) - exactIdScore(a.id))
       .slice(0, 45);
 
-    const nativeMatches = popupStats.filter(
-      (s) => s.stat_id.toLowerCase().startsWith('h2n_')
-    );
+    const nativeMatches = popupStats
+      .filter((s) => s.stat_id.toLowerCase().startsWith('h2n_'))
+      .sort((a, b) => exactIdScore(b.stat_id) - exactIdScore(a.stat_id));
     const nativeIdSet = new Set(nativeMatches.map((s) => s.stat_id.toLowerCase()));
-    const globalMatches = globalPopupStats.filter(
-      (s) =>
-        s.stat_id.toLowerCase().startsWith('h2n_') &&
-        !nativeIdSet.has(s.stat_id.toLowerCase())
-    );
+    const globalMatches = globalPopupStats
+      .filter(
+        (s) =>
+          s.stat_id.toLowerCase().startsWith('h2n_') &&
+          !nativeIdSet.has(s.stat_id.toLowerCase())
+      )
+      .sort((a, b) => exactIdScore(b.stat_id) - exactIdScore(a.stat_id));
     return { customMatches, builtinMatches, nativeMatches, globalMatches };
   }, [customStats, customStatIdSet, catalog, statSearch, popupStats, globalPopupStats]);
 

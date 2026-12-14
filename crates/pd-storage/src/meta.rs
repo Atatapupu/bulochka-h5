@@ -1,11 +1,44 @@
 use crate::error::{now_unix_secs, Result, StorageError};
 use pd_model::QuarantineReason;
+use rusqlite::types::Type;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
+
+#[inline]
+fn checked_sqlite_room_id(col: usize, raw: i64) -> rusqlite::Result<u8> {
+    if raw < 0 || raw > u8::MAX as i64 {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            col,
+            Type::Integer,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("room_id {raw} out of u8 range"),
+            )),
+        ));
+    }
+    Ok(raw as u8)
+}
+
+#[inline]
+fn checked_sqlite_player_id(col: usize, raw: i64) -> rusqlite::Result<u64> {
+    if raw <= 0 {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            col,
+            Type::Integer,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("player_id {raw} must be positive"),
+            )),
+        ));
+    }
+    Ok(raw as u64)
+}
+
+pub const SETTING_SUMMARY_MANIFEST_GEN: &str = "summary_manifest_generation";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PlayerInfo {
@@ -850,8 +883,8 @@ impl MetaStore {
                 return Err(StorageError::Cancelled);
             }
             out.push(PlayerInfo {
-                player_id: r.get::<_, i64>(0)? as u64,
-                room_id: r.get::<_, i64>(1)? as u8,
+                player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                 name: r.get(2)?,
             });
             idx += 1;
@@ -942,18 +975,12 @@ impl MetaStore {
         Ok(())
     }
 
-    /// Atomically commit one streaming chunk's updated upload totals, quarantine entries, and
-    /// incremental `player_summary` deltas in a single SQLite WAL transaction.
-    /// `existing_q_count` avoids an O(N) `SELECT COUNT(*)` per chunk on uploads with large quarantine counts.
-    pub fn commit_upload_chunk(
-        &mut self,
+    fn apply_upload_chunk_tx(
+        tx: &rusqlite::Transaction<'_>,
         upload: &UploadRecord,
         quarantined: &[(String, String, QuarantineReason)],
         existing_q_count: u64,
-        summary_deltas: &[(u64, PlayerSummaryDelta)],
     ) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
         tx.execute(
             "UPDATE uploads SET
                 rooms_json = ?2,
@@ -1001,6 +1028,42 @@ impl MetaStore {
                 ])?;
             }
         }
+        Ok(())
+    }
+
+    /// Atomically stage SQLite upload/quarantine updates, run `publish_manifest` BEFORE committing
+    /// SQLite, and abort SQLite cleanly if manifest publication fails.
+    pub(crate) fn commit_upload_chunk_and_publish<F>(
+        &mut self,
+        upload: &UploadRecord,
+        quarantined: &[(String, String, QuarantineReason)],
+        existing_q_count: u64,
+        publish_manifest: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        Self::apply_upload_chunk_tx(&tx, upload, quarantined, existing_q_count)?;
+        publish_manifest()?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically commit one streaming chunk's updated upload totals, quarantine entries, and
+    /// incremental `player_summary` deltas in a single SQLite WAL transaction.
+    /// `existing_q_count` avoids an O(N) `SELECT COUNT(*)` per chunk on uploads with large quarantine counts.
+    pub fn commit_upload_chunk(
+        &mut self,
+        upload: &UploadRecord,
+        quarantined: &[(String, String, QuarantineReason)],
+        existing_q_count: u64,
+        summary_deltas: &[(u64, PlayerSummaryDelta)],
+    ) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        Self::apply_upload_chunk_tx(&tx, upload, quarantined, existing_q_count)?;
 
         if !summary_deltas.is_empty() {
             apply_summary_deltas_tx(&tx, summary_deltas)?;
@@ -1228,6 +1291,7 @@ impl MetaStore {
         offset: usize,
     ) -> Result<Vec<PlayerInfo>> {
         let conn = self.conn();
+        Self::validate_players_id_bounds_conn(&conn, self.has_player_summary_table)?;
         let mut out = Vec::new();
         let limit_i64 = limit.min(i64::MAX as usize) as i64;
         let offset_i64 = offset.min(i64::MAX as usize) as i64;
@@ -1246,8 +1310,8 @@ impl MetaStore {
                 )?;
                 let rows = stmt.query_map(params![rid as i64, pattern, limit_i64, offset_i64], |r| {
                     Ok(PlayerInfo {
-                        player_id: r.get::<_, i64>(0)? as u64,
-                        room_id: r.get::<_, i64>(1)? as u8,
+                        player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                         name: r.get(2)?,
                     })
                 })?;
@@ -1263,8 +1327,8 @@ impl MetaStore {
                 )?;
                 let rows = stmt.query_map(params![rid as i64, limit_i64, offset_i64], |r| {
                     Ok(PlayerInfo {
-                        player_id: r.get::<_, i64>(0)? as u64,
-                        room_id: r.get::<_, i64>(1)? as u8,
+                        player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                         name: r.get(2)?,
                     })
                 })?;
@@ -1285,8 +1349,8 @@ impl MetaStore {
                 )?;
                 let rows = stmt.query_map(params![pattern, limit_i64, offset_i64], |r| {
                     Ok(PlayerInfo {
-                        player_id: r.get::<_, i64>(0)? as u64,
-                        room_id: r.get::<_, i64>(1)? as u8,
+                        player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                         name: r.get(2)?,
                     })
                 })?;
@@ -1301,8 +1365,8 @@ impl MetaStore {
                 )?;
                 let rows = stmt.query_map(params![limit_i64, offset_i64], |r| {
                     Ok(PlayerInfo {
-                        player_id: r.get::<_, i64>(0)? as u64,
-                        room_id: r.get::<_, i64>(1)? as u8,
+                        player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                         name: r.get(2)?,
                     })
                 })?;
@@ -1346,6 +1410,29 @@ impl MetaStore {
             )
             .optional()?;
         Ok(pid.map(|v| v as u64))
+    }
+
+    pub fn resolve_players_by_exact_name(&self, name: &str) -> Result<Vec<(u64, u8, String)>> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT player_id, room_id, name FROM players WHERE LOWER(name) = LOWER(?1) ORDER BY player_id ASC",
+        )?;
+        let rows = stmt.query_map(params![trimmed], |r| {
+            Ok((
+                checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Resolve many `(room_id, name)` pairs in a single SQLite lock using cached prepared
@@ -1410,8 +1497,8 @@ impl MetaStore {
                 params![player_id as i64],
                 |r| {
                     Ok(PlayerInfo {
-                        player_id: r.get::<_, i64>(0)? as u64,
-                        room_id: r.get::<_, i64>(1)? as u8,
+                        player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                         name: r.get(2)?,
                     })
                 },
@@ -1448,8 +1535,8 @@ impl MetaStore {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
                 Ok(PlayerInfo {
-                    player_id: r.get::<_, i64>(0)? as u64,
-                    room_id: r.get::<_, i64>(1)? as u8,
+                    player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                    room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
                     name: r.get(2)?,
                 })
             })?;
@@ -1479,6 +1566,54 @@ impl MetaStore {
             }
         }
         self.count_players()
+    }
+
+    /// Return all registered `player_id` values from SQLite without loading player names.
+    pub fn list_all_player_ids(&self) -> Result<Vec<u64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT player_id FROM players")?;
+        let rows = stmt.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Return all registered `(player_id, room_id)` pairs from SQLite without loading player names.
+    pub fn list_player_rooms(&self) -> Result<Vec<(u64, u8)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT player_id, room_id FROM players")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Return all registered `(player_id, room_id, xxhash_name)` triples from SQLite
+    /// without retaining full name strings in RAM.
+    pub fn list_player_rooms_and_name_hashes(&self) -> Result<Vec<(u64, u8, u64)>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT player_id, room_id, name FROM players")?;
+        let rows = stmt.query_map([], |r| {
+            let pid = checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?;
+            let rid = checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?;
+            let name: String = r.get(2)?;
+            let name_hash = xxhash_rust::xxh3::xxh3_64(name.as_bytes());
+            Ok((pid, rid, name_hash))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     pub fn count_uploads(&self) -> Result<(u64, u64)> {
@@ -2995,6 +3130,26 @@ impl MetaStore {
         self.write_db_setting_conn(&conn, key, val)
     }
 
+    pub fn get_summary_generation(&self) -> Result<Option<u64>> {
+        Ok(self
+            .get_db_setting(SETTING_SUMMARY_MANIFEST_GEN)?
+            .and_then(|s| s.trim().parse::<u64>().ok()))
+    }
+
+    pub fn set_summary_generation(&self, generation: u64) -> Result<()> {
+        if !self.has_db_settings_table {
+            return Ok(());
+        }
+        self.set_db_setting(SETTING_SUMMARY_MANIFEST_GEN, &generation.to_string())
+    }
+
+    fn write_summary_generation_tx(&self, tx: &Connection, generation: u64) -> Result<()> {
+        if !self.has_db_settings_table {
+            return Ok(());
+        }
+        self.write_db_setting_conn(tx, SETTING_SUMMARY_MANIFEST_GEN, &generation.to_string())
+    }
+
     fn list_db_folders_for(
         &self,
         setting_key: &str,
@@ -3262,6 +3417,67 @@ impl MetaStore {
     // Incremental `player_summary` Aggregates (O(log P) sorted player lists)
     // -------------------------------------------------------------------------
 
+    fn validate_players_id_bounds_conn(
+        conn: &Connection,
+        has_player_summary_table: bool,
+    ) -> Result<()> {
+        if let Some(pid) = conn
+            .query_row(
+                "SELECT player_id FROM players WHERE player_id <= 0 LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("meta.sqlite"),
+                detail: format!("meta.sqlite players has non-positive player_id {pid}"),
+            });
+        }
+        if let Some(rid) = conn
+            .query_row(
+                "SELECT room_id FROM players WHERE room_id < 0 LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("meta.sqlite"),
+                detail: format!("meta.sqlite players has out-of-range room_id {rid}"),
+            });
+        }
+        if let Some(rid) = conn
+            .query_row(
+                "SELECT room_id FROM players WHERE room_id > 255 LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("meta.sqlite"),
+                detail: format!("meta.sqlite players has out-of-range room_id {rid}"),
+            });
+        }
+        if has_player_summary_table {
+            if let Some(pid) = conn
+                .query_row(
+                    "SELECT player_id FROM player_summary WHERE player_id <= 0 LIMIT 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            {
+                return Err(StorageError::Corrupt {
+                    path: std::path::PathBuf::from("meta.sqlite"),
+                    detail: format!("meta.sqlite player_summary has non-positive player_id {pid}"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn has_player_summary_table_conn(conn: &Connection) -> Result<bool> {
         let found: Option<String> = conn
             .query_row(
@@ -3283,6 +3499,40 @@ impl MetaStore {
 
     pub fn has_player_summary_table(&self) -> Result<bool> {
         Ok(self.has_player_summary_table)
+    }
+
+    /// Fail closed if any `player_summary` row references a `player_id` missing from `players`.
+    pub fn check_no_orphan_player_summaries(&self) -> Result<()> {
+        if !self.has_player_summary_table {
+            return Ok(());
+        }
+        let conn = self.conn();
+        if let Some((pid, rid_opt)) = conn
+            .query_row(
+                "SELECT ps.player_id, p.room_id
+                 FROM player_summary ps
+                 LEFT JOIN players p ON p.player_id = ps.player_id
+                 WHERE p.player_id IS NULL OR p.room_id IS NULL OR p.room_id < 1 OR p.room_id > ?1
+                 LIMIT 1",
+                [pd_model::Room::MAX_VALID_ID as i64],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()?
+        {
+            let detail = match rid_opt {
+                None => format!(
+                    "corrupt player_summary: player_id {pid} missing from meta.sqlite::players"
+                ),
+                Some(rid) => format!(
+                    "corrupt player record: player_id {pid} has invalid room {rid}"
+                ),
+            };
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("meta.sqlite"),
+                detail,
+            });
+        }
+        Ok(())
     }
 
     pub fn count_player_summaries(&self) -> Result<u64> {
@@ -3313,28 +3563,47 @@ impl MetaStore {
         Ok(val)
     }
 
-    /// Apply signed deltas (positive for ingest, negative for rollback) to `player_summary` in one WAL transaction.
-    pub fn apply_player_summary_deltas(
+    /// Apply signed deltas (positive for ingest, negative for rollback) to `player_summary` in one WAL transaction,
+    /// optionally recording `manifest_gen` atomically in `db_settings`.
+    pub fn apply_player_summary_deltas_with_gen(
         &mut self,
         deltas: &[(u64, PlayerSummaryDelta)],
+        manifest_gen: Option<u64>,
     ) -> Result<()> {
-        if deltas.is_empty() {
+        if deltas.is_empty() && manifest_gen.is_none() {
             return Ok(());
         }
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
-            apply_summary_deltas_tx(&tx, deltas)?;
+            if !deltas.is_empty() {
+                apply_summary_deltas_tx(&tx, deltas)?;
+            }
+            if let Some(g) = manifest_gen {
+                self.write_summary_generation_tx(&tx, g)?;
+            }
             tx.commit()?;
         }
-        self.invalidate_player_summary_count();
+        if !deltas.is_empty() {
+            self.invalidate_player_summary_count();
+        }
         Ok(())
     }
 
-    /// Atomically replace the entire `player_summary` table from a full recomputation.
-    pub fn replace_all_player_summaries(
+    /// Apply signed deltas (positive for ingest, negative for rollback) to `player_summary` in one WAL transaction.
+    pub fn apply_player_summary_deltas(
+        &mut self,
+        deltas: &[(u64, PlayerSummaryDelta)],
+    ) -> Result<()> {
+        self.apply_player_summary_deltas_with_gen(deltas, None)
+    }
+
+    /// Atomically replace the entire `player_summary` table from a full recomputation,
+    /// optionally recording `manifest_gen` in the same SQLite transaction.
+    pub fn replace_all_player_summaries_with_gen(
         &mut self,
         rows: &[(u64, PlayerSummaryDelta)],
+        manifest_gen: Option<u64>,
     ) -> Result<u64> {
         let mut inserted = 0u64;
         {
@@ -3371,6 +3640,9 @@ impl MetaStore {
                     inserted += 1;
                 }
             }
+            if let Some(g) = manifest_gen {
+                self.write_summary_generation_tx(&tx, g)?;
+            }
             tx.commit()?;
         }
         {
@@ -3381,6 +3653,14 @@ impl MetaStore {
             *guard = Some(inserted);
         }
         Ok(inserted)
+    }
+
+    /// Atomically replace the entire `player_summary` table from a full recomputation.
+    pub fn replace_all_player_summaries(
+        &mut self,
+        rows: &[(u64, PlayerSummaryDelta)],
+    ) -> Result<u64> {
+        self.replace_all_player_summaries_with_gen(rows, None)
     }
 
     /// O(1) lookup of one player's cached summary stats.
@@ -3485,6 +3765,10 @@ impl MetaStore {
 
     /// Fast indexed query & sort over `player_summary` joined with `players` (< 5 ms on 100,000+ players).
     pub fn query_player_summaries(&self, q: &PlayerSummaryQuery<'_>) -> Result<PlayerSummaryPage> {
+        {
+            let conn = self.conn();
+            Self::validate_players_id_bounds_conn(&conn, self.has_player_summary_table)?;
+        }
         if !self.has_player_summary_table {
             return Ok(PlayerSummaryPage {
                 total: 0,
@@ -3883,10 +4167,10 @@ fn map_player_summary_record(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlayerSu
 }
 
 fn map_player_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlayerSummaryRow> {
-    let player_id = r.get::<_, i64>(0)?.max(0) as u64;
+    let player_id = checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?;
     Ok(PlayerSummaryRow {
         player_id,
-        room_id: r.get::<_, i64>(1)?.max(0) as u8,
+        room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
         name: r.get(2)?,
         summary: PlayerSummaryRecord {
             player_id,
@@ -3975,7 +4259,7 @@ fn map_cohort_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CohortRecord> {
 
 fn map_mark_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlayerMarkRecord> {
     Ok(PlayerMarkRecord {
-        room_id: r.get::<_, i64>(0)? as u8,
+        room_id: checked_sqlite_room_id(0, r.get::<_, i64>(0)?)?,
         player_name: r.get(1)?,
         mark: r.get(2)?,
         note: r.get(3)?,
@@ -4010,7 +4294,7 @@ fn map_hand_bookmark_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HandBookmark
 
 fn map_tournament_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TournamentSummaryRecord> {
     Ok(TournamentSummaryRecord {
-        room_id: r.get::<_, i64>(0)? as u8,
+        room_id: checked_sqlite_room_id(0, r.get::<_, i64>(0)?)?,
         tournament_hash: r.get::<_, i64>(1)? as u64,
         tournament_id: r.get(2)?,
         title: r.get(3)?,

@@ -19759,7 +19759,7 @@ Seat 2: OppOther (big blind) folded before Flop";
         let db_path = dir.join("test_59294.pddb");
         let (_p, db_arc) = state.open_or_create_db(&db_path, true, true).unwrap();
 
-        // Seat 1 (3a3c1deb, BTN) opens & shows [Td Qh], Seat 2 (Hero, SB) holds [Kh 7h].
+        // Seat 1 (3a3c1deb, BTN) opens & shows [9c 2d], Seat 2 (Hero, SB) holds [Kh 7h].
         let hh_59294 = "\
 PokerStars Hand #2500059294: Tournament #2200059294, $30+$3 USD Hold'em No Limit - Level X (250/500) - 2025/05/01 01:44:45 UTC
 Table '2200059294 1' 6-max Seat #1 is the button
@@ -19790,13 +19790,13 @@ Hero: bets 4335
 Hero: calls 7727 and is all-in
 Uncalled bet (1000) returned to 3a3c1deb
 *** SHOW DOWN ***
-3a3c1deb: shows [Tc Qh] (a pair of Tens)
+3a3c1deb: shows [9c 2d] (a pair of Tens)
 Hero: shows [Kh 7h] (a straight, Ten to Ace)
 Hero collected 31824 from pot
 *** SUMMARY ***
 Total pot 31824 | Rake 0
 Board [Jc Td Ts Qc As]
-Seat 1: 3a3c1deb (button) showed [Tc Qh] and lost
+Seat 1: 3a3c1deb (button) showed [9c 2d] and lost
 Seat 2: Hero (small blind) showed [Kh 7h] and won (31824)
 Seat 3: aa9ab7fe (big blind) folded before Flop";
 

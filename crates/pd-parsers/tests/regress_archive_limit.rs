@@ -104,3 +104,93 @@ fn archive_entry_limit_defaults_to_64_gib_and_propagates_truncation_errors() {
         "unexpected error: {err_path}"
     );
 }
+
+#[test]
+fn v5100_mixed_zip_unrecognized_entry_reports_error_without_blocking_valid() {
+    use pd_parsers::archive::stream_hands_from_zip_reader_with_cancel;
+
+    let mut zip_buf = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut zip_buf);
+        zw.start_file("good.txt", SimpleFileOptions::default()).unwrap();
+        zw.write_all(sample_hand(9101).as_bytes()).unwrap();
+        zw.start_file("readme.txt", SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"This is not a recognized hand history format.\nJust notes.\n").unwrap();
+        zw.start_file("empty_ws.txt", SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"   \r\n\t  \n").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut hands = 0usize;
+    let mut errs: Vec<(String, String)> = Vec::new();
+    let total = stream_hands_from_zip_reader_with_cancel(
+        Cursor::new(zip_buf.get_ref().as_slice()),
+        Path::new("mixed.zip"),
+        None,
+        0,
+        None,
+        &mut |_, _| hands += 1,
+        &mut |entry, err| errs.push((entry.to_string(), err.to_string())),
+    )
+    .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(hands, 1);
+    assert_eq!(errs.len(), 1, "expected 1 unrecognized entry error, got: {errs:?}");
+    assert_eq!(errs[0].0, "readme.txt");
+    assert!(errs[0].1.contains("unrecognized"), "got: {:?}", errs[0]);
+}
+
+#[test]
+fn v5100_wave4_zip_short_nonws_bom_sniffer() {
+    use pd_parsers::archive::stream_hands_from_zip_reader_with_cancel;
+
+    let mut inner_zip = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut inner_zip);
+        zw.start_file("nested_bad.txt", SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"bad").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut outer_zip = Cursor::new(Vec::new());
+    {
+        let mut zw = ZipWriter::new(&mut outer_zip);
+        zw.start_file("good.txt", SimpleFileOptions::default()).unwrap();
+        zw.write_all(sample_hand(9102).as_bytes()).unwrap();
+        zw.start_file("one_byte.txt", SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"x").unwrap();
+        zw.start_file("three_bytes.txt", SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"bad").unwrap();
+        zw.start_file("nested.zip", SimpleFileOptions::default()).unwrap();
+        zw.write_all(inner_zip.get_ref()).unwrap();
+        zw.start_file("utf8_bom_ws.txt", SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"\xEF\xBB\xBF   \r\n\t\r\n").unwrap();
+        zw.start_file("utf16le_bom_ws.txt", SimpleFileOptions::default()).unwrap();
+        zw.write_all(b"\xFF\xFE \x00\r\x00\n\x00").unwrap();
+        zw.finish().unwrap();
+    }
+
+    let mut hands = 0usize;
+    let mut errs: Vec<(String, String)> = Vec::new();
+    let total = stream_hands_from_zip_reader_with_cancel(
+        Cursor::new(outer_zip.get_ref().as_slice()),
+        Path::new("wave4_sniffer.zip"),
+        None,
+        0,
+        None,
+        &mut |_, _| hands += 1,
+        &mut |entry, err| errs.push((entry.to_string(), err.to_string())),
+    )
+    .unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(hands, 1);
+    let err_entries: Vec<&str> = errs.iter().map(|(e, _)| e.as_str()).collect();
+    assert_eq!(
+        errs.len(),
+        3,
+        "expected exactly 3 errors (1B, 3B, nested 3B; 0 false BOM+CRLF errors), got: {errs:?}"
+    );
+    assert!(err_entries.iter().any(|e| e.contains("one_byte.txt")));
+    assert!(err_entries.iter().any(|e| e.contains("three_bytes.txt")));
+    assert!(err_entries.iter().any(|e| e.contains("nested_bad.txt")));
+}

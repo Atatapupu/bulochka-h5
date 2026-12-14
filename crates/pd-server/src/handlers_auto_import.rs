@@ -403,14 +403,31 @@ fn collect_changed_files(
     out
 }
 
-#[derive(Default)]
 struct AutoImportObs {
+    shutdown: Arc<AtomicBool>,
+    job_cancel: Arc<AtomicBool>,
     warnings: Mutex<Vec<String>>,
     no_hands_msg: Mutex<Option<String>>,
     entry_failed_msgs: Mutex<Vec<String>>,
 }
 
 impl AutoImportObs {
+    fn new(shutdown: Arc<AtomicBool>, job_cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            shutdown,
+            job_cancel,
+            warnings: Mutex::new(Vec::new()),
+            no_hands_msg: Mutex::new(None),
+            entry_failed_msgs: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn sync_shutdown(&self) {
+        if self.shutdown.load(Ordering::Relaxed) {
+            self.job_cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn take_warnings(&self) -> Vec<String> {
         self.warnings
             .lock()
@@ -431,10 +448,18 @@ impl AutoImportObs {
 }
 
 impl ImportLiveObserver for AutoImportObs {
-    fn on_phase(&self, _: &str, _: Option<&str>) {}
-    fn on_discovered(&self, _: u64, _: u64) {}
-    fn on_file_started(&self, _: &str) {}
-    fn on_file_finished(&self, _: u64) {}
+    fn on_phase(&self, _: &str, _: Option<&str>) {
+        self.sync_shutdown();
+    }
+    fn on_discovered(&self, _: u64, _: u64) {
+        self.sync_shutdown();
+    }
+    fn on_file_started(&self, _: &str) {
+        self.sync_shutdown();
+    }
+    fn on_file_finished(&self, _: u64) {
+        self.sync_shutdown();
+    }
     fn on_warning(&self, msg: String) {
         if let Ok(mut g) = self.warnings.lock() {
             if g.len() < 128 {
@@ -708,28 +733,41 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             }
         };
 
-        let cancel = Arc::clone(&state.auto_import.shutdown);
+        let job_cancel = Arc::new(AtomicBool::new(false));
+        let shutdown_flag = Arc::clone(&state.auto_import.shutdown);
         let bytes_counter = Arc::new(AtomicU64::new(0));
         let tmp_guard = DbImportTmpGuard::for_db(&active_db_path);
         let state_bg = state.clone();
         let db_path_cl = active_db_path.clone();
         let db_arc_cl = db_arc.clone();
-        let obs = AutoImportObs::default();
+        let obs = AutoImportObs::new(Arc::clone(&shutdown_flag), Arc::clone(&job_cancel));
         let collector = crate::importer::SummaryCollector::new(&obs);
+        let shutdown_prog = Arc::clone(&shutdown_flag);
+        let job_cancel_prog = Arc::clone(&job_cancel);
+        let shutdown_chunk = Arc::clone(&shutdown_flag);
+        let job_cancel_chunk = Arc::clone(&job_cancel);
 
         let stream_res = stream_process_paths_with_dedup_in_dir(
             &src_paths,
             folder.store_raw_text,
             BACKGROUND_IMPORT_THREADS,
             Some(tmp_guard.path()),
-            cancel,
+            Arc::clone(&job_cancel),
             bytes_counter,
             None,
             None,
             Some(dedup_handle),
             &collector,
-            |_| {},
-            |mut canonical_hands, quarantined, _prog| {
+            move |_| {
+                if shutdown_prog.load(Ordering::Relaxed) {
+                    job_cancel_prog.store(true, Ordering::Relaxed);
+                }
+            },
+            move |mut canonical_hands, quarantined, _prog| {
+                if shutdown_chunk.load(Ordering::Relaxed) {
+                    job_cancel_chunk.store(true, Ordering::Relaxed);
+                    return Err(anyhow::anyhow!("auto-import shutting down"));
+                }
                 apply_hero_rename_to_chunk(&mut canonical_hands, rename_hero.as_deref());
                 if !known_summaries.is_empty() {
                     crate::importer::enrich_chunk_from_summaries(
@@ -1331,10 +1369,14 @@ pub async fn discover_room_folders(
 mod tests_v5078 {
     use super::AutoImportObs;
     use crate::importer::ImportLiveObserver;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn v5078_k28_and_k07b_observer_separates_non_failure_warnings() {
-        let obs = AutoImportObs::default();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let job_cancel = Arc::new(AtomicBool::new(false));
+        let obs = AutoImportObs::new(shutdown, job_cancel);
         obs.on_warning("summary.txt: no hands".into());
         obs.on_no_hands_recognised("summary.txt: no hands");
         obs.on_archive_entry_failed("Ошибка в записи архива bad.txt: damaged");
@@ -1347,5 +1389,66 @@ mod tests_v5078 {
             .filter(|w| no_hands.as_ref() != Some(*w) && !entry_failed.contains(*w))
             .collect();
         assert!(failures.is_empty(), "neither summary-only nor partial-entry warning should block seen state");
+    }
+
+    #[test]
+    fn p1_06_job_cancel_does_not_poison_shutdown_flag() {
+        let dir = std::env::temp_dir().join(format!("pd_p1_06_ai_{}", std::process::id()));
+        let watch_dir = dir.join("watch");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&watch_dir).unwrap();
+
+        let cfg = crate::state::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state =
+            crate::state::AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let db_path = dir.join("ai.pddb");
+        let _ = state.open_or_create_db(&db_path, true, true).unwrap();
+
+        // Save watch folder in global config + write corrupt archive old enough to pass 2s debounce
+        {
+            let mut g = state.global_config.lock().unwrap();
+            let cfg_json = serde_json::json!({
+                "enabled": true,
+                "poll_interval_secs": 15,
+                "folders": [{
+                    "id": "r1",
+                    "label": "W",
+                    "path": watch_dir.display().to_string(),
+                    "enabled": true,
+                    "store_raw_text": false,
+                    "target_db_path": null
+                }]
+            })
+            .to_string();
+            g.set_setting(pd_storage::SETTING_AUTO_IMPORT_CONFIG, &cfg_json)
+                .unwrap();
+        }
+        let bad_zip = watch_dir.join("broken.zip");
+        std::fs::write(&bad_zip, b"not-a-valid-zip-payload").unwrap();
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&bad_zip) {
+            let _ = f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(10));
+        }
+
+        let summary1 = super::run_auto_import_cycle(&state, true);
+        assert!(summary1.ran, "first cycle should run cleanly");
+        assert!(
+            !state.auto_import.shutdown.load(Ordering::Relaxed),
+            "per-job error/cancel must NEVER poison server shutdown flag"
+        );
+
+        let summary2 = super::run_auto_import_cycle(&state, true);
+        assert_ne!(
+            summary2.skipped_reason.as_deref(),
+            Some("server shutting down"),
+            "subsequent cycle must not abort with server shutting down"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

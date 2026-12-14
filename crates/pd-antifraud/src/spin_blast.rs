@@ -490,7 +490,7 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
                     return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                 }
                 let mut acc = SpinBlastSegAcc::default();
-                let mut recs = seg.read_player_hands_ephemeral(player_id)?;
+                let mut recs = db.read_player_hands_checked(seg, player_id)?;
                 if recs.is_empty() {
                     return Ok(acc);
                 }
@@ -526,6 +526,13 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
                     if !compiled.matches_hand(hand, &rec) {
                         continue;
                     }
+                    if compiled.has_decision_stack_filter()
+                        && !seg.try_with_hand_events(hand, |evs| {
+                            pd_stats::hand_matches_decision_stacks(hand, &rec, evs, &compiled)
+                        })?
+                    {
+                        continue;
+                    }
 
                     acc.total_hands += 1;
                     acc.chain_samples.push(HandChainSample {
@@ -548,7 +555,7 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
                     let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                         &[]
                     } else if !is_v2 {
-                        seg.hand_events(hand)
+                        seg.try_hand_events_v1(hand)?
                     } else {
                         let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
                         if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
@@ -1101,6 +1108,13 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                     if !compiled.matches_hand(hand, &rec) {
                         return Ok(());
                     }
+                    if compiled.has_decision_stack_filter()
+                        && !seg.try_with_hand_events(hand, |evs| {
+                            pd_stats::hand_matches_decision_stacks(hand, &rec, evs, &compiled)
+                        })?
+                    {
+                        return Ok(());
+                    }
 
                     acc.total_hands += 1;
                     let bb_f = hand.bb_units.max(1) as f64;
@@ -1167,7 +1181,7 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                         let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                             &[]
                         } else if !is_v2 {
-                            seg.hand_events(hand)
+                            seg.try_hand_events_v1(hand)?
                         } else {
                             let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
                             if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
@@ -1204,7 +1218,7 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
 
                 match subject {
                     Subject::SinglePlayer(pid) => {
-                        let mut recs = seg.read_player_hands_ephemeral(*pid)?;
+                        let mut recs = db.read_player_hands_checked(seg, *pid)?;
                         recs.sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
                         for (idx, rec) in recs.into_iter().enumerate() {
                             if (idx & 0xFF) == 0 && is_cancelled() {
@@ -1216,7 +1230,8 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                     Subject::Cohort { player_ids, .. } if player_ids.len() <= 32 => {
                         let members: Vec<(u64, Option<i64>, Option<i64>)> =
                             player_ids.iter().map(|&pid| (pid, None, None)).collect();
-                        let recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                        let recs = db.read_multi_player_hands_checked(
+                            seg,
                             &members,
                             0,
                             false,
@@ -1236,7 +1251,8 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                         if let Some(ref m) = alias_map {
                             let members: Vec<(u64, Option<i64>, Option<i64>)> =
                                 m.keys().map(|&pid| (pid, None, None)).collect();
-                            let recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                            let recs = db.read_multi_player_hands_checked(
+                                seg,
                                 &members,
                                 0,
                                 false,

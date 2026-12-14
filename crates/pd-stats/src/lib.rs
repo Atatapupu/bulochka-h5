@@ -54,7 +54,8 @@ pub use pot_report::{
     StasFilterTag, TriFilter, MAX_CACHED_POT_HANDS,
 };
 pub use query::{
-    canonical_hero_position, canonical_table_position, AliasMember, AllInMode, CompiledFilter,
+    canonical_hero_position, canonical_table_position, canonical_table_position_parts, AliasMember,
+    AllInMode, CompiledFilter,
     QueryFilter, StackBasis, StackFilter, Subject,
 };
 pub use vm::{

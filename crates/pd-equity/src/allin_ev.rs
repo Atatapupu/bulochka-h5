@@ -193,6 +193,7 @@ pub enum EvMethod {
     NotAllin,
     MissingCards,
     UnsupportedGame,
+    ConflictingMainPot,
     Exact,
     DeterministicMc { iters: u32, seed: u64 },
 }
@@ -279,31 +280,268 @@ fn compute_pot_fees(hand: &CanonicalHand, net_pot: Units, cfg: &AllinEvConfig) -
     }
 }
 
-/// Split per-seat net pot contribution into dead forced posts (`PostAnte | PostDead`) and live bets (`bet_in`).
-fn split_dead_and_live_bets(hand: &CanonicalHand) -> (Vec<Units>, Units, Vec<Units>, Units) {
+/// Split per-seat net pot contribution into `ante_in` (`PostAnte`), `dead_blind_in` (`PostDead`),
+/// and live bets (`bet_in`).
+struct PotPostSplit {
+    total_dead_posts: Units,
+    ante_in: Vec<Units>,
+    dead_blind_in: Vec<Units>,
+    bet_in: Vec<Units>,
+    net_pot: Units,
+}
+
+fn split_dead_and_live_bets(hand: &CanonicalHand) -> PotPostSplit {
     let n_seats = hand.players.len();
     let net_in: Vec<Units> = hand
         .players
         .iter()
         .map(|p| (p.total_put_in - p.total_returned).max(0))
         .collect();
-    let mut dead_in = vec![0 as Units; n_seats];
+    let mut ante_in = vec![0 as Units; n_seats];
+    let mut dead_blind_in = vec![0 as Units; n_seats];
     for ev in &hand.events {
         let act = ActionKind::from_u8(ev.action);
-        if matches!(act, ActionKind::PostAnte | ActionKind::PostDead) {
-            let s = ev.actor_seat as usize;
-            if s < n_seats {
-                dead_in[s] += ev.amount.max(0);
+        let s = ev.actor_seat as usize;
+        if s >= n_seats {
+            continue;
+        }
+        let amt = ev.amount.max(0);
+        match act {
+            ActionKind::PostAnte => {
+                ante_in[s] += amt;
+            }
+            ActionKind::PostDead => {
+                dead_blind_in[s] += amt;
+            }
+            _ => {}
+        }
+    }
+    let mut total_dead_posts: Units = 0;
+    let mut bet_in = vec![0 as Units; n_seats];
+    for i in 0..n_seats {
+        // Clamp dead posts cleanly within actual net contribution (ante first, then dead blind)
+        ante_in[i] = ante_in[i].min(net_in[i]);
+        dead_blind_in[i] = dead_blind_in[i].min(net_in[i] - ante_in[i]);
+        let dead_i = ante_in[i] + dead_blind_in[i];
+        total_dead_posts += dead_i;
+        bet_in[i] = (net_in[i] - dead_i).max(0);
+    }
+    let net_pot: Units = net_in.iter().sum();
+    PotPostSplit {
+        total_dead_posts,
+        ante_in,
+        dead_blind_in,
+        bet_in,
+        net_pot,
+    }
+}
+
+fn parse_declared_pots_checked(raw_text: &str) -> std::result::Result<Option<(Units, Vec<Units>)>, EvMethod> {
+    let Some(sp) = pd_model::pot_layers::parse_declared_pots_from_raw_text(raw_text) else {
+        return Ok(None);
+    };
+    if sp.first_error().is_some() {
+        return Err(EvMethod::ConflictingMainPot);
+    }
+    if let Some(mp) = sp.main_pot {
+        Ok(Some((mp, sp.side_pots)))
+    } else if !sp.side_pots.is_empty() {
+        Err(EvMethod::ConflictingMainPot)
+    } else {
+        Ok(None)
+    }
+}
+
+#[allow(dead_code)]
+fn parse_declared_pots_units(raw_text: &str) -> Option<(Units, Vec<Units>)> {
+    parse_declared_pots_checked(raw_text).ok().flatten()
+}
+
+#[allow(dead_code)]
+fn parse_declared_main_pot_units(raw_text: &str) -> Option<Units> {
+    parse_declared_pots_units(raw_text).map(|(m, _)| m)
+}
+
+fn finalize_gross_layers(
+    hand: &CanonicalHand,
+    net_pot: Units,
+    gross_layers: Vec<(Units, Units, Vec<usize>)>,
+    cfg: &AllinEvConfig,
+) -> Vec<SidePotLayer> {
+    if gross_layers.is_empty() || net_pot <= 0 {
+        return Vec::new();
+    }
+    let fees = compute_pot_fees(hand, net_pot, cfg);
+    let net_after_fees = (net_pot - fees).max(0) as f64;
+    let k = net_after_fees / (net_pot as f64);
+
+    // Unraked splash drop (if accounted into collected) belongs to the main pot (layer 0)
+    let splash_drop = hand.accounting.splash_dropped_units.max(0) as f64;
+
+    gross_layers
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (gross_units, top_level, eligible_seats))| {
+            let bonus = if idx == 0 { splash_drop } else { 0.0 };
+            SidePotLayer {
+                top_level,
+                gross_units,
+                net_units: (gross_units as f64) * k + bonus,
+                eligible_seats,
+            }
+        })
+        .collect()
+}
+
+/// Construct capped side-pot layers when multiple seats posted unequal individual antes and
+/// an alive short-ante seat put zero live bets (`bet_in[i] == 0`, e.g. `1/10/10` antes -> `Main=3, Side=218`).
+/// Keeps `PostDead` dead blinds out of level ceilings so dead money lands in the main pot without
+/// forming an uncontested side pot.
+fn build_capped_individual_ante_layers(
+    hand: &CanonicalHand,
+    alive: &[usize],
+    split: &PotPostSplit,
+    ante_plus_bet: &[Units],
+    cfg: &AllinEvConfig,
+) -> Vec<SidePotLayer> {
+    let mut levels: Vec<Units> = alive
+        .iter()
+        .map(|&i| if split.bet_in[i] == 0 { split.ante_in[i] } else { ante_plus_bet[i] })
+        .collect();
+    levels.sort_unstable();
+    levels.dedup();
+
+    let total_dead_blinds: Units = split.dead_blind_in.iter().sum();
+    let mut gross_layers: Vec<(Units, Units, Vec<usize>)> = Vec::with_capacity(levels.len() + 1);
+    if total_dead_blinds > 0 && levels.first().copied() == Some(0) {
+        gross_layers.push((total_dead_blinds, 0, alive.to_vec()));
+    }
+
+    let mut prev: Units = 0;
+    for &lvl in &levels {
+        if lvl <= prev {
+            continue;
+        }
+        let mut layer_amt: Units = 0;
+        for &amt in ante_plus_bet {
+            if amt > prev {
+                layer_amt += amt.min(lvl) - prev;
+            }
+        }
+        let eligible: Vec<usize> = alive
+            .iter()
+            .copied()
+            .filter(|&i| ante_plus_bet[i] >= lvl)
+            .collect();
+        if layer_amt > 0 && !eligible.is_empty() {
+            gross_layers.push((layer_amt, lvl, eligible));
+        }
+        prev = lvl;
+    }
+
+    if total_dead_blinds > 0 && levels.first().copied() != Some(0) {
+        if let Some(first) = gross_layers.first_mut() {
+            first.0 += total_dead_blinds;
+        } else {
+            gross_layers.push((total_dead_blinds, 0, alive.to_vec()));
+        }
+    }
+
+    let over: Units = ante_plus_bet.iter().map(|&a| (a - prev).max(0)).sum();
+    if over > 0 {
+        if let Some(last) = gross_layers.last_mut() {
+            last.0 += over;
+        } else {
+            gross_layers.push((over, prev, alive.to_vec()));
+        }
+    }
+    finalize_gross_layers(hand, split.net_pot, gross_layers, cfg)
+}
+
+fn select_side_pot_layers(
+    hand: &CanonicalHand,
+    alive: &[usize],
+    split: &PotPostSplit,
+    cfg: &AllinEvConfig,
+) -> std::result::Result<(Vec<SidePotLayer>, bool), EvMethod> {
+    let uncapped = build_side_pot_layers_from_split(
+        hand,
+        alive,
+        split.total_dead_posts,
+        &split.bet_in,
+        split.net_pot,
+        cfg,
+    );
+    let has_zero_bet_short_ante = pd_model::pot_layers::has_capped_individual_short_ante(
+        split.ante_in.len(),
+        &split.ante_in,
+        &split.bet_in,
+        alive,
+    );
+    let tol = pd_model::GameFormat::from_u8(hand.hand_rec.format)
+        .chip_tolerance(hand.hand_rec.bb_units);
+    let fees = compute_pot_fees(hand, split.net_pot, cfg);
+    let splash_drop = hand.accounting.splash_dropped_units.max(0);
+    let layer_tol = if fees > 0 || splash_drop > 0 { tol } else { 0 };
+    let layer_matches = |layer_idx: usize, l: &SidePotLayer, declared: Units| -> bool {
+        let net_u = l.net_units.round() as Units;
+        (l.gross_units - declared).abs() <= layer_tol
+            || (net_u - declared).abs() <= layer_tol
+            || (layer_idx == 0
+                && splash_drop > 0
+                && (l.gross_units + splash_drop - declared).abs() <= layer_tol)
+    };
+    let pots_match = |layers: &[SidePotLayer], declared_mp: Units, declared_sides: &[Units]| -> bool {
+        if !layers.first().is_some_and(|l| layer_matches(0, l, declared_mp)) {
+            return false;
+        }
+        if declared_sides.is_empty() {
+            return true;
+        }
+        layers.len() == 1 + declared_sides.len()
+            && declared_sides
+                .iter()
+                .enumerate()
+                .all(|(idx, &sd)| layer_matches(1 + idx, &layers[1 + idx], sd))
+    };
+    let declared_pots_opt = parse_declared_pots_checked(&hand.raw_text)?;
+    if let Some((mp, ref sides)) = declared_pots_opt {
+        if !sides.is_empty() {
+            let declared_sum = mp + sides.iter().sum::<Units>();
+            let net_after = (split.net_pot - fees).max(0);
+            let sum_ok = (declared_sum - split.net_pot).abs() <= layer_tol
+                || (declared_sum - (split.net_pot + splash_drop)).abs() <= layer_tol
+                || (declared_sum - net_after).abs() <= layer_tol
+                || (declared_sum - (net_after + splash_drop)).abs() <= layer_tol;
+            if !sum_ok {
+                return Err(EvMethod::ConflictingMainPot);
             }
         }
     }
-    for i in 0..n_seats {
-        dead_in[i] = dead_in[i].min(net_in[i]);
+
+    if !has_zero_bet_short_ante {
+        if let Some((declared_mp, ref declared_sides)) = declared_pots_opt {
+            if !pots_match(&uncapped, declared_mp, declared_sides) {
+                return Err(EvMethod::ConflictingMainPot);
+            }
+        }
+        return Ok((uncapped, false));
     }
-    let total_dead_posts: Units = dead_in.iter().sum();
-    let bet_in: Vec<Units> = (0..n_seats).map(|i| (net_in[i] - dead_in[i]).max(0)).collect();
-    let net_pot: Units = net_in.iter().sum();
-    (net_in, total_dead_posts, bet_in, net_pot)
+
+    let ante_plus_bet: Vec<Units> = (0..split.ante_in.len())
+        .map(|i| split.ante_in[i] + split.bet_in[i])
+        .collect();
+    let capped = build_capped_individual_ante_layers(hand, alive, split, &ante_plus_bet, cfg);
+    if let Some((declared_mp, ref declared_sides)) = declared_pots_opt {
+        if pots_match(&capped, declared_mp, declared_sides) {
+            return Ok((capped, true));
+        }
+        return Err(EvMethod::ConflictingMainPot);
+    }
+
+    // Without a room-declared Main pot breakdown on unequal individual antes with a short ante all-in,
+    // use the capped main pot so a 1-chip ante never yields impossible EV above its contribution ceiling.
+    Ok((capped, true))
 }
 
 /// Construct exact side-pot layers from pre-split dead forced posts and live bets (`bet_in`).
@@ -371,31 +609,12 @@ fn build_side_pot_layers_from_split(
         }
     }
 
-    let fees = compute_pot_fees(hand, net_pot, cfg);
-    let net_after_fees = (net_pot - fees).max(0) as f64;
-    let k = net_after_fees / (net_pot as f64);
-
-    // Unraked splash drop (if accounted into collected) belongs to the main pot (layer 0)
-    let splash_drop = hand.accounting.splash_dropped_units.max(0) as f64;
-
-    gross_layers
-        .into_iter()
-        .enumerate()
-        .map(|(idx, (gross_units, top_level, eligible_seats))| {
-            let bonus = if idx == 0 { splash_drop } else { 0.0 };
-            SidePotLayer {
-                top_level,
-                gross_units,
-                net_units: (gross_units as f64) * k + bonus,
-                eligible_seats,
-            }
-        })
-        .collect()
+    finalize_gross_layers(hand, net_pot, gross_layers, cfg)
 }
 
 /// Construct exact side-pot layers from per-seat live bets (`net_in - dead_posts`),
-/// grouping BB-ante / `PostAnte` / `PostDead` strictly into the main pot instead of creating
-/// uncontested sidepots, and deducting proportional rake/splash fee.
+/// grouping BB-ante / `PostAnte` / `PostDead` strictly into the main pot unless unequal
+/// individual antes cap a short-ante all-in seat, and deducting proportional rake/splash fee.
 pub fn build_side_pot_layers(
     hand: &CanonicalHand,
     alive: &[usize],
@@ -404,8 +623,10 @@ pub fn build_side_pot_layers(
     if alive.is_empty() {
         return Vec::new();
     }
-    let (_net_in, total_dead_posts, bet_in, net_pot) = split_dead_and_live_bets(hand);
-    build_side_pot_layers_from_split(hand, alive, total_dead_posts, &bet_in, net_pot, cfg)
+    let split = split_dead_and_live_bets(hand);
+    select_side_pot_layers(hand, alive, &split, cfg)
+        .map(|(layers, _)| layers)
+        .unwrap_or_default()
 }
 
 /// Evaluate payout on a single complete 5-card board across all side-pot layers.
@@ -787,6 +1008,7 @@ fn compute_layer_close_ks(
     layers: &[SidePotLayer],
     bet_in: &[Units],
     global_k: u8,
+    include_ante_posts: bool,
 ) -> Vec<u8> {
     let n_seats = hand.players.len();
     let mut had_river_decision = vec![false; n_seats];
@@ -830,6 +1052,24 @@ fn compute_layer_close_ks(
         }
         let st_u8 = st as u8;
         match act {
+            ActionKind::PostAnte if include_ante_posts => {
+                let add = ev.amount.max(0);
+                if add > 0 {
+                    let before = cum_bet[s];
+                    let after = before + add;
+                    cum_bet[s] = after;
+                    let mut prev_top: Units = 0;
+                    for (li, layer) in layers.iter().enumerate() {
+                        if layer.top_level > prev_top
+                            && before < layer.top_level
+                            && after > prev_top
+                        {
+                            fund_street[li] = fund_street[li].max(st_u8);
+                        }
+                        prev_top = layer.top_level;
+                    }
+                }
+            }
             ActionKind::PostSb
             | ActionKind::PostBb
             | ActionKind::PostStraddle
@@ -1083,7 +1323,7 @@ pub fn compute_allin_ev_in_place(hand: &mut CanonicalHand) -> bool {
     for p in &mut hand.players {
         p.rec.ev_net_units = p.rec.net_units;
     }
-    hand.hand_rec.flags &= !hand_flags::HAS_ALLIN_EQUITY;
+    hand.hand_rec.flags &= !(hand_flags::HAS_ALLIN_EQUITY | hand_flags::ALLIN_EV_CONFLICTING_POT);
 
     let game_type = GameType::from_u8(hand.hand_rec.game_type);
     if game_type == GameType::ShortDeck {
@@ -1113,7 +1353,7 @@ pub fn compute_allin_ev_with_config(
     for p in &mut hand.players {
         p.rec.ev_net_units = p.rec.net_units;
     }
-    hand.hand_rec.flags &= !hand_flags::HAS_ALLIN_EQUITY;
+    hand.hand_rec.flags &= !(hand_flags::HAS_ALLIN_EQUITY | hand_flags::ALLIN_EV_CONFLICTING_POT);
 
     let game_type = GameType::from_u8(hand.hand_rec.game_type);
     if game_type == GameType::ShortDeck {
@@ -1134,13 +1374,28 @@ pub fn compute_allin_ev_with_config(
         return AllinEvOutcome::skipped(hand, EvMethod::NotAllin, global_k, n_alive);
     }
 
-    let (_net_in, total_dead_posts, bet_in, net_pot) = split_dead_and_live_bets(hand);
-    let layers = build_side_pot_layers_from_split(hand, alive, total_dead_posts, &bet_in, net_pot, cfg);
+    let split = split_dead_and_live_bets(hand);
+    let (layers, uses_ante_levels) = match select_side_pot_layers(hand, alive, &split, cfg) {
+        Ok(v) => v,
+        Err(reason) => {
+            if reason == EvMethod::ConflictingMainPot {
+                hand.hand_rec.flags |= hand_flags::ALLIN_EV_CONFLICTING_POT;
+            }
+            return AllinEvOutcome::skipped(hand, reason, global_k, n_alive);
+        }
+    };
     if layers.is_empty() {
         return AllinEvOutcome::skipped(hand, EvMethod::NotAllin, global_k, n_alive);
     }
 
-    let layer_ks = compute_layer_close_ks(hand, &layers, &bet_in, global_k);
+    let layer_contribs: Vec<Units> = if uses_ante_levels {
+        (0..split.ante_in.len())
+            .map(|i| split.ante_in[i] + split.bet_in[i])
+            .collect()
+    } else {
+        split.bet_in.clone()
+    };
+    let layer_ks = compute_layer_close_ks(hand, &layers, &layer_contribs, global_k, uses_ante_levels);
     let Some(allin_board_len) = layer_ks
         .iter()
         .enumerate()

@@ -3,10 +3,11 @@ use crate::error::{Result, StatsError};
 use crate::query::{canonical_hero_position, canonical_table_position, QueryFilter, Subject};
 use crate::vm::{
     collect_seg_groups_from_slice, db_has_live_overlays, load_tombstoned_set, poll_cancel,
-    stats_pool, CompiledBatch, DecisionCtx, EvalView, EventSuperchunkCursor, HandScratch,
-    MultiSeatScratch, PlainStatDef, ReplayOpts, StatAccumulator, StatDef, StatEngine,
-    StatRegistry, StatResult, StatScope, StatValueMode, DTAG_HERO_PFR, DTAG_HERO_VPIP,
-    DTAG_IS_PFA, POOL_EVENT_SUPERCHUNK_BLOCKS, POOL_NORMAL_SEG_MAX_PH, ZERO_PLAYER_HAND_REC,
+    stats_pool, vm_segment_corrupt_err, CompiledBatch, DecisionCtx, EvalView,
+    EventSuperchunkCursor, HandScratch, MemberRoomChecker, MultiSeatScratch, PlainStatDef,
+    ReplayOpts, StatAccumulator, StatDef, StatEngine, StatRegistry, StatResult, StatScope,
+    StatValueMode, DTAG_HERO_PFR, DTAG_HERO_VPIP, DTAG_IS_PFA, POOL_EVENT_SUPERCHUNK_BLOCKS,
+    POOL_NORMAL_SEG_MAX_PH, ZERO_PLAYER_HAND_REC,
 };
 use pd_equity::classify::{
     classify_hand, unpack_draws, unpack_hand_class, unpack_postflop_category, HandClass,
@@ -22,7 +23,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Canonical sizing bases computed strictly in exact integer basis points (`10_000 = 100%` or `1.00x` or `1.00 bb`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -2561,6 +2562,14 @@ where
     if live_segs.is_empty() {
         return Ok(DistState::new(req, dd_cap));
     }
+    stats_pool().install(|| {
+        live_segs.par_iter().try_for_each(|&seg| -> Result<()> {
+            seg.ensure_csr_integrity()?;
+            seg.ensure_legacy_csr_endpoints_valid()?;
+            db.validate_segment_all_player_rooms_and_recs(seg)?;
+            Ok(())
+        })
+    })?;
 
     let replay_opts = batch.replay_opts_for_filter(global_filter);
     let is_selective = (req_pf_flags != 0
@@ -2735,7 +2744,7 @@ where
     let mut normal_segs: Vec<&SegmentReader> = Vec::new();
     let mut fallback_segs: Vec<&SegmentReader> = Vec::new();
     for seg in live_segs {
-        if seg.hand_players_index().is_some()
+        if seg.checked_hand_players_index()?.is_some()
             && seg.header().n_player_hands <= POOL_NORMAL_SEG_MAX_PH
         {
             normal_segs.push(seg);
@@ -2788,7 +2797,7 @@ where
                         let seg_id = seg.header().segment_id;
                         let hands = seg.hands();
                         let n_blocks = seg.event_block_count();
-                        let Some((hp_offsets, _)) = seg.hand_players_index() else {
+                        let Some((hp_offsets, _)) = seg.checked_hand_players_index()? else {
                             return Ok((
                                 local_st,
                                 multi,
@@ -2979,7 +2988,7 @@ where
                                     let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                                         &[]
                                     } else if !is_v2 {
-                                        seg.hand_events(hand)
+                                        seg.try_hand_events_v1(hand)?
                                     } else {
                                         if !blk_loaded {
                                             if poll_cancel(cancel_flag, is_cancelled) {
@@ -3089,7 +3098,7 @@ where
         }
         let seg_id = seg.header().segment_id;
         let hands = seg.hands();
-        if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
+        if let Some((hp_offsets, hp_positions)) = seg.checked_hand_players_index()? {
             let players_len = seg.read_all_player_hands_into_cancellable(
                 Some(cancel_flag),
                 &mut players_buf_reuse,
@@ -3188,7 +3197,7 @@ where
                         let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                             &[]
                         } else if !is_v2 {
-                            seg.hand_events(hand)
+                            seg.try_hand_events_v1(hand)?
                         } else {
                             if !blk_loaded {
                                 if poll_cancel(cancel_flag, is_cancelled) {
@@ -3304,6 +3313,7 @@ where
             };
             st.merge(&seg_st, req.max_sample_hands);
         } else {
+            seg.ensure_events_binding_valid()?;
             let mut scratch = HandScratch::new();
             let players_len = seg.read_all_player_hands_into_cancellable(
                 Some(cancel_flag),
@@ -3417,13 +3427,15 @@ where
             // - Each 256-hand `events.zst` block decompressed AT MOST ONCE into a reusable buffer
             // - Block-aligned intra-segment parallelism when few segments exist (e.g. 1-segment DBs)!
             let overlays = db.card_overlay_view();
+            let room_checker = MemberRoomChecker::from_members(db, &members)?;
             let seg_groups = collect_seg_groups_from_slice(
+                db,
                 db.segments(),
                 &members,
                 &global_filter,
                 has_tombstones,
                 &tombstoned,
-            );
+            )?;
 
             if seg_groups.is_empty() {
                 DistState::new(req, dd_cap)
@@ -3435,7 +3447,9 @@ where
                     }
                     let seg_id = seg.header().segment_id;
                     let hands = seg.hands();
-                    let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                    let corrupt_found = AtomicBool::new(false);
+                    let mut recs = db.read_multi_player_hands_checked(
+                        seg,
                         &seg_members,
                         req_pf_flags,
                         true,
@@ -3445,8 +3459,13 @@ where
                                 return false;
                             }
                             let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                corrupt_found.store(true, Ordering::Relaxed);
                                 return false;
                             };
+                            if !room_checker.matches(raw_rec.player_id, hand.room_id) {
+                                corrupt_found.store(true, Ordering::Relaxed);
+                                return false;
+                            }
                             if hand.board_lens[0] < req_min_board {
                                 return false;
                             }
@@ -3477,6 +3496,9 @@ where
                             true
                         },
                     )?;
+                    if corrupt_found.load(Ordering::Relaxed) {
+                        return Err(vm_segment_corrupt_err(seg));
+                    }
                     if recs.is_empty() {
                         continue;
                     }
@@ -3616,7 +3638,9 @@ where
                                 let seg_id = seg.header().segment_id;
                                 let hands = seg.hands();
                                 let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
-                                let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                                let corrupt_found = AtomicBool::new(false);
+                                let mut recs = db.read_multi_player_hands_checked(
+                                    seg,
                                     &seg_members,
                                     req_pf_flags,
                                     false,
@@ -3626,8 +3650,13 @@ where
                                             return false;
                                         }
                                         let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                            corrupt_found.store(true, Ordering::Relaxed);
                                             return false;
                                         };
+                                        if !room_checker.matches(raw_rec.player_id, hand.room_id) {
+                                            corrupt_found.store(true, Ordering::Relaxed);
+                                            return false;
+                                        }
                                         if hand.board_lens[0] < req_min_board {
                                             return false;
                                         }
@@ -3658,6 +3687,9 @@ where
                                         true
                                     },
                                 )?;
+                                if corrupt_found.load(Ordering::Relaxed) {
+                                    return Err(vm_segment_corrupt_err(seg));
+                                }
                                 if seg_members.len() > 1 {
                                     recs.sort_unstable_by_key(|r| {
                                         (r.hand_local_idx, r.player_id, r.seat_idx)

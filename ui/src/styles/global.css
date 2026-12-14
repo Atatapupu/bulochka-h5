@@ -127,9 +127,9 @@ button:disabled {
   height: var(--nav-h);
   background: var(--panel);
   border-bottom: 1px solid var(--line);
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
   padding: 0 12px;
 }
@@ -137,8 +137,10 @@ button:disabled {
 .pd-topbar-left {
   display: flex;
   align-items: center;
+  justify-self: start;
   gap: 8px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .pd-brand {
@@ -199,6 +201,7 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  justify-self: center;
   gap: 2px;
   min-width: 0;
 }
@@ -244,6 +247,7 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  justify-self: end;
   gap: 6px;
   min-width: 0;
 }
@@ -270,7 +274,7 @@ button:disabled {
   font-size: 12px;
   font-weight: 600;
   max-width: 230px;
-  min-width: 0;
+  min-width: 145px;
   transition: border-color 0.12s, background 0.12s, transform 0.08s;
 }
 
@@ -1248,6 +1252,7 @@ button:disabled {
   }
   .pd-subject-pill {
     max-width: 155px;
+    min-width: 0;
     padding: 0 7px;
   }
   .pd-nav {

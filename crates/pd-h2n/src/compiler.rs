@@ -2643,7 +2643,8 @@ pub fn compile_h2n_popup(popup: &ImportedPopup) -> CompiledPopupBundle {
             Pred::False,
             format!("Missing H2N3 filter {missing_fid}"),
         )
-        .with_group("h2n3_missing");
+        .with_group("h2n3_missing")
+        .with_missing_stub(true);
         registry.register_plain(stub);
     }
 
@@ -2681,7 +2682,8 @@ pub fn compile_h2n_popup(popup: &ImportedPopup) -> CompiledPopupBundle {
                             Pred::False,
                             format!("Unresolved H2N3 ref {r}"),
                         )
-                        .with_group("h2n3_missing"),
+                        .with_group("h2n3_missing")
+                        .with_missing_stub(true),
                     );
                 }
             }

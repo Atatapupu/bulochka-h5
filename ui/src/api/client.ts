@@ -143,6 +143,19 @@ export class ApiError extends Error {
   }
 }
 
+export function formatSaveResearchError(
+  err: unknown,
+  tr: (ru: string, en: string) => string
+): string {
+  if (err instanceof ApiError && err.status === 409) {
+    return tr(
+      'Активная база изменилась после расчёта — отчёт не сохранён в чужую базу. Верните исходную базу или пересчитайте.',
+      'Active database changed since calculation — refused to save into the wrong database. Switch back or recompute.'
+    );
+  }
+  return err instanceof Error ? err.message : tr('Ошибка сохранения отчёта', 'Failed to save report');
+}
+
 function getApiAuthHeaders(): Record<string, string> {
   const tok =
     typeof window !== 'undefined'
@@ -195,6 +208,43 @@ function buildQuery(params: Record<string, string | number | boolean | null | un
   }
   const str = sp.toString();
   return str ? `?${str}` : '';
+}
+
+let popupsListInflight: Promise<{ popups: PopupSummaryDto[] }> | null = null;
+let popupsListCache: { value: { popups: PopupSummaryDto[] }; ts: number } | null = null;
+const POPUPS_LIST_CACHE_TTL_MS = 5000;
+
+export function invalidatePopupsListCache(): void {
+  popupsListCache = null;
+}
+
+async function withInvalidatePopups<T>(p: Promise<T>): Promise<T> {
+  try {
+    return await p;
+  } finally {
+    popupsListCache = null;
+  }
+}
+
+function awaitWithAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return p;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    p.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(v);
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(e);
+      }
+    );
+  });
 }
 
 export const api = {
@@ -324,17 +374,25 @@ export const api = {
     requestJson<ImportConfigResponse>('/api/config/import', {
       method: 'POST',
       body: JSON.stringify(payload),
-    }),
+    })
+      .then((res) => {
+        invalidatePopupsListCache();
+        return res;
+      }),
 
   createStarterPopup: () =>
-    requestJson<PopupSummaryDto>('/api/popups/starter', {
-      method: 'POST',
-    }),
+    withInvalidatePopups(
+      requestJson<PopupSummaryDto>('/api/popups/starter', {
+        method: 'POST',
+      })
+    ),
 
   createStarterSpinPopup: () =>
-    requestJson<PopupSummaryDto>('/api/popups/starter-spin', {
-      method: 'POST',
-    }),
+    withInvalidatePopups(
+      requestJson<PopupSummaryDto>('/api/popups/starter-spin', {
+        method: 'POST',
+      })
+    ),
 
   /* 2. Import, Uploads, Rollback, Compaction & Quarantine */
   importHands: (path: string, storeRawText = true, paths?: string[], renameHeroTo?: string | null) =>
@@ -559,14 +617,30 @@ export const api = {
     popupstudio_project_path?: string | null;
     popup_conflict_policy?: PopupConflictPolicy;
   }) =>
-    requestJson<H2nImportResponse>('/api/h2n/import', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withInvalidatePopups(
+      requestJson<H2nImportResponse>('/api/h2n/import', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    ),
 
   /* 5. Popups & Evaluation & XLSX Export */
-  listPopups: (signal?: AbortSignal) =>
-    requestJson<{ popups: PopupSummaryDto[] }>('/api/popups', { signal }),
+  listPopups: (signal?: AbortSignal) => {
+    if (popupsListCache && Date.now() - popupsListCache.ts < POPUPS_LIST_CACHE_TTL_MS) {
+      return awaitWithAbort(Promise.resolve(popupsListCache.value), signal);
+    }
+    if (!popupsListInflight) {
+      popupsListInflight = requestJson<{ popups: PopupSummaryDto[] }>('/api/popups')
+        .then((res) => {
+          popupsListCache = { value: res, ts: Date.now() };
+          return res;
+        })
+        .finally(() => {
+          popupsListInflight = null;
+        });
+    }
+    return awaitWithAbort(popupsListInflight, signal);
+  },
 
   getPopup: (popupId: number, signal?: AbortSignal) =>
     requestJson<PopupDetailDto>(`/api/popups/${popupId}`, { signal }),
@@ -577,22 +651,28 @@ export const api = {
     }),
 
   createPopup: (payload: UpsertPopupRequest | RawPopupLayout) =>
-    requestJson<UpsertPopupResponse>('/api/popups', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withInvalidatePopups(
+      requestJson<UpsertPopupResponse>('/api/popups', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    ),
 
   updatePopup: (popupId: number, payload: UpsertPopupRequest | RawPopupLayout) =>
-    requestJson<UpsertPopupResponse>(`/api/popups/${popupId}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
+    withInvalidatePopups(
+      requestJson<UpsertPopupResponse>(`/api/popups/${popupId}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      })
+    ),
 
   duplicatePopup: (popupId: number, name?: string) =>
-    requestJson<PopupSummaryDto>(`/api/popups/${popupId}/duplicate`, {
-      method: 'POST',
-      body: JSON.stringify(name ? { name } : {}),
-    }),
+    withInvalidatePopups(
+      requestJson<PopupSummaryDto>(`/api/popups/${popupId}/duplicate`, {
+        method: 'POST',
+        body: JSON.stringify(name ? { name } : {}),
+      })
+    ),
 
   listPopupStats: (
     popupId: number,
@@ -614,9 +694,11 @@ export const api = {
     ),
 
   deletePopup: (popupId: number) =>
-    requestJson<{ deleted: boolean; popup_id: number }>(`/api/popups/${popupId}`, {
-      method: 'DELETE',
-    }),
+    withInvalidatePopups(
+      requestJson<{ deleted: boolean; popup_id: number }>(`/api/popups/${popupId}`, {
+        method: 'DELETE',
+      })
+    ),
 
   evaluatePopup: (
     popupId: number,
@@ -681,10 +763,12 @@ export const api = {
     ),
 
   addStatToPopup: (payload: AddStatToPopupRequest) =>
-    requestJson<AddStatToPopupResponse>('/api/popups/add-stat', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    withInvalidatePopups(
+      requestJson<AddStatToPopupResponse>('/api/popups/add-stat', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      })
+    ),
 
   inspectStat: (payload: StatsInspectRequest, signal?: AbortSignal) =>
     requestJson<StatsInspectResponse>('/api/stats/inspect', {
@@ -980,7 +1064,12 @@ export const api = {
 
   /* 8. Research & Scripts */
   listResearch: (opts?: { kind?: string; limit?: number; offset?: number }) =>
-    requestJson<{ runs: ResearchRunSummary[]; folders: string[]; current_db_snapshot_sig?: string }>(
+    requestJson<{
+      runs: ResearchRunSummary[];
+      folders: string[];
+      current_db_uuid?: string;
+      current_db_snapshot_sig?: string;
+    }>(
       `/api/research${buildQuery(opts ?? {})}`
     ),
 
@@ -1070,17 +1159,24 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  deleteResearchRun: (runId: number) =>
-    requestJson<{ deleted: boolean; run_id: number }>(`/api/research/${runId}`, {
+  deleteResearchRun: (runId: number, expectedDbUuid?: string) => {
+    const exp = expectedDbUuid?.trim();
+    const qs = exp ? buildQuery({ expected_db_uuid: exp }) : '';
+    return requestJson<{ deleted: boolean; run_id: number }>(`/api/research/${runId}${qs}`, {
       method: 'DELETE',
-    }),
+      headers: exp ? { 'X-Expected-Db-Uuid': exp } : undefined,
+    });
+  },
 
-  moveResearchRunFolder: (runId: number, folder: string) =>
+  moveResearchRunFolder: (runId: number, folder: string, expectedDbUuid?: string) =>
     requestJson<{ updated: boolean; id: number; folder: string }>(
       `/api/research/${runId}/folder`,
       {
         method: 'PATCH',
-        body: JSON.stringify({ folder }),
+        body: JSON.stringify({
+          folder,
+          ...(expectedDbUuid?.trim() ? { expected_db_uuid: expectedDbUuid.trim() } : {}),
+        }),
       }
     ),
 
@@ -1150,22 +1246,44 @@ export const api = {
   listResearchFolders: (scope: ResearchFolderScope) =>
     requestJson<ResearchFoldersResponse>(`/api/research/folders${buildQuery({ scope })}`),
 
-  createResearchFolder: (scope: ResearchFolderScope, folder: string) =>
+  createResearchFolder: (
+    scope: ResearchFolderScope,
+    folder: string,
+    expectedDbUuid?: string
+  ) =>
     requestJson<ResearchFoldersResponse>('/api/research/folders', {
       method: 'POST',
-      body: JSON.stringify({ scope, folder }),
+      body: JSON.stringify({
+        scope,
+        folder,
+        ...(expectedDbUuid?.trim() ? { expected_db_uuid: expectedDbUuid.trim() } : {}),
+      }),
     }),
 
-  renameResearchFolder: (scope: ResearchFolderScope, old_folder: string, new_folder: string) =>
+  renameResearchFolder: (
+    scope: ResearchFolderScope,
+    old_folder: string,
+    new_folder: string,
+    expectedDbUuid?: string
+  ) =>
     requestJson<ResearchFoldersResponse>('/api/research/folders', {
       method: 'PUT',
-      body: JSON.stringify({ scope, old_folder, new_folder }),
+      body: JSON.stringify({
+        scope,
+        old_folder,
+        new_folder,
+        ...(expectedDbUuid?.trim() ? { expected_db_uuid: expectedDbUuid.trim() } : {}),
+      }),
     }),
 
-  deleteResearchFolder: (scope: ResearchFolderScope, folder: string) =>
+  deleteResearchFolder: (scope: ResearchFolderScope, folder: string, expectedDbUuid?: string) =>
     requestJson<ResearchFoldersResponse>('/api/research/folders', {
       method: 'DELETE',
-      body: JSON.stringify({ scope, folder }),
+      body: JSON.stringify({
+        scope,
+        folder,
+        ...(expectedDbUuid?.trim() ? { expected_db_uuid: expectedDbUuid.trim() } : {}),
+      }),
     }),
 
   /* 9. AntiFraud & Marks */
@@ -1650,8 +1768,10 @@ export const api = {
     ),
 
   installCatalogPopup: (popupUid: string) =>
-    requestJson<PopupCatalogInstallResponse>(
-      `/api/popups/catalog/${encodeURIComponent(popupUid)}/install`,
-      { method: 'POST', body: JSON.stringify({}) }
+    withInvalidatePopups(
+      requestJson<PopupCatalogInstallResponse>(
+        `/api/popups/catalog/${encodeURIComponent(popupUid)}/install`,
+        { method: 'POST', body: JSON.stringify({}) }
+      )
     ),
 };

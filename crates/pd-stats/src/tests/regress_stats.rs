@@ -897,3 +897,83 @@ fn cached_inspection_preserves_distribution_and_filtered_hand_pages() {
         assert!(matches!(page(0, None, true), Err(StatsError::Cancelled)));
     });
 }
+
+#[test]
+fn p1_11_missing_stub_propagates_no_data_through_cases_and_if() {
+    with_hands(vec![raised_pot("h1", UNIT_SCALE, GameFormat::Cash)], |db, hero| {
+        let mut reg = canonical_pack();
+        let stub = PlainStatDef::freq("MISSING_STUB", StatScope::Hand, Pred::False, Pred::False, "stub")
+            .with_missing_stub(true);
+        let zero_valid = PlainStatDef::freq("ZERO_VALID", StatScope::Hand, Pred::False, Pred::False, "zero");
+        reg.register_plain(stub);
+        reg.register_plain(zero_valid);
+        reg.register_expression(ExpressionStatDef::parse("EXPR_CASES_ADD", "Cases(MISSING_STUB) + 1").unwrap());
+        reg.register_expression(ExpressionStatDef::parse("EXPR_IF_MISSING", "If(Cases(MISSING_STUB) > 0, 1, 2)").unwrap());
+        reg.register_expression(ExpressionStatDef::parse("EXPR_DOWNSTREAM", "Value(EXPR_IF_MISSING) + 5").unwrap());
+        reg.register_expression(ExpressionStatDef::parse("EXPR_ZERO_OK", "Cases(ZERO_VALID) + 1").unwrap());
+        reg.register_expression(ExpressionStatDef::parse("EXPR_ZERO_AMT", "AmountWon(ZERO_VALID)").unwrap());
+
+        let res = StatEngine::compute(
+            db,
+            &reg,
+            &Subject::player(hero),
+            &QueryFilter::new(),
+            &["MISSING_STUB", "ZERO_VALID", "EXPR_CASES_ADD", "EXPR_IF_MISSING", "EXPR_DOWNSTREAM", "EXPR_ZERO_OK", "EXPR_ZERO_AMT"],
+        )
+        .unwrap();
+
+        assert!(res["MISSING_STUB"].missing_dep);
+        assert_eq!(res["EXPR_CASES_ADD"].value, None);
+        assert!(res["EXPR_CASES_ADD"].missing_dep);
+        assert_eq!(res["EXPR_IF_MISSING"].value, None);
+        assert!(res["EXPR_IF_MISSING"].missing_dep);
+        assert_eq!(res["EXPR_DOWNSTREAM"].value, None);
+        assert!(res["EXPR_DOWNSTREAM"].missing_dep);
+
+        assert!(!res["ZERO_VALID"].missing_dep);
+        assert_eq!(res["EXPR_ZERO_OK"].value, Some(1.0));
+        assert!(!res["EXPR_ZERO_OK"].missing_dep);
+        assert_eq!(res["EXPR_ZERO_AMT"].value, Some(0.0));
+        assert!(!res["EXPR_ZERO_AMT"].missing_dep);
+    });
+}
+
+#[test]
+fn p1_01_chunked_per_player_matches_single_pass_bit_for_bit() {
+    let dir = temp_db_dir("p1_01_chunked_per_player");
+    {
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let h1 = raised_pot("h1", UNIT_SCALE, GameFormat::Cash);
+        let h2 = raised_pot("h2", 2 * UNIT_SCALE, GameFormat::Mtt);
+        db.ingest_hands("chunk.txt", vec![h1, h2], vec![]).unwrap();
+
+        let reg = canonical_pack();
+        let q = QueryFilter::new();
+        let ids = ["HANDS", "VPIP", "PFR", "CBET_FLOP", "BB_PER_100"];
+        let single_pass = StatEngine::compute_per_player_with_mem_cap_cancellable(
+            &db,
+            &reg,
+            &q,
+            &ids,
+            0,
+            None,
+            512 * 1024 * 1024,
+            &|| false,
+        )
+        .unwrap();
+        let chunked = StatEngine::compute_per_player_with_mem_cap_cancellable(
+            &db,
+            &reg,
+            &q,
+            &ids,
+            0,
+            None,
+            128,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(chunked.len(), 3);
+        assert_eq!(single_pass, chunked);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

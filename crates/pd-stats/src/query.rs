@@ -4,27 +4,41 @@ use pd_model::{
     Position, Room, SegmentHeader, Units,
 };
 
+#[inline]
+pub fn canonical_table_position_parts(
+    raw_position: u8,
+    n_players: u8,
+    hand_flags: u32,
+    preflop_flags: u64,
+) -> u8 {
+    if n_players <= 2 {
+        return raw_position;
+    }
+    let has_dead_sb = (hand_flags & hand_flags::HAS_DEAD_SB) != 0
+        || (preflop_flags & pf_flags::DEAD_SB_HAND) != 0;
+    let m = if has_dead_sb {
+        n_players.saturating_sub(2)
+    } else {
+        n_players.saturating_sub(3)
+    };
+    match (m, Position::from_u8(raw_position)) {
+        (4, Position::Utg) => Position::Utg2 as u8,
+        (5, Position::Utg) => Position::Utg1 as u8,
+        (5, Position::Utg1) => Position::Utg2 as u8,
+        _ => raw_position,
+    }
+}
+
 /// Normalize `PlayerHandRec::position` backwards from BTN for 7/8-max tables (`m = 4` -> `UTG+2`,
 /// `m = 5` -> `UTG+1, UTG+2`) while preserving `BTN` on HU tables for visual table rendering.
 #[inline]
 pub fn canonical_table_position(hand: &HandRec, player: &PlayerHandRec) -> u8 {
-    let pos = player.position;
-    if hand.n_players <= 2 {
-        return pos;
-    }
-    let has_dead_sb = (hand.flags & hand_flags::HAS_DEAD_SB) != 0
-        || (player.preflop_flags & pf_flags::DEAD_SB_HAND) != 0;
-    let m = if has_dead_sb {
-        hand.n_players.saturating_sub(2)
-    } else {
-        hand.n_players.saturating_sub(3)
-    };
-    match (m, Position::from_u8(pos)) {
-        (4, Position::Utg) => Position::Utg2 as u8,
-        (5, Position::Utg) => Position::Utg1 as u8,
-        (5, Position::Utg1) => Position::Utg2 as u8,
-        _ => pos,
-    }
+    canonical_table_position_parts(
+        player.position,
+        hand.n_players,
+        hand.flags,
+        player.preflop_flags,
+    )
 }
 
 /// Normalize `PlayerHandRec::position` to canonical `hh888` seat naming:

@@ -30,9 +30,9 @@ fn check_cancelled(cancel: &AtomicBool) -> ApiResult<()> {
 
 /// Queue just one key per sorted run. A run may be a single in-memory
 /// segment or a sequence of blocks read from the temporary spool.
-fn merge_runs<T>(
+fn merge_runs<T, K: Ord + Copy>(
     mut runs: Vec<Vec<T>>,
-    key: impl Fn(&T) -> (i64, u64),
+    key: impl Fn(&T) -> K,
     mut emit: impl FnMut(&T) -> ApiResult<()>,
     mut refill: impl FnMut(usize, &mut Vec<T>) -> ApiResult<()>,
 ) -> ApiResult<()> {
@@ -90,13 +90,13 @@ fn refill_spooled_block<T: bytemuck::Pod>(
     Ok(())
 }
 
-pub(super) fn merge_cluster<T: bytemuck::Pod>(
+pub(super) fn merge_cluster<T: bytemuck::Pod, K: Ord + Copy>(
     indices: &[usize],
     hands: impl Fn(usize) -> u64,
     budget: u64,
     spool_dir: Option<&Path>,
     evaluate: impl Fn(&[usize]) -> ApiResult<Vec<Vec<T>>>,
-    key: impl Fn(&T) -> (i64, u64) + Copy,
+    key: impl Fn(&T) -> K + Copy,
     emit: impl FnMut(&T),
     cancel: &AtomicBool,
 ) -> ApiResult<()> {
@@ -114,14 +114,14 @@ pub(super) fn merge_cluster<T: bytemuck::Pod>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn merge_cluster_with_fanin<T: bytemuck::Pod>(
+fn merge_cluster_with_fanin<T: bytemuck::Pod, K: Ord + Copy>(
     indices: &[usize],
     hands: impl Fn(usize) -> u64,
     budget: u64,
     spool_dir: Option<&Path>,
     max_fanin: usize,
     evaluate: impl Fn(&[usize]) -> ApiResult<Vec<Vec<T>>>,
-    key: impl Fn(&T) -> (i64, u64) + Copy,
+    key: impl Fn(&T) -> K + Copy,
     mut emit: impl FnMut(&T),
     cancel: &AtomicBool,
 ) -> ApiResult<()> {

@@ -414,7 +414,11 @@ pub struct PlayerLayerVerdict {
     pub player_id: u64,
     pub player_name: String,
     pub room: String,
+    /// Filtered hands matching the active run `query` (or total DB hands when unfiltered).
     pub hands: u64,
+    /// Total hands for this player in the full DB (always kept distinct from `hands`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_db_hands: Option<u64>,
     /// Unrounded axis values (`None` -> `"--"` / `NO_DATA`, never `0`).
     pub values: BTreeMap<String, Option<f64>>,
     pub reduce: bool,
@@ -424,6 +428,12 @@ pub struct PlayerLayerVerdict {
     pub why: String,
     /// Sample hand UIDs backing the player's evaluated profile axes for human audit.
     pub evidence_hand_uids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_stat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_hand_set: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_note: Option<String>,
     /// Optional human-assigned mark from `meta.sqlite::player_marks` (`review` / `false` / `flagged`).
     pub human_mark: Option<String>,
     pub human_note: Option<String>,
@@ -590,6 +600,96 @@ fn compile_legacy_layers(t: &LegacyMttThresholds) -> ProfileLayers {
     }
 }
 
+fn validate_value_spec(key: &str, spec: &ValueSpec, errs: &mut Vec<String>) {
+    match spec {
+        ValueSpec::StatKeyShorthand(k) => {
+            if k.trim().is_empty() {
+                errs.push(format!("values['{key}']: empty statKey"));
+            }
+        }
+        ValueSpec::Detailed(o) => {
+            let modes = u8::from(o.stat_key.is_some())
+                + u8::from(o.sub.is_some())
+                + u8::from(o.share.is_some());
+            if modes != 1 {
+                errs.push(format!(
+                    "values['{key}']: must specify exactly one of statKey, sub, or share"
+                ));
+            }
+            if let Some(k) = &o.stat_key {
+                if k.trim().is_empty() {
+                    errs.push(format!("values['{key}']: empty statKey"));
+                }
+            }
+            if let Some(sub) = &o.sub {
+                if sub.len() != 2 || sub.iter().any(|s| s.trim().is_empty()) {
+                    errs.push(format!(
+                        "values['{key}'].sub: must contain exactly 2 non-empty stat keys"
+                    ));
+                }
+            }
+            if let Some(sh) = &o.share {
+                if sh.bins.is_empty() {
+                    errs.push(format!("values['{key}'].share.bins: must not be empty"));
+                }
+                let mut seen_bins = HashSet::with_capacity(sh.bins.len());
+                for b in &sh.bins {
+                    let norm = b.trim().to_ascii_lowercase();
+                    if norm.is_empty() {
+                        errs.push(format!(
+                            "values['{key}'].share.bins: bin stat key must not be empty"
+                        ));
+                    } else if !seen_bins.insert(norm) {
+                        errs.push(format!(
+                            "values['{key}'].share.bins: duplicate bin stat key '{b}'"
+                        ));
+                    }
+                }
+                match (&sh.index, &sh.indices) {
+                    (Some(_), Some(_)) => {
+                        errs.push(format!(
+                            "values['{key}'].share: specify either `index` or `indices`, not both"
+                        ));
+                    }
+                    (None, None) => {
+                        errs.push(format!(
+                            "values['{key}'].share: must specify `index` or non-empty `indices`"
+                        ));
+                    }
+                    (Some(i), None) => {
+                        if *i >= sh.bins.len() {
+                            errs.push(format!(
+                                "values['{key}'].share.index: {i} out of bounds for {} bins",
+                                sh.bins.len()
+                            ));
+                        }
+                    }
+                    (None, Some(list)) => {
+                        if list.is_empty() {
+                            errs.push(format!(
+                                "values['{key}'].share.indices: must not be empty"
+                            ));
+                        }
+                        let mut seen_idxs = HashSet::with_capacity(list.len());
+                        for &i in list {
+                            if i >= sh.bins.len() {
+                                errs.push(format!(
+                                    "values['{key}'].share.indices: {i} out of bounds for {} bins",
+                                    sh.bins.len()
+                                ));
+                            } else if !seen_idxs.insert(i) {
+                                errs.push(format!(
+                                    "values['{key}'].share.indices: duplicate index {i}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Validate a declarative AntiFraud profile (returns `Ok(())` or a clear list of issues).
 pub fn validate_profile(profile: &AntiFraudProfile) -> Result<()> {
     let mut errs = Vec::new();
@@ -601,6 +701,9 @@ pub fn validate_profile(profile: &AntiFraudProfile) -> Result<()> {
     }
     if profile.layers.is_none() && profile.thresholds.is_none() {
         errs.push("profile requires either `layers` + `values` or legacy `thresholds`".to_string());
+    }
+    for (vk, spec) in &profile.values {
+        validate_value_spec(vk, spec, &mut errs);
     }
     if let Some(layers) = &profile.layers {
         if profile.values.is_empty() {
@@ -640,6 +743,27 @@ pub fn validate_profile(profile: &AntiFraudProfile) -> Result<()> {
     } else {
         Err(AntiFraudError::InvalidProfile(errs.join("; ")))
     }
+}
+
+/// Compile and verify that every stat referenced by `profile` exists in `reg`.
+pub fn validate_profile_against_registry(
+    profile: &AntiFraudProfile,
+    reg: &StatRegistry,
+) -> Result<CompiledProfile> {
+    let compiled = compile_profile(profile)?;
+    let missing: Vec<&str> = compiled
+        .required_stat_keys
+        .iter()
+        .filter(|sk| reg.get(sk).is_none())
+        .map(String::as_str)
+        .collect();
+    if !missing.is_empty() {
+        return Err(AntiFraudError::InvalidProfile(format!(
+            "unknown or unregistered stat key(s): {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(compiled)
 }
 
 /// Compile a declarative `AntiFraudProfile` into executable layers, axis metadata, and stat dependencies.
@@ -740,9 +864,11 @@ pub fn compile_profile(profile: &AntiFraudProfile) -> Result<CompiledProfile> {
 pub fn extract_value(spec: &ValueSpec, stats: &HashMap<String, StatResult>) -> Option<f64> {
     let lookup_val = |key: &str| -> Option<f64> {
         let r = stats.get(key)?;
+        if r.missing_dep {
+            return None;
+        }
         r.pct.or(r.value).filter(|v| v.is_finite())
     };
-    let lookup_count = |key: &str| -> u64 { stats.get(key).map(|r| r.actions).unwrap_or(0) };
 
     match spec {
         ValueSpec::StatKeyShorthand(k) => lookup_val(k),
@@ -758,22 +884,32 @@ pub fn extract_value(spec: &ValueSpec, stats: &HashMap<String, StatResult>) -> O
                 }
             }
             if let Some(sh) = &o.share {
-                let counts: Vec<u64> = sh.bins.iter().map(|b| lookup_count(b)).collect();
+                let mut counts = Vec::with_capacity(sh.bins.len());
+                for b in &sh.bins {
+                    let r = stats.get(b)?;
+                    if r.missing_dep {
+                        return None;
+                    }
+                    counts.push(r.actions);
+                }
                 let total: u64 = counts.iter().sum();
                 if total == 0 {
                     return None;
                 }
-                let idxs: Vec<usize> = if let Some(list) = &sh.indices {
-                    list.clone()
-                } else if let Some(i) = sh.index {
-                    vec![i]
-                } else {
-                    Vec::new()
+                let idxs: Vec<usize> = match (&sh.index, &sh.indices) {
+                    (Some(_), Some(_)) => return None,
+                    (Some(i), None) => vec![*i],
+                    (None, Some(list)) if !list.is_empty() => list.clone(),
+                    _ => return None,
                 };
-                let num: u64 = idxs
-                    .into_iter()
-                    .filter_map(|i| counts.get(i).copied())
-                    .sum();
+                let mut seen_idxs = HashSet::with_capacity(idxs.len());
+                let mut num: u64 = 0;
+                for i in idxs {
+                    if !seen_idxs.insert(i) {
+                        return None;
+                    }
+                    num = num.saturating_add(*counts.get(i)?);
+                }
                 return Some(100.0 * (num as f64) / (total as f64));
             }
             None
@@ -1185,17 +1321,22 @@ where
     if is_cancelled() {
         return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
     }
-    let compiled = compile_profile(profile)?;
     let default_reg = antifraud_registry();
     let reg = registry_override.unwrap_or(&default_reg);
+    let compiled = validate_profile_against_registry(profile, reg)?;
 
     let min_hands = opts.min_hands.unwrap_or(compiled.min_hands);
-    let stat_ids: Vec<&str> = compiled
+    let mut stat_ids: Vec<&str> = compiled
         .required_stat_keys
         .iter()
-        .filter(|id| reg.get(id).is_some())
         .map(String::as_str)
         .collect();
+    if reg.get("HANDS").is_some() && !stat_ids.iter().any(|s| s.eq_ignore_ascii_case("HANDS")) {
+        stat_ids.push("HANDS");
+    }
+
+    // Validate SQLite player/room table before enumerating candidates.
+    db.warm_player_rooms_lookup()?;
 
     // Load all human marks once
     let marks_list = db.list_player_marks(opts.room_filter)?;
@@ -1205,8 +1346,8 @@ where
         marks_map.insert((m.room_id, m.player_name.to_lowercase()), (m.mark, m.note));
     }
 
-    // Gather candidate players
-    let all_players = db.list_players(opts.room_filter, None, 1_000_000, 0)?;
+    // Gather candidate players (total DB hands acts strictly as an upper bound pre-filter for `min_hands`)
+    let all_players = crate::list_all_players_paginated(db, opts.room_filter)?;
     let filter_set: Option<HashSet<u64>> = opts
         .player_ids
         .as_ref()
@@ -1224,14 +1365,13 @@ where
             }
         }
         players_scanned += 1;
-        let hc = db.player_hand_count(p.player_id);
-        if hc >= min_hands {
-            candidates.push((p, hc));
+        let db_hands = db.player_hand_count(p.player_id);
+        if db_hands >= min_hands {
+            candidates.push((p, db_hands));
         }
     }
-    let players_meeting_min_hands = candidates.len() as u64;
 
-    // Pick a representative evidence stat (first prove/reduce plain stat, else HANDS)
+    // Pick a representative evidence stat (first prove/reduce plain stat, else first required stat)
     let evidence_stat_id: Option<&str> = compiled
         .axes
         .iter()
@@ -1239,12 +1379,27 @@ where
         .flat_map(|a| a.stat_keys.iter())
         .find(|sk| reg.get(sk).is_some())
         .map(String::as_str)
-        .or_else(|| stat_ids.first().copied());
+        .or_else(|| compiled.required_stat_keys.first().map(String::as_str));
 
     let query = &opts.query;
+    let is_unfiltered = query.is_unfiltered_for_summary();
     let max_ev = opts.max_evidence_hands;
     let cand_id_set: HashSet<u64> = candidates.iter().map(|(p, _)| p.player_id).collect();
     let batch_stats = if stat_ids.is_empty() || candidates.is_empty() {
+        let tombstoned = db.tombstoned_uploads();
+        let has_tombstones = !tombstoned.is_empty();
+        for seg in db.segments() {
+            if is_cancelled() {
+                return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+            }
+            let hdr = seg.header();
+            if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                continue;
+            }
+            if query.segment_may_match(hdr, &Subject::AllPlayers) {
+                db.validate_segment_csr_rooms(seg)?;
+            }
+        }
         HashMap::new()
     } else {
         StatEngine::compute_per_player_cancellable(
@@ -1260,18 +1415,33 @@ where
     let empty_stats: HashMap<String, StatResult> = HashMap::new();
 
     let mut rows: Vec<PlayerLayerVerdict> = Vec::with_capacity(candidates.len());
-    for (p, hc) in candidates {
+    for (p, db_hands) in candidates {
         if is_cancelled() {
             return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
         }
         let stats = batch_stats.get(&p.player_id).unwrap_or(&empty_stats);
+        let filtered_hands = if is_unfiltered {
+            db_hands
+        } else {
+            stats.get("HANDS").map(|r| r.actions).unwrap_or(0)
+        };
+        if filtered_hands < min_hands
+            || (!is_unfiltered && filtered_hands == 0 && opts.player_ids.is_none())
+        {
+            continue;
+        }
         let values = extract_profile_values(&compiled, stats);
         let verdict = evaluate_layers(&values, &compiled.layers);
 
-        // Collect evidence hands for players passing reduce or all layers
+        // Collect strictly query-matched Action evidence hands (never leak unfiltered DB hands!)
         let mut evidence_hand_uids = Vec::new();
+        let mut evidence_stat_used = None;
+        let mut evidence_hand_set = None;
+        let mut evidence_note = None;
         if max_ev > 0 && (verdict.passed_all_layers || verdict.reduce) {
             if let Some(ev_stat) = evidence_stat_id {
+                evidence_stat_used = Some(ev_stat.to_string());
+                evidence_hand_set = Some("action".to_string());
                 match pd_stats::query_stat_hands_cancellable(
                     db,
                     reg,
@@ -1287,19 +1457,27 @@ where
                 ) {
                     Ok(dd) => {
                         evidence_hand_uids = dd.hands.into_iter().map(|e| e.hand_uid).collect();
+                        if evidence_hand_uids.is_empty() {
+                            evidence_note = Some(format!(
+                                "No matching Action hands for '{ev_stat}' in active filter (sample={filtered_hands})"
+                            ));
+                        }
                     }
                     Err(pd_stats::StatsError::Cancelled) => {
                         return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                     }
-                    Err(_) => {}
+                    Err(e @ pd_stats::StatsError::Storage(_)) => {
+                        return Err(AntiFraudError::Stats(e));
+                    }
+                    Err(_) => {
+                        evidence_note = Some(format!(
+                            "No matching Action hands for '{ev_stat}' in active filter"
+                        ));
+                    }
                 }
             }
             if is_cancelled() {
                 return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
-            }
-            if evidence_hand_uids.is_empty() {
-                evidence_hand_uids =
-                    crate::behavioral::collect_player_sample_uids_ephemeral(db, p.player_id, max_ev);
             }
         }
 
@@ -1308,7 +1486,8 @@ where
             player_id: p.player_id,
             player_name: p.name,
             room: Room::from_u8(p.room_id).as_str().to_string(),
-            hands: hc,
+            hands: filtered_hands,
+            total_db_hands: Some(db_hands),
             values,
             reduce: verdict.reduce,
             prove: verdict.prove,
@@ -1316,12 +1495,16 @@ where
             passed_all_layers: verdict.passed_all_layers,
             why: verdict.why,
             evidence_hand_uids,
+            evidence_stat: evidence_stat_used,
+            evidence_hand_set,
+            evidence_note,
             human_mark: mark_entry.map(|(m, _)| m.clone()),
             human_note: mark_entry
                 .map(|(_, n)| n.clone())
                 .filter(|n| !n.is_empty()),
         });
     }
+    let players_meeting_min_hands = rows.len() as u64;
     rows.sort_by(|a, b| {
         b.passed_all_layers
             .cmp(&a.passed_all_layers)
@@ -1423,9 +1606,34 @@ pub fn evaluate_player_portrait_with_pack_cancellable<F: Fn() -> bool + Sync>(
     if is_cancelled() {
         return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
     }
-    let info = db
-        .get_player(player_id)?
-        .ok_or_else(|| AntiFraudError::PlayerNotFound(format!("player_id={player_id}")))?;
+    db.warm_player_rooms_lookup()?;
+    let info = match db.get_player(player_id)? {
+        Some(p) => p,
+        None => {
+            let tombstoned = db.tombstoned_uploads();
+            let has_tombstones = !tombstoned.is_empty();
+            for seg in db.segments() {
+                let hdr = seg.header();
+                if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                    continue;
+                }
+                if seg.player_csr_entry(player_id).is_some() {
+                    return Err(AntiFraudError::Storage(
+                        pd_storage::StorageError::Corrupt {
+                            path: db.path().to_path_buf(),
+                            detail: format!(
+                                "player_id {player_id} referenced in segment {} CSR is missing from meta.sqlite::players",
+                                hdr.segment_id
+                            ),
+                        },
+                    ));
+                }
+            }
+            return Err(AntiFraudError::PlayerNotFound(format!(
+                "player_id={player_id}"
+            )));
+        }
+    };
     let mut key_refs: Vec<&str> = Vec::with_capacity(pack.stat_keys.len() + 1);
     key_refs.push("HANDS");
     key_refs.extend(pack.stat_keys.iter().map(String::as_str));

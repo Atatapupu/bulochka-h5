@@ -1675,3 +1675,968 @@ Villain collected [ 1.50€ ]
     assert_eq!(raw_888.format, GameFormat::Cash);
     assert_eq!(raw_888.currency, Currency::Eur);
 }
+
+#[test]
+fn p0_03_gg_cash_sub_percent_deficit_and_tampered_total_pot_quarantined() {
+    let valid_gg = "\
+Poker Hand #HD123456789: Hold'em No Limit ($50/$100) - 2026/05/01 12:00:00
+Table 'HighStakes' 6-max Seat #1 is the button
+Seat 1: Hero ($5000 in chips)
+Seat 2: Villain ($5000 in chips)
+Hero: posts small blind $50
+Villain: posts big blind $100
+*** HOLE CARDS ***
+Dealt to Hero [As Ah]
+Hero: raises $200 to $250
+Villain: calls $150
+*** FLOP *** [2c 7d 9h]
+Villain: checks
+Hero: bets $200
+Villain: folds
+Uncalled bet ($200) returned to Hero
+Hero collected $500 from pot
+*** SUMMARY ***
+Total pot $500 | Rake $0
+Board [2c 7d 9h]
+Seat 1: Hero (button) (small blind) collected ($500)
+";
+    let ok = canonicalize_and_verify(parse_hand_auto(valid_gg).unwrap(), 1, 1);
+    assert!(ok.is_ok(), "exact $500 pot must pass: {ok:?}");
+
+    // $0.99 deficit at $50/$100 (< 1% BB = $1.00, > $0.01) MUST quarantine!
+    let deficit_99c = valid_gg.replace("Hero collected $500 from pot", "Hero collected $499.01 from pot");
+    let err_99c = parse_hand_auto(&deficit_99c).and_then(|r| canonicalize_and_verify(r, 2, 1));
+    assert!(
+        matches!(err_99c, Err(pd_model::QuarantineReason::ChipImbalance { .. })),
+        "$0.99 deficit on $50/$100 cash must quarantine: {err_99c:?}"
+    );
+
+    // Tampered Total pot ($500 -> $1499) with balanced payouts MUST also quarantine!
+    let tampered_tp = valid_gg.replace("Total pot $500 | Rake $0", "Total pot $1499 | Rake $0");
+    let err_tp = parse_hand_auto(&tampered_tp).and_then(|r| canonicalize_and_verify(r, 3, 1));
+    assert!(
+        matches!(err_tp, Err(pd_model::QuarantineReason::ChipImbalance { .. })),
+        "tampered GG Total pot must quarantine: {err_tp:?}"
+    );
+}
+
+#[test]
+fn v5100_pot_parsing_per_pot_caps_and_non_split_strictness() {
+    use crate::group_a::ps_common::parse_summary_pot_line_strict;
+
+    // 1. Space-separated Side pot index (`Side pot 1 $3`) vs bare (`Side pot 3 | Rake 0`)
+    let s1 = parse_summary_pot_line_strict("Total pot $10 | Main pot $4 | Side pot 1 $3 | Side pot 2 $3 | Rake $0");
+    assert_eq!(s1.total_pot, Some(Ok(10 * UNIT_SCALE)));
+    assert_eq!(s1.main_pot, Some(4 * UNIT_SCALE));
+    assert_eq!(s1.side_pots, vec![3 * UNIT_SCALE, 3 * UNIT_SCALE]);
+
+    let s2 = parse_summary_pot_line_strict("Total pot $10 Main pot $7 Side pot $3 | Rake $0");
+    assert_eq!(s2.side_pots, vec![3 * UNIT_SCALE]);
+
+    // 2. Unparseable Total pot token must quarantine (`ParseError`), lowercase `total pot` must parse
+    let base_side = "\
+PokerStars Hand #99001122: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC
+Table 'SidePotCap' 6-max Seat #1 is the button
+Seat 1: Alpha ($20.00 in chips)
+Seat 2: Bravo ($100.00 in chips)
+Seat 3: Charlie ($100.00 in chips)
+Alpha: posts small blind $0.50
+Bravo: posts big blind $1.00
+*** HOLE CARDS ***
+Charlie: raises $99.00 to $100.00 and is all-in
+Alpha: calls $19.50 and is all-in
+Bravo: calls $99.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [Jc]
+*** RIVER *** [4s]
+Bravo collected $160.00 from side pot
+Alpha collected $60.00 from main pot
+*** SUMMARY ***
+Total pot $220.00 Main pot $60.00. Side pot $160.00. | Rake $0
+";
+    let ok_base = parse_hand_auto(base_side).and_then(|r| canonicalize_and_verify(r, 1, 1));
+    assert!(ok_base.is_ok(), "balanced side pot hand must pass: {ok_base:?}");
+
+    let lower_tp = base_side.replace("Total pot $220.00", "total pot $220.00");
+    assert!(
+        parse_hand_auto(&lower_tp)
+            .and_then(|r| canonicalize_and_verify(r, 2, 1))
+            .is_ok(),
+        "lowercase total pot must parse"
+    );
+
+    let bad_tp = base_side.replace("Total pot $220.00", "Total pot ???");
+    let bad_res = parse_hand_auto(&bad_tp);
+    assert!(
+        matches!(bad_res, Err(QuarantineReason::ParseError(_))),
+        "unparseable Total pot must quarantine: {bad_res:?}"
+    );
+
+    // 3. Declared Main + Side mismatch (`60 + 150 != 220`) must quarantine
+    let mismatch_parts = base_side.replace("Side pot $160.00.", "Side pot $150.00.");
+    assert!(
+        parse_hand_auto(&mismatch_parts)
+            .and_then(|r| canonicalize_and_verify(r, 3, 1))
+            .is_err()
+    );
+
+    // 4. Over-payout on Main pot masked by under-payout on Side pot must quarantine
+    let over_main = base_side
+        .replace("Alpha collected $60.00 from main pot", "Alpha collected $65.00 from main pot")
+        .replace("Bravo collected $160.00 from side pot", "Bravo collected $155.00 from side pot");
+    assert!(
+        matches!(
+            parse_hand_auto(&over_main).and_then(|r| canonicalize_and_verify(r, 4, 1)),
+            Err(QuarantineReason::ChipImbalance { .. })
+        ),
+        "over-payout on main pot must quarantine"
+    );
+
+    // 5. Over-payout on Side pot 1 masked by under-payout on Side pot 2 must quarantine
+    let two_sides = "\
+PokerStars Hand #99001133: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:05:00 UTC
+Table 'TwoSides' 6-max Seat #1 is the button
+Seat 1: Alpha ($10.00 in chips)
+Seat 2: Bravo ($25.00 in chips)
+Seat 3: Charlie ($50.00 in chips)
+Seat 4: Delta ($50.00 in chips)
+Alpha: posts small blind $0.50
+Bravo: posts big blind $1.00
+*** HOLE CARDS ***
+Charlie: calls $1.00
+Delta: raises $49.00 to $50.00 and is all-in
+Alpha: calls $9.50 and is all-in
+Bravo: calls $24.00 and is all-in
+Charlie: calls $49.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [Jc]
+*** RIVER *** [4s]
+Delta collected $50.00 from side pot-2
+Bravo collected $45.00 from side pot-1
+Alpha collected $40.00 from main pot
+*** SUMMARY ***
+Total pot $135.00 Main pot $40.00. Side pot-1 $45.00. Side pot-2 $50.00. | Rake $0
+";
+    assert!(
+        parse_hand_auto(two_sides)
+            .and_then(|r| canonicalize_and_verify(r, 5, 1))
+            .is_ok(),
+        "exact 2-side-pot hand must pass"
+    );
+    let masked_side1 = two_sides
+        .replace("Bravo collected $45.00 from side pot-1", "Bravo collected $50.00 from side pot-1")
+        .replace("Delta collected $50.00 from side pot-2", "Delta collected $45.00 from side pot-2");
+    assert!(
+        matches!(
+            parse_hand_auto(&masked_side1).and_then(|r| canonicalize_and_verify(r, 6, 1)),
+            Err(QuarantineReason::ChipImbalance { .. })
+        ),
+        "over-payout on side pot-1 masked by side pot-2 must quarantine"
+    );
+
+    // 6. Non-split multi-winner on SEPARATE pots gets 0 cent tolerance (`$0.01` imbalance quarantines!)
+    let non_split_1c = base_side.replace(
+        "Bravo collected $160.00 from side pot",
+        "Bravo collected $159.99 from side pot",
+    );
+    assert!(
+        matches!(
+            parse_hand_auto(&non_split_1c).and_then(|r| canonicalize_and_verify(r, 7, 1)),
+            Err(QuarantineReason::ChipImbalance { .. })
+        ),
+        "1-cent imbalance on non-split separate-pot winners must quarantine"
+    );
+}
+
+#[test]
+fn v5100_wave4_exact_pot_layers_untagged_and_indices_strictness() {
+    use pd_model::pot_layers::parse_summary_pot_line_strict;
+
+    // 1. Strict SummaryPotLine parser: out-of-order Side pots ok, after-Rake parsed, dup/gap/bad rejected
+    let rev = parse_summary_pot_line_strict(
+        "Total pot $135 | Main pot $40 | Rake $0 | Side pot 2 $50 | Side pot 1 $45",
+    );
+    assert_eq!(rev.main_pot, Some(40 * UNIT_SCALE));
+    assert_eq!(rev.side_pots, vec![45 * UNIT_SCALE, 50 * UNIT_SCALE]);
+    assert!(rev.side_pots_error.is_none());
+
+    let dup = parse_summary_pot_line_strict(
+        "Total pot $10 | Main pot $4 | Side pot 1 $3 | Side pot 1 $3 | Rake $0",
+    );
+    assert!(dup.side_pots_error.is_some());
+
+    let gap = parse_summary_pot_line_strict(
+        "Total pot $10 | Main pot $4 | Side pot 3 $6 | Rake $0",
+    );
+    assert!(gap.side_pots_error.is_some());
+
+    let bad_side = parse_summary_pot_line_strict(
+        "Total pot $10 | Main pot $4 | Side pot 1 $bad | Rake $0",
+    );
+    assert!(bad_side.side_pots_error.is_some());
+
+    let bad_main = parse_summary_pot_line_strict("Total pot $10 | Main pot ??? | Rake $0");
+    assert!(bad_main.main_pot_error.is_some());
+
+    // 2. Unequal individual antes 1/110/110 (Short only entitled to 3): winning 21 or 221 must quarantine
+    let short_ante_template = |collect_lines: &str, summary: &str| {
+        format!(
+            "\
+PokerStars Hand #99002211: Tournament #777001, $10 Hold'em No Limit - Level IV (50/100 - Ante 10) - 2026/12/01 12:00:00 UTC
+Table 'Ante110' 3-max Seat #1 is the button
+Seat 1: Short (1 in chips)
+Seat 2: DeepA (110 in chips)
+Seat 3: DeepB (110 in chips)
+Short: posts the ante 1 and is all-in
+DeepA: posts the ante 10
+DeepB: posts the ante 10
+DeepA: posts small blind 50
+DeepB: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Short [As Ah]
+Dealt to DeepA [Qc Qd]
+Dealt to DeepB [Js Jd]
+DeepA: calls 50
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [5s]
+*** RIVER *** [4c]
+{collect_lines}
+*** SUMMARY ***
+{summary}
+"
+        )
+    };
+    let h_valid_3 = short_ante_template(
+        "Short collected 3 from main pot\nDeepA collected 218 from side pot",
+        "Total pot 221 | Main pot 3 | Side pot 218 | Rake 0",
+    );
+    assert!(parse_hand_auto(&h_valid_3).and_then(|r| canonicalize_and_verify(r, 10, 1)).is_ok());
+
+    for bad_col in [
+        "Short collected 21 from main pot\nDeepA collected 200 from side pot",
+        "Short collected 221 from pot",
+        "Short collected 3 from main pot\nShort collected 218 from side pot",
+    ] {
+        let h_bad = short_ante_template(bad_col, "Total pot 221 | Main pot 3 | Side pot 218 | Rake 0");
+        assert!(
+            parse_hand_auto(&h_bad).and_then(|r| canonicalize_and_verify(r, 11, 1)).is_err(),
+            "impossible payout `{bad_col}` must be quarantined"
+        );
+    }
+
+    // 3. 100/200/200 untagged collects: impossible [499, 1], wrong swap, [299.99, 200.01], and +-1c non-split reject, while genuine split [150, 349.99] passes
+    let mk_3way_100 = |c_short: &str, c_deep_a: &str, summary: &str| {
+        format!(
+            "\
+PokerStars Hand #99002222: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:10:00 UTC
+Table 'Layers500' 6-max Seat #1 is the button
+Seat 1: Short ($100.00 in chips)
+Seat 2: DeepA ($200.00 in chips)
+Seat 3: DeepB ($200.00 in chips)
+Short: posts small blind $0.50
+DeepA: posts big blind $1.00
+*** HOLE CARDS ***
+DeepB: raises $199.00 to $200.00 and is all-in
+Short: calls $99.50 and is all-in
+DeepA: calls $199.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [Jc]
+*** RIVER *** [4s]
+{c_short}
+{c_deep_a}
+*** SUMMARY ***
+{summary}
+"
+        )
+    };
+    let untagged_499 = mk_3way_100(
+        "Short collected $499.00 from pot",
+        "DeepA collected $1.00 from pot",
+        "Total pot $500.00 Main pot $300.00. Side pot $200.00. | Rake $0",
+    );
+    assert!(parse_hand_auto(&untagged_499).and_then(|r| canonicalize_and_verify(r, 12, 1)).is_err());
+
+    let untagged_299_200 = mk_3way_100(
+        "Short collected $299.99 from pot",
+        "DeepA collected $200.01 from pot",
+        "Total pot $500.00 Main pot $300.00. Side pot $200.00. | Rake $0",
+    );
+    assert!(parse_hand_auto(&untagged_299_200).and_then(|r| canonicalize_and_verify(r, 13, 1)).is_err());
+
+    let genuine_split = mk_3way_100(
+        "Short collected $150.00 from pot",
+        "DeepA collected $350.00 from pot",
+        "Total pot $500.00 Main pot $300.00. Side pot $200.00. | Rake $0",
+    );
+    assert!(parse_hand_auto(&genuine_split).and_then(|r| canonicalize_and_verify(r, 14, 1)).is_ok());
+
+    let false_short_cent = mk_3way_100(
+        "Short collected $150.00 from pot",
+        "DeepA collected $349.99 from pot",
+        "Total pot $499.99 Main pot $300.00. Side pot $199.99. | Rake $0",
+    );
+    assert!(parse_hand_auto(&false_short_cent).and_then(|r| canonicalize_and_verify(r, 140, 1)).is_err());
+
+    let main_bad_tok = mk_3way_100(
+        "Short collected $300.00 from main pot",
+        "DeepA collected $200.00 from side pot",
+        "Total pot $500.00 Main pot ??? Side pot $200.00 | Rake $0",
+    );
+    assert!(matches!(parse_hand_auto(&main_bad_tok), Err(QuarantineReason::ParseError(_))));
+
+    // 4. GGPoker real HU single-layer internal multi-collect (`main pot` + `side pot` without declared side pots) passes;
+    // PokerStars same single-layer side collect or GG with bogus side pot-2 fails
+    let gg_multi_single_layer = "\
+Poker Hand #TM6731547299: Tournament #249218499, $10+$1 Hold'em No Limit - Level22(5,000/10,000) - 2026/12/04 12:30:00
+Table '42' 6-max Seat #1 is the button
+Seat 1: Hero (245,921 in chips)
+Seat 2: Op1 (245,921 in chips)
+Op1: posts small blind 5,000
+Hero: posts big blind 10,000
+*** HOLE CARDS ***
+Dealt to Hero [As Ks]
+Op1: raises 235,921 to 245,921 and is all-in
+Hero: calls 235,921 and is all-in
+*** FLOP *** [2s 7s 9h]
+*** TURN *** [5s]
+*** RIVER *** [Qs]
+*** SHOWDOWN ***
+Op1: shows [Qh Qd]
+Hero: shows [As Ks]
+Hero collected 426,534 from main pot
+Hero collected 65,308 from side pot
+*** SUMMARY ***
+Total pot 491,842 | Rake 0
+";
+    assert!(parse_hand_auto(gg_multi_single_layer).and_then(|r| canonicalize_and_verify(r, 15, 1)).is_ok());
+    let gg_bogus_side2 = gg_multi_single_layer.replace("from side pot", "from side pot-2");
+    assert!(parse_hand_auto(&gg_bogus_side2).is_err());
+}
+
+#[test]
+fn v5100_wave5_b3_joint_payout_and_nlh_tie_checks() {
+    use pd_model::canonicalize_and_verify;
+
+    let mk_hand = |is_gg: bool, hole_a: &str, c_short: &str, c_deep_a: &str| {
+        if is_gg {
+            format!(
+                "\
+Poker Hand #HD99002222: Hold'em No Limit ($0.50/$1.00) - 2026/12/01 12:10:00
+Table 'GG500' 6-max Seat #3 is the button
+Seat 1: Short ($100.00 in chips)
+Seat 2: DeepA ($200.00 in chips)
+Seat 3: DeepB ($200.00 in chips)
+Short: posts small blind $0.50
+DeepA: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Short [As Ah]
+Dealt to DeepA [{hole_a}]
+Dealt to DeepB [Qc Qd]
+DeepB: raises $199.00 to $200.00 and is all-in
+Short: calls $99.50 and is all-in
+DeepA: calls $199.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [Jc]
+*** RIVER *** [4s]
+*** SHOWDOWN ***
+Short: shows [As Ah]
+DeepA: shows [{hole_a}]
+DeepB: shows [Qc Qd]
+{c_short}
+{c_deep_a}
+*** SUMMARY ***
+Total pot $500.00 | Main pot $300.00 | Side pot $200.00 | Rake $0.00
+"
+            )
+        } else {
+            format!(
+                "\
+PokerStars Hand #99002222: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:10:00 UTC
+Table 'Layers500' 6-max Seat #3 is the button
+Seat 1: Short ($100.00 in chips)
+Seat 2: DeepA ($200.00 in chips)
+Seat 3: DeepB ($200.00 in chips)
+Short: posts small blind $0.50
+DeepA: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Short [As Ah]
+Dealt to DeepA [{hole_a}]
+Dealt to DeepB [Qc Qd]
+DeepB: raises $199.00 to $200.00 and is all-in
+Short: calls $99.50 and is all-in
+DeepA: calls $199.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [Jc]
+*** RIVER *** [4s]
+*** SHOW DOWN ***
+Short: shows [As Ah]
+DeepA: shows [{hole_a}]
+DeepB: shows [Qc Qd]
+{c_short}
+{c_deep_a}
+*** SUMMARY ***
+Total pot $500.00 Main pot $300.00. Side pot $200.00. | Rake $0
+"
+            )
+        }
+    };
+
+    // All 7 Astra R5 failing scenarios across both PokerStars and GGPoker (14 rejects)
+    let bad_cases = [
+        ("part_contradiction", "Kc Kd", "Short collected $300 from pot", "DeepA collected $200 from main pot"),
+        ("part_contradiction2", "Kc Kd", "Short collected $299 from pot", "DeepA collected $201 from main pot"),
+        ("cash_mp_shift", "Kc Kd", "Short collected $299.99 from main pot", "DeepA collected $200.01 from pot"),
+        ("unmarked_2c", "Kc Kd", "Short collected $299.98 from pot", "DeepA collected $200.02 from pot"),
+        ("unmarked_1dollar", "Kc Kd", "Short collected $299 from pot", "DeepA collected $201 from pot"),
+        ("unmarked_1dollar_total_off", "Kc Kd", "Short collected $299 from pot", "DeepA collected $200.99 from pot"),
+        ("split_false", "Kc Kd", "Short collected $150 from pot", "DeepA collected $349.99 from pot"),
+    ];
+    for (tag, hole_a, c1, c2) in bad_cases {
+        for is_gg in [false, true] {
+            let txt = mk_hand(is_gg, hole_a, c1, c2);
+            let res = parse_hand_auto(&txt).and_then(|r| canonicalize_and_verify(r, 100, 1));
+            assert!(res.is_err(), "{tag} (gg={is_gg}) must be quarantined, got {res:?}");
+        }
+    }
+
+    // Zero-rake even-divisible +-1c shortfall must be quarantined (`cash_split` false 1c drop)
+    let bad_zero_rake_cent = mk_hand(false, "Ac Ad", "Short collected $150.00 from pot", "DeepA collected $349.99 from pot");
+    assert!(parse_hand_auto(&bad_zero_rake_cent).and_then(|r| canonicalize_and_verify(r, 102, 1)).is_err());
+    let bad_zero_rake_cent_gg = mk_hand(true, "Ac Ad", "Short collected $150.00 from pot", "DeepA collected $349.99 from pot");
+    assert!(parse_hand_auto(&bad_zero_rake_cent_gg).and_then(|r| canonicalize_and_verify(r, 103, 1)).is_err());
+
+    // All positive controls across both PokerStars and GGPoker
+    let good_cases = [
+        ("partreal", "Ac Ad", "Short collected $150 from main pot", "DeepA collected $350 from pot"),
+        ("cash_split_exact", "Ac Ad", "Short collected $150.00 from pot", "DeepA collected $350.00 from pot"),
+        ("mixed_separate", "Kc Kd", "Short collected $300 from main pot", "DeepA collected $200 from pot"),
+        ("mixed_separate2", "Kc Kd", "Short collected $300 from pot", "DeepA collected $200 from side pot"),
+    ];
+    for (tag, hole_a, c1, c2) in good_cases {
+        for is_gg in [false, true] {
+            let txt = mk_hand(is_gg, hole_a, c1, c2);
+            let res = parse_hand_auto(&txt).and_then(|r| canonicalize_and_verify(r, 101, 1));
+            assert!(res.is_ok(), "{tag} (gg={is_gg}) must be accepted, got {res:?}");
+        }
+    }
+
+    // 7-card NLH evaluator sanity checks: wheel vs 6-high, straight flush, tie across suits
+    let c = |s: &str| pd_model::Card::parse(s).unwrap();
+    let board = [c("2c"), c("3d"), c("4h"), c("9s"), c("Kd")];
+    let wheel = pd_model::pot_layers::eval_nlh_7([c("As"), c("5c")], board).unwrap();
+    let six_hi = pd_model::pot_layers::eval_nlh_7([c("5d"), c("6c")], board).unwrap();
+    assert!(six_hi > wheel, "6-high straight must beat A-2-3-4-5 wheel");
+    let tie_a = pd_model::pot_layers::eval_nlh_7([c("Ah"), c("Qs")], [c("Ac"), c("7d"), c("9c"), c("Js"), c("2h")]).unwrap();
+    let tie_b = pd_model::pot_layers::eval_nlh_7([c("Ad"), c("Qh")], [c("Ac"), c("7d"), c("9c"), c("Js"), c("2h")]).unwrap();
+    assert_eq!(tie_a, tie_b);
+}
+
+#[test]
+fn v5100_wave5b_b3_two_deep_preorder_and_stronger_short() {
+    use pd_model::canonicalize_and_verify;
+
+    let mk_3way_cards = |is_gg: bool,
+                         cards: (&str, &str, &str),
+                         collects: &str,
+                         include_dealt: bool,
+                         summary_line: Option<&str>| {
+        let (c_short, c_a, c_b) = cards;
+        let dealt = if include_dealt {
+            format!("Dealt to Short [{c_short}]\nDealt to DeepA [{c_a}]\nDealt to DeepB [{c_b}]\n")
+        } else {
+            String::new()
+        };
+        if is_gg {
+            let sum_l = summary_line
+                .unwrap_or("Total pot $500.00 | Main pot $300.00 | Side pot $200.00 | Rake $0.00");
+            format!(
+                "\
+Poker Hand #HD99003333: Hold'em No Limit ($0.50/$1.00) - 2026/12/01 12:10:00
+Table 'GG500' 6-max Seat #3 is the button
+Seat 1: Short ($100.00 in chips)
+Seat 2: DeepA ($200.00 in chips)
+Seat 3: DeepB ($200.00 in chips)
+Short: posts small blind $0.50
+DeepA: posts big blind $1.00
+*** HOLE CARDS ***
+{dealt}DeepB: raises $199.00 to $200.00 and is all-in
+Short: calls $99.50 and is all-in
+DeepA: calls $199.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [2c 7d 9h] [Jc]
+*** RIVER *** [2c 7d 9h Jc] [4s]
+*** SHOWDOWN ***
+Short: shows [{c_short}]
+DeepA: shows [{c_a}]
+DeepB: shows [{c_b}]
+{collects}
+*** SUMMARY ***
+{sum_l}
+"
+            )
+        } else {
+            let sum_l = summary_line
+                .unwrap_or("Total pot $500.00 Main pot $300.00. Side pot $200.00. | Rake $0");
+            format!(
+                "\
+PokerStars Hand #99003333: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:10:00 UTC
+Table 'Layers500' 6-max Seat #3 is the button
+Seat 1: Short ($100.00 in chips)
+Seat 2: DeepA ($200.00 in chips)
+Seat 3: DeepB ($200.00 in chips)
+Short: posts small blind $0.50
+DeepA: posts big blind $1.00
+*** HOLE CARDS ***
+{dealt}DeepB: raises $199.00 to $200.00 and is all-in
+Short: calls $99.50 and is all-in
+DeepA: calls $199.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [2c 7d 9h] [Jc]
+*** RIVER *** [2c 7d 9h Jc] [4s]
+*** SHOW DOWN ***
+Short: shows [{c_short}]
+DeepA: shows [{c_a}]
+DeepB: shows [{c_b}]
+{collects}
+*** SUMMARY ***
+{sum_l}
+"
+            )
+        }
+    };
+
+    let aa_tie_cards = ("Qc Qd", "As Ah", "Ac Ad");
+    let diff_cards = ("Qc Qd", "As Ah", "Kc Kd");
+    let strong_short_cards = ("As Ah", "Kc Kd", "Ks Kh");
+    let short_tie_cards = ("As Ah", "Ac Ad", "Qc Qd");
+
+    // 11 rejected scenarios from Astra R6 two_deep suite across both PokerStars and GGPoker (22 rejects)
+    let bad_two_deep = [
+        (
+            "tie_exact",
+            aa_tie_cards,
+            "DeepA collected $150.00 from pot\nDeepB collected $350.00 from pot",
+            true,
+            None,
+        ),
+        (
+            "tie_cent",
+            aa_tie_cards,
+            "DeepA collected $150.00 from pot\nDeepB collected $349.99 from pot",
+            true,
+            None,
+        ),
+        (
+            "tie_partial",
+            aa_tie_cards,
+            "DeepA collected $150.00 from main pot\nDeepB collected $349.99 from pot",
+            true,
+            None,
+        ),
+        (
+            "tie_main_only",
+            aa_tie_cards,
+            "DeepA collected $150.00 from main pot\nDeepB collected $150.00 from main pot\nDeepB collected $200.00 from side pot",
+            true,
+            None,
+        ),
+        (
+            "tie_no_split",
+            aa_tie_cards,
+            "DeepA collected $300.00 from main pot\nDeepB collected $200.00 from side pot",
+            true,
+            None,
+        ),
+        (
+            "different_ranks",
+            diff_cards,
+            "DeepA collected $300.00 from main pot\nDeepB collected $200.00 from side pot",
+            true,
+            None,
+        ),
+        (
+            "untagged_non_split",
+            diff_cards,
+            "DeepA collected $300.00 from pot\nDeepB collected $200.00 from pot",
+            true,
+            None,
+        ),
+        (
+            "unequal_try_split",
+            diff_cards,
+            "DeepA collected $150.00 from pot\nDeepB collected $349.99 from pot",
+            true,
+            None,
+        ),
+        (
+            "stronger_short",
+            strong_short_cards,
+            "DeepA collected $250.00 from pot\nDeepB collected $249.99 from pot",
+            true,
+            None,
+        ),
+        (
+            "tie_nondealt",
+            aa_tie_cards,
+            "DeepA collected $150.00 from pot\nDeepB collected $349.99 from pot",
+            false,
+            None,
+        ),
+        (
+            "tie_minimal",
+            aa_tie_cards,
+            "DeepA collected $150.00 from pot\nDeepB collected $349.99 from pot",
+            false,
+            Some("Total pot $500.00 | Rake $0"),
+        ),
+        (
+            "tie_even_shortfall_cent",
+            aa_tie_cards,
+            "DeepA collected $250.00 from pot\nDeepB collected $249.99 from pot",
+            true,
+            None,
+        ),
+        (
+            "short_true_tie_even_shortfall_cent",
+            short_tie_cards,
+            "Short collected $150.00 from pot\nDeepA collected $349.99 from pot",
+            true,
+            None,
+        ),
+    ];
+
+    for (tag, cards, collects, dealt, sum_line) in bad_two_deep {
+        for is_gg in [false, true] {
+            let txt = mk_3way_cards(is_gg, cards, collects, dealt, sum_line);
+            let res = parse_hand_auto(&txt).and_then(|r| canonicalize_and_verify(r, 200, 1));
+            assert!(res.is_err(), "{tag} (gg={is_gg}) must be quarantined, got {res:?}");
+        }
+    }
+
+    // All positive two_deep controls across both PokerStars and GGPoker
+    let good_two_deep = [
+        (
+            "tie_control",
+            aa_tie_cards,
+            "DeepA collected $250.00 from pot\nDeepB collected $250.00 from pot",
+        ),
+        (
+            "tie_control_explicit",
+            aa_tie_cards,
+            "DeepA collected $150.00 from main pot\nDeepB collected $150.00 from main pot\nDeepA collected $100.00 from side pot\nDeepB collected $100.00 from side pot",
+        ),
+        (
+            "winner_scoops",
+            diff_cards,
+            "DeepA collected $500.00 from pot",
+        ),
+        (
+            "stronger_short_control",
+            strong_short_cards,
+            "Short collected $300.00 from main pot\nDeepA collected $100.00 from side pot\nDeepB collected $100.00 from side pot",
+        ),
+        (
+            "short_true_tie_exact",
+            short_tie_cards,
+            "Short collected $150.00 from pot\nDeepA collected $350.00 from pot",
+        ),
+    ];
+
+    for (tag, cards, collects) in good_two_deep {
+        for is_gg in [false, true] {
+            let txt = mk_3way_cards(is_gg, cards, collects, true, None);
+            let res = parse_hand_auto(&txt).and_then(|r| canonicalize_and_verify(r, 201, 1));
+            assert!(res.is_ok(), "{tag} (gg={is_gg}) must be accepted, got {res:?}");
+        }
+    }
+
+    // Exact odd-cent zero-rake positive controls ($500.01 via $0.01 dead ante -> $250.01/$250.00 & $150.01/$350.00;
+    // $20.01 HU -> $10.01/$10.00 & $10.00/$10.01) + even $20.00 -> $10.01/$9.99 rejection
+    let mk_odd_3way = |c_str: &str, col_a: &str, col_b: &str| {
+        let _ = c_str;
+        format!(
+            "\
+PokerStars Hand #99004444: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:15:00 UTC
+Table 'OddCent' 6-max Seat #3 is the button
+Seat 1: Short ($100.01 in chips)
+Seat 2: DeepA ($200.00 in chips)
+Seat 3: DeepB ($200.00 in chips)
+Short: posts the ante $0.01
+DeepA: posts the ante $0.01
+DeepB: posts the ante $0.01
+Short: posts small blind $0.50
+DeepA: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Short [Qc Qd]
+Dealt to DeepA [As Ah]
+Dealt to DeepB [Ac Ad]
+DeepB: raises $198.99 to $199.99 and is all-in
+Short: calls $99.50 and is all-in
+DeepA: calls $198.99 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [2c 7d 9h] [Jc]
+*** RIVER *** [2c 7d 9h Jc] [4s]
+*** SHOW DOWN ***
+Short: shows [Qc Qd]
+DeepA: shows [As Ah]
+DeepB: shows [Ac Ad]
+{col_a}
+{col_b}
+*** SUMMARY ***
+Total pot $500.01 Main pot $300.03. Side pot $199.98. | Rake $0
+"
+        )
+    };
+    assert!(parse_hand_auto(&mk_odd_3way("aa", "DeepA collected $250.01 from pot", "DeepB collected $250.00 from pot"))
+        .and_then(|r| canonicalize_and_verify(r, 202, 1))
+        .is_ok());
+    assert!(parse_hand_auto(&mk_odd_3way("aa", "DeepA collected $250.02 from pot", "DeepB collected $249.99 from pot"))
+        .and_then(|r| canonicalize_and_verify(r, 203, 1))
+        .is_err());
+
+    let mk_hu_cent = |total_pot: &str, ante: &str, c1: &str, c2: &str| {
+        format!(
+            "\
+PokerStars Hand #99004445: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:16:00 UTC
+Table 'HuOdd' 6-max Seat #1 is the button
+Seat 1: Alpha ($10.01 in chips)
+Seat 2: Bravo ($10.00 in chips)
+{ante}Alpha: posts small blind $0.50
+Bravo: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Alpha [As Kd]
+Dealt to Bravo [Ah Ks]
+Alpha: raises $9.50 to $10.00 and is all-in
+Bravo: calls $9.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [2c 7d 9h] [Jc]
+*** RIVER *** [2c 7d 9h Jc] [4s]
+*** SHOW DOWN ***
+Alpha: shows [As Kd]
+Bravo: shows [Ah Ks]
+{c1}
+{c2}
+*** SUMMARY ***
+Total pot {total_pot} | Rake $0
+"
+        )
+    };
+    assert!(parse_hand_auto(&mk_hu_cent("$20.01", "Alpha: posts the ante $0.01\n", "Alpha collected $10.01 from pot", "Bravo collected $10.00 from pot"))
+        .and_then(|r| canonicalize_and_verify(r, 204, 1))
+        .is_ok());
+    assert!(parse_hand_auto(&mk_hu_cent("$20.01", "Alpha: posts the ante $0.01\n", "Alpha collected $10.00 from pot", "Bravo collected $10.01 from pot"))
+        .and_then(|r| canonicalize_and_verify(r, 205, 1))
+        .is_ok());
+    // Even $20.00 zero-rake split cannot pay $10.01 / $9.99
+    assert!(parse_hand_auto(&mk_hu_cent("$20.00", "", "Alpha collected $10.01 from pot", "Bravo collected $9.99 from pot"))
+        .and_then(|r| canonicalize_and_verify(r, 206, 1))
+        .is_err());
+}
+
+#[test]
+fn v5100_wave10_r10_b3_negfees_and_r9_b3_summary_pot_quarantine() {
+    let mk_hu_summary = |is_gg: bool, summary: &str| {
+        if is_gg {
+            format!(
+                "\
+Poker Hand #HD99007777: Hold'em No Limit ($0.50/$1.00) - 2026/12/01 12:30:00
+Table 'GGFees' 2-max Seat #1 is the button
+Seat 1: Alpha ($50.00 in chips)
+Seat 2: Bravo ($50.00 in chips)
+Alpha: posts small blind $0.50
+Bravo: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Alpha [As Ah]
+Dealt to Bravo [Ks Kd]
+Alpha: raises $9.00 to $10.00
+Bravo: calls $9.00
+*** FLOP *** [2c 7d 9h]
+Bravo: checks
+Alpha: checks
+*** TURN *** [2c 7d 9h] [Jh]
+Bravo: checks
+Alpha: checks
+*** RIVER *** [2c 7d 9h Jh] [4s]
+Bravo: checks
+Alpha: checks
+*** SHOWDOWN ***
+Alpha: shows [As Ah]
+Bravo: shows [Ks Kd]
+Alpha collected $20.00 from pot
+*** SUMMARY ***
+{summary}
+"
+            )
+        } else {
+            format!(
+                "\
+PokerStars Hand #99007777: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:30:00 UTC
+Table 'PSFees' 2-max Seat #1 is the button
+Seat 1: Alpha ($50.00 in chips)
+Seat 2: Bravo ($50.00 in chips)
+Alpha: posts small blind $0.50
+Bravo: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Alpha [As Ah]
+Dealt to Bravo [Ks Kd]
+Alpha: raises $9.00 to $10.00
+Bravo: calls $9.00
+*** FLOP *** [2c 7d 9h]
+Bravo: checks
+Alpha: checks
+*** TURN *** [2c 7d 9h] [Jh]
+Bravo: checks
+Alpha: checks
+*** RIVER *** [2c 7d 9h Jh] [4s]
+Bravo: checks
+Alpha: checks
+*** SHOW DOWN ***
+Alpha: shows [As Ah]
+Bravo: shows [Ks Kd]
+Alpha collected $20.00 from pot
+*** SUMMARY ***
+{summary}
+"
+            )
+        }
+    };
+
+    for (tag, sum_text, expected_sub) in [
+        ("negfees_neg_rake_pos_splash", "Total pot $20.00 | Rake -$1.00 | Splash fee $1.00", "negative Rake"),
+        ("negfees_pos_rake_neg_splash", "Total pot $20.00 | Rake $1.00 | Splash fee -$1.00", "negative Splash fee"),
+        ("negfees_neg_splash_dollar", "Total pot $20.00 | Rake $1.00 | Splash fee $-1.00", "negative Splash fee"),
+        ("negfees_neg_rake_pos_jackpot", "Total pot $20.00 | Rake -$1.00 | Jackpot $1.00", "negative Rake"),
+        ("dup_same_line_total", "Total pot $20.00 | Total pot $20.00 | Rake $0.00", "duplicate Total pot"),
+        ("dup_two_line_total", "Total pot $20.00 | Rake $0.00\nTotal pot $20.00 | Rake $0.00", "duplicate Total pot"),
+        ("total_pot_qm", "Total pot ??? | Rake $0.00", "invalid Total pot"),
+        ("neg_first_total_pot", "Total pot -$20.00 | Rake $0.00", "negative"),
+        ("rake_qm", "Total pot $20.00 | Rake ???", "invalid Rake"),
+        ("rake_inline_side0", "Total pot $20.00 | Rake $0 Side pot-0 $1", "invalid Side pot index 0"),
+    ] {
+        for is_gg in [false, true] {
+            let txt = mk_hu_summary(is_gg, sum_text);
+            let err = parse_hand_auto(&txt)
+                .and_then(|r| canonicalize_and_verify(r, 300, 1))
+                .expect_err(&format!("{tag} (gg={is_gg}) must quarantine"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_sub),
+                "{tag} (gg={is_gg}) unexpected error `{msg}` (expected `{expected_sub}`)"
+            );
+        }
+    }
+
+    // Valid control across PS and GG
+    for is_gg in [false, true] {
+        let txt = mk_hu_summary(is_gg, "Total pot $20.00 | Rake $0.00");
+        parse_hand_auto(&txt)
+            .and_then(|r| canonicalize_and_verify(r, 301, 1))
+            .unwrap_or_else(|e| panic!("valid control (gg={is_gg}) must pass, got: {e}"));
+    }
+
+    // Cashout hand with malformed summary (`Rake ???`) must still be quarantined; valid negative cashout fee passes.
+    let mk_cashout = |is_gg: bool, summary: &str| {
+        if is_gg {
+            format!(
+                "\
+Poker Hand #HD99007778: Hold'em No Limit ($0.05/$0.10) - 2026/12/01 12:35:00
+Table 'GGCashout' 2-max Seat #1 is the button
+Seat 1: Hero ($10 in chips)
+Seat 2: Villain ($10 in chips)
+Hero: posts small blind $0.05
+Villain: posts big blind $0.10
+*** HOLE CARDS ***
+Dealt to Hero [Kh Kd]
+Dealt to Villain [As Ad]
+Hero: raises $0.20 to $0.25
+Villain: raises $9.75 to $10 and is all-in
+Hero: calls $9.75 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [2c 7d 9h] [Jh]
+*** RIVER *** [2c 7d 9h Jh] [4s]
+Hero cashed out the hand for $1.50 | Cash Out Fee $0.05
+*** SHOWDOWN ***
+Villain: shows [As Ad]
+Hero: shows [Kh Kd]
+Villain collected $19 from pot
+*** SUMMARY ***
+{summary}
+"
+            )
+        } else {
+            format!(
+                "\
+PokerStars Hand #99007778: Hold'em No Limit ($0.05/$0.10 USD) - 2026/12/01 12:35:00 UTC
+Table 'PSCashout' 2-max Seat #1 is the button
+Seat 1: Hero ($10 in chips)
+Seat 2: Villain ($10 in chips)
+Hero: posts small blind $0.05
+Villain: posts big blind $0.10
+*** HOLE CARDS ***
+Dealt to Hero [Kh Kd]
+Dealt to Villain [As Ad]
+Hero: raises $0.20 to $0.25
+Villain: raises $9.75 to $10 and is all-in
+Hero: calls $9.75 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [2c 7d 9h] [Jh]
+*** RIVER *** [2c 7d 9h Jh] [4s]
+Hero cashed out the hand for $1.50 | Cash Out Fee $0.05
+*** SHOW DOWN ***
+Villain: shows [As Ad]
+Hero: shows [Kh Kd]
+Villain collected $19 from pot
+*** SUMMARY ***
+{summary}
+"
+            )
+        }
+    };
+    for is_gg in [false, true] {
+        let good_co = mk_cashout(is_gg, "Total pot $20 | Rake $1");
+        let ch = parse_hand_auto(&good_co)
+            .and_then(|r| canonicalize_and_verify(r, 302, 1))
+            .expect("valid negative cashout_fee control must pass");
+        assert_eq!(ch.accounting.cashout_fee_units, -15_000);
+
+        let bad_co = mk_cashout(is_gg, "Total pot $20 | Rake ???");
+        assert!(
+            parse_hand_auto(&bad_co).and_then(|r| canonicalize_and_verify(r, 303, 1)).is_err(),
+            "cashout with Rake ??? (gg={is_gg}) must quarantine"
+        );
+    }
+
+    // CoinPoker negative Rake (`Total pot ₮190 | Rake ₮-26`) inferred splash drop recovery must STILL pass!
+    let cp_splash_drop_neg_rake = "\
+CoinPoker Hand #2144869999: Hold'em No Limit (₮1.00/₮2.00 ante ₮0.00 CPCC) - 2026/12/01 12:40:00 GMT
+Table 'NL ₮2 - 214486' 2-max Seat #1 is the button
+Seat 1: CpA (₮200.00 in chips)
+Seat 2: CpB (₮200.00 in chips)
+CpA: posts small blind ₮1.00
+CpB: posts big blind ₮2.00
+*** HOLE CARDS ***
+CpA: raises ₮79.00 to ₮80.00
+CpB: calls ₮78.00
+*** FLOP *** [Jc 7s 8h]
+CpA: checks
+CpB: checks
+*** TURN *** [Jc 7s 8h] [5c]
+CpA: checks
+CpB: checks
+*** RIVER *** [Jc 7s 8h 5c] [3s]
+CpA: checks
+CpB: checks
+*** SHOW DOWN ***
+CpA: shows [As Ah]
+CpB: shows [Ks Kd]
+CpA collected ₮186.00 from pot
+*** SUMMARY ***
+Total pot ₮190.00 | Rake ₮-26.00
+Board [Jc 7s 8h 5c 3s]
+";
+    let ch_cp_drop = parse_hand_auto(cp_splash_drop_neg_rake)
+        .and_then(|r| canonicalize_and_verify(r, 304, 1))
+        .expect("CoinPoker inferred splash drop recovery with negative Rake must pass");
+    assert_eq!(ch_cp_drop.accounting.splash_dropped_units, 300_000);
+    assert_eq!(ch_cp_drop.accounting.rake_units, 40_000);
+}

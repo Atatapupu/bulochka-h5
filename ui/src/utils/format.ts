@@ -78,6 +78,12 @@ export function fmtNum(v: number | null | undefined, decimals = 1): string {
   return v.toFixed(decimals);
 }
 
+export function fmtPValue(p: number | null | undefined): string {
+  if (p == null || !Number.isFinite(p)) return '--';
+  if (p < 0.0001) return '<0.0001';
+  return fmtNum(p, 4);
+}
+
 export function fmtInt(v: number | null | undefined, lang: UiLang = getActiveUiLang()): string {
   if (v == null || !Number.isFinite(v)) return '--';
   return Math.round(v).toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU');
@@ -485,4 +491,112 @@ export function computeStatsSummary(values: number[]): {
   }
   const sigma = Math.sqrt(variance / n);
   return { n, sum, mean, min, max, sigma };
+}
+
+/**
+ * Strip leading `#` on numeric H2N3 ID tokens (`#12345`, `#-257761586`) for uniform search matching.
+ */
+export function normalizeStatSearchQuery(raw: string): string {
+  return raw
+    .trim()
+    .split(/\s+/)
+    .map((tok) => (/^#-?\d+$/.test(tok) ? tok.slice(1) : tok))
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+}
+
+/**
+ * Structural filter equality for comparing computed report snapshots against current header filters.
+ */
+const FILTER_SET_ARRAY_KEYS = new Set([
+  'rooms',
+  'game_types',
+  'game_formats',
+  'positions',
+  'board_texture_all',
+  'board_texture_any',
+  'board_texture_none',
+  'hand_flags_all',
+  'hand_flags_none',
+]);
+
+function normalizeFilterValue(val: unknown, key?: string): unknown {
+  if (val === undefined || val === null || val === false) return undefined;
+  if (Array.isArray(val)) {
+    const items: unknown[] = [];
+    for (const item of val) {
+      const norm = normalizeFilterValue(item);
+      if (norm !== undefined) items.push(norm);
+    }
+    if (items.length === 0) return undefined;
+    if (key && FILTER_SET_ARRAY_KEYS.has(key) && items.every((x) => typeof x === 'string')) {
+      return [...(items as string[])].sort((a, b) => a.localeCompare(b));
+    }
+    return items;
+  }
+  if (typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    const entries = Object.entries(val as Record<string, unknown>).sort(([a], [b]) =>
+      a.localeCompare(b)
+    );
+    for (const [k, v] of entries) {
+      const norm = normalizeFilterValue(v, k);
+      if (norm !== undefined) out[k] = norm;
+    }
+    if (key !== undefined && Object.keys(out).length === 0) return undefined;
+    return out;
+  }
+  return val;
+}
+
+export function canonicalFilterJson(f: unknown): string {
+  if (!f || typeof f !== 'object' || Array.isArray(f)) return '{}';
+  const norm = normalizeFilterValue(f);
+  return JSON.stringify(norm && typeof norm === 'object' ? norm : {});
+}
+
+export function filtersStructurallyEqual(a: unknown, b: unknown): boolean {
+  return canonicalFilterJson(a) === canonicalFilterJson(b);
+}
+
+/**
+ * Format raw engine quarantine reason (`chip conservation failed: imbalance=30000 units (bb=20000)`)
+ * into a human-readable summary while keeping exact raw text available separately.
+ */
+export function formatQuarantineReason(
+  reason: string,
+  lang: 'ru' | 'en',
+  rawSnippet?: string
+): { headline: string; technical: string | null } {
+  const m = reason.match(/chip conservation failed:\s*imbalance=(-?\d+)\s*units\s*\(bb=(\d+)\)/i);
+  if (m) {
+    const imbUnits = Number(m[1]);
+    const bbUnits = Number(m[2]);
+    const snippet = rawSnippet ?? '';
+    const currSym = snippet.includes('€')
+      ? '€'
+      : snippet.includes('£')
+        ? '£'
+        : snippet.includes('¥')
+          ? '¥'
+          : snippet.includes('$')
+            ? '$'
+            : '';
+    const imbVal = Math.abs(imbUnits) / 10_000;
+    const bbVal = bbUnits / 10_000;
+    const imbBb = bbUnits > 0 ? Math.abs(imbUnits) / bbUnits : null;
+    const imbMoneyStr = `${currSym}${fmtNum(imbVal, 2)}`;
+    const bbMoneyStr = `${currSym}${fmtNum(bbVal, 2)}`;
+    const headline =
+      lang === 'en'
+        ? imbBb !== null
+          ? `Pot imbalance of ${imbMoneyStr} (${fmtNum(imbBb, 2)} bb at BB ${bbMoneyStr})`
+          : `Pot imbalance of ${imbMoneyStr}`
+        : imbBb !== null
+          ? `Не сходится банк на ${imbMoneyStr} (${fmtNum(imbBb, 2)} bb при BB ${bbMoneyStr})`
+          : `Не сходится банк на ${imbMoneyStr}`;
+    return { headline, technical: reason };
+  }
+  return { headline: reason, technical: null };
 }

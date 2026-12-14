@@ -129,6 +129,57 @@ pub struct ExtractSummary {
 }
 
 #[allow(dead_code)]
+pub fn replace_file_atomic(tmp_path: &Path, target_path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let src_w: Vec<u16> = tmp_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = target_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp_path, target_path)
+    }
+}
+
+struct StageCleanupGuard(PathBuf);
+
+impl Drop for StageCleanupGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[allow(dead_code)]
 pub fn extract_payload<F>(
     compressed: &[u8],
     dest_dir: &Path,
@@ -165,6 +216,15 @@ where
 
     fs::create_dir_all(dest_dir)?;
 
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging_dir = dest_dir.join(format!(".h2n5_stage_{}_{stamp}", std::process::id()));
+    fs::create_dir_all(&staging_dir)?;
+    let _stage_guard = StageCleanupGuard(staging_dir.clone());
+
+    let mut staged_entries: Vec<(String, PathBuf, PathBuf)> = Vec::with_capacity(file_count);
     let mut extracted_files = Vec::with_capacity(file_count);
     let mut written_total: u64 = 0;
     let mut copy_buf = vec![0u8; 128 * 1024];
@@ -186,50 +246,23 @@ where
 
         on_progress(&rel_str, written_total, total_expected);
 
-        let target_path = dest_dir.join(&rel_clean);
-        if let Some(parent) = target_path.parent() {
+        let staged_path = staging_dir.join(&rel_clean);
+        if let Some(parent) = staged_path.parent() {
             fs::create_dir_all(parent)?;
         }
+        let mut out_file = BufWriter::new(File::create(&staged_path)?);
+        while remaining > 0 {
+            let chunk = (remaining as usize).min(copy_buf.len());
+            decoder.read_exact(&mut copy_buf[..chunk])?;
+            out_file.write_all(&copy_buf[..chunk])?;
+            remaining -= chunk as u64;
+            written_total += chunk as u64;
+        }
+        out_file.flush()?;
+        out_file.into_inner().map_err(|e| e.into_error())?.sync_data()?;
 
-        // Write to a sibling temporary file first, then atomically replace target so an
-        // interrupted extraction (AV lock / disk full / power loss) never corrupts an existing binary.
-        let tmp_name = format!(
-            ".{}.h2n5tmp",
-            target_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file")
-        );
-        let tmp_path = target_path.with_file_name(tmp_name);
-        let write_res: io::Result<()> = (|| {
-            let mut out_file = BufWriter::new(File::create(&tmp_path)?);
-            while remaining > 0 {
-                let chunk = (remaining as usize).min(copy_buf.len());
-                decoder.read_exact(&mut copy_buf[..chunk])?;
-                out_file.write_all(&copy_buf[..chunk])?;
-                remaining -= chunk as u64;
-                written_total += chunk as u64;
-            }
-            out_file.flush()?;
-            out_file.into_inner().map_err(|e| e.into_error())?.sync_data()?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-        if let Err(rename_err) = fs::rename(&tmp_path, &target_path) {
-            // Windows `rename` can fail briefly if target exists and AV scans the temp file;
-            // retry cleanly after removing old target.
-            let _ = fs::remove_file(&target_path);
-            if let Err(retry_err) = fs::rename(&tmp_path, &target_path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(io::Error::new(
-                    retry_err.kind(),
-                    format!("replace {}: {rename_err} / {retry_err}", target_path.display()),
-                ));
-            }
-        }
+        let target_path = dest_dir.join(&rel_clean);
+        staged_entries.push((rel_str.clone(), staged_path, target_path));
         extracted_files.push(rel_str);
         on_progress(
             extracted_files.last().map(|s| s.as_str()).unwrap_or(""),
@@ -238,7 +271,8 @@ where
         );
     }
 
-    // Drain trailing EOF so Zstd validates the 4-byte XXH64 content checksum!
+    // Drain trailing EOF BEFORE touching any file in dest_dir so Zstd validates
+    // the 4-byte XXH64 content checksum across the entire solid archive first.
     let mut trailing = [0u8; 1];
     let extra = decoder.read(&mut trailing)?;
     if extra != 0 {
@@ -248,8 +282,68 @@ where
         ));
     }
 
+    for (_rel, staged_path, target_path) in staged_entries {
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        replace_file_atomic(&staged_path, &target_path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("replace {}: {e}", target_path.display()),
+            )
+        })?;
+    }
+
     Ok(ExtractSummary {
         files: extracted_files,
         total_bytes: written_total,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p1_17_corrupt_checksum_leaves_existing_files_untouched() {
+        let base = std::env::temp_dir().join(format!("pd_inst_bundle_{}", std::process::id()));
+        let src_dir = base.join("src");
+        let dst_dir = base.join("dst");
+        let pack_path = base.join("payload.pk");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let new_bytes = b"new-binary-content-v2";
+        fs::write(src_dir.join("Bulochka-h5.exe"), new_bytes).unwrap();
+        pack_files(
+            &[("Bulochka-h5.exe".to_string(), src_dir.join("Bulochka-h5.exe"))],
+            &pack_path,
+            3,
+        )
+        .unwrap();
+
+        let existing_bytes = b"existing-working-v1";
+        fs::write(dst_dir.join("Bulochka-h5.exe"), existing_bytes).unwrap();
+
+        // Corrupt last byte (part of Zstd 4-byte XXH64 content checksum)
+        let mut corrupt = fs::read(&pack_path).unwrap();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xFF;
+
+        let err = extract_payload(&corrupt, &dst_dir, |_, _, _| {});
+        assert!(err.is_err(), "corrupted Zstd checksum must fail extraction");
+        assert_eq!(
+            fs::read(dst_dir.join("Bulochka-h5.exe")).unwrap(),
+            existing_bytes,
+            "existing target file must stay byte-for-byte untouched on payload checksum failure"
+        );
+
+        let valid = fs::read(&pack_path).unwrap();
+        let ok = extract_payload(&valid, &dst_dir, |_, _, _| {}).unwrap();
+        assert_eq!(ok.files, vec!["Bulochka-h5.exe".to_string()]);
+        assert_eq!(fs::read(dst_dir.join("Bulochka-h5.exe")).unwrap(), new_bytes);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

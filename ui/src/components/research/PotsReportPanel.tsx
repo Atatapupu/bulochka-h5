@@ -22,7 +22,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api } from '../../api/client';
+import { api, formatSaveResearchError } from '../../api/client';
 import { BulochkaBadgeGroup } from '../bulochka/BulochkaBadgeGroup';
 import type {
   BulochkaBadgeRecord,
@@ -605,6 +605,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     isStale?: boolean;
   } | null>(null);
   const resultDbSigRef = useRef<string | null>(null);
+  const resultDbUuidRef = useRef<string | null>(null);
   const skipNextAutoRunRef = useRef<boolean>(false);
   const hugeAutoRestoreCheckedRef = useRef<string>('');
   const lastAppliedReqRef = useRef<PotsReportRequest | null>(null);
@@ -1152,6 +1153,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         );
         if (ac.signal.aborted || seq !== reportSeqRef.current) return;
         resultDbSigRef.current = res.db_snapshot_sig ?? null;
+        resultDbUuidRef.current = res.db_uuid ?? null;
         setHydratedSubject(null);
         setResult(res.report);
         setResultScopeKey(`${dbKey}|${JSON.stringify(req.subject)}`);
@@ -1211,6 +1213,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       lastHardKeyRef.current = '';
       hugeAutoRestoreCheckedRef.current = '';
       resultDbSigRef.current = null;
+      resultDbUuidRef.current = null;
       setHydratedSubject(null);
       setSavedMeta(null);
       return;
@@ -1476,7 +1479,11 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       const sig =
         detail.db_snapshot_sig ??
         (typeof params.db_snapshot_sig === 'string' ? params.db_snapshot_sig : null);
+      const dbUuid =
+        detail.db_uuid ??
+        (typeof params.db_uuid === 'string' ? params.db_uuid : null);
       resultDbSigRef.current = sig;
+      resultDbUuidRef.current = dbUuid;
       setError(null);
       setLoading(false);
       setActiveDrill(null);
@@ -1917,22 +1924,24 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           title: nm,
           kind: 'pots_report',
           folder: saveFolder.trim(),
+          expected_db_uuid: resultDbUuidRef.current ?? undefined,
           params: {
             ...(reqPayload as unknown as Record<string, unknown>),
             subject_label: effectiveSubjectLabel,
+            db_uuid: resultDbUuidRef.current ?? undefined,
             db_snapshot_sig: resultDbSigRef.current,
           },
           pot_report: result,
           pots_request: reqPayload,
         });
         if (ac.signal.aborted) return;
-        setSavedMeta({
+        setSavedMeta((prev) => ({
           runId: saved.run_id,
           title: saved.title,
           createdAt: saved.created_at,
           dbSig: saved.db_snapshot_sig ?? resultDbSigRef.current,
-          isStale: false,
-        });
+          isStale: saved.is_stale ?? prev?.isStale ?? false,
+        }));
         onSavedRun?.(saved.run_id);
         onNotify(
           'good',
@@ -1969,10 +1978,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       setSaveModalMode(null);
     } catch (err: unknown) {
       if (ac.signal.aborted) return;
-      onNotify(
-        'bad',
-        err instanceof Error ? err.message : tr('Ошибка сохранения', 'Save failed')
-      );
+      onNotify('bad', formatSaveResearchError(err, tr));
     } finally {
       if (saveAbortRef.current === ac) {
         saveAbortRef.current = null;
