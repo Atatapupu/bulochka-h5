@@ -486,6 +486,15 @@ async fn p0_13_expected_db_uuid_conflict_and_is_stale_on_db_switch() {
 }
 
 fn find_pokerdesk_dll() -> Option<PathBuf> {
+    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        let base = PathBuf::from(target_dir);
+        for sub in ["debug/pokerdesk.dll", "release/pokerdesk.dll"] {
+            let p = base.join(sub);
+            if p.is_file() {
+                return Some(p.canonicalize().unwrap_or(p));
+            }
+        }
+    }
     for rel in [
         "target/debug/pokerdesk.dll",
         "target/release/pokerdesk.dll",
