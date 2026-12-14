@@ -15,7 +15,7 @@ import type {
   SimilarityPair,
 } from '../api/types';
 import { useI18n } from '../i18n';
-import { cleanPath, filtersStructurallyEqual, fmtDateCompact, fmtInt, fmtNum, fmtPValue, fmtPct, fmtSigned, roomLabel } from '../utils/format';
+import { cleanPath, fileBasename, filtersStructurallyEqual, fmtDateCompact, fmtInt, fmtNum, fmtPValue, fmtPct, fmtSigned, roomLabel } from '../utils/format';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../utils/uiPrefs';
 import { Modal } from '../components/Modal';
 import { PdSelect } from '../components/PdSelect';
@@ -236,6 +236,9 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
   const runAbortRef = useRef<AbortController | null>(null);
   const lastLoadedProfilesDbKeyRef = useRef<string>('');
   const userRanScreeningRef = useRef<boolean>(false);
+  const restoredSourceRef = useRef<boolean>(false);
+  const customJsonPathRef = useRef<string>('');
+  customJsonPathRef.current = customJsonPath;
   const lastAutoRestoreDbRef = useRef<string>('');
 
   const hydrateScreeningRun = useCallback(
@@ -265,8 +268,23 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
         : raw.roster;
       const hydrated: AntiFraudRunResponse = { ...raw, roster: overlaidRoster };
       const p = (detail.params ?? {}) as Record<string, unknown>;
-      if (typeof p.profile_id === 'string' && p.profile_id) {
-        setProfileId(p.profile_id);
+      const restoredPath =
+        typeof p.profile_path === 'string' && p.profile_path.trim()
+          ? cleanPath(p.profile_path)
+          : '';
+      restoredSourceRef.current = true;
+      if (restoredPath) {
+        customJsonPathRef.current = restoredPath;
+        setCustomJsonPath(restoredPath);
+        setProfileId('');
+      } else {
+        customJsonPathRef.current = '';
+        setCustomJsonPath('');
+        if (typeof p.profile_id === 'string' && p.profile_id) {
+          setProfileId(p.profile_id);
+        } else {
+          setProfileId('');
+        }
       }
       if (typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands > 0) {
         setMinHandsText(String(Math.round(p.min_hands)));
@@ -328,6 +346,9 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       runAbortRef.current?.abort();
       runAbortRef.current = null;
       userRanScreeningRef.current = false;
+      restoredSourceRef.current = false;
+      customJsonPathRef.current = '';
+      setCustomJsonPath('');
       lastAutoRestoreDbRef.current = '';
       setRunData(null);
       setSelectedPlayer(null);
@@ -353,14 +374,14 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
         setProfiles(res.profiles);
         if (res.profiles.length > 0) {
           const picked = res.profiles.find((p) => p.id === profileId) ?? res.profiles[0];
-          if (!userRanScreeningRef.current) {
+          if (!userRanScreeningRef.current && !restoredSourceRef.current && !customJsonPathRef.current.trim()) {
             setProfileId(picked.id);
             const defMin = profileMinHands(picked);
             if (defMin > 0) {
               setMinHandsText(String(defMin));
             }
           }
-        } else if (!userRanScreeningRef.current) {
+        } else if (!userRanScreeningRef.current && !restoredSourceRef.current && !customJsonPathRef.current.trim()) {
           setProfileId('');
         }
       })
@@ -434,7 +455,8 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     return () => ro.disconnect();
   }, [Boolean(runData)]);
 
-  const activeProfile = profiles.find((p) => p.id === profileId);
+  const isCustomPath = Boolean(customJsonPath.trim());
+  const activeProfile = isCustomPath ? undefined : profiles.find((p) => p.id === profileId);
 
   const handleRunScreening = async () => {
     const pathArg = customJsonPath.trim();
@@ -448,18 +470,22 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     runAbortRef.current = ac;
     setRunning(true);
     const snapProfileId = pathArg ? undefined : profileId || undefined;
-    const snapProfileName = activeProfile?.name || profileId || 'JSON';
+    const snapProfileName = pathArg
+      ? fileBasename(pathArg).replace(/\.json$/i, '') || 'JSON'
+      : activeProfile?.name || profileId || 'JSON';
     const snapPath = pathArg || null;
     const snapMinHands = minHands;
     const snapFilter = filter ?? null;
     try {
-      const autoTitle = tr(
-        `Скрининг · ${snapProfileName} (≥${snapMinHands} рук)`,
-        `Screening · ${snapProfileName} (≥${snapMinHands} hands)`
-      );
+      const autoTitle = pathArg
+        ? undefined
+        : tr(
+            `Скрининг · ${snapProfileName} (≥${snapMinHands} рук)`,
+            `Screening · ${snapProfileName} (≥${snapMinHands} hands)`
+          );
       const res = await api.runAntifraud(
         {
-          profile_id: snapProfileId,
+          profile_id: snapProfileId || null,
           profile_path: snapPath,
           min_hands: snapMinHands,
           filter: snapFilter,
@@ -489,7 +515,12 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       }
       setSavedMeta({
         runId: res.saved_run_id ?? null,
-        title: autoTitle,
+        title:
+          autoTitle ??
+          tr(
+            `Скрининг · ${res.profile_name} (≥${snapMinHands} рук)`,
+            `Screening · ${res.profile_name} (≥${snapMinHands} hands)`
+          ),
         createdAt: Math.floor(Date.now() / 1000),
         dbSig: res.db_snapshot_sig ?? null,
         isStale: false,
@@ -618,11 +649,19 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     return counts;
   }, [runData]);
 
+  const calibrationProfile = useMemo(() => {
+    if (runData) {
+      if (computedSnap ? computedSnap.profilePath : isCustomPath) return undefined;
+      return profiles.find((p) => p.id === (computedSnap?.profileId || runData.profile_id));
+    }
+    return activeProfile;
+  }, [runData, computedSnap, isCustomPath, profiles, activeProfile]);
+
   // Honest calibration warning banner when room mismatches OR sample < profile.min_hands_default
   const calibrationWarning = useMemo(() => {
-    if (!activeProfile) return null;
-    const profRoom = (activeProfile.room || '').toLowerCase();
-    const profMin = profileMinHands(activeProfile);
+    if (!calibrationProfile) return null;
+    const profRoom = (calibrationProfile.room || '').toLowerCase();
+    const profMin = profileMinHands(calibrationProfile);
 
     if (!runData) {
       if (profMin > 0 && minHands < profMin) {
@@ -652,7 +691,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       `Профиль откалиброван под ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} рук; текущая выборка: ${roomsStr}, ${rangeStr}.`,
       `Profile is calibrated for ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} hands; current sample: ${roomsStr}, ${rangeStr}.`
     );
-  }, [activeProfile, minHands, runData, tr]);
+  }, [calibrationProfile, minHands, runData, tr]);
 
   const filteredRoster = useMemo(() => {
     if (!runData) return [];
@@ -720,7 +759,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     return Array.from(grouped.values()).sort((a, b) => Number(b.triggered) - Number(a.triggered));
   }, [selectedPlayer]);
 
-  const profileMinDefault = profileMinHands(activeProfile);
+  const profileMinDefault = profileMinHands(calibrationProfile);
 
   return (
     <div className="af-flex-pane" style={{ gap: 10 }}>
@@ -733,13 +772,29 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                 size="sm"
                 fullWidth
                 ariaLabel={tr('JSON-профиль скрининга', 'JSON screening profile')}
-                value={profileId}
-                options={profiles.map((p) => ({
-                  value: p.id,
-                  label: p.room ? `${p.name} (${roomLabel(p.room)})` : p.name,
-                }))}
+                value={isCustomPath ? '__custom__' : profileId}
+                options={[
+                  ...(isCustomPath
+                    ? [
+                        {
+                          value: '__custom__',
+                          label: tr(
+                            `Свой JSON: ${fileBasename(customJsonPath.trim())}`,
+                            `Custom JSON: ${fileBasename(customJsonPath.trim())}`
+                          ),
+                        },
+                      ]
+                    : []),
+                  ...profiles.map((p) => ({
+                    value: p.id,
+                    label: p.room ? `${p.name} (${roomLabel(p.room)})` : p.name,
+                  })),
+                ]}
                 onChange={(val) => {
+                  if (val === '__custom__') return;
+                  restoredSourceRef.current = false;
                   setProfileId(val);
+                  customJsonPathRef.current = '';
                   setCustomJsonPath('');
                   const found = profiles.find((p) => p.id === val);
                   const defMin = profileMinHands(found);
@@ -780,7 +835,11 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                   filters: [{ name: tr('JSON профили', 'JSON Profiles'), extensions: ['json'] }],
                 });
                 if (!res.cancelled && res.paths.length > 0) {
-                  setCustomJsonPath(cleanPath(res.paths[0]));
+                  restoredSourceRef.current = false;
+                  const picked = cleanPath(res.paths[0]);
+                  customJsonPathRef.current = picked;
+                  setCustomJsonPath(picked);
+                  setProfileId('');
                 }
               } catch (err: unknown) {
                 onNotify('bad', err instanceof Error ? err.message : tr('Не удалось открыть диалог выбора JSON', 'Failed to open JSON picker'));
@@ -859,14 +918,25 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
               className="pd-input mono"
               style={{ flex: '1 1 320px', fontSize: 12 }}
               value={customJsonPath}
-              onChange={(e) => setCustomJsonPath(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                restoredSourceRef.current = false;
+                customJsonPathRef.current = next;
+                setCustomJsonPath(next);
+                if (next.trim()) setProfileId('');
+              }}
               placeholder={tr('Выберите JSON-профиль кнопкой «Файл JSON…» или вставьте путь', 'Choose a JSON profile or paste a path')}
             />
             {customJsonPath.trim() ? (
               <button
                 type="button"
                 className="pd-btn xs ghost"
-                onClick={() => setCustomJsonPath('')}
+                onClick={() => {
+                  restoredSourceRef.current = false;
+                  customJsonPathRef.current = '';
+                  setCustomJsonPath('');
+                  if (!profileId && profiles.length > 0) setProfileId(profiles[0].id);
+                }}
               >
                 {tr('Сбросить', 'Clear')}
               </button>

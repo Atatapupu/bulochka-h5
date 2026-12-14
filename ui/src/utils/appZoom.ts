@@ -25,10 +25,14 @@ function applyCssZoomIfStandalone(z: number): void {
   if (nativeDesktopZoom === true) {
     // Native WebView2 handles ZoomFactor natively — CSS zoom must stay empty to prevent double-zoom.
     rootStyle.zoom = '';
+    rootStyle.removeProperty('--pd-app-zoom');
     return;
   }
   if (nativeDesktopZoom === false) {
-    rootStyle.zoom = Math.abs(z - 1.0) < 0.005 ? '' : String(z);
+    const isDefault = Math.abs(z - 1.0) < 0.005;
+    rootStyle.zoom = isDefault ? '' : String(z);
+    if (isDefault) rootStyle.removeProperty('--pd-app-zoom');
+    else rootStyle.setProperty('--pd-app-zoom', String(z));
   }
 }
 

@@ -555,7 +555,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
         if (defaults.length < 4) {
           defaults.push({
             id: `player_${p.player_id}`,
-            label: p.name,
+            label: p.room ? `${p.name} (${roomLabel(p.room)})` : p.name,
             kindTag: 'Игрок',
             spec: { kind: 'player', player_id: p.player_id },
           });
@@ -1171,7 +1171,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   }, [matrix]);
 
   return (
-    <div style={{ position: 'relative', flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+    <div className="cmp-root" style={{ position: 'relative', flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
       {/* Clean 2-Row Builder Bar: Subjects + Stat Presets + Orientation + Save */}
       <div className="pd-panel cmp-builder-bar">
         {/* Row 1: Active Subjects Chips + "+ Add" Popover */}
@@ -1492,7 +1492,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                                   onClick={() => {
                                     addSubject({
                                       id: pid,
-                                      label: p.name,
+                                      label: p.room ? `${p.name} (${roomLabel(p.room)})` : p.name,
                                       kindTag: 'Игрок',
                                       spec: { kind: 'player', player_id: p.player_id },
                                     });
@@ -2134,7 +2134,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       </div>
 
       {/* Main Live Matrix Panel */}
-      <section className="pd-panel scroll-col" style={{ flex: '1 1 0' }}>
+      <section className="pd-panel scroll-col cmp-matrix-panel" style={{ flex: '1 1 0' }}>
         <div className="pd-panel-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
             <h2 className="pd-panel-title">
@@ -2233,7 +2233,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                     const isRef = matrix.reference_subject_id === sid;
                     return (
                       <th key={sid} className="num">
-                        <div className="cmp-th-subj">
+                        <div className="cmp-th-subj" title={sid === 'pool' ? tr('Вся база (пул)', 'All Hands (Pool)') : slabel}>
                           <span>{sid === 'pool' ? tr('Вся база (пул)', 'All Hands (Pool)') : slabel}</span>
                           {isRef ? (
                             <span className="pd-badge gold" style={{ fontSize: 9.5 }}>
@@ -2341,7 +2341,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                   const dispSubj = sid === 'pool' ? tr('Вся база (пул)', 'All Hands (Pool)') : slabel;
                   return (
                     <tr key={sid}>
-                      <td className="cmp-sticky-col" style={{ fontWeight: 650, whiteSpace: 'nowrap' }}>
+                      <td className="cmp-sticky-col" style={{ fontWeight: 650, whiteSpace: 'nowrap' }} title={dispSubj}>
                         <span>{dispSubj}</span>
                         {isRef ? (
                           <span className="pd-badge gold" style={{ marginLeft: 6, fontSize: 9.5 }}>

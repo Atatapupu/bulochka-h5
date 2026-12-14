@@ -1376,6 +1376,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
 
       {/* INNER TAB 2: Live Subjects × Stats Comparison (kept mounted so tab switches preserve results) */}
       <div
+        className="res-compare-slot"
         style={{
           display: innerTab === 'compare' ? 'flex' : 'none',
           flex: '1 1 0',

@@ -43,6 +43,13 @@ function memberKey(room: string, name: string, playerId?: number | null): string
   return `rn:${(room || '').toLowerCase()}:${(name || '').trim().toLowerCase()}`;
 }
 
+function toLocalDateStr(ts?: number | null): string {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 interface AliasEditorModalProps {
   open: boolean;
   onClose: () => void;
@@ -98,6 +105,31 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
   const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const initialSigRef = useRef<string>('');
   const initialDatesRef = useRef<{ min: string; max: string }>({ min: '', max: '' });
+  const datesEditedRef = useRef<boolean>(false);
+  const membersRef = useRef<DraftMember[]>([]);
+  membersRef.current = members;
+
+  const applyMembersChange = (updater: (prev: DraftMember[]) => DraftMember[]) => {
+    const next = updater(membersRef.current);
+    membersRef.current = next;
+    setMembers(next);
+    if (!datesEditedRef.current) {
+      let nextMin = '';
+      let nextMax = '';
+      if (next.length > 0) {
+        const sigs = new Set(
+          next.map((m) => `${toLocalDateStr(m.min_timestamp_utc)}|${toLocalDateStr(m.max_timestamp_utc)}`)
+        );
+        if (sigs.size === 1) {
+          nextMin = toLocalDateStr(next[0].min_timestamp_utc);
+          nextMax = toLocalDateStr(next[0].max_timestamp_utc);
+        }
+      }
+      setMinDate(nextMin);
+      setMaxDate(nextMax);
+      initialDatesRef.current = { min: nextMin, max: nextMax };
+    }
+  };
 
   const buildDraftSig = (nm: string, fl: string, ms: DraftMember[], d1: string, d2: string) =>
     `${nm.trim()}|${fl.trim()}|${d1}|${d2}|${ms.map((m) => `${m.room.toLowerCase()}:${m.player_name.toLowerCase()}`).sort().join(',')}`;
@@ -132,20 +164,16 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
             max_timestamp_utc: m.max_timestamp_utc ?? null,
           };
         });
+      membersRef.current = mapped;
       setMembers(mapped);
       const firstMin = editingAlias.members.find((m) => m.min_timestamp_utc)?.min_timestamp_utc;
       const firstMax = editingAlias.members.find((m) => m.max_timestamp_utc)?.max_timestamp_utc;
-      const toLocalDateStr = (ts?: number | null) => {
-        if (!ts) return '';
-        const d = new Date(ts * 1000);
-        const pad = (n: number) => String(n).padStart(2, '0');
-        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-      };
       const d1 = toLocalDateStr(firstMin);
       const d2 = toLocalDateStr(firstMax);
       setMinDate(d1);
       setMaxDate(d2);
       setShowDates(Boolean(firstMin || firstMax));
+      datesEditedRef.current = false;
       initialDatesRef.current = { min: d1, max: d2 };
       initialSigRef.current = buildDraftSig(editingAlias.name, initFolder, mapped, d1, d2);
     } else {
@@ -155,6 +183,8 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       setMinDate('');
       setMaxDate('');
       setShowDates(false);
+      membersRef.current = [];
+      datesEditedRef.current = false;
       initialDatesRef.current = { min: '', max: '' };
       initialSigRef.current = buildDraftSig('', '', [], '', '');
     }
@@ -251,7 +281,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
     const idKey = `id:${p.player_id}`;
     const rnKey = `rn:${p.room.toLowerCase()}:${p.name.trim().toLowerCase()}`;
     if (isPlayerSelected(p)) {
-      setMembers((prev) =>
+      applyMembersChange((prev) =>
         prev.filter(
           (m) =>
             m.key !== idKey &&
@@ -259,7 +289,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
         )
       );
     } else {
-      setMembers((prev) => [
+      applyMembersChange((prev) => [
         ...prev,
         {
           key: idKey,
@@ -278,7 +308,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       .map((s) => s.trim())
       .filter(Boolean);
     if (names.length === 0) return;
-    setMembers((prev) => {
+    applyMembersChange((prev) => {
       const next = [...prev];
       const existingRn = new Set(
         prev.map((m) => `rn:${m.room.toLowerCase()}:${m.player_name.toLowerCase()}`)
@@ -524,7 +554,10 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
                   className="pd-input"
                   type="date"
                   value={minDate}
-                  onChange={(e) => setMinDate(e.target.value)}
+                  onChange={(e) => {
+                    datesEditedRef.current = true;
+                    setMinDate(e.target.value);
+                  }}
                 />
               </div>
               <div className="form-row" style={{ margin: 0 }}>
@@ -533,7 +566,10 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
                   className="pd-input"
                   type="date"
                   value={maxDate}
-                  onChange={(e) => setMaxDate(e.target.value)}
+                  onChange={(e) => {
+                    datesEditedRef.current = true;
+                    setMaxDate(e.target.value);
+                  }}
                 />
               </div>
             </div>
@@ -576,7 +612,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
                   className="pd-btn xs ghost"
                   style={{ color: 'var(--dim)' }}
                   onClick={() => {
-                    setMembers([]);
+                    applyMembersChange(() => []);
                     setMemberQuery('');
                   }}
                 >
@@ -605,7 +641,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
                   <button
                     type="button"
                     aria-label={tr(`Убрать ${m.player_name}`, `Remove ${m.player_name}`)}
-                    onClick={() => setMembers((prev) => prev.filter((x) => x.key !== m.key))}
+                    onClick={() => applyMembersChange((prev) => prev.filter((x) => x.key !== m.key))}
                   >
                     <X size={11} />
                   </button>

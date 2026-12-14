@@ -222,6 +222,26 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     return m;
   }, [fetchedPreviews, inlinePreviewMap]);
 
+  const detachedHandTargets = useMemo(
+    () =>
+      uniqueHandList.map((uid) => {
+        const p = previewMap.get(uid);
+        if (p && p.target_player_id !== undefined) return p.target_player_id ?? null;
+        return targetPlayerId ?? null;
+      }),
+    [previewMap, targetPlayerId, uniqueHandList]
+  );
+
+  const detachedHandAliases = useMemo(
+    () =>
+      uniqueHandList.map((uid) => {
+        const p = previewMap.get(uid);
+        if (p && p.alias_id !== undefined) return p.alias_id ?? null;
+        return aliasId ?? null;
+      }),
+    [aliasId, previewMap, uniqueHandList]
+  );
+
   const uniqueHandListKey = useMemo(() => uniqueHandList.join(','), [uniqueHandList]);
 
   // Incrementally hydrate ALL missing hand previews in 200-hand batches without self-aborting on each chunk
@@ -736,6 +756,8 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   targetPlayerId,
                   aliasId,
                   handList: uniqueHandList,
+                  handTargets: detachedHandTargets,
+                  handAliases: detachedHandAliases,
                   mode,
                   unitMode,
                   maskNames,
@@ -915,7 +937,8 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
           ) : null}
         </div>
       ) : null}
-      <div className={`hv-shell ${showRail ? 'with-rail' : ''}`}>
+      <div className="hv-shell-wrap">
+        <div className={`hv-shell ${showRail ? 'with-rail' : ''}`}>
         {/* Visible Clickable Hand Browser Rail (see exact cards, board & EV before clicking!) */}
         {showRail ? (
           <aside className="hv-rail" aria-label={tr('Список раздач', 'Hand list')}>
@@ -948,7 +971,12 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                             …
                           </span>
                         ) : p.hole_cards.length > 0 ? (
-                          <CardRow cards={p.hole_cards} width={20} flat tight />
+                          <CardRow
+                            cards={p.hole_cards}
+                            width={p.hole_cards.length >= 5 ? 16 : p.hole_cards.length === 4 ? 18 : 20}
+                            flat
+                            tight
+                          />
                         ) : (
                           <span className="hv-rail-hidden" title={tr('Карты скрыты (не дошли до шоудауна)', 'Cards hidden (no showdown)')}>
                             <i />
@@ -963,6 +991,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                           />
                           <span
                             className="hv-rail-net num"
+                            title={p != null ? fmtSignedBb(p.net_bb, 1) : `#${uid}`}
                             style={{
                               color:
                                 p == null || p.net_bb == null
@@ -987,7 +1016,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                                 {actionLabelRu(p.action, lang)}
                               </span>
                             </>
-                          ) : p?.player_name ? (
+                          ) : p?.player_name && !maskNames ? (
                             ` · ${p.player_name}`
                           ) : null}
                         </span>
@@ -1000,19 +1029,29 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                       type="button"
                       className="hv-rail-popout"
                       title={tr('Открыть раздачу в отдельном окне', 'Pop out hand in separate window')}
-                      onClick={() =>
+                      onClick={() => {
+                        const rowTarget =
+                          p && p.target_player_id !== undefined
+                            ? (p.target_player_id ?? null)
+                            : targetPlayerId;
+                        const rowAlias =
+                          p && p.alias_id !== undefined
+                            ? (p.alias_id ?? null)
+                            : aliasId;
                         void detachHandToWindow({
                           handUid: uid,
-                          targetPlayerId,
-                          aliasId,
+                          targetPlayerId: rowTarget,
+                          aliasId: rowAlias,
                           handList: uniqueHandList,
+                          handTargets: detachedHandTargets,
+                          handAliases: detachedHandAliases,
                           mode: 'plain',
                           unitMode,
                           maskNames,
                           dbPath: activeDbPath,
                           onNotify,
-                        })
-                      }
+                        });
+                      }}
                     >
                       <ExternalLink size={12} />
                     </button>
@@ -1183,6 +1222,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
               )}
             </div>
           ) : null}
+        </div>
         </div>
       </div>
     </Modal>

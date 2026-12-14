@@ -25,7 +25,7 @@ import {
   normalizeGroupPath,
 } from '../utils/listGrouping';
 import { Modal } from './Modal';
-import { PdSelect } from './PdSelect';
+import { PdSelect, PathTailText } from './PdSelect';
 import {
   AutoPrefixGroupModal,
   BatchMoveFolderModal,
@@ -560,6 +560,7 @@ export const CohortListPane: React.FC<CohortListPaneProps> = ({
                     <button
                       type="button"
                       className="grp-folder-toggle"
+                      title={grp.name}
                       onClick={() => {
                         lastIdxRef.current = null;
                         setCollapsedFolders((prev) => ({ ...prev, [grp.name]: !prev[grp.name] }));
@@ -567,8 +568,8 @@ export const CohortListPane: React.FC<CohortListPaneProps> = ({
                     >
                       {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                       <Folder size={13} style={{ color: 'var(--accent)', flex: 'none' }} />
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {grp.name}
+                      <span style={{ minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
+                        <PathTailText text={grp.name} />
                       </span>
                       <span className="pd-badge num" style={{ fontSize: 10 }}>
                         {fmtInt(grp.items.length)}

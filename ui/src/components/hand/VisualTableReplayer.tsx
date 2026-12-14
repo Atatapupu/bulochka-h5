@@ -554,7 +554,6 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
     if (exact >= 0) return exact;
     return orderedSeats.findIndex((s) => (s.position || '').toUpperCase() === 'BTN');
   })();
-  const dealerCoord = buttonRelIdx >= 0 ? seatCoords(buttonRelIdx, orderedSeats.length) : null;
 
   const curStep = snapshot.curStep;
 
@@ -864,23 +863,19 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
             );
           })()}
 
-          {/* Dealer Button */}
-          {dealerCoord ? (
-            <div
-              className="tbl-dealer"
-              style={{ left: `${dealerCoord.dx}%`, top: `${dealerCoord.dy}%` }}
-              title={tr('Кнопка дилера (BTN)', 'Dealer button (BTN)')}
-            >
-              D
-            </div>
-          ) : null}
-
           {/* Seats + On-Felt Bets */}
           {(() => {
             const hasTargetSeat = orderedSeats.some((x) => x.is_target);
             return orderedSeats.map((s, relIdx) => {
             const st = snapshot.bySeatNo.get(s.seat_no)!;
             const pos = seatCoords(relIdx, orderedSeats.length);
+            const drawX = isPlo
+              ? pos.x < 20
+                ? Math.max(pos.x, 14.5)
+                : pos.x > 80
+                  ? Math.min(pos.x, 85.5)
+                  : pos.x
+              : pos.x;
             const isDealCur =
               curStep?.action === 'deal_flop' ||
               curStep?.action === 'deal_turn' ||
@@ -918,16 +913,18 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
               !actIsBlind &&
               !(hasFeltBet && (actKind === 'bet' || actKind === 'raise' || actKind === 'call'));
 
+            const ploCardCount = isPlo ? Math.max(holeBackCount, showCards ? s.hole_cards.length : 0) : 0;
+
             return (
               <React.Fragment key={s.seat_no}>
                 <div
                   className={`tbl-seat ${isHeroOrTarget ? 'target' : ''} ${
                     isTurn ? 'turn' : ''
                   } ${st.folded ? 'folded' : ''} ${isWinner ? 'winner' : ''}`}
-                  style={{ left: `${pos.x}%`, top: `${pos.y}%` }}
+                  style={{ left: `${drawX}%`, top: `${pos.y}%` }}
                 >
                   {/* Big legible hole cards standing cleanly ABOVE plate */}
-                  <div className={`tbl-seat-hole ${isPlo ? 'plo' : ''}`}>
+                  <div className={`tbl-seat-hole ${isPlo ? `plo plo-${ploCardCount}` : ''}`}>
                     {showCards ? (
                       <CardRow cards={s.hole_cards} fan />
                     ) : !st.folded ? (
@@ -942,6 +939,14 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
 
                   {/* bulochka.gg Plate: Name + Position on top, BIG Cream Stack below */}
                   <div className="tbl-plate">
+                    {relIdx === buttonRelIdx ? (
+                      <div
+                        className={`tbl-dealer ${drawX > 55 ? 'dealer-left' : 'dealer-right'}`}
+                        title={tr('Кнопка дилера (BTN)', 'Dealer button (BTN)')}
+                      >
+                        D
+                      </div>
+                    ) : null}
                     <div className="tbl-plate-top">
                       <span className="tbl-nick" title={displayNick}>
                         {displayNick}

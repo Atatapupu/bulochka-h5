@@ -27,7 +27,7 @@ import {
   normalizeGroupPath,
 } from '../utils/listGrouping';
 import { Modal } from './Modal';
-import { PdSelect } from './PdSelect';
+import { PdSelect, PathTailText } from './PdSelect';
 import {
   AutoPrefixGroupModal,
   BatchMoveFolderModal,
@@ -111,6 +111,18 @@ export const AliasListPane: React.FC<AliasListPaneProps> = ({
 
   const plannedPrefixGroups = useMemo(() => computePrefixGroups(aliases, 2), [aliases]);
 
+  const searchHaystackById = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const a of aliases) {
+      const gf = normalizeGroupPath(a.folder);
+      const memberHay = a.members
+        .map((m) => `${m.player_name} ${roomLabel(m.room)}`)
+        .join(' ');
+      map.set(a.alias_id, `${a.name} ${gf} ${memberHay}`);
+    }
+    return map;
+  }, [aliases]);
+
   const filtered = useMemo(() => {
     return aliases.filter((a) => {
       if (chip === 'with_hands' && (a.total_hands ?? 0) <= 0) return false;
@@ -125,13 +137,9 @@ export const AliasListPane: React.FC<AliasListPaneProps> = ({
         return false;
       }
       if (!search.trim()) return true;
-      const memberHay = a.members
-        .slice(0, 80)
-        .map((m) => `${m.player_name} ${roomLabel(m.room)}`)
-        .join(' ');
-      return matchesMultiTokenSearch(`${a.name} ${gf} ${memberHay}`, search);
+      return matchesMultiTokenSearch(searchHaystackById.get(a.alias_id) ?? `${a.name} ${gf}`, search);
     });
-  }, [aliases, chip, groupFilter, search]);
+  }, [aliases, chip, groupFilter, search, searchHaystackById]);
 
   useEffect(() => {
     const visibleSet = new Set(filtered.map((a) => a.alias_id));
@@ -621,6 +629,7 @@ export const AliasListPane: React.FC<AliasListPaneProps> = ({
                     <button
                       type="button"
                       className="grp-folder-toggle"
+                      title={grp.name}
                       onClick={() => {
                         lastIdxRef.current = null;
                         setCollapsedFolders((prev) => ({ ...prev, [grp.name]: !prev[grp.name] }));
@@ -628,8 +637,8 @@ export const AliasListPane: React.FC<AliasListPaneProps> = ({
                     >
                       {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                       <Folder size={13} style={{ color: 'var(--accent)', flex: 'none' }} />
-                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {grp.name}
+                      <span style={{ minWidth: 0, flex: '1 1 auto', overflow: 'hidden' }}>
+                        <PathTailText text={grp.name} />
                       </span>
                       <span className="pd-badge num" style={{ fontSize: 10 }}>
                         {fmtInt(grp.items.length)}

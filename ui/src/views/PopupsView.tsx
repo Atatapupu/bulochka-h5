@@ -3636,7 +3636,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                       <button
                         type="button"
                         className="pd-btn ghost"
-                        onClick={() => openImportModal(Boolean(h2nConfigPath.trim()))}
+                        onClick={() => openImportModal(false)}
                       >
                         <FolderInput size={15} />
                         {tr('Подключить Hand2Note 3 Config', 'Connect Hand2Note 3 Config')}

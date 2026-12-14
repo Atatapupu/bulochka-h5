@@ -801,7 +801,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
             {onToggleWide ? (
               <button
                 type="button"
-                className={`pd-btn xs icon-only ${wide ? 'active' : 'ghost'}`}
+                className={`pd-btn xs icon-only ins-wide-toggle ${wide ? 'active' : 'ghost'}`}
                 onClick={onToggleWide}
                 title={
                   wide

@@ -3232,6 +3232,75 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
               </div>
             ) : null}
 
+            {(() => {
+              const previewIsExpr = Boolean(preview ? (preview.is_expression ?? mode === 'expression') : mode === 'expression');
+              const exprComps = preview?.expression_components ?? [];
+              if (previewIsExpr) {
+                return (
+                  <div className={isPreviewStale && !loading ? 'sb-preview-stale' : undefined} style={{ display: 'grid', gap: 12 }}>
+                    <div className="stat-summary-grid">
+                      <div className="stat-card">
+                        <small>{tr('Результат формулы', 'Formula Result')}</small>
+                        <b style={{ color: preview?.stat.no_data ? 'var(--faint)' : 'var(--accent)' }}>
+                          {preview ? preview.stat.display : '--'}
+                        </b>
+                        <span>{preview ? (previewMeta?.evaluatedLabel || statName) : statName}</span>
+                      </div>
+                      <div className="stat-card">
+                        <small>{tr('Компоненты', 'Components')}</small>
+                        <b>{preview ? fmtInt(exprComps.length) : '--'}</b>
+                        <span>{tr('Составная формула (без одной выборки)', 'Composite formula (no single sample)')}</span>
+                      </div>
+                    </div>
+                    {exprComps.length > 0 ? (
+                      <div className="ins-section" style={{ borderTop: 0, paddingTop: 0 }}>
+                        <div className="ins-sec-head">
+                          <span className="ins-sec-title">
+                            {tr('Компоненты формулы', 'Formula Components')} ({exprComps.length})
+                          </span>
+                        </div>
+                        <div className="pd-table-wrap" style={{ maxHeight: 360, overflowY: 'auto' }}>
+                          <table className="pd-table">
+                            <thead>
+                              <tr>
+                                <th>{tr('Компонент', 'Component')}</th>
+                                <th className="num">{tr('Значение', 'Value')}</th>
+                                <th className="num">{tr('Выборка', 'Sample')}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {exprComps.map((comp) => (
+                                <tr key={comp.stat_id}>
+                                  <td>
+                                    <div style={{ fontWeight: 600, fontSize: 12.5 }}>{comp.label}</div>
+                                    {comp.label !== comp.stat_id ? (
+                                      <div className="faint mono" style={{ fontSize: 10.5 }}>{comp.stat_id}</div>
+                                    ) : null}
+                                  </td>
+                                  <td className="num" style={{ fontWeight: 700, color: comp.no_data ? 'var(--faint)' : 'var(--accent)' }}>
+                                    {comp.display}
+                                  </td>
+                                  <td className="num faint">
+                                    {comp.opps > 0 ? `${fmtInt(comp.actions)} / ${fmtInt(comp.opps)}` : '--'}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="pd-empty" style={{ padding: 14 }}>
+                        {preview
+                          ? tr('Для формулы не найдено базовых компонентов с выборкой.', 'No base stat components resolved for this formula.')
+                          : tr('Нажмите «Пересчитать» для расчёта формулы и выборок компонентов.', 'Click Recalculate to evaluate the formula and component samples.')}
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+              return (
+                <>
             <div className={`stat-summary-grid${isPreviewStale && !loading ? ' sb-preview-stale' : ''}`}>
               <div className="stat-card">
                 <small>{tr('Частота', 'Frequency')}</small>
@@ -3401,6 +3470,9 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                 )}
               </div>
             </div>
+                </>
+              );
+            })()}
           </div>
         </section>
       </div>

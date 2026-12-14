@@ -588,14 +588,20 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
   const commitNote = useCallback(
     async (row: StarredHandItemDto, rawVal?: string) => {
       const nextTrimmed = (rawVal ?? noteDrafts[row.hand_uid] ?? row.note ?? '').trim();
-      const prevTrimmed = (row.note ?? '').trim();
+      const prevTrimmed = (loadedNotesRef.current[row.hand_uid] ?? row.note ?? '').trim();
       if (nextTrimmed === prevTrimmed) return;
+      loadedNotesRef.current[row.hand_uid] = nextTrimmed;
       setItems((prev) =>
         prev.map((x) =>
           x.hand_uid === row.hand_uid ? { ...x, note: nextTrimmed } : x
         )
       );
-      await onUpdateStarNote(row.hand_uid, nextTrimmed);
+      try {
+        await onUpdateStarNote(row.hand_uid, nextTrimmed);
+      } catch (err) {
+        loadedNotesRef.current[row.hand_uid] = prevTrimmed;
+        throw err;
+      }
     },
     [noteDrafts, onUpdateStarNote]
   );
@@ -1298,7 +1304,6 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
                               }
                               noteEscapeUnregRef.current?.();
                               noteEscapeUnregRef.current = null;
-                              void commitNote(row, e.currentTarget.value);
                               e.currentTarget.blur();
                             } else if (e.key === 'Escape') {
                               e.stopPropagation();

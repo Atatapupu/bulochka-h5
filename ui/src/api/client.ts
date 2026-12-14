@@ -954,6 +954,8 @@ export const api = {
     target_player_id?: number | null;
     alias_id?: number | null;
     hand_list?: number[];
+    hand_targets?: (number | null)[];
+    hand_aliases?: (number | null)[];
     mode?: 'plain' | 'table' | 'both';
     unit?: 'bb' | 'cash';
     mask?: boolean;
@@ -974,6 +976,8 @@ export const api = {
         target_player_id: payload.target_player_id ?? null,
         alias_id: payload.alias_id ?? null,
         hand_list: payload.hand_list ?? [],
+        hand_targets: payload.hand_targets ?? [],
+        hand_aliases: payload.hand_aliases ?? [],
         mode: payload.mode ?? 'plain',
         unit: payload.unit ?? 'bb',
         mask: Boolean(payload.mask),
@@ -1292,7 +1296,7 @@ export const api = {
 
   runAntifraud: (
     payload: {
-      profile_id?: string;
+      profile_id?: string | null;
       profile_path?: string | null;
       min_hands?: number;
       filter?: FilterSpec | null;

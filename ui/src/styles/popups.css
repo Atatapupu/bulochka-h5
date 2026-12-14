@@ -1544,6 +1544,10 @@
 
 .m-cell {
   position: relative;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   aspect-ratio: 1 / 1;
   min-height: 28px;
   border: 1px solid var(--hairline);
@@ -2218,6 +2222,9 @@
     max-width: none;
     z-index: 65;
     box-shadow: var(--shadow-lg);
+  }
+  .ins-wide-toggle {
+    display: none;
   }
   .pop-sidebar {
     max-height: none;
@@ -2957,16 +2964,24 @@
 
 @media (max-width: 900px) {
   .pop-editor-shell {
+    flex: none;
+    height: auto;
+    min-height: 0;
     padding: 8px;
+    overflow-y: visible;
   }
   .pop-editor-name-input {
     width: 100%;
     flex: 1 1 180px;
   }
   .pop-editor-body {
+    flex: none;
+    min-height: 0;
     grid-template-columns: minmax(0, 1fr);
+    grid-auto-rows: auto;
   }
   .pop-editor-props {
+    overflow-y: visible;
     max-height: none;
   }
 }
@@ -2975,22 +2990,16 @@
   .pop-toolbar-actions {
     flex-wrap: wrap;
   }
-  .pop-editor-shell {
-    flex: none;
-    height: auto;
-    min-height: 0;
-    overflow-y: visible;
-  }
-  .pop-editor-body {
-    flex: none;
-    min-height: 0;
-  }
-  .pop-editor-props {
-    overflow-y: visible;
-    max-height: none;
-  }
   .pop-editor-statbuilder-wrap {
     overflow-y: auto;
+  }
+}
+
+@media (max-width: 480px) {
+  .m-cell {
+    aspect-ratio: auto;
+    min-height: 26px;
+    padding: 1px 0;
   }
 }
 

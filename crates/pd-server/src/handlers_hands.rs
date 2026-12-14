@@ -2203,6 +2203,10 @@ pub struct OpenHandWindowApiRequest {
     #[serde(default)]
     pub hand_list: Vec<u64>,
     #[serde(default)]
+    pub hand_targets: Vec<Option<u64>>,
+    #[serde(default)]
+    pub hand_aliases: Vec<Option<i64>>,
+    #[serde(default)]
     pub mode: Option<String>,
     #[serde(default)]
     pub unit: Option<String>,
@@ -2286,21 +2290,44 @@ pub async fn open_hand_window(
         const WINDOW_MAX: usize = 120;
         const HALF: usize = 60;
         let len = req.hand_list.len();
-        let slice = if len <= WINDOW_MAX {
-            &req.hand_list[..]
+        let (start, end) = if len <= WINDOW_MAX {
+            (0, len)
         } else if let Some(pos) = req.hand_list.iter().position(|&u| u == req.hand_uid) {
             let mut start = pos.saturating_sub(HALF);
             let end = (start + WINDOW_MAX).min(len);
             if end - start < WINDOW_MAX {
                 start = end.saturating_sub(WINDOW_MAX);
             }
-            &req.hand_list[start..end]
+            (start, end)
         } else {
-            &req.hand_list[..WINDOW_MAX]
+            (0, WINDOW_MAX)
         };
+        let slice = &req.hand_list[start..end];
         let csv: Vec<String> = slice.iter().map(|u| u.to_string()).collect();
         q.push_str("&hands=");
         q.push_str(&csv.join(","));
+        if req.hand_targets.len() == len {
+            let t_slice = &req.hand_targets[start..end];
+            if t_slice.iter().any(|v| v.is_some()) {
+                let t_csv: Vec<String> = t_slice
+                    .iter()
+                    .map(|v| v.map(|id| id.to_string()).unwrap_or_default())
+                    .collect();
+                q.push_str("&hand_targets=");
+                q.push_str(&t_csv.join(","));
+            }
+        }
+        if req.hand_aliases.len() == len {
+            let a_slice = &req.hand_aliases[start..end];
+            if a_slice.iter().any(|v| v.is_some_and(|id| id > 0)) {
+                let a_csv: Vec<String> = a_slice
+                    .iter()
+                    .map(|v| v.filter(|&id| id > 0).map(|id| id.to_string()).unwrap_or_default())
+                    .collect();
+                q.push_str("&hand_aliases=");
+                q.push_str(&a_csv.join(","));
+            }
+        }
     }
 
     let resolved_db_path = req

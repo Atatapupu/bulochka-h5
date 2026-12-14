@@ -1391,6 +1391,8 @@ export interface StatsPreviewRequest {
 export interface StatsPreviewResponse {
   eval_ms: number;
   stat: StatSummaryDto;
+  is_expression?: boolean;
+  expression_components?: ExpressionComponentDto[];
   action_hands: DrilldownHandDto[];
   miss_hands: DrilldownHandDto[];
   action_total: number;

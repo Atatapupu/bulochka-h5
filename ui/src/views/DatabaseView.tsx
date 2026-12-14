@@ -615,9 +615,25 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     });
   };
 
+  const parsedMinHandsTrim = cohortMinHandsText.trim();
+  const parsedMinHandsNum = Number(parsedMinHandsTrim);
+  const cohortMinHandsValid =
+    /^\d+$/.test(parsedMinHandsTrim) && Number.isFinite(parsedMinHandsNum) && parsedMinHandsNum >= 1;
+  const cohortInvalidCondIndices = useMemo(() => {
+    const invalid = new Set<number>();
+    cohortConds.forEach((c, idx) => {
+      const t = c.valueText.trim();
+      const v = Number(t);
+      if (!t || !Number.isFinite(v)) invalid.add(idx);
+    });
+    return invalid;
+  }, [cohortConds]);
+  const cohortFormValid =
+    Boolean(cohortName.trim()) && cohortMinHandsValid && cohortInvalidCondIndices.size === 0;
+
   const handleCreateCohort = async () => {
-    if (!cohortName.trim() || creatingCohort) return;
-    const parsedMinHands = Math.max(1, Math.floor(Number(cohortMinHandsText) || 1));
+    if (!cohortFormValid || creatingCohort) return;
+    const parsedMinHands = Math.floor(parsedMinHandsNum);
     setCreatingCohort(true);
     try {
       const created = await api.createCohort({
@@ -626,14 +642,11 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
         folder: cohortFolder.trim(),
         rule: {
           min_hands: parsedMinHands,
-          conditions: cohortConds.map(({ stat_id, op, valueText }) => {
-            const parsed = parseFloat(valueText);
-            return {
-              stat_id,
-              op,
-              value: Number.isFinite(parsed) ? parsed : 0,
-            };
-          }),
+          conditions: cohortConds.map(({ stat_id, op, valueText }) => ({
+            stat_id,
+            op,
+            value: Number(valueText.trim()),
+          })),
         },
       });
       setCohortName('');
@@ -752,13 +765,17 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
           <div className="db-action-grid" style={{ flex: 'none' }}>
             {/* Streaming Folder/File Importer */}
             <div className="pd-panel" style={{ padding: 13, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 9, alignContent: 'start', minWidth: 0 }}>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, flex: 'none' }}>
                   <Upload size={15} style={{ color: 'var(--hero)' }} />
                   <b>{tr('Импорт рук в базу', 'Import Hands')}</b>
                 </div>
                 {activeDbPath ? (
-                  <span className="pd-badge gold" title={cleanPath(activeDbPath)}>
+                  <span
+                    className="pd-badge gold"
+                    title={cleanPath(activeDbPath)}
+                    style={{ maxWidth: '100%', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', display: 'inline-block' }}
+                  >
                     {fileBasename(activeDbPath)}
                   </span>
                 ) : null}
@@ -1736,12 +1753,18 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
           new Set(quarantine.map((q) => (q.room_hint || 'unknown').toLowerCase()))
         ).sort();
         const qq = quarantineSearch.trim().toLowerCase();
-        const filteredQuarantine = quarantine.filter((q) => {
+        const formattedItems = quarantine.map((q) => ({
+          q,
+          formattedReason: formatQuarantineReason(q.reason, lang, q.raw_snippet),
+        }));
+        const filteredQuarantine = formattedItems.filter(({ q, formattedReason }) => {
           const r = (q.room_hint || 'unknown').toLowerCase();
           if (quarantineRoomFilter && r !== quarantineRoomFilter) return false;
           if (!qq) return true;
           return (
             q.reason.toLowerCase().includes(qq) ||
+            formattedReason.headline.toLowerCase().includes(qq) ||
+            (formattedReason.technical || '').toLowerCase().includes(qq) ||
             roomLabel(r).toLowerCase().includes(qq) ||
             `#${q.upload_id}`.includes(qq) ||
             (q.raw_snippet || '').toLowerCase().includes(qq)
@@ -1846,9 +1869,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
               <div className="pd-empty">{tr('На этой странице нет записей по выбранному фильтру.', 'No entries on this page match the filter.')}</div>
             ) : (
               <div style={{ display: 'grid', gap: 8 }}>
-                {filteredQuarantine.map((q) => {
+                {filteredQuarantine.map(({ q, formattedReason }) => {
                   const open = expandedQId === q.id;
-                  const formattedReason = formatQuarantineReason(q.reason, lang, q.raw_snippet);
                   return (
                     <div
                       key={q.id}
@@ -1898,7 +1920,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
 
       {/* TAB 4: Aliases (full width — toolbar inside AliasListPane owns Create & H2N3 Import) */}
       {tab === 'aliases' ? (
-        <div className="pd-panel scroll-col" style={{ flex: '1 1 0', minHeight: 0 }} data-testid="db-aliases-fullwidth-pane">
+        <div className="pd-panel scroll-col" data-testid="db-aliases-fullwidth-pane">
           <div className="pd-panel-head">
             <h3 className="pd-panel-title">{tr('Сохранённые алиасы', 'Saved Aliases')} ({aliases.length})</h3>
           </div>
@@ -1974,6 +1996,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   className="pd-input"
                   type="number"
                   min={1}
+                  style={!cohortMinHandsValid ? { borderColor: 'var(--a-allin)' } : undefined}
+                  aria-invalid={!cohortMinHandsValid}
                   value={cohortMinHandsText}
                   onChange={(e) => setCohortMinHandsText(e.target.value)}
                 />
@@ -2006,6 +2030,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   const statOpts = baseOpts.some((o) => o.value === c.stat_id)
                     ? baseOpts
                     : [{ value: c.stat_id, label: c.stat_id, selectedLabel: c.stat_id }, ...baseOpts];
+                  const condInvalid = cohortInvalidCondIndices.has(idx);
                   return (
                   <div key={idx} className="form-inline">
                     <div style={{ flex: '1 1 130px', minWidth: 0 }}>
@@ -2047,7 +2072,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       className="pd-input"
                       type="number"
                       step="any"
-                      style={{ width: 82 }}
+                      style={{ width: 82, ...(condInvalid ? { borderColor: 'var(--a-allin)' } : {}) }}
+                      aria-invalid={condInvalid}
                       value={c.valueText}
                       onChange={(e) => {
                         const raw = e.target.value;
@@ -2077,10 +2103,19 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                 })}
               </div>
 
+              {(!cohortMinHandsValid || cohortInvalidCondIndices.size > 0) ? (
+                <div style={{ fontSize: 12, color: 'var(--a-allin)' }} data-testid="cohort-validation-error">
+                  {tr(
+                    'Заполните корректные числа (минимум рук ≥ 1 и все пороги условий).',
+                    'Enter valid numbers (min hands ≥ 1 and all condition thresholds).'
+                  )}
+                </div>
+              ) : null}
+
               <button
                 type="button"
                 className="pd-btn gold"
-                disabled={creatingCohort || !cohortName.trim()}
+                disabled={creatingCohort || !cohortFormValid}
                 onClick={() => void handleCreateCohort()}
               >
                 <Plus size={14} />

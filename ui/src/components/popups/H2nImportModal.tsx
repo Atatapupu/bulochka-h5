@@ -19,6 +19,10 @@ interface H2nImportModalProps {
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
 
+function normalizeH2nScanPath(p: string): string {
+  return cleanPath(p).trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
 export const H2nImportModal: React.FC<H2nImportModalProps> = ({
   open,
   defaultConfigPath = '',
@@ -31,6 +35,7 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
 }) => {
   const { tr } = useI18n();
   const [configPath, setConfigPath] = useState(defaultConfigPath);
+  const [scannedPath, setScannedPath] = useState('');
   const [popupStudioPath, setPopupStudioPath] = useState('');
   const [scanResult, setScanResult] = useState<H2nScanResponse | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -44,6 +49,7 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
   const [fallbackPopupNames, setFallbackPopupNames] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const autoScannedRef = useRef(false);
+  const scanSeqRef = useRef(0);
 
   useEffect(() => {
     if (!open || existingPopupNames !== undefined) return;
@@ -68,18 +74,35 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
     return n;
   }, [selected, existingNameSet]);
 
+  const invalidateScanState = useCallback(() => {
+    scanSeqRef.current += 1;
+    setScanResult(null);
+    setScannedPath('');
+    setSelected(new Set());
+    setError(null);
+    setScanning(false);
+  }, []);
+
   useEffect(() => {
+    if (normalizeH2nScanPath(defaultConfigPath) !== normalizeH2nScanPath(configPath)) {
+      invalidateScanState();
+    }
     setConfigPath(defaultConfigPath);
+    // Sync only when external prop changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [defaultConfigPath]);
 
   const handleScan = useCallback(
     async (pathOverride?: string) => {
+      const seq = ++scanSeqRef.current;
       setScanning(true);
       setError(null);
       try {
         const target = (pathOverride ?? configPath).trim() || undefined;
         const res = await api.scanH2nConfig(target);
+        if (seq !== scanSeqRef.current) return;
         setScanResult(res);
+        setScannedPath(normalizeH2nScanPath(target ?? res.config_path));
         setSelected(new Set());
         if (target && onChangeH2nConfigPath && target !== defaultConfigPath.trim()) {
           onChangeH2nConfigPath(target);
@@ -92,9 +115,13 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
           )
         );
       } catch (err: unknown) {
+        if (seq !== scanSeqRef.current) return;
+        setScanResult(null);
+        setScannedPath('');
+        setSelected(new Set());
         setError(err instanceof Error ? err.message : tr('Ошибка сканирования Config', 'Failed to scan Config folder'));
       } finally {
-        setScanning(false);
+        if (seq === scanSeqRef.current) setScanning(false);
       }
     },
     [configPath, defaultConfigPath, onChangeH2nConfigPath, onNotify, tr]
@@ -102,7 +129,9 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
 
   useEffect(() => {
     if (!open) {
+      scanSeqRef.current += 1;
       autoScannedRef.current = false;
+      setScanning(false);
       return;
     }
     if (!autoScannedRef.current && autoScan && defaultConfigPath.trim() && !scanResult && !scanning) {
@@ -132,8 +161,13 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
     });
   };
 
+  const normalizedConfigPath = normalizeH2nScanPath(configPath);
+  const hasScannedCurrentPath =
+    scanResult != null && scannedPath !== '' && scannedPath === normalizedConfigPath;
+
   const handleImportSelected = async () => {
-    if (selected.size === 0 && !popupStudioPath.trim()) return;
+    const usingJsonProject = Boolean(popupStudioPath.trim());
+    if (!usingJsonProject && (selected.size === 0 || !hasScannedCurrentPath)) return;
     setImporting(true);
     setError(null);
     try {
@@ -192,7 +226,7 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
           <button
             type="button"
             className="pd-btn gold"
-            disabled={importing || (selected.size === 0 && !popupStudioPath.trim())}
+            disabled={importing || (!popupStudioPath.trim() && (selected.size === 0 || !hasScannedCurrentPath))}
             onClick={() => void handleImportSelected()}
           >
             <Download size={14} />
@@ -213,8 +247,10 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
               style={{ flex: '1 1 280px', fontSize: 12.5 }}
               value={configPath}
               onChange={(e) => {
-                setConfigPath(e.target.value);
-                onChangeH2nConfigPath?.(e.target.value);
+                const next = e.target.value;
+                invalidateScanState();
+                setConfigPath(next);
+                onChangeH2nConfigPath?.(next);
               }}
               placeholder={tr('Укажите папку Hand2Note 3 Config...', 'Choose Hand2Note 3 Config folder...')}
             />
@@ -229,6 +265,7 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
                   });
                   if (!res.cancelled && res.path) {
                     const picked = cleanPath(res.path);
+                    invalidateScanState();
                     setConfigPath(picked);
                     onChangeH2nConfigPath?.(picked);
                     void handleScan(picked);

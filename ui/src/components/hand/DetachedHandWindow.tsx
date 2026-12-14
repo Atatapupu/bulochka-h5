@@ -24,6 +24,8 @@ export async function detachHandToWindow(opts: {
   targetPlayerId?: number | null;
   aliasId?: number | null;
   handList?: number[];
+  handTargets?: (number | null)[];
+  handAliases?: (number | null)[];
   mode?: HandViewerMode;
   unitMode?: 'bb' | 'cash';
   maskNames?: boolean;
@@ -37,6 +39,8 @@ export async function detachHandToWindow(opts: {
       target_player_id: opts.targetPlayerId ?? null,
       alias_id: opts.aliasId ?? null,
       hand_list: opts.handList ?? [],
+      hand_targets: opts.handTargets ?? [],
+      hand_aliases: opts.handAliases ?? [],
       mode,
       unit: opts.unitMode ?? 'bb',
       mask: Boolean(opts.maskNames),
@@ -88,15 +92,36 @@ function parseInitialParams() {
   const savedModes = new Set<HandViewerMode>(savedModesRaw);
   if (hasSavedSize) savedModes.add(initialMode);
   const handsCsv = sp.get('hands') || '';
+  const rawHands = handsCsv.split(',');
+  const hasPerHandTargetsRaw = sp.has('hand_targets');
+  const rawTargets = hasPerHandTargetsRaw ? (sp.get('hand_targets') || '').split(',') : [];
+  const hasPerHandTargets = hasPerHandTargetsRaw && rawTargets.length === rawHands.length;
+  const hasPerHandAliasesRaw = sp.has('hand_aliases');
+  const rawAliases = hasPerHandAliasesRaw ? (sp.get('hand_aliases') || '').split(',') : [];
+  const hasPerHandAliases = hasPerHandAliasesRaw && rawAliases.length === rawHands.length;
+  const targetByHandUid: Record<number, number | null> = {};
+  const aliasByHandUid: Record<number, number | null> = {};
+  const parseOptPosId = (raw: string | undefined): number | null => {
+    const s = (raw ?? '').trim();
+    if (!s) return null;
+    const n = Number(s);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
   const handList: number[] = [];
   const seen = new Set<number>();
-  for (const part of handsCsv.split(',')) {
+  rawHands.forEach((part, idx) => {
     const n = Number(part.trim());
     if (Number.isFinite(n) && n > 0 && !seen.has(n)) {
       seen.add(n);
       handList.push(n);
+      if (hasPerHandTargets) {
+        targetByHandUid[n] = parseOptPosId(rawTargets[idx]);
+      }
+      if (hasPerHandAliases) {
+        aliasByHandUid[n] = parseOptPosId(rawAliases[idx]);
+      }
     }
-  }
+  });
   if (handUid != null && !seen.has(handUid)) {
     handList.unshift(handUid);
   }
@@ -112,6 +137,10 @@ function parseInitialParams() {
     hasSavedSize,
     savedModes,
     handList,
+    hasPerHandTargets,
+    targetByHandUid,
+    hasPerHandAliases,
+    aliasByHandUid,
     dbPath,
   };
 }
@@ -258,6 +287,19 @@ export const DetachedHandWindow: React.FC = () => {
   trRef.current = tr;
   useEffect(() => initAppZoom(), []);
 
+  const activeTargetPlayerId =
+    handUid != null &&
+    initial.hasPerHandTargets &&
+    Object.prototype.hasOwnProperty.call(initial.targetByHandUid, handUid)
+      ? initial.targetByHandUid[handUid]
+      : initial.targetPlayerId;
+  const activeAliasId =
+    handUid != null &&
+    initial.hasPerHandAliases &&
+    Object.prototype.hasOwnProperty.call(initial.aliasByHandUid, handUid)
+      ? initial.aliasByHandUid[handUid]
+      : initial.aliasId;
+
   useEffect(() => {
     if (handUid == null) {
       setHand(null);
@@ -267,7 +309,7 @@ export const DetachedHandWindow: React.FC = () => {
     setLoading(true);
     setError(null);
     api
-      .getHand(handUid, initial.targetPlayerId, ac.signal, initial.aliasId)
+      .getHand(handUid, activeTargetPlayerId, ac.signal, activeAliasId)
       .then((data) => {
         if (ac.signal.aborted) return;
         setHand(data);
@@ -281,7 +323,7 @@ export const DetachedHandWindow: React.FC = () => {
         if (!ac.signal.aborted) setLoading(false);
       });
     return () => ac.abort();
-  }, [handUid, initial.targetPlayerId, initial.aliasId]);
+  }, [handUid, activeTargetPlayerId, activeAliasId]);
 
   const idx = handUid != null ? initial.handList.indexOf(handUid) : -1;
   const hasList = initial.handList.length > 1;

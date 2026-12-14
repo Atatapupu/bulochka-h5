@@ -2364,7 +2364,6 @@ const UID_ONLY_TABLE_KEYS = new Set([
 
 const IGNORED_TABLE_KEYS = new Set([
   'hand_uids',
-  'hands',
   'sample_hand_uids',
   'bucket_index',
   'lo_bp',
@@ -2587,7 +2586,9 @@ const DistributionBlockView: React.FC<{
     for (const r of rows) {
       if (!r || typeof r !== 'object') continue;
       for (const k of Object.keys(r)) {
-        if (!IGNORED_TABLE_KEYS.has(k)) sampleKeys.add(k);
+        if (IGNORED_TABLE_KEYS.has(k) || UID_ONLY_TABLE_KEYS.has(k)) continue;
+        if (rows.some((row) => Array.isArray(row?.[k]))) continue;
+        sampleKeys.add(k);
       }
     }
     const hasShareDisplay = sampleKeys.has('share_display');
@@ -2830,6 +2831,11 @@ const DistributionBlockView: React.FC<{
               </button>
             </div>
           ) : null}
+          {(() => {
+            const hasHandsCol = visibleCols.some((c) => c.key === 'hands');
+            const hasAnyUids = rows.some((r) => extractHandUids(r).length > 0);
+            const showUidCol = hasAnyUids || !hasHandsCol;
+            return (
           <div className={embedded ? '' : 'rep-card'}>
             <div className="rep-table-wrap">
               <table className="rep-table">
@@ -2840,7 +2846,11 @@ const DistributionBlockView: React.FC<{
                         {col.label}
                       </th>
                     ))}
-                    <th className="num">{tr('Раздачи', 'Hands')}</th>
+                    {showUidCol ? (
+                      <th className="num">
+                        {hasHandsCol ? tr('Примеры', 'Samples') : tr('Раздачи', 'Hands')}
+                      </th>
+                    ) : null}
                   </tr>
                 </thead>
                 <tbody>
@@ -2884,22 +2894,24 @@ const DistributionBlockView: React.FC<{
                             </td>
                           );
                         })}
-                        <td className="num">
-                          {uids.length > 0 ? (
-                            <button
-                              type="button"
-                              className="pd-btn xs"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onOpenHands(label, uids);
-                              }}
-                            >
-                              {fmtHandsBtnLabel(uids.length, lang)}
-                            </button>
-                          ) : (
-                            <span className="no-data">--</span>
-                          )}
-                        </td>
+                        {showUidCol ? (
+                          <td className="num">
+                            {uids.length > 0 ? (
+                              <button
+                                type="button"
+                                className="pd-btn xs"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onOpenHands(label, uids);
+                                }}
+                              >
+                                {fmtHandsBtnLabel(uids.length, lang)}
+                              </button>
+                            ) : (
+                              <span className="no-data">--</span>
+                            )}
+                          </td>
+                        ) : null}
                       </tr>
                     );
                   })}
@@ -2907,6 +2919,8 @@ const DistributionBlockView: React.FC<{
               </table>
             </div>
           </div>
+            );
+          })()}
         </>
       ) : null}
     </div>

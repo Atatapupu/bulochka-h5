@@ -20310,6 +20310,8 @@ Seat 2: OppWMX (big blind) folded before Flop";
                 target_player_id: Some(hero_wmx_pid),
                 alias_id: Some(alias_id),
                 hand_list: vec![hand_uid],
+                hand_targets: vec![],
+                hand_aliases: vec![],
                 mode: Some("plain".into()),
                 unit: Some("bb".into()),
                 mask: false,

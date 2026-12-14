@@ -37,7 +37,7 @@ import type {
   UpdateStatusDto,
 } from './api/types';
 import { registerEscapeHandler } from './utils/escapeStack';
-import { initAppZoom } from './utils/appZoom';
+import { initAppZoom, subscribeAppZoom } from './utils/appZoom';
 import { DateRangeControl } from './components/DateRangeControl';
 import { ExportHandsModal } from './components/hand/ExportHandsModal';
 import { HandViewerModal } from './components/hand/HandViewerModal';
@@ -357,6 +357,21 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const topbarRef = useRef<HTMLElement | null>(null);
+  const [topbarMode, setTopbarMode] = useState<'wide' | 'compact' | 'wrap' | 'mobile'>(() => {
+    if (typeof window === 'undefined') return 'wide';
+    const w = window.innerWidth;
+    if (w <= 640) return 'mobile';
+    if (w < 1160) return 'wrap';
+    if (w < 1660) return 'compact';
+    return 'wide';
+  });
+  const topbarModeRef = useRef(topbarMode);
+  topbarModeRef.current = topbarMode;
+  const minWideWidthRef = useRef(1660);
+  const minCompactWidthRef = useRef(1160);
+  const minWrapWidthRef = useRef(640);
+
   const filterPopoverRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -382,21 +397,38 @@ export const App: React.FC = () => {
       const el = filterPopoverRef.current?.querySelector<HTMLElement>('.pd-filter-popover');
       if (!el) return;
       el.style.transform = '';
+      el.style.maxHeight = '';
+      el.style.maxWidth = '';
       const rawRect = el.getBoundingClientRect();
       const zoom = el.offsetWidth > 0 ? rawRect.width / el.offsetWidth : 1;
       if (Math.abs(zoom - 1) > 0.01) el.style.setProperty('--pd-popover-zoom', String(zoom));
       else el.style.removeProperty('--pd-popover-zoom');
-      const rect = el.getBoundingClientRect();
       const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      el.style.maxWidth = `${Math.max(220, Math.floor((vw - 16) / zoom))}px`;
+      const rect = el.getBoundingClientRect();
       let dx = 0;
-      if (rect.left < 0) dx = 8 - rect.left;
-      else if (rect.right > vw) dx = vw - 8 - rect.right;
+      if (rect.left < 8) dx = 8 - rect.left;
+      else if (rect.right > vw - 8) dx = vw - 8 - rect.right;
       if (dx !== 0) el.style.transform = `translateX(${dx / zoom}px)`;
+      const availH = Math.max(160, Math.floor((vh - rect.top - 10) / zoom));
+      el.style.maxHeight = `${availH}px`;
     };
     fit();
-    window.addEventListener('resize', fit);
-    return () => window.removeEventListener('resize', fit);
-  }, [filtersOpen]);
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => requestAnimationFrame(fit)) : null;
+    if (topbarRef.current) ro?.observe(topbarRef.current);
+    const onResize = () => requestAnimationFrame(fit);
+    window.addEventListener('resize', onResize);
+    const unsubZoom = subscribeAppZoom(() => {
+      requestAnimationFrame(fit);
+      window.setTimeout(fit, 60);
+    });
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', onResize);
+      unsubZoom();
+    };
+  }, [filtersOpen, topbarMode]);
 
   // Global Hand Viewer Modal (with full clickable Hand List previews + live on-demand pagination!)
   const [viewerHand, setViewerHand] = useState<{
@@ -1684,6 +1716,83 @@ export const App: React.FC = () => {
     setAllinMode,
   ]);
 
+  useLayoutEffect(() => {
+    const header = topbarRef.current;
+    if (!header) return;
+    const evaluateTopbar = () => {
+      const el = topbarRef.current;
+      if (!el) return;
+      const w = el.clientWidth;
+      if (w <= 0) return;
+
+      const cur = topbarModeRef.current;
+      const leftEl = el.querySelector<HTMLElement>('.pd-topbar-left');
+      const navEl = el.querySelector<HTMLElement>('.pd-nav');
+      const rightEl = el.querySelector<HTMLElement>('.pd-topbar-right');
+      const lr = leftEl?.getBoundingClientRect();
+      const nr = navEl?.getBoundingClientRect();
+      const rr = rightEl?.getBoundingClientRect();
+
+      const hasHorizontalOverflow = el.scrollWidth > w + 1;
+      const singleRowCollision =
+        (cur === 'wide' || cur === 'compact') &&
+        Boolean(lr && nr && rr && (lr.right + 4 > nr.left || nr.right + 4 > rr.left));
+      const wrapRowCollision =
+        cur === 'wrap' &&
+        Boolean(lr && rr && lr.height > 0 && rr.height > 0 && Math.abs(lr.top - rr.top) < 8 && lr.right + 4 > rr.left);
+      const needsDowngrade =
+        (leftEl ? leftEl.scrollWidth > leftEl.clientWidth + 1 : false) ||
+        (rightEl ? rightEl.scrollWidth > rightEl.clientWidth + 1 : false) ||
+        hasHorizontalOverflow ||
+        singleRowCollision ||
+        wrapRowCollision;
+
+      if (cur === 'wide' && needsDowngrade) {
+        minWideWidthRef.current = Math.max(minWideWidthRef.current, Math.ceil(w + 24));
+        setTopbarMode('compact');
+        return;
+      }
+      if (cur === 'compact' && needsDowngrade) {
+        minCompactWidthRef.current = Math.max(minCompactWidthRef.current, Math.ceil(w + 24));
+        setTopbarMode('wrap');
+        return;
+      }
+      if (cur === 'wrap' && needsDowngrade) {
+        minWrapWidthRef.current = Math.max(minWrapWidthRef.current, Math.ceil(w + 24));
+        setTopbarMode('mobile');
+        return;
+      }
+
+      const desired: 'wide' | 'compact' | 'wrap' | 'mobile' =
+        w <= minWrapWidthRef.current
+          ? 'mobile'
+          : w < minCompactWidthRef.current
+            ? 'wrap'
+            : w < minWideWidthRef.current
+              ? 'compact'
+              : 'wide';
+
+      if (desired !== cur) {
+        setTopbarMode(desired);
+      }
+    };
+
+    evaluateTopbar();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(evaluateTopbar) : null;
+    ro?.observe(header);
+    const onResize = () => requestAnimationFrame(evaluateTopbar);
+    window.addEventListener('resize', onResize);
+    const unsubZoom = subscribeAppZoom(() => {
+      requestAnimationFrame(evaluateTopbar);
+      window.setTimeout(evaluateTopbar, 60);
+    });
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', onResize);
+      unsubZoom();
+    };
+  }, [nav, dbLoaded, databases.length, formatScopeOptions.length, dbGameTypes.length, starredMap.size, activeFilterChips.length, openingDb?.path, isCompactRunning, isImportRunning]);
+
   const resetAllFilters = () => {
     setRoomFilter('');
     // Preserve mandatory format isolation when DB contains multiple formats (no pointless bounce-back!)
@@ -2244,8 +2353,8 @@ export const App: React.FC = () => {
 
   return (
     <div className="pd-shell">
-      {/* Single Minimalist 52px Top Bar (ZERO second clutter bar!) */}
-      <header className="pd-topbar">
+      {/* Single Minimalist Top Bar (zoom-aware layout, ZERO overlaps!) */}
+      <header ref={topbarRef} className="pd-topbar" data-topbar-mode={topbarMode}>
         <div className="pd-topbar-left">
           <div className="pd-brand" title={appVersion ? `Bulochka-h5 · v${appVersion}` : 'Bulochka-h5'}>
             <span className="pd-brand-mark" aria-hidden="true">
@@ -3320,6 +3429,7 @@ export const App: React.FC = () => {
         open={subjectPickerOpen}
         onClose={() => setSubjectPickerOpen(false)}
         dbKey={dbIdentity}
+        hasActiveDb={Boolean(activeDbPath)}
         activeSubject={subjectInfo}
         h2nConfigPath={h2nConfigPath}
         onChangeH2nConfigPath={setH2nConfigPath}
@@ -3329,6 +3439,10 @@ export const App: React.FC = () => {
         cohortFolders={cohortFolders}
         onSelect={setSubjectInfo}
         onDetachSubject={handleDetachSubject}
+        onGoToDatabases={() => {
+          setSubjectPickerOpen(false);
+          setNav('database');
+        }}
         onSubjectsChanged={refreshSubjects}
         onNotify={notify}
       />

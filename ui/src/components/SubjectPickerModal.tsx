@@ -22,6 +22,7 @@ interface SubjectPickerModalProps {
   open: boolean;
   onClose: () => void;
   dbKey: string;
+  hasActiveDb?: boolean;
   activeSubject?: ActiveSubjectInfo;
   h2nConfigPath?: string;
   onChangeH2nConfigPath?: (next: string) => void;
@@ -31,6 +32,7 @@ interface SubjectPickerModalProps {
   cohortFolders?: string[];
   onSelect: (info: ActiveSubjectInfo) => void;
   onDetachSubject?: (info: ActiveSubjectInfo) => void;
+  onGoToDatabases?: () => void;
   onSubjectsChanged?: () => Promise<void>;
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
@@ -41,6 +43,7 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
   open,
   onClose,
   dbKey,
+  hasActiveDb = true,
   activeSubject,
   h2nConfigPath = '',
   onChangeH2nConfigPath,
@@ -50,6 +53,7 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
   cohortFolders = [],
   onSelect,
   onDetachSubject,
+  onGoToDatabases,
   onSubjectsChanged,
   onNotify,
 }) => {
@@ -58,6 +62,7 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
   const [q, setQ] = useState('');
   const [roomFilter, setRoomFilter] = useState('');
   const [players, setPlayers] = useState<PlayerDto[]>([]);
+  const [playersError, setPlayersError] = useState<string | null>(null);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -108,9 +113,19 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
       setLoading(false);
       return;
     }
+    if (!hasActiveDb) {
+      loadMoreAbortRef.current?.abort();
+      setLoadingMore(false);
+      setLoading(false);
+      setPlayers([]);
+      setTotal(0);
+      setPlayersError(null);
+      return;
+    }
     loadMoreAbortRef.current?.abort();
     setLoadingMore(false);
     setLoading(true);
+    setPlayersError(null);
     const ac = new AbortController();
     const id = window.setTimeout(() => {
       setOffset(0);
@@ -130,10 +145,13 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
           setPlayers(res.players);
           setTotal(res.total);
         })
-        .catch(() => {
+        .catch((err: unknown) => {
           if (!ac.signal.aborted) {
             setPlayers([]);
             setTotal(0);
+            setPlayersError(
+              err instanceof Error ? err.message : tr('Не удалось загрузить игроков', 'Failed to load players')
+            );
           }
         })
         .finally(() => {
@@ -145,7 +163,7 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
       ac.abort();
       loadMoreAbortRef.current?.abort();
     };
-  }, [open, tab, dbKey, q, roomFilter]);
+  }, [open, tab, dbKey, hasActiveDb, q, roomFilter, tr]);
 
   const handleLoadMore = async () => {
     if (loadingMore || players.length >= total) return;
@@ -363,10 +381,38 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
                       ) : null}
                     </tr>
                   ))}
-                  {loading ? (
+                  {!hasActiveDb ? (
+                    <tr>
+                      <td colSpan={onDetachSubject ? 7 : 6} className="dim" style={{ textAlign: 'center', padding: 24 }}>
+                        <div style={{ display: 'grid', justifyItems: 'center', gap: 10 }}>
+                          <span>
+                            {tr(
+                              'База данных не выбрана. Откройте или создайте базу во вкладке «Базы».',
+                              'No active database selected. Open or create a database in Databases.'
+                            )}
+                          </span>
+                          {onGoToDatabases ? (
+                            <button
+                              type="button"
+                              className="pd-btn sm gold"
+                              onClick={onGoToDatabases}
+                            >
+                              {tr('Перейти к базам', 'Go to Databases')}
+                            </button>
+                          ) : null}
+                        </div>
+                      </td>
+                    </tr>
+                  ) : loading ? (
                     <tr>
                       <td colSpan={onDetachSubject ? 7 : 6} className="dim" style={{ textAlign: 'center', padding: 20 }}>
                         {tr('Поиск игроков по базе…', 'Searching players…')}
+                      </td>
+                    </tr>
+                  ) : playersError ? (
+                    <tr>
+                      <td colSpan={onDetachSubject ? 7 : 6} style={{ textAlign: 'center', padding: 20, color: 'var(--a-allin)' }}>
+                        {playersError}
                       </td>
                     </tr>
                   ) : players.length === 0 ? (

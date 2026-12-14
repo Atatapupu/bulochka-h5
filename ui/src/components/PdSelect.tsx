@@ -10,6 +10,19 @@ export interface PdSelectOption<T extends string = string> {
   selectedLabel?: string;
 }
 
+export const PathTailText: React.FC<{ text: string }> = ({ text }) => {
+  const slashIdx = text.lastIndexOf('/');
+  if (slashIdx <= 0 || slashIdx >= text.length - 1) {
+    return <>{text}</>;
+  }
+  return (
+    <span className="pd-path-tail">
+      <span className="pd-path-prefix">{text.slice(0, slashIdx)}</span>
+      <span className="pd-path-leaf">/{text.slice(slashIdx + 1)}</span>
+    </span>
+  );
+};
+
 interface PdSelectProps<T extends string = string> {
   id?: string;
   testId?: string;
@@ -255,7 +268,9 @@ export function PdSelect<T extends string = string>({
           }
         }}
       >
-        <span className="pd-select-label">{displayLabel}</span>
+        <span className="pd-select-label">
+          <PathTailText text={displayLabel} />
+        </span>
         <ChevronDown size={13} className="pd-select-chevron" aria-hidden="true" />
       </button>
 
@@ -304,6 +319,7 @@ export function PdSelect<T extends string = string>({
                         type="button"
                         role="option"
                         aria-selected={isSelected}
+                        title={opt.label}
                         className={`pd-select-opt ${isSelected ? 'selected' : ''} ${
                           isActive ? 'active' : ''
                         }`}
@@ -314,7 +330,9 @@ export function PdSelect<T extends string = string>({
                           btnRef.current?.focus();
                         }}
                       >
-                        <span className="pd-select-opt-text">{opt.label}</span>
+                        <span className="pd-select-opt-text">
+                          <PathTailText text={opt.label} />
+                        </span>
                         {isSelected ? <Check size={13} style={{ flex: 'none' }} /> : null}
                       </button>
                     );

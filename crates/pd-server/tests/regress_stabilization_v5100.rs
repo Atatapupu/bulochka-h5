@@ -1079,3 +1079,113 @@ async fn v5100_folder_create_409_and_h2h_zero_hands_null() {
         "0 shared H2H hands must yield null h2h_net_a_to_b_bb, got: {pair}"
     );
 }
+
+#[tokio::test]
+async fn v5102_d12_hand_window_aligned_targets_and_d17_preview_expr_components() {
+    let (state, _tmp) = setup_server_state("d12_d17");
+    let base = spawn_server(state).await;
+    let client = Client::new();
+    let tok = "v5100_test_token";
+
+    let plist: Value = client
+        .get(format!("{base}/api/players?q=Alpha"))
+        .header("X-H2N5-Token", tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let alpha_id = plist["players"][0]["player_id"].as_u64().unwrap();
+
+    // D12: aligned hand_targets & hand_aliases (short list + legacy caller without arrays + >120 windowing)
+    let w1: Value = client
+        .post(format!("{base}/api/windows/hand"))
+        .header("X-H2N5-Token", tok)
+        .json(&json!({
+            "hand_uid": 2,
+            "target_player_id": 202,
+            "hand_list": [1, 2, 3],
+            "hand_targets": [101, null, 303],
+            "hand_aliases": [null, 55, 0],
+            "mode": "both"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q1 = w1["query"].as_str().unwrap();
+    assert!(q1.contains("&hands=1,2,3"), "q1={q1}");
+    assert!(q1.contains("&hand_targets=101,,303"), "q1={q1}");
+    assert!(q1.contains("&hand_aliases=,55,"), "q1={q1}");
+
+    let w_legacy: Value = client
+        .post(format!("{base}/api/windows/hand"))
+        .header("X-H2N5-Token", tok)
+        .json(&json!({ "hand_uid": 1, "hand_list": [1, 2, 3] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_legacy = w_legacy["query"].as_str().unwrap();
+    assert!(!q_legacy.contains("hand_targets="), "q_legacy={q_legacy}");
+    assert!(!q_legacy.contains("hand_aliases="), "q_legacy={q_legacy}");
+
+    let big_hands: Vec<u64> = (1..=150).collect();
+    let big_targets: Vec<Option<u64>> = big_hands.iter().map(|u| Some(u * 10)).collect();
+    let w_big: Value = client
+        .post(format!("{base}/api/windows/hand"))
+        .header("X-H2N5-Token", tok)
+        .json(&json!({
+            "hand_uid": 140,
+            "hand_list": big_hands,
+            "hand_targets": big_targets
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let q_big = w_big["query"].as_str().unwrap();
+    let hands_seg = q_big.split("&hands=").nth(1).unwrap().split('&').next().unwrap();
+    let tgts_seg = q_big
+        .split("&hand_targets=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+    let h_vals: Vec<u64> = hands_seg.split(',').map(|s| s.parse().unwrap()).collect();
+    let t_vals: Vec<u64> = tgts_seg.split(',').map(|s| s.parse().unwrap()).collect();
+    assert_eq!(h_vals.len(), 120);
+    assert_eq!(t_vals.len(), 120);
+    assert_eq!(t_vals[0], h_vals[0] * 10);
+    assert_eq!(t_vals[119], h_vals[119] * 10);
+
+    // D17: preview_stat expression mode returns is_expression=true and populated component breakdown
+    let expr_prev: Value = client
+        .post(format!("{base}/api/stats/preview"))
+        .header("X-H2N5-Token", tok)
+        .json(&json!({
+            "subject": { "kind": "player", "player_id": alpha_id },
+            "mode": "expression",
+            "expression": { "formula": "Value(VPIP) - Value(PFR)" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(expr_prev["is_expression"], true, "{expr_prev}");
+    assert_eq!(expr_prev["action_total"], 0);
+    assert_eq!(expr_prev["miss_total"], 0);
+    let comps = expr_prev["expression_components"].as_array().unwrap();
+    assert!(comps.len() >= 2, "expected VPIP+PFR components: {expr_prev}");
+    assert!(comps.iter().all(|c| c["opps"].as_u64().unwrap_or(0) > 0), "{expr_prev}");
+}

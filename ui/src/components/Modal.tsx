@@ -57,14 +57,15 @@ export const Modal: React.FC<ModalProps> = ({
       <div className={`pd-modal ${size === 'wide' ? 'wide' : size === 'xl' ? 'xl' : ''}`}>
         {title || headerExtra ? (
           <div className="pd-modal-head">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+            <div className="pd-modal-head-title">
               {typeof title === 'string' ? <h3>{title}</h3> : title}
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              {headerExtra}
+            <div className="pd-modal-head-actions">
+              {headerExtra ? <div className="pd-modal-head-extra">{headerExtra}</div> : null}
               <button
                 type="button"
                 className="pd-btn sm ghost icon-only"
+                style={{ flex: 'none' }}
                 onClick={onClose}
                 aria-label={tr('Закрыть', 'Close')}
               >

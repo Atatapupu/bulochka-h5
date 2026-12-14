@@ -982,6 +982,55 @@ fn build_h2n_distribution_request(
     }
 }
 
+fn collect_expression_eval_ids(
+    registry: &pd_stats::StatRegistry,
+    root_id: &str,
+    expr_def: &ExpressionStatDef,
+    limit: usize,
+) -> Vec<String> {
+    let direct_refs = expr_def.referenced_stat_ids().unwrap_or_default();
+    let mut eval_ids: Vec<String> = vec![root_id.to_string()];
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::from([root_id.to_ascii_lowercase()]);
+    for r in &direct_refs {
+        if let Some(rid) = resolve_stat_id_in_registry(registry, r) {
+            if seen.insert(rid.to_ascii_lowercase()) && eval_ids.len() < limit {
+                eval_ids.push(rid);
+            }
+        }
+    }
+    eval_ids
+}
+
+fn build_expression_components(
+    registry: &pd_stats::StatRegistry,
+    eval_ids: &[String],
+    res_map: &std::collections::HashMap<String, pd_stats::StatResult>,
+) -> Vec<ExpressionComponentDto> {
+    let mut components = Vec::new();
+    for cid in eval_ids.iter().skip(1) {
+        if let Some(cr) = res_map.get(cid) {
+            let (cm, cd) = infer_stat_metric_and_decimals(registry, cid);
+            let cdto = StatSummaryDto::from_result(cr, cm, cd);
+            let label = match registry.get(cid) {
+                Some(StatDef::Plain(p)) if !p.description.is_empty() => p.description.clone(),
+                Some(StatDef::Expression(e)) if !e.description.is_empty() => e.description.clone(),
+                _ => cid.clone(),
+            };
+            components.push(ExpressionComponentDto {
+                stat_id: cid.clone(),
+                label,
+                display: cdto.display,
+                value: cdto.value,
+                actions: cdto.actions,
+                opps: cdto.opps,
+                no_data: cdto.no_data,
+            });
+        }
+    }
+    components
+}
+
 pub async fn inspect_stat(
     State(state): State<Arc<AppState>>,
     Json(req): Json<InspectStatRequest>,
@@ -1310,17 +1359,7 @@ pub async fn inspect_stat(
                 .resolve_plain_dependencies(&resolved_stat_id)
                 .unwrap_or_default();
             if plain_deps.len() > 1 || !is_identity_value_expr(&resolved_stat_id, registry) {
-                let direct_refs = expr_def.referenced_stat_ids().unwrap_or_default();
-                let mut eval_ids: Vec<String> = vec![resolved_stat_id.clone()];
-                let mut seen: std::collections::HashSet<String> =
-                    std::collections::HashSet::from([resolved_stat_id.to_ascii_lowercase()]);
-                for r in &direct_refs {
-                    if let Some(rid) = resolve_stat_id_in_registry(registry, r) {
-                        if seen.insert(rid.to_ascii_lowercase()) && eval_ids.len() < 48 {
-                            eval_ids.push(rid);
-                        }
-                    }
-                }
+                let eval_ids = collect_expression_eval_ids(registry, &resolved_stat_id, expr_def, 48);
                 let refs: Vec<&str> = eval_ids.iter().map(String::as_str).collect();
                 let res_map = StatEngine::compute_cancellable_with_cache(
                     &db, registry, &subject, &qf, &refs, &is_aborted, event_cache,
@@ -1329,27 +1368,7 @@ pub async fn inspect_stat(
                     pd_stats::StatResult::from_expression(resolved_stat_id.clone(), None)
                 });
                 let stat_dto = StatSummaryDto::from_result(&main_res, metric, decimals);
-                let mut components = Vec::new();
-                for cid in eval_ids.iter().skip(1) {
-                    if let Some(cr) = res_map.get(cid) {
-                        let (cm, cd) = infer_stat_metric_and_decimals(registry, cid);
-                        let cdto = StatSummaryDto::from_result(cr, cm, cd);
-                        let label = match registry.get(cid) {
-                            Some(StatDef::Plain(p)) if !p.description.is_empty() => p.description.clone(),
-                            Some(StatDef::Expression(e)) if !e.description.is_empty() => e.description.clone(),
-                            _ => cid.clone(),
-                        };
-                        components.push(ExpressionComponentDto {
-                            stat_id: cid.clone(),
-                            label,
-                            display: cdto.display,
-                            value: cdto.value,
-                            actions: cdto.actions,
-                            opps: cdto.opps,
-                            no_data: cdto.no_data,
-                        });
-                    }
-                }
+                let components = build_expression_components(registry, &eval_ids, &res_map);
                 let resp = InspectStatResponse {
                     stat_scope: "expression",
                     stat_skipped: false,
@@ -1739,6 +1758,10 @@ fn default_plain_mode() -> String {
 pub struct PreviewStatResponse {
     pub eval_ms: f64,
     pub stat: StatSummaryDto,
+    #[serde(default)]
+    pub is_expression: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expression_components: Vec<ExpressionComponentDto>,
     pub action_hands: Vec<DrilldownHandDto>,
     pub miss_hands: Vec<DrilldownHandDto>,
     pub action_total: u64,
@@ -1781,7 +1804,7 @@ pub async fn preview_stat(
             req.mode.trim().to_ascii_lowercase().as_str(),
             "expression" | "expr"
         );
-        let (stat_id, metric) = if is_expr_mode {
+        let (stat_id, metric, expr_eval_opt) = if is_expr_mode {
             let espec = req
                 .expression
                 .as_ref()
@@ -1795,8 +1818,9 @@ pub async fn preview_stat(
                 .to_string();
             let expr_def = ExpressionStatDef::parse(&id, &espec.formula)?;
             state_cl.resolve_h2n_refs_for_formula(&mut reg, &espec.formula);
+            let eval_ids = collect_expression_eval_ids(&reg, &id, &expr_def, 48);
             reg.register_expression(expr_def);
-            (id, "raw_number")
+            (id, "raw_number", Some(eval_ids))
         } else {
             let pspec = req
                 .plain
@@ -1805,74 +1829,77 @@ pub async fn preview_stat(
             let def = build_plain_stat_from_spec(pspec)?;
             let id = def.id.clone();
             reg.register_plain(def);
-            (id, "frequency_pct")
+            (id, "frequency_pct", None)
         };
 
+        let eval_ids = expr_eval_opt
+            .clone()
+            .unwrap_or_else(|| vec![stat_id.clone()]);
+        let refs: Vec<&str> = eval_ids.iter().map(String::as_str).collect();
         let results =
-            StatEngine::compute_cancellable(&db, &reg, &subject, &qf, &[stat_id.as_str()], &is_aborted)?;
+            StatEngine::compute_cancellable(&db, &reg, &subject, &qf, &refs, &is_aborted)?;
         let res = results
             .get(&stat_id)
             .ok_or_else(|| ApiError::internal("stat preview produced no result"))?;
         let stat_dto = StatSummaryDto::from_result(res, metric, 2);
+        let expression_components = if let Some(ref expr_ids) = expr_eval_opt {
+            build_expression_components(&reg, expr_ids, &results)
+        } else {
+            Vec::new()
+        };
 
-        let (action_hands, miss_hands, action_total, miss_total) = match query_stat_hands_with_minus_set_cancellable(
-            &db,
-            &reg,
-            &subject,
-            &qf,
-            &stat_id,
-            HandSet::Action,
-            None,
-            &DrilldownFilter::none(),
-            sample_limit,
-            0,
-            &is_aborted,
-        ) {
-            Ok(act_dd) => {
-                let miss_dd = query_stat_hands_with_minus_set_cancellable(
-                    &db,
-                    &reg,
-                    &subject,
-                    &qf,
-                    &stat_id,
-                    HandSet::Miss,
-                    None,
-                    &DrilldownFilter::none(),
-                    sample_limit,
-                    0,
-                    &is_aborted,
-                )?;
-                let act_items = act_dd
-                    .hands
-                    .into_iter()
-                    .map(|e| enrich_drilldown_entry(&db, e))
-                    .collect::<ApiResult<Vec<_>>>()?;
-                let miss_items = miss_dd
-                    .hands
-                    .into_iter()
-                    .map(|e| enrich_drilldown_entry(&db, e))
-                    .collect::<ApiResult<Vec<_>>>()?;
-                let (act_tot, miss_tot) = if is_expr_mode {
-                    (act_dd.total_count, miss_dd.total_count)
-                } else {
-                    (res.actions, res.opps.saturating_sub(res.actions))
-                };
-                (act_items, miss_items, act_tot, miss_tot)
-            }
-            Err(e @ pd_stats::StatsError::Cancelled) => return Err(e.into()),
-            Err(_) => {
-                let (act_tot, miss_tot) = if is_expr_mode {
-                    (0, 0)
-                } else {
-                    (res.actions, res.opps.saturating_sub(res.actions))
-                };
-                (Vec::new(), Vec::new(), act_tot, miss_tot)
+        let (action_hands, miss_hands, action_total, miss_total) = if is_expr_mode {
+            (Vec::new(), Vec::new(), 0, 0)
+        } else {
+            match query_stat_hands_with_minus_set_cancellable(
+                &db,
+                &reg,
+                &subject,
+                &qf,
+                &stat_id,
+                HandSet::Action,
+                None,
+                &DrilldownFilter::none(),
+                sample_limit,
+                0,
+                &is_aborted,
+            ) {
+                Ok(act_dd) => {
+                    let miss_dd = query_stat_hands_with_minus_set_cancellable(
+                        &db,
+                        &reg,
+                        &subject,
+                        &qf,
+                        &stat_id,
+                        HandSet::Miss,
+                        None,
+                        &DrilldownFilter::none(),
+                        sample_limit,
+                        0,
+                        &is_aborted,
+                    )?;
+                    let act_items = act_dd
+                        .hands
+                        .into_iter()
+                        .map(|e| enrich_drilldown_entry(&db, e))
+                        .collect::<ApiResult<Vec<_>>>()?;
+                    let miss_items = miss_dd
+                        .hands
+                        .into_iter()
+                        .map(|e| enrich_drilldown_entry(&db, e))
+                        .collect::<ApiResult<Vec<_>>>()?;
+                    (act_items, miss_items, res.actions, res.opps.saturating_sub(res.actions))
+                }
+                Err(e @ pd_stats::StatsError::Cancelled) => return Err(e.into()),
+                Err(_) => (Vec::new(), Vec::new(), res.actions, res.opps.saturating_sub(res.actions)),
             }
         };
 
         Ok(PreviewStatResponse {
             eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
             stat: stat_dto,
+            is_expression: is_expr_mode,
+            expression_components,
             action_hands,
             miss_hands,
             action_total,

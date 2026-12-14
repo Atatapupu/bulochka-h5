@@ -2977,7 +2977,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
               if (minWon || minLost || minAbsNet) {
                 const parts = [
                   minWon ? `≥+${minWon}` : '',
-                  minLost ? `≥−${minLost}` : '',
+                  minLost ? `≤−${minLost}` : '',
                   minAbsNet ? `|±|≥${minAbsNet}` : '',
                 ]
                   .filter(Boolean)
