@@ -8221,7 +8221,9 @@ Total pot 125 | Rake 0";
         assert_eq!(add_pop.status, 200);
         let p1 = add_pop.json()["popup_id"].as_i64().unwrap();
 
-        let db_scope_key = crate::dto::strip_windows_unc_prefix_str(&db_path.display().to_string());
+        let db_scope_key = crate::dto::strip_windows_unc_prefix_str(
+            &AppState::normalize_db_path(&db_path).display().to_string(),
+        );
         let eval_all = http_request(
             addr,
             "POST",
