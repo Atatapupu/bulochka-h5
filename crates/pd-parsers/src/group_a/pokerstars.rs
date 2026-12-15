@@ -15,8 +15,9 @@ use crate::group_a::ps_common::{
     extract_table_name_fast, find_seat_by_name, is_converted_room_table, is_foreign_ps_table_prefix,
     level_and_stakes, merge_hole_cards, parse_bracket_cards, parse_leading_units,
     parse_ps_seat_line, parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line_strict,
-    record_collect_bucket, split_actor_colon, split_actor_space, validate_reported_pot_and_buckets,
-    CollectPotBucket, StreetProgression, SummaryPotLine,
+    record_collect_bucket, split_actor_colon, split_actor_space,
+    validate_reported_pot_and_buckets_for_currency, CollectPotBucket, StreetProgression,
+    SummaryPotLine,
 };
 use crate::tournament_meta::{
     detect_tournament_format_canonical, is_pokerstars_spin_and_go, parse_tournament_buyin,
@@ -119,7 +120,7 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
 
     let (tournament_level, stakes) = level_and_stakes(rest);
 
-    if let Some(variant) = detect_unsupported_ps_variant(rest) {
+    if let Some(variant) = crate::group_a::ps_common::detect_unsupported_ps_variant(rest) {
         return Err(QuarantineReason::ParseError(format!(
             "pokerstars: unsupported game variant ({variant}) in `{head}`"
         )));
@@ -196,7 +197,10 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         }
 
         if in_summary {
-            if l.len() >= 10 && l[..10].eq_ignore_ascii_case("total pot ") {
+            if l.as_bytes()
+                .get(..10)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"total pot "))
+            {
                 if summary_pot.total_pot.is_some() {
                     if !matches!(summary_pot.total_pot, Some(Err(_))) {
                         summary_pot.total_pot = Some(Err("duplicate Total pot line".to_string()));
@@ -789,7 +793,7 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     }
 
     if cashouts.is_empty() && !is_converted_room_table(&table_name) {
-        validate_reported_pot_and_buckets(
+        validate_reported_pot_and_buckets_for_currency(
             &summary_pot,
             &exact_layers,
             &collected_by_seat,
@@ -801,6 +805,7 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
             is_rit,
             boards.lens[1] > 0,
             format.chip_tolerance(bb_units),
+            currency == Currency::Chips,
             bb_units,
             &collect_buckets,
             &seat_collects,
@@ -845,65 +850,6 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         boards,
         raw_text: raw_hand.to_owned(),
     })
-}
-
-fn detect_unsupported_ps_variant(rest: &str) -> Option<&'static str> {
-    let before_ts = rest
-        .find(" - 20")
-        .or_else(|| rest.find(" - 19"))
-        .map_or(rest, |i| &rest[..i]);
-    let lo = before_ts.to_ascii_lowercase();
-    for (needle, label) in [
-        ("2-7 triple draw", "2-7 Triple Draw"),
-        ("triple draw", "Triple Draw"),
-        ("2-7 single draw", "2-7 Single Draw"),
-        ("single draw", "Single Draw"),
-        ("5-card draw", "5-Card Draw"),
-        ("5 card draw", "5 Card Draw"),
-        ("five card draw", "Five Card Draw"),
-        ("badugi", "Badugi"),
-        ("7 card stud hi/lo", "7 Card Stud Hi/Lo"),
-        ("7 card stud", "7 Card Stud"),
-        ("7-card stud", "7-Card Stud"),
-        ("seven card stud", "Seven Card Stud"),
-        ("stud hi/lo", "Stud Hi/Lo"),
-        ("stud h/l", "Stud H/L"),
-        ("razz", "Razz"),
-        ("courchevel", "Courchevel"),
-        ("omaha hi/lo", "Omaha Hi/Lo"),
-        ("omaha hi-lo", "Omaha Hi/Lo"),
-        ("omaha h/l", "Omaha H/L"),
-        ("8-game", "8-Game"),
-        ("fixed limit", "Fixed Limit"),
-    ] {
-        if lo.contains(needle) {
-            return Some(label);
-        }
-    }
-    if lo.contains("horse (") || lo.starts_with("horse ") || lo.contains(" horse -") {
-        return Some("HORSE");
-    }
-    for (pat, label) in [
-        ("hold'em limit", "Limit Hold'em"),
-        ("holdem limit", "Limit Hold'em"),
-        ("limit hold'em", "Limit Hold'em"),
-        ("limit holdem", "Limit Hold'em"),
-    ] {
-        let mut scan_from = 0usize;
-        while let Some(rel) = lo[scan_from..].find(pat) {
-            let pos = scan_from + rel;
-            let prefix = lo[..pos].trim_end();
-            let preceded_by_no_or_pot = prefix.ends_with("no")
-                || prefix.ends_with("pot")
-                || prefix.ends_with("no-")
-                || prefix.ends_with("pot-");
-            if !preceded_by_no_or_pot {
-                return Some(label);
-            }
-            scan_from = pos + pat.len();
-        }
-    }
-    None
 }
 
 fn find_stakes_parens(rest: &str) -> Option<(Units, Units, Units, &str)> {

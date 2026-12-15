@@ -535,6 +535,19 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.pd_save_research_run_json.argtypes = [c_p, c_cp, c_cp, c_cp, c_cp, c_cp, c_cp]
     lib.pd_save_research_run_json.restype = c_p
 
+    if hasattr(lib, "pd_save_research_run_in_folder_json"):
+        lib.pd_save_research_run_in_folder_json.argtypes = [
+            c_p,
+            c_cp,
+            c_cp,
+            c_cp,
+            c_cp,
+            c_cp,
+            c_cp,
+            c_cp,
+        ]
+        lib.pd_save_research_run_in_folder_json.restype = c_p
+
     lib.pd_list_research_runs_json.argtypes = [c_p, c_cp, c_u32, c_u32]
     lib.pd_list_research_runs_json.restype = c_p
 
@@ -646,6 +659,14 @@ def load_library(dll_path: Optional[str | Path] = None) -> ctypes.CDLL:
     return lib
 
 
+def _c_utf8(s: str, field: str = "string") -> bytes:
+    if not isinstance(s, str):
+        raise TypeError(f"{field} must be str, got {type(s).__name__}")
+    if "\x00" in s:
+        raise ValueError(f"{field} contains embedded NUL byte")
+    return s.encode("utf-8")
+
+
 def _consume_json(lib: ctypes.CDLL, ptr: Any) -> Dict[str, Any]:
     if not ptr:
         err = lib.pd_last_error()
@@ -731,7 +752,7 @@ class PokerDesk:
         self.read_only = effective_ro
         self.config_path = Path(config_path) if config_path is not None else None
         handle = self._lib.pd_open_db(
-            str(self.db_path).encode("utf-8"),
+            _c_utf8(str(self.db_path), "db_path"),
             1 if effective_ro else 0,
         )
         if not handle:
@@ -990,7 +1011,7 @@ class PokerDesk:
             raise ValueError(f"room_id must be in -1..255, got {room_id!r}")
         lim = _validate_uint("limit", limit, 0xFFFF_FFFF)
         off = _validate_uint("offset", offset, 0xFFFF_FFFF)
-        q_bytes = query.encode("utf-8") if query else None
+        q_bytes = _c_utf8(query, "query") if query else None
         with self._use_handle() as h:
             res = _consume_json(
                 self._lib,
@@ -1012,7 +1033,7 @@ class PokerDesk:
                 self._lib,
                 self._lib.pd_import_path_json(
                     h,
-                    str(path).encode("utf-8"),
+                    _c_utf8(str(path), "path"),
                     1 if compute_allin_ev else 0,
                     th,
                 ),
@@ -1352,7 +1373,7 @@ class PokerDesk:
         with self._use_handle() as h:
             res = _consume_json(
                 self._lib,
-                self._lib.pd_eval_stats_json(h, json.dumps(req).encode("utf-8")),
+                self._lib.pd_eval_stats_json(h, _c_utf8(json.dumps(req), "req")),
             )
             return dict(res["stats"])
 
@@ -1403,7 +1424,7 @@ class PokerDesk:
         with self._use_handle() as h:
             return _consume_json(
                 self._lib,
-                self._lib.pd_inspect_cell_json(h, json.dumps(req).encode("utf-8")),
+                self._lib.pd_inspect_cell_json(h, _c_utf8(json.dumps(req), "req")),
             )
 
     def preview_stat(
@@ -1453,7 +1474,9 @@ class PokerDesk:
         with self._use_handle() as h:
             return _consume_json(
                 self._lib,
-                self._lib.pd_preview_stat_json(h, json.dumps(req, ensure_ascii=False).encode("utf-8")),
+                self._lib.pd_preview_stat_json(
+                    h, _c_utf8(json.dumps(req, ensure_ascii=False), "req")
+                ),
             )
 
     def stats_catalog(
@@ -1559,7 +1582,9 @@ class PokerDesk:
         with self._use_handle() as h:
             return _consume_json(
                 self._lib,
-                self._lib.pd_resolve_alias_json(h, json.dumps(req, ensure_ascii=False).encode("utf-8")),
+                self._lib.pd_resolve_alias_json(
+                    h, _c_utf8(json.dumps(req, ensure_ascii=False), "req")
+                ),
             )
 
     def get_popup(
@@ -1709,18 +1734,40 @@ class PokerDesk:
                 }
             params_str = json.dumps(params_dict, ensure_ascii=False)
             payload_str = json.dumps(payload, ensure_ascii=False)
-            res = _consume_json(
-                self._lib,
-                self._lib.pd_save_research_run_json(
-                    h,
-                    title.encode("utf-8"),
-                    kind.encode("utf-8"),
-                    sp.encode("utf-8"),
-                    sh.encode("utf-8"),
-                    params_str.encode("utf-8"),
-                    payload_str.encode("utf-8"),
-                ),
-            )
+            title_b = _c_utf8(title, "title")
+            kind_b = _c_utf8(kind, "kind")
+            sp_b = _c_utf8(sp, "script_path")
+            sh_b = _c_utf8(sh, "script_hash")
+            params_b = _c_utf8(params_str, "params")
+            payload_b = _c_utf8(payload_str, "payload")
+            folder_b = _c_utf8(folder, "folder")
+            if hasattr(self._lib, "pd_save_research_run_in_folder_json"):
+                res = _consume_json(
+                    self._lib,
+                    self._lib.pd_save_research_run_in_folder_json(
+                        h,
+                        title_b,
+                        kind_b,
+                        sp_b,
+                        sh_b,
+                        params_b,
+                        payload_b,
+                        folder_b,
+                    ),
+                )
+            else:
+                res = _consume_json(
+                    self._lib,
+                    self._lib.pd_save_research_run_json(
+                        h,
+                        title_b,
+                        kind_b,
+                        sp_b,
+                        sh_b,
+                        params_b,
+                        payload_b,
+                    ),
+                )
             return dict(res["run"])
 
     def list_research_runs(
@@ -1732,7 +1779,7 @@ class PokerDesk:
     ) -> List[Dict[str, Any]]:
         lim = _validate_uint("limit", limit, 0xFFFF_FFFF)
         off = _validate_uint("offset", offset, 0xFFFF_FFFF)
-        k_bytes = kind.encode("utf-8") if kind else None
+        k_bytes = _c_utf8(kind, "kind") if kind else None
         with self._use_handle() as h:
             res = _consume_json(
                 self._lib,
@@ -1748,7 +1795,9 @@ class PokerDesk:
         dll_path: Optional[str | Path] = None,
     ) -> Dict[str, Any]:
         lib = load_library(dll_path)
-        return _consume_json(lib, lib.pd_scan_h2n_config_json(str(config_dir).encode("utf-8")))
+        return _consume_json(
+            lib, lib.pd_scan_h2n_config_json(_c_utf8(str(config_dir), "config_dir"))
+        )
 
     def import_h2n_popup(
         self,
@@ -1760,13 +1809,13 @@ class PokerDesk:
         eff_cfg = self._effective_config_path(config_path)
         with self._use_handle() as h:
             if hasattr(self._lib, "pd_import_h2n_popup_with_config_json"):
-                cfg_bytes = str(eff_cfg).encode("utf-8") if eff_cfg is not None else None
+                cfg_bytes = _c_utf8(str(eff_cfg), "config_path") if eff_cfg is not None else None
                 return _consume_json(
                     self._lib,
                     self._lib.pd_import_h2n_popup_with_config_json(
                         h,
-                        str(config_dir).encode("utf-8"),
-                        popup_name_or_all.encode("utf-8"),
+                        _c_utf8(str(config_dir), "config_dir"),
+                        _c_utf8(popup_name_or_all, "popup_name_or_all"),
                         cfg_bytes,
                     ),
                 )
@@ -1778,8 +1827,8 @@ class PokerDesk:
                 self._lib,
                 self._lib.pd_import_h2n_popup_json(
                     h,
-                    str(config_dir).encode("utf-8"),
-                    popup_name_or_all.encode("utf-8"),
+                    _c_utf8(str(config_dir), "config_dir"),
+                    _c_utf8(popup_name_or_all, "popup_name_or_all"),
                 ),
             )
 
@@ -1797,7 +1846,7 @@ class PokerDesk:
         with self._use_handle() as h:
             res = _consume_json(
                 self._lib,
-                self._lib.pd_run_antifraud_json(h, json.dumps(req).encode("utf-8")),
+                self._lib.pd_run_antifraud_json(h, _c_utf8(json.dumps(req), "req")),
             )
             return dict(res["report"])
 
@@ -1808,7 +1857,7 @@ class PokerDesk:
         query: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         pid = _validate_uint("player_id", player_id, 0xFFFF_FFFF_FFFF_FFFF)
-        q_bytes = json.dumps(query).encode("utf-8") if query else None
+        q_bytes = _c_utf8(json.dumps(query), "query") if query else None
         with self._use_handle() as h:
             res = _consume_json(
                 self._lib,
@@ -1831,7 +1880,7 @@ class PokerDesk:
             if eff_cfg is None:
                 eff_cfg = {}
             eff_cfg["preset"] = str(preset)
-        c_bytes = json.dumps(eff_cfg).encode("utf-8") if eff_cfg is not None else None
+        c_bytes = _c_utf8(json.dumps(eff_cfg), "config") if eff_cfg is not None else None
         with self._use_handle() as h:
             res = _consume_json(
                 self._lib,
@@ -1850,7 +1899,7 @@ class PokerDesk:
             raise PokerDeskError(
                 "Loaded pokerdesk.dll does not export pd_spin_blast_report_json (rebuild pd-ffi)"
             )
-        c_bytes = json.dumps(config).encode("utf-8") if config is not None else None
+        c_bytes = _c_utf8(json.dumps(config), "config") if config is not None else None
         with self._use_handle() as h:
             res = _consume_json(
                 self._lib,
@@ -1883,7 +1932,7 @@ class PokerDesk:
                 self._require_no_active_iterators("eval_dynamic_cohort(save=True)")
             res = _consume_json(
                 self._lib,
-                self._lib.pd_eval_dynamic_cohort_json(h, json.dumps(req).encode("utf-8")),
+                self._lib.pd_eval_dynamic_cohort_json(h, _c_utf8(json.dumps(req), "req")),
             )
             return dict(res["cohort"])
 
@@ -1901,11 +1950,11 @@ class PokerDesk:
             eff_cfg["target_player_id"] = _validate_uint(
                 "target_player_id", target_player_id, 0xFFFF_FFFF_FFFF_FFFF
             )
-        c_bytes = json.dumps(eff_cfg).encode("utf-8") if eff_cfg is not None else None
+        c_bytes = _c_utf8(json.dumps(eff_cfg), "config") if eff_cfg is not None else None
         with self._use_handle() as h:
             res = _consume_json(
                 self._lib,
-                self._lib.pd_detect_behavioral_json(h, detector.encode("utf-8"), c_bytes),
+                self._lib.pd_detect_behavioral_json(h, _c_utf8(detector, "detector"), c_bytes),
             )
             return dict(res["report"])
 
@@ -1913,7 +1962,7 @@ class PokerDesk:
 def _call_config_json(lib: ctypes.CDLL, fn_name: str, req: Dict[str, Any]) -> Dict[str, Any]:
     if not hasattr(lib, fn_name):
         raise PokerDeskError(f"Loaded pokerdesk library does not export {fn_name}")
-    payload = json.dumps(req, ensure_ascii=False).encode("utf-8")
+    payload = _c_utf8(json.dumps(req, ensure_ascii=False), "req")
     return _consume_json(lib, getattr(lib, fn_name)(payload))
 
 

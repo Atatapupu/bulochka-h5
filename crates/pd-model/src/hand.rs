@@ -212,6 +212,9 @@ pub struct HandAccounting {
     pub splash_dropped_units: Units,
     pub jackpot_units: Units,
     pub cashout_fee_units: Units,
+    /// Optional per-layer net breakdown declared in summary when fees exist and layers match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declared_net_layers: Vec<Units>,
     /// `total_put_in + splash_dropped - total_returned - total_collected - rake - splash_fee - jackpot - cashout_fee`.
     /// Must be `0` (or within tiny room rounding tolerance) for a clean hand.
     pub imbalance_units: Units,

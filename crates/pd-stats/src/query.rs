@@ -939,6 +939,11 @@ impl CompiledFilter {
         true
     }
 
+    /// Hand flags that can change post-ingest via `ev_overlay.log` / `card_overlay.log`.
+    pub const EV_OVERLAY_MUTABLE_HAND_FLAGS: u32 = hand_flags::HAS_ALLIN_EQUITY
+        | hand_flags::ALLIN_EV_CONFLICTING_POT
+        | hand_flags::HAS_EXPOSED_CARDS;
+
     #[inline]
     pub fn matches_hand(&self, hand: &HandRec, player: &PlayerHandRec) -> bool {
         self.matches_hand_non_card(hand, player)
@@ -949,6 +954,37 @@ impl CompiledFilter {
     /// (so card-overlay scans can still skip non-matching hands before overlay lookup & event reads).
     #[inline]
     pub fn matches_hand_non_card(&self, hand: &HandRec, player: &PlayerHandRec) -> bool {
+        self.matches_hand_non_card_inner(hand, player, true)
+    }
+
+    /// Pre-overlay check excluding both `only_with_hole_cards` AND `EV_OVERLAY_MUTABLE_HAND_FLAGS`,
+    /// which must be verified post-overlay via [`CompiledFilter::matches_overlay_hand_flags`].
+    #[inline]
+    pub fn matches_hand_pre_overlay(&self, hand: &HandRec, player: &PlayerHandRec) -> bool {
+        self.matches_hand_non_card_inner(hand, player, false)
+    }
+
+    /// Post-overlay check for hand flags that can be added or cleared by `ev_overlay.log`.
+    #[inline]
+    pub fn matches_overlay_hand_flags(&self, flags: u32) -> bool {
+        let req_all = self.hand_flags_all & Self::EV_OVERLAY_MUTABLE_HAND_FLAGS;
+        if req_all != 0 && (flags & req_all) != req_all {
+            return false;
+        }
+        let req_none = self.hand_flags_none & Self::EV_OVERLAY_MUTABLE_HAND_FLAGS;
+        if req_none != 0 && (flags & req_none) != 0 {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    fn matches_hand_non_card_inner(
+        &self,
+        hand: &HandRec,
+        player: &PlayerHandRec,
+        check_mutable_flags: bool,
+    ) -> bool {
         if self.impossible {
             return false;
         }
@@ -1027,10 +1063,17 @@ impl CompiledFilter {
         {
             return false;
         }
-        if self.hand_flags_all != 0 && (hand.flags & self.hand_flags_all) != self.hand_flags_all {
+        let hf_mask = if check_mutable_flags {
+            u32::MAX
+        } else {
+            !Self::EV_OVERLAY_MUTABLE_HAND_FLAGS
+        };
+        let req_all = self.hand_flags_all & hf_mask;
+        if req_all != 0 && (hand.flags & req_all) != req_all {
             return false;
         }
-        if self.hand_flags_none != 0 && (hand.flags & self.hand_flags_none) != 0 {
+        let req_none = self.hand_flags_none & hf_mask;
+        if req_none != 0 && (hand.flags & req_none) != 0 {
             return false;
         }
         if self.br_stage_mask != 0 {

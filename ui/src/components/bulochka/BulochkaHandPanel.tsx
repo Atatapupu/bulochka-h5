@@ -724,7 +724,7 @@ export const BulochkaAskComposer: React.FC<{
           value={followupText}
           onChange={onFollowupChange}
           onSubmit={() => {
-            if (followupText.trim() && !asking && connected) {
+            if (followupText.trim() && !asking && connected && canAsk) {
               onSubmit(lastThreadId, followupText);
             }
           }}
@@ -735,7 +735,7 @@ export const BulochkaAskComposer: React.FC<{
       <button
         type="button"
         className="pd-btn sm gold bul-ask-send-btn"
-        disabled={asking || !followupText.trim() || !connected}
+        disabled={asking || !followupText.trim() || !connected || !canAsk}
         onClick={() => onSubmit(lastThreadId, followupText)}
         title={tr('Отправить уточнение', 'Send follow-up')}
       >
@@ -1365,6 +1365,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   const instanceId = useId();
   const [handState, setHandState] = useState<BulochkaHandStateResponse | null>(null);
   const [loadingState, setLoadingState] = useState(false);
+  const [stateLoadError, setStateLoadError] = useState(false);
   const [evaluating, setEvaluating] = useState(false);
   const [selectedDecIdx, setSelectedDecIdx] = useState<number>(0);
   const [fontPx, setFontPx] = useBulochkaAskFontPx();
@@ -1399,9 +1400,10 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
     setEvaluating(false);
     setAsking(false);
     setHandState(null);
+    setStateLoadError(false);
     setSelectedDecIdx(0);
     onHandStateLoadedRef.current?.(null);
-  }, [hand.hand_uid, cabinetHandId, studyEvalKey, targetPlayerId, aliasId, dbPath]);
+  }, [hand.hand_uid, hand.db_uuid, cabinetHandId, studyEvalKey, targetPlayerId, aliasId, dbPath]);
 
   useEffect(() => {
     return () => {
@@ -1437,20 +1439,27 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
     [hand, evalSeat]
   );
 
+  const boundDbUuid = hand.db_uuid?.trim() || handState?.db_uuid?.trim() || null;
+  const isLocalHand = !(cabinetHandId?.trim()) && !(studyEvalKey?.trim());
+
   const loadHandState = useCallback(
     async (signal?: AbortSignal, silent = false) => {
       const cabId = cabinetHandId?.trim() || null;
       const studyKey = studyEvalKey?.trim() || null;
-      if (!silent) setLoadingState(true);
+      if (!silent) {
+        setLoadingState(true);
+        setStateLoadError(false);
+      }
       try {
         const res = cabId
           ? await api.bulochkaCabinetHandState(cabId, signal)
           : studyKey
             ? await api.bulochkaStudyHandState(studyKey, signal)
-            : await api.bulochkaHandState(hand.hand_uid, targetPlayerId, signal, aliasId);
+            : await api.bulochkaHandState(hand.hand_uid, targetPlayerId, signal, aliasId, hand.db_uuid ?? null);
         if (signal?.aborted) return;
         const normalizedEval = normalizeEvalPayload(res.eval);
         const normalizedRes = { ...res, eval: normalizedEval };
+        setStateLoadError(false);
         setHandState(normalizedRes);
         onHandStateLoaded?.(normalizedRes);
         if (normalizedEval && normalizedEval.decisions.length > 0) {
@@ -1461,15 +1470,18 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
           setSelectedDecIdx(0);
         }
       } catch {
-        if (!signal?.aborted && !silent) {
-          setHandState(null);
-          onHandStateLoaded?.(null);
+        if (!signal?.aborted) {
+          setStateLoadError(true);
+          if (!silent) {
+            setHandState(null);
+            onHandStateLoaded?.(null);
+          }
         }
       } finally {
         if (!signal?.aborted && !silent) setLoadingState(false);
       }
     },
-    [hand.hand_uid, cabinetHandId, studyEvalKey, targetPlayerId, aliasId, onHandStateLoaded]
+    [hand.hand_uid, hand.db_uuid, cabinetHandId, studyEvalKey, targetPlayerId, aliasId, onHandStateLoaded]
   );
 
   const handTarget = useMemo<ActiveBulochkaHandTarget>(() => {
@@ -1480,6 +1492,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
     return {
       src,
       dbPath: dbPath ?? null,
+      dbUuid: boundDbUuid,
       handUid: hand.hand_uid,
       targetPlayerId: targetPlayerId ?? null,
       aliasId: aliasId ?? null,
@@ -1498,6 +1511,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
     };
   }, [
     dbPath,
+    boundDbUuid,
     hand.hand_uid,
     hand.room,
     hand.tournament_title,
@@ -1750,15 +1764,27 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   };
 
   const handleAsk = async (threadId?: string | null, customText?: string) => {
-    const q = (customText ?? question).trim();
+    const rawSubmitted = customText ?? (threadId ? followupText : question);
+    const stateSubmitted = threadId ? followupText : question;
+    const q = rawSubmitted.trim();
     if (threadId && !q) return;
+    const cabId = cabinetHandId?.trim() || null;
+    const studyKey = studyEvalKey?.trim() || null;
+    if (!cabId && !studyKey && (!boundDbUuid || stateLoadError)) {
+      onNotify?.(
+        'bad',
+        tr(
+          'База раздачи изменилась или состояние не загружено — откройте раздачу заново',
+          'Hand database changed or state failed to load — reopen this hand'
+        )
+      );
+      return;
+    }
     const reqUid = hand.hand_uid;
     const curKey = handTargetKey;
     const reqToken = ++askReqRef.current;
     setAsking(true);
     try {
-      const cabId = cabinetHandId?.trim() || null;
-      const studyKey = studyEvalKey?.trim() || null;
       const activeDec = handState?.eval?.decisions[selectedDecIdx];
       const rec = cabId
         ? await api.bulochkaCabinetHandAsk(cabId, {
@@ -1781,6 +1807,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
           : await api.bulochkaAskHand(reqUid, {
               target_player_id: targetPlayerId,
               alias_id: aliasId,
+              expected_db_uuid: boundDbUuid,
               question: q || null,
               model: askModel,
               effort: bulochkaStatus?.ask_effort || 'high',
@@ -1793,8 +1820,15 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
       setHandState((prev) =>
         prev ? { ...prev, asks: [...prev.asks, rec] } : prev
       );
-      if (threadId) setFollowupText('');
-      else setQuestion('');
+      if (threadId) {
+        setFollowupText((prev) =>
+          prev === rawSubmitted || prev === stateSubmitted ? '' : prev
+        );
+      } else {
+        setQuestion((prev) =>
+          prev === rawSubmitted || prev === stateSubmitted ? '' : prev
+        );
+      }
       onNotify?.('info', tr('Вопрос отправлен Булочке — ответ придёт сюда автоматически', 'Sent to Bulochka — answer will appear here'));
     } catch (err: unknown) {
       if (askReqRef.current === reqToken && activeHandUidRef.current === reqUid && activeTargetKeyRef.current === curKey) {
@@ -2245,6 +2279,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
                 void detachBulochkaAskToWindow({
                   src: handTarget.src,
                   dbPath: handTarget.dbPath,
+                  dbUuid: handTarget.dbUuid,
                   handUid: handTarget.handUid,
                   targetPlayerId: handTarget.targetPlayerId,
                   aliasId: handTarget.aliasId,
@@ -2358,7 +2393,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
           onFollowupChange={setFollowupText}
           asking={asking}
           connected={connected}
-          canAsk={!loadingState && (elig == null || elig.can_ask)}
+          canAsk={!loadingState && !stateLoadError && (!isLocalHand || Boolean(boundDbUuid)) && (elig == null || elig.can_ask)}
           creditsCost={selectedModelObj.credits}
           onSubmit={(tid, text) => void handleAsk(tid, text)}
           maxHeightPx={150}
@@ -2409,6 +2444,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
                         void detachBulochkaAskToWindow({
                           src: handTarget.src,
                           dbPath: handTarget.dbPath,
+                          dbUuid: handTarget.dbUuid,
                           handUid: handTarget.handUid,
                           targetPlayerId: handTarget.targetPlayerId,
                           aliasId: handTarget.aliasId,
@@ -2463,7 +2499,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
                     onFollowupChange={setFollowupText}
                     asking={asking}
                     connected={connected}
-                    canAsk={!loadingState && (elig == null || elig.can_ask)}
+                    canAsk={!loadingState && !stateLoadError && (!isLocalHand || Boolean(boundDbUuid)) && (elig == null || elig.can_ask)}
                     creditsCost={selectedModelObj.credits}
                     onSubmit={(tid, text) => void handleAsk(tid, text)}
                     maxHeightPx={190}

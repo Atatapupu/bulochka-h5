@@ -399,6 +399,22 @@ fn additive_buyin(parts: &[i64], currency: Currency) -> AmountParse {
     })
 }
 
+fn detect_uniform_symbol_currency(parts: &[&str]) -> std::result::Result<Option<Currency>, ()> {
+    let mut found: Option<Currency> = None;
+    for p in parts {
+        if let Some(c) = detect_symbol_currency(p) {
+            if let Some(prev) = found {
+                if c != prev {
+                    return Err(());
+                }
+            } else {
+                found = Some(c);
+            }
+        }
+    }
+    Ok(found)
+}
+
 fn parse_additive_sequence(
     toks: &[&str],
     default_cur: Currency,
@@ -439,7 +455,9 @@ fn parse_additive_sequence(
             if !has_cur && !allow_bare_numbers {
                 continue;
             }
-            let sym = parts_str.iter().find_map(|p| detect_symbol_currency(p));
+            let Ok(sym) = detect_uniform_symbol_currency(&parts_str) else {
+                return AmountParse::Unsupported;
+            };
             let cur = resolve_buyin_currency(iso, sym, default_cur);
             let currency = if cur == Currency::Chips && default_cur == Currency::Chips && has_cur {
                 Currency::Usd
@@ -478,7 +496,9 @@ fn parse_additive_sequence(
                         i += 1;
                         continue;
                     }
-                    let sym = parts_str.iter().find_map(|p| detect_symbol_currency(p));
+                    let Ok(sym) = detect_uniform_symbol_currency(&parts_str) else {
+                        return AmountParse::Unsupported;
+                    };
                     let cur = resolve_buyin_currency(iso, sym, default_cur);
                     return additive_buyin(&parsed, cur);
                 }

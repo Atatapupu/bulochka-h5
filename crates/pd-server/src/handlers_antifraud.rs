@@ -15,6 +15,7 @@ use pd_antifraud::{
 use pd_model::Room;
 use pd_storage::{normalize_folder_path, PlayerSummaryQuery};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -695,6 +696,10 @@ pub struct AntiFraudRosterRowDto {
 pub struct RunAntiFraudResponse {
     pub profile_id: String,
     pub profile_name: String,
+    pub effective_rooms: Vec<String>,
+    pub profile_room_tag: Option<String>,
+    pub profile_sha256: String,
+    pub profile_json: serde_json::Value,
     pub run_ms: f64,
     pub evaluated_players: usize,
     pub flagged_for_review: usize,
@@ -864,6 +869,7 @@ pub async fn run_antifraud(
         let reg = antifraud_registry();
         let compiled = validate_profile_against_registry(&profile, &reg)?;
         let qf = build_query_filter(req.filter.as_ref())?;
+        let effective_rooms: Vec<String> = qf.rooms.iter().map(|r| r.as_str().to_string()).collect();
         let is_unfiltered = qf.is_unfiltered_for_summary();
         let opts = RunProfileOptions {
             min_hands: req.min_hands,
@@ -879,6 +885,7 @@ pub async fn run_antifraud(
         }
         let is_cancelled = || client_cancelled.load(Ordering::Relaxed);
         let report = run_profile_cancellable(&db, &profile, Some(&reg), &opts, &is_cancelled)?;
+        let effective_min_hands = report.min_hands;
 
         let hand_counts_f: Vec<f64> = report.rows.iter().map(|r| r.hands as f64).collect();
         let hand_sum = HonestSummary::from_slice(&hand_counts_f);
@@ -899,6 +906,7 @@ pub async fn run_antifraud(
         };
 
         let use_point_lookup = filtered_qs_map.is_none()
+            && !db.is_summary_dirty()
             && report.rows.len() <= 2_000
             && db.count_player_summaries().unwrap_or(0) > 0;
         let quick_map = if filtered_qs_map.is_some() || use_point_lookup {
@@ -997,11 +1005,18 @@ pub async fn run_antifraud(
         let evaluated_players = roster.len();
         let flagged_for_review = roster.iter().filter(|r| r.needs_review).count();
         let profile_name = friendly_profile_name(&report.profile_id, &report.profile_label);
+        let profile_canonical_json = serde_json::to_string(&profile).unwrap_or_default();
+        let profile_sha256 = format!("{:x}", Sha256::digest(profile_canonical_json.as_bytes()));
+        let profile_json = serde_json::to_value(&profile).unwrap_or(serde_json::Value::Null);
         let run_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let mut resp = RunAntiFraudResponse {
             profile_id: report.profile_id,
             profile_name,
+            effective_rooms: effective_rooms.clone(),
+            profile_room_tag: profile.room.clone(),
+            profile_sha256: profile_sha256.clone(),
+            profile_json: profile_json.clone(),
             run_ms,
             evaluated_players,
             flagged_for_review,
@@ -1030,8 +1045,7 @@ pub async fn run_antifraud(
                 .unwrap_or_else(|| {
                     format!(
                         "Скрининг · {} (≥{} рук)",
-                        resp.profile_name,
-                        req.min_hands.unwrap_or(0)
+                        resp.profile_name, effective_min_hands
                     )
                 });
             let target_folder = normalize_folder_path(req.folder.as_deref().unwrap_or(""));
@@ -1039,7 +1053,12 @@ pub async fn run_antifraud(
                 "profile_id": resp.profile_id,
                 "profile_name": resp.profile_name,
                 "profile_path": req.profile_path,
-                "min_hands": req.min_hands,
+                "min_hands": effective_min_hands,
+                "requested_min_hands": req.min_hands,
+                "effective_rooms": effective_rooms,
+                "profile_room_tag": profile.room,
+                "profile_sha256": profile_sha256,
+                "profile_json": profile_json,
                 "filter": req.filter,
                 "evaluated_players": resp.evaluated_players,
                 "flagged_for_review": resp.flagged_for_review,
@@ -1764,6 +1783,7 @@ pub struct PlayerMarkDto {
     pub mark: String,
     pub note: String,
     pub updated_at: i64,
+    pub allow_ci_fallback: bool,
 }
 
 #[derive(Serialize)]
@@ -1785,18 +1805,36 @@ pub async fn list_marks(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        Ok(db
-            .list_player_marks(room_opt)?
-            .into_iter()
-            .map(|m| PlayerMarkDto {
+        let raw_marks = db.list_player_marks(room_opt)?;
+        let mut mark_ci_counts: HashMap<(u8, String), usize> = HashMap::with_capacity(raw_marks.len());
+        for m in &raw_marks {
+            if m.player_name.is_ascii() {
+                let k = (m.room_id, m.player_name.to_ascii_lowercase());
+                *mark_ci_counts.entry(k).or_insert(0) += 1;
+            }
+        }
+        let mut out = Vec::with_capacity(raw_marks.len());
+        for m in raw_marks {
+            let allow_ci_fallback = if m.player_name.is_ascii() {
+                let mark_cnt = mark_ci_counts
+                    .get(&(m.room_id, m.player_name.to_ascii_lowercase()))
+                    .copied()
+                    .unwrap_or(0);
+                mark_cnt <= 1 && db.player_mark_ci_fallback_allowed(m.room_id, &m.player_name)?
+            } else {
+                false
+            };
+            out.push(PlayerMarkDto {
                 room: Room::from_u8(m.room_id).as_str().to_string(),
                 room_id: m.room_id,
                 player_name: m.player_name,
                 mark: m.mark,
                 note: m.note,
                 updated_at: m.updated_at,
-            })
-            .collect())
+                allow_ci_fallback,
+            });
+        }
+        Ok(out)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1844,6 +1882,17 @@ pub async fn upsert_mark(
             }))
         } else {
             let rec = db.upsert_player_mark(room, &player_name, &mark, &note)?;
+            let allow_ci_fallback = if rec.player_name.is_ascii() {
+                let target_lower = rec.player_name.to_ascii_lowercase();
+                let mark_cnt = db
+                    .list_player_marks(Some(room))?
+                    .into_iter()
+                    .filter(|m| m.player_name.is_ascii() && m.player_name.to_ascii_lowercase() == target_lower)
+                    .count();
+                mark_cnt <= 1 && db.player_mark_ci_fallback_allowed(rec.room_id, &rec.player_name)?
+            } else {
+                false
+            };
             Ok(serde_json::to_value(PlayerMarkDto {
                 room: Room::from_u8(rec.room_id).as_str().to_string(),
                 room_id: rec.room_id,
@@ -1851,6 +1900,7 @@ pub async fn upsert_mark(
                 mark: rec.mark,
                 note: rec.note,
                 updated_at: rec.updated_at,
+                allow_ci_fallback,
             })?)
         }
     })

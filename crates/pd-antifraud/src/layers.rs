@@ -1338,16 +1338,13 @@ where
     // Validate SQLite player/room table before enumerating candidates.
     db.warm_player_rooms_lookup()?;
 
-    // Load all human marks once
-    let marks_list = db.list_player_marks(opts.room_filter)?;
-    let mut marks_map: HashMap<(u8, String), (String, String)> =
-        HashMap::with_capacity(marks_list.len());
-    for m in marks_list {
-        marks_map.insert((m.room_id, m.player_name.to_lowercase()), (m.mark, m.note));
-    }
-
     // Gather candidate players (total DB hands acts strictly as an upper bound pre-filter for `min_hands`)
     let all_players = crate::list_all_players_paginated(db, opts.room_filter)?;
+
+    // Load all human marks once (exact-first + unambiguous case-insensitive per room)
+    let marks_list = db.list_player_marks(opts.room_filter)?;
+    let marks_map = crate::PlayerMarkLookup::from_records_with_players(marks_list, &all_players);
+
     let filter_set: Option<HashSet<u64>> = opts
         .player_ids
         .as_ref()
@@ -1481,7 +1478,7 @@ where
             }
         }
 
-        let mark_entry = marks_map.get(&(p.room_id, p.name.to_lowercase()));
+        let mark_entry = marks_map.get(p.room_id, &p.name);
         rows.push(PlayerLayerVerdict {
             player_id: p.player_id,
             player_name: p.name,
@@ -1498,9 +1495,9 @@ where
             evidence_stat: evidence_stat_used,
             evidence_hand_set,
             evidence_note,
-            human_mark: mark_entry.map(|(m, _)| m.clone()),
+            human_mark: mark_entry.map(|(m, _)| m.to_string()),
             human_note: mark_entry
-                .map(|(_, n)| n.clone())
+                .map(|(_, n)| n.to_string())
                 .filter(|n| !n.is_empty()),
         });
     }

@@ -570,7 +570,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           .listResearch({ kind: 'subjects_compare', limit: 1 })
           .then((listRes) => {
             if (cancelled || userStartedRunRef.current || listRes.runs.length === 0) return;
-            return api.getResearchRun(listRes.runs[0].run_id).then((detail) => {
+            return api.getResearchRun(listRes.runs[0].run_id, listRes.current_db_uuid).then((detail) => {
               if (cancelled || userStartedRunRef.current) return;
               hydrateFromRun(detail);
             });

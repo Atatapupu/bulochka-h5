@@ -39,6 +39,19 @@ fn checked_sqlite_player_id(col: usize, raw: i64) -> rusqlite::Result<u64> {
 }
 
 pub const SETTING_SUMMARY_MANIFEST_GEN: &str = "summary_manifest_generation";
+pub const SETTING_EV_OVERLAY_COMMITTED: &str = "ev_overlay_committed_for_gen";
+pub(crate) const SETTING_SUMMARY_DIRTY: &str = "player_summary_dirty";
+pub(crate) const SETTING_UPLOAD_COMMIT_SEQ: &str = "last_applied_upload_commit_seq";
+
+/// Extended per-hand fee/splash/cashout/declared-net split persisted only when needed beyond compact `HandRec`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HandAccountingExt {
+    pub splash_fee_units: pd_model::Units,
+    pub splash_dropped_units: pd_model::Units,
+    pub jackpot_units: pd_model::Units,
+    pub cashout_fee_units: pd_model::Units,
+    pub declared_net_layers: Vec<pd_model::Units>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PlayerInfo {
@@ -608,6 +621,7 @@ pub struct MetaStore {
     has_hand_bookmarks_folder_col: bool,
     has_hand_bookmarks_dedup_col: bool,
     has_tournament_summaries_table: bool,
+    has_hand_accounting_ext_table: bool,
     has_name_nocase_idx: bool,
     cached_player_summary_count: Mutex<Option<u64>>,
 }
@@ -807,6 +821,14 @@ impl MetaStore {
             )
             .optional()?
             .is_some();
+        let has_hand_accounting_ext_table = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='hand_accounting_ext'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some();
         let has_name_nocase_idx = conn
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_players_name_nocase' LIMIT 1",
@@ -829,6 +851,7 @@ impl MetaStore {
             has_hand_bookmarks_folder_col,
             has_hand_bookmarks_dedup_col,
             has_tournament_summaries_table,
+            has_hand_accounting_ext_table,
             has_name_nocase_idx,
             cached_player_summary_count: Mutex::new(None),
         })
@@ -1031,13 +1054,14 @@ impl MetaStore {
         Ok(())
     }
 
-    /// Atomically stage SQLite upload/quarantine updates, run `publish_manifest` BEFORE committing
-    /// SQLite, and abort SQLite cleanly if manifest publication fails.
+    /// Atomically stage SQLite upload/quarantine updates (plus durable `upload_commit_seq`),
+    /// run `publish_manifest` BEFORE committing SQLite, and abort SQLite cleanly if manifest publication fails.
     pub(crate) fn commit_upload_chunk_and_publish<F>(
         &mut self,
         upload: &UploadRecord,
         quarantined: &[(String, String, QuarantineReason)],
         existing_q_count: u64,
+        upload_commit_seq: Option<u64>,
         publish_manifest: F,
     ) -> Result<()>
     where
@@ -1046,7 +1070,181 @@ impl MetaStore {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         Self::apply_upload_chunk_tx(&tx, upload, quarantined, existing_q_count)?;
+        if let Some(seq) = upload_commit_seq {
+            if self.has_db_settings_table {
+                self.write_db_setting_conn(&tx, SETTING_UPLOAD_COMMIT_SEQ, &seq.to_string())?;
+            }
+        }
         publish_manifest()?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn get_last_applied_upload_commit_seq(&self) -> Result<u64> {
+        if !self.has_db_settings_table {
+            return Ok(0);
+        }
+        match self.get_db_setting(SETTING_UPLOAD_COMMIT_SEQ)? {
+            Some(raw) => raw.trim().parse::<u64>().map_err(|_| StorageError::Corrupt {
+                path: std::path::PathBuf::from("meta.sqlite"),
+                detail: format!("malformed {} setting: {:?}", SETTING_UPLOAD_COMMIT_SEQ, raw),
+            }),
+            None => Ok(0),
+        }
+    }
+
+    /// Idempotently replay an upload chunk commit whose manifest was durably published before
+    /// SQLite committed its transaction (`seq > SETTING_UPLOAD_COMMIT_SEQ`).
+    pub(crate) fn reconcile_pending_upload_commit(
+        &mut self,
+        upload: &UploadRecord,
+        quarantined_rows: &[(String, String, String)],
+        existing_q_count: u64,
+        seq: u64,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if self.has_db_settings_table {
+            if let Some(raw) = self.read_db_setting_conn(&tx, SETTING_UPLOAD_COMMIT_SEQ)? {
+                let cur = raw.trim().parse::<u64>().map_err(|_| StorageError::Corrupt {
+                    path: std::path::PathBuf::from("meta.sqlite"),
+                    detail: format!("malformed {} setting: {:?}", SETTING_UPLOAD_COMMIT_SEQ, raw),
+                })?;
+                if cur >= seq {
+                    return Ok(false);
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO uploads (
+                upload_id, created_at, source_path, rooms_json,
+                hands_parsed, hands_inserted, hands_deduped, cards_merged,
+                hands_quarantined, tombstoned
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)
+            ON CONFLICT(upload_id) DO UPDATE SET
+                rooms_json        = excluded.rooms_json,
+                hands_parsed      = excluded.hands_parsed,
+                hands_inserted    = excluded.hands_inserted,
+                hands_deduped     = excluded.hands_deduped,
+                cards_merged      = excluded.cards_merged,
+                hands_quarantined = excluded.hands_quarantined",
+            params![
+                upload.upload_id as i64,
+                upload.created_at,
+                upload.source_path,
+                upload.rooms_json,
+                upload.hands_parsed as i64,
+                upload.hands_inserted as i64,
+                upload.hands_deduped as i64,
+                upload.cards_merged as i64,
+                upload.hands_quarantined as i64,
+            ],
+        )?;
+        if !quarantined_rows.is_empty() {
+            let mut q_stmt = tx.prepare_cached(
+                "INSERT INTO quarantine_log (
+                    upload_id, source_path, room_hint, reason, raw_snippet, created_at, fingerprint
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for (idx, (room_hint, reason_str, raw_snippet)) in quarantined_rows.iter().enumerate() {
+                let fp = quarantine_fingerprint(room_hint, reason_str, raw_snippet) as i64;
+                let compact_snippet: String = if existing_q_count + (idx as u64) < 500 {
+                    compact_quarantine_preview(raw_snippet, 2048)
+                } else {
+                    compact_quarantine_header(raw_snippet, 180)
+                };
+                q_stmt.execute(params![
+                    upload.upload_id as i64,
+                    upload.source_path,
+                    room_hint,
+                    reason_str,
+                    compact_snippet,
+                    upload.created_at,
+                    fp,
+                ])?;
+            }
+        }
+        if self.has_db_settings_table {
+            self.write_db_setting_conn(&tx, SETTING_UPLOAD_COMMIT_SEQ, &seq.to_string())?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub(crate) fn has_any_hand_accounting_ext(&self) -> Result<bool> {
+        if !self.has_hand_accounting_ext_table {
+            return Ok(false);
+        }
+        let conn = self.conn();
+        let exists = conn
+            .query_row("SELECT 1 FROM hand_accounting_ext LIMIT 1", [], |r| r.get::<_, i64>(0))
+            .optional()?
+            .is_some();
+        Ok(exists)
+    }
+
+    pub(crate) fn load_hand_accounting_ext(
+        &self,
+        hand_uids: &[u64],
+    ) -> Result<HashMap<u64, HandAccountingExt>> {
+        let mut out = HashMap::new();
+        if hand_uids.is_empty() || !self.has_hand_accounting_ext_table {
+            return Ok(out);
+        }
+        let conn = self.conn();
+        for chunk in hand_uids.chunks(500) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT hand_uid, splash_fee_units, splash_dropped_units, jackpot_units, cashout_fee_units
+                 FROM hand_accounting_ext WHERE hand_uid IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&uid| rusqlite::types::Value::Integer(uid as i64))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |r| {
+                let uid_i: i64 = r.get(0)?;
+                Ok((
+                    uid_i as u64,
+                    HandAccountingExt {
+                        splash_fee_units: r.get(1)?,
+                        splash_dropped_units: r.get(2)?,
+                        jackpot_units: r.get(3)?,
+                        cashout_fee_units: r.get(4)?,
+                        declared_net_layers: Vec::new(),
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (uid, ext) = row?;
+                out.insert(uid, ext);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn delete_hand_accounting_ext_for_uploads(&mut self, upload_ids: &[u32]) -> Result<()> {
+        if upload_ids.is_empty() || !self.has_hand_accounting_ext_table {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for chunk in upload_ids.chunks(500) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!("DELETE FROM hand_accounting_ext WHERE upload_id IN ({placeholders})");
+            let params_vec: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&id| rusqlite::types::Value::Integer(id as i64))
+                .collect();
+            tx.execute(&sql, rusqlite::params_from_iter(params_vec))?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1066,7 +1264,10 @@ impl MetaStore {
         Self::apply_upload_chunk_tx(&tx, upload, quarantined, existing_q_count)?;
 
         if !summary_deltas.is_empty() {
-            apply_summary_deltas_tx(&tx, summary_deltas)?;
+            let unapplied = apply_summary_deltas_tx(&tx, summary_deltas)?;
+            if !unapplied.is_empty() && self.has_db_settings_table {
+                self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
+            }
         }
 
         tx.commit()?;
@@ -1233,23 +1434,58 @@ impl MetaStore {
     pub(crate) fn rollback_upload_with_summary(
         &mut self,
         upload_id: u32,
-        deltas: &[(u64, PlayerSummaryDelta)],
+        hand_deltas: &[(u64, PlayerSummaryDelta)],
     ) -> Result<bool> {
+        self.rollback_upload_with_summary_and_ev_count(upload_id, hand_deltas, &[], None)
+            .map(|(changed, _)| changed)
+    }
+
+    /// Update liveness, player summary deltas (separating rolled-back hand deltas from surviving-hand
+    /// card-overlay EV adjustments and minimum surviving hand membership counts), and optional
+    /// `(manifest_generation, ev_overlay_count)` in a single SQLite WAL transaction.
+    /// Returns `(upload_was_changed, had_unapplied_deltas)`.
+    pub(crate) fn rollback_upload_with_summary_and_ev_count(
+        &mut self,
+        upload_id: u32,
+        hand_deltas: &[(u64, PlayerSummaryDelta)],
+        surviving_ev_checks: &[(u64, PlayerSummaryDelta, u64)],
+        ev_committed_for_gen: Option<(u64, u64)>,
+    ) -> Result<(bool, bool)> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let changed = tx.execute(
             "UPDATE uploads SET tombstoned = 1 WHERE upload_id = ?1 AND tombstoned = 0",
             params![upload_id as i64],
         )?;
-        if changed > 0 && !deltas.is_empty() {
-            apply_summary_deltas_tx(&tx, deltas)?;
+        let mut had_unapplied = false;
+        if changed > 0 {
+            if !hand_deltas.is_empty() {
+                let unapplied = apply_summary_deltas_tx(&tx, hand_deltas)?;
+                had_unapplied |= !unapplied.is_empty();
+            }
+            if !surviving_ev_checks.is_empty() {
+                let unapplied = apply_ev_adjustments_with_min_hands_tx(&tx, surviving_ev_checks)?;
+                had_unapplied |= !unapplied.is_empty();
+            }
+            if had_unapplied && self.has_db_settings_table {
+                self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
+            }
+            if let Some((manifest_gen, ev_cnt)) = ev_committed_for_gen {
+                if self.has_db_settings_table {
+                    self.write_db_setting_conn(
+                        &tx,
+                        SETTING_EV_OVERLAY_COMMITTED,
+                        &format!("{manifest_gen}:{ev_cnt}"),
+                    )?;
+                }
+            }
         }
         tx.commit()?;
         drop(conn);
-        if changed > 0 && !deltas.is_empty() {
+        if changed > 0 && (!hand_deltas.is_empty() || !surviving_ev_checks.is_empty()) {
             self.invalidate_player_summary_count();
         }
-        Ok(changed > 0)
+        Ok((changed > 0, had_unapplied))
     }
 
     pub fn list_uploads(&self) -> Result<Vec<UploadRecord>> {
@@ -2146,6 +2382,20 @@ impl MetaStore {
             }
         }
         Ok(out)
+    }
+
+    pub fn player_mark_ci_fallback_allowed(&self, room_id: u8, name: &str) -> Result<bool> {
+        if !name.is_ascii() {
+            return Ok(false);
+        }
+        let conn = self.conn();
+        let (ci_count, exact_exists): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(CASE WHEN name = ?1 THEN 1 ELSE 0 END), 0)
+             FROM players WHERE name = ?1 COLLATE NOCASE AND room_id = ?2",
+            params![name, room_id as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(exact_exists == 0 && ci_count <= 1)
     }
 
     pub fn get_player_marks_for_players(
@@ -3150,6 +3400,111 @@ impl MetaStore {
         self.write_db_setting_conn(tx, SETTING_SUMMARY_MANIFEST_GEN, &generation.to_string())
     }
 
+    pub(crate) fn parse_ev_overlay_committed_setting(
+        raw: &str,
+        path: &Path,
+    ) -> Result<(u64, u64)> {
+        let trimmed = raw.trim();
+        let mut it = trimmed.split(':');
+        let (Some(g_str), Some(c_str), None) = (it.next(), it.next(), it.next()) else {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!("malformed {} setting: {:?}", SETTING_EV_OVERLAY_COMMITTED, raw),
+            });
+        };
+        let Ok(manifest_gen) = g_str.parse::<u64>() else {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!("malformed {} setting: {:?}", SETTING_EV_OVERLAY_COMMITTED, raw),
+            });
+        };
+        let Ok(cnt) = c_str.parse::<u64>() else {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!("malformed {} setting: {:?}", SETTING_EV_OVERLAY_COMMITTED, raw),
+            });
+        };
+        Ok((manifest_gen, cnt))
+    }
+
+    pub fn get_ev_overlay_committed_for_gen(&self) -> Result<Option<(u64, u64)>> {
+        let Some(raw) = self.get_db_setting(SETTING_EV_OVERLAY_COMMITTED)? else {
+            return Ok(None);
+        };
+        Self::parse_ev_overlay_committed_setting(&raw, Path::new("meta.sqlite")).map(Some)
+    }
+
+    pub(crate) fn get_summary_dirty_flag(&self) -> Result<bool> {
+        if !self.has_db_settings_table {
+            return Ok(false);
+        }
+        Ok(self
+            .get_db_setting(SETTING_SUMMARY_DIRTY)?
+            .is_some_and(|v| v.trim() == "1"))
+    }
+
+    pub(crate) fn set_summary_dirty_flag(&mut self, dirty: bool) -> Result<()> {
+        if !self.has_db_settings_table {
+            return Ok(());
+        }
+        if dirty {
+            self.set_db_setting(SETTING_SUMMARY_DIRTY, "1")
+        } else {
+            let conn = self.conn();
+            conn.execute(
+                "DELETE FROM db_settings WHERE key = ?1",
+                params![SETTING_SUMMARY_DIRTY],
+            )?;
+            Ok(())
+        }
+    }
+
+    pub(crate) fn set_ev_overlay_committed_for_gen(&self, manifest_gen: u64, cnt: u64) -> Result<()> {
+        if !self.has_db_settings_table {
+            return Ok(());
+        }
+        self.set_db_setting(SETTING_EV_OVERLAY_COMMITTED, &format!("{manifest_gen}:{cnt}"))
+    }
+
+    /// Atomically commit EV-backfill summary deltas (checking surviving hand counts), any unapplied-summary
+    /// dirty latch, and `SETTING_EV_OVERLAY_COMMITTED` in a single SQLite WAL transaction.
+    /// Returns `true` when any surviving EV check failed to match a `player_summary` row with `>= min_hands`.
+    pub(crate) fn apply_summary_deltas_and_ev_count(
+        &mut self,
+        ev_checks: &[(u64, PlayerSummaryDelta, u64)],
+        manifest_gen: u64,
+        ev_committed_cnt: u64,
+        mark_summary_dirty: bool,
+    ) -> Result<bool> {
+        if ev_checks.is_empty() && !mark_summary_dirty && !self.has_db_settings_table {
+            return Ok(false);
+        }
+        let mut had_unapplied = false;
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            if !ev_checks.is_empty() {
+                let unapplied = apply_ev_adjustments_with_min_hands_tx(&tx, ev_checks)?;
+                had_unapplied = !unapplied.is_empty();
+            }
+            if self.has_db_settings_table {
+                if mark_summary_dirty || had_unapplied {
+                    self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
+                }
+                self.write_db_setting_conn(
+                    &tx,
+                    SETTING_EV_OVERLAY_COMMITTED,
+                    &format!("{manifest_gen}:{ev_committed_cnt}"),
+                )?;
+            }
+            tx.commit()?;
+        }
+        if !ev_checks.is_empty() {
+            self.invalidate_player_summary_count();
+        }
+        Ok(had_unapplied)
+    }
+
     fn list_db_folders_for(
         &self,
         setting_key: &str,
@@ -3565,21 +3920,28 @@ impl MetaStore {
 
     /// Apply signed deltas (positive for ingest, negative for rollback) to `player_summary` in one WAL transaction,
     /// optionally recording `manifest_gen` atomically in `db_settings`.
-    pub fn apply_player_summary_deltas_with_gen(
+    /// Returns any EV/net-only (`hands == 0`) deltas whose `player_id` does not yet exist in SQLite
+    /// (for example because an earlier concurrent chunk/upload holds `hands > 0` in RAM).
+    pub fn apply_player_summary_deltas_with_gen_returning_unapplied(
         &mut self,
         deltas: &[(u64, PlayerSummaryDelta)],
         manifest_gen: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(u64, PlayerSummaryDelta)>> {
         if deltas.is_empty() && manifest_gen.is_none() {
-            return Ok(());
+            return Ok(Vec::new());
         }
+        let mut unapplied = Vec::new();
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
             if !deltas.is_empty() {
-                apply_summary_deltas_tx(&tx, deltas)?;
+                unapplied = apply_summary_deltas_tx(&tx, deltas)?;
             }
-            if let Some(g) = manifest_gen {
+            if !unapplied.is_empty() {
+                if manifest_gen.is_some() && self.has_db_settings_table {
+                    self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
+                }
+            } else if let Some(g) = manifest_gen {
                 self.write_summary_generation_tx(&tx, g)?;
             }
             tx.commit()?;
@@ -3587,6 +3949,58 @@ impl MetaStore {
         if !deltas.is_empty() {
             self.invalidate_player_summary_count();
         }
+        Ok(unapplied)
+    }
+
+    /// Apply pre-existing-hand EV adjustments (checking existing `player_summary.hands >= min_hands`
+    /// BEFORE inserting newly ingested hands in the same chunk!) and new-hand deltas atomically.
+    /// Returns `(player_id, delta, deficit_hands)` for any pre-existing EV adjustment whose SQLite
+    /// `hands < min_hands`.
+    pub(crate) fn apply_ingest_summary_deltas_with_gen_returning_unapplied(
+        &mut self,
+        ev_checks: &[(u64, PlayerSummaryDelta, u64)],
+        hand_deltas: &[(u64, PlayerSummaryDelta)],
+        manifest_gen: Option<u64>,
+    ) -> Result<Vec<(u64, PlayerSummaryDelta, u64)>> {
+        if ev_checks.is_empty() && hand_deltas.is_empty() && manifest_gen.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut unapplied = Vec::new();
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            if !ev_checks.is_empty() {
+                unapplied = apply_ev_adjustments_with_min_hands_tx(&tx, ev_checks)?;
+            }
+            if !hand_deltas.is_empty() {
+                let extra = apply_summary_deltas_tx(&tx, hand_deltas)?;
+                for (pid, d) in extra {
+                    unapplied.push((pid, d, 1));
+                }
+            }
+            if !unapplied.is_empty() {
+                if manifest_gen.is_some() && self.has_db_settings_table {
+                    self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
+                }
+            } else if let Some(g) = manifest_gen {
+                self.write_summary_generation_tx(&tx, g)?;
+            }
+            tx.commit()?;
+        }
+        if !ev_checks.is_empty() || !hand_deltas.is_empty() {
+            self.invalidate_player_summary_count();
+        }
+        Ok(unapplied)
+    }
+
+    /// Apply signed deltas (positive for ingest, negative for rollback) to `player_summary` in one WAL transaction,
+    /// optionally recording `manifest_gen` atomically in `db_settings`.
+    pub fn apply_player_summary_deltas_with_gen(
+        &mut self,
+        deltas: &[(u64, PlayerSummaryDelta)],
+        manifest_gen: Option<u64>,
+    ) -> Result<()> {
+        let _ = self.apply_player_summary_deltas_with_gen_returning_unapplied(deltas, manifest_gen)?;
         Ok(())
     }
 
@@ -3642,6 +4056,12 @@ impl MetaStore {
             }
             if let Some(g) = manifest_gen {
                 self.write_summary_generation_tx(&tx, g)?;
+            }
+            if self.has_db_settings_table {
+                tx.execute(
+                    "DELETE FROM db_settings WHERE key = ?1",
+                    params![SETTING_SUMMARY_DIRTY],
+                )?;
             }
             tx.commit()?;
         }
@@ -3944,7 +4364,7 @@ impl MetaStore {
 fn apply_summary_deltas_tx(
     tx: &rusqlite::Transaction<'_>,
     deltas: &[(u64, PlayerSummaryDelta)],
-) -> Result<()> {
+) -> Result<Vec<(u64, PlayerSummaryDelta)>> {
     // Sort by primary key `player_id` so SQLite B-tree updates hit leaf pages sequentially!
     let mut sorted: Vec<(u64, PlayerSummaryDelta)> = deltas.to_vec();
     sorted.sort_unstable_by_key(|(pid, _)| *pid);
@@ -3972,12 +4392,39 @@ fn apply_summary_deltas_tx(
                                    THEN 0.0
                                    ELSE player_summary.ev_bb_sum + excluded.ev_bb_sum END",
     )?;
+    let mut ev_only_stmt = tx.prepare_cached(
+        "UPDATE player_summary
+         SET net_bb_sum = net_bb_sum + ?2,
+             ev_bb_sum  = ev_bb_sum  + ?3
+         WHERE player_id = ?1 AND hands > 0",
+    )?;
+    let mut check_hands_stmt = tx.prepare_cached("SELECT hands FROM player_summary WHERE player_id = ?1")?;
     let mut had_negative = false;
+    let mut unapplied_ev_only = Vec::new();
     for (pid, d) in &sorted {
         if d.hands == 0 {
+            if d.net_bb_sum != 0.0 || d.ev_bb_sum != 0.0 {
+                let updated = ev_only_stmt.execute(params![*pid as i64, d.net_bb_sum, d.ev_bb_sum])?;
+                if updated == 0 {
+                    unapplied_ev_only.push((*pid, *d));
+                }
+            }
             continue;
         }
         if d.hands < 0 {
+            let existing_hands: Option<i64> = check_hands_stmt
+                .query_row(params![*pid as i64], |r| r.get(0))
+                .optional()?;
+            match existing_hands {
+                None => {
+                    unapplied_ev_only.push((*pid, *d));
+                    continue;
+                }
+                Some(cur) if cur < -d.hands => {
+                    unapplied_ev_only.push((*pid, *d));
+                }
+                Some(_) => {}
+            }
             had_negative = true;
         }
         upsert_stmt.execute(params![
@@ -3999,7 +4446,43 @@ fn apply_summary_deltas_tx(
     if had_negative {
         tx.execute("DELETE FROM player_summary WHERE hands <= 0", [])?;
     }
-    Ok(())
+    Ok(unapplied_ev_only)
+}
+
+fn apply_ev_adjustments_with_min_hands_tx(
+    tx: &rusqlite::Transaction<'_>,
+    ev_checks: &[(u64, PlayerSummaryDelta, u64)],
+) -> Result<Vec<(u64, PlayerSummaryDelta, u64)>> {
+    let mut sorted: Vec<(u64, PlayerSummaryDelta, u64)> = ev_checks.to_vec();
+    sorted.sort_unstable_by_key(|(pid, _, _)| *pid);
+    let mut check_hands_stmt =
+        tx.prepare_cached("SELECT hands FROM player_summary WHERE player_id = ?1")?;
+    let mut ev_only_stmt = tx.prepare_cached(
+        "UPDATE player_summary
+         SET net_bb_sum = net_bb_sum + ?2,
+             ev_bb_sum  = ev_bb_sum  + ?3
+         WHERE player_id = ?1 AND hands > 0",
+    )?;
+    let mut unapplied = Vec::new();
+    for (pid, d, min_hands) in sorted {
+        let req_hands = min_hands.max(1) as i64;
+        let existing_hands: Option<i64> = check_hands_stmt
+            .query_row(params![pid as i64], |r| r.get(0))
+            .optional()?;
+        let cur_hands = existing_hands.unwrap_or(0).max(0);
+        if cur_hands < req_hands {
+            let deficit = (req_hands - cur_hands) as u64;
+            unapplied.push((pid, d, deficit));
+            continue;
+        }
+        if d.net_bb_sum != 0.0 || d.ev_bb_sum != 0.0 {
+            let updated = ev_only_stmt.execute(params![pid as i64, d.net_bb_sum, d.ev_bb_sum])?;
+            if updated == 0 {
+                unapplied.push((pid, d, req_hands as u64));
+            }
+        }
+    }
+    Ok(unapplied)
 }
 
 fn extract_id_token(after_hash: &str) -> &str {

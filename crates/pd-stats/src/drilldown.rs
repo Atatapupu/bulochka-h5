@@ -589,7 +589,12 @@ where
             }
             let is_act = match st.def.value_mode {
                 StatValueMode::Frequency | StatValueMode::Count => st.act.eval(&view),
-                StatValueMode::Mean { .. } => true,
+                StatValueMode::Mean { field, .. } => {
+                    if !view.read_field(field).is_finite() {
+                        return None;
+                    }
+                    true
+                }
             };
             let ok = match want_set {
                 HandSet::Action => is_act,
@@ -649,7 +654,12 @@ where
             }
             let is_act = match st.def.value_mode {
                 StatValueMode::Frequency | StatValueMode::Count => st.act.eval(&view),
-                StatValueMode::Mean { .. } => true,
+                StatValueMode::Mean { field, .. } => {
+                    if !view.read_field(field).is_finite() {
+                        continue;
+                    }
+                    true
+                }
             };
 
             if !st.def.every_decision {
@@ -962,7 +972,7 @@ where
                                     return false;
                                 }
                                 if has_overlays {
-                                    if !global_filter.matches_hand_non_card(hand, raw_rec) {
+                                    if !global_filter.matches_hand_pre_overlay(hand, raw_rec) {
                                         return false;
                                     }
                                 } else {
@@ -1046,8 +1056,13 @@ where
                                                 continue;
                                             };
                                             let mut rec = raw_rec;
-                                            if has_overlays {
-                                                overlays.apply(&mut rec);
+                                            let mut hand_buf;
+                                            let eff_hand = if has_overlays {
+                                                hand_buf = *hand;
+                                                overlays.apply_hand(&mut hand_buf, &mut rec);
+                                                if !global_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                                    continue;
+                                                }
                                                 if need_hole_cards && rec.hole_len == 0 {
                                                     continue;
                                                 }
@@ -1067,12 +1082,15 @@ where
                                                         continue;
                                                     }
                                                 }
-                                            }
+                                                &hand_buf
+                                            } else {
+                                                hand
+                                            };
                                             let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
                                                 poll_cancel(&cancel_flag, is_cancelled)
                                             })?;
                                             if let Some(entry) =
-                                                eval_hand_entry(seg_id, hand, &rec, ev_slice, &mut scratch)
+                                                eval_hand_entry(seg_id, eff_hand, &rec, ev_slice, &mut scratch)
                                             {
                                                 local.push(entry);
                                             }
@@ -1175,7 +1193,7 @@ where
                                                     return false;
                                                 }
                                                 if has_overlays {
-                                                    if !global_filter.matches_hand_non_card(hand, raw_rec) {
+                                                    if !global_filter.matches_hand_pre_overlay(hand, raw_rec) {
                                                         return false;
                                                     }
                                                 } else {
@@ -1228,8 +1246,13 @@ where
                                                 continue;
                                             };
                                             let mut rec = raw_rec;
-                                            if has_overlays {
-                                                overlays.apply(&mut rec);
+                                            let mut hand_buf;
+                                            let eff_hand = if has_overlays {
+                                                hand_buf = *hand;
+                                                overlays.apply_hand(&mut hand_buf, &mut rec);
+                                                if !global_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                                    continue;
+                                                }
                                                 if need_hole_cards && rec.hole_len == 0 {
                                                     continue;
                                                 }
@@ -1249,12 +1272,15 @@ where
                                                         continue;
                                                     }
                                                 }
-                                            }
+                                                &hand_buf
+                                            } else {
+                                                hand
+                                            };
                                             let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
                                                 poll_cancel(&cancel_flag, is_cancelled)
                                             })?;
                                             if let Some(entry) =
-                                                eval_hand_entry(seg_id, hand, &rec, ev_slice, &mut scratch)
+                                                eval_hand_entry(seg_id, eff_hand, &rec, ev_slice, &mut scratch)
                                             {
                                                 local.push(entry);
                                             }
@@ -1375,13 +1401,25 @@ where
                                             {
                                                 continue;
                                             }
-                                            if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                                            if has_overlays {
+                                                if !global_filter.matches_hand_pre_overlay(hand, &raw_rec) {
+                                                    continue;
+                                                }
+                                            } else if !global_filter.matches_hand_non_card(hand, &raw_rec) {
                                                 continue;
                                             }
                                             let mut rec = raw_rec;
-                                            if has_overlays {
-                                                overlays.apply(&mut rec);
-                                            }
+                                            let mut hand_buf;
+                                            let eff_hand = if has_overlays {
+                                                hand_buf = *hand;
+                                                overlays.apply_hand(&mut hand_buf, &mut rec);
+                                                if !global_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                                    continue;
+                                                }
+                                                &hand_buf
+                                            } else {
+                                                hand
+                                            };
                                             if need_hole_cards && rec.hole_len == 0 {
                                                 continue;
                                             }
@@ -1404,7 +1442,7 @@ where
                                             let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                                                 &[]
                                             } else if !is_v2 {
-                                                seg.try_hand_events_v1(hand)?
+                                                seg.try_hand_events_v1(eff_hand)?
                                             } else {
                                                 if !blk_loaded {
                                                     if poll_cancel(&cancel_flag, is_cancelled) {
@@ -1423,7 +1461,7 @@ where
                                                 ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
                                             };
                                             if let Some(entry) =
-                                                eval_hand_entry(seg_id, hand, &rec, ev_slice, &mut scratch)
+                                                eval_hand_entry(seg_id, eff_hand, &rec, ev_slice, &mut scratch)
                                             {
                                                 local.push(entry);
                                             }
@@ -1468,18 +1506,30 @@ where
                                 continue;
                             }
                         }
-                        if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                        if has_overlays {
+                            if !global_filter.matches_hand_pre_overlay(hand, &raw_rec) {
+                                continue;
+                            }
+                        } else if !global_filter.matches_hand_non_card(hand, &raw_rec) {
                             continue;
                         }
                         let mut rec = raw_rec;
-                        if has_overlays {
-                            db.apply_card_overlay(&mut rec);
-                        }
+                        let mut hand_buf;
+                        let eff_hand = if has_overlays {
+                            hand_buf = *hand;
+                            db.apply_hand_and_player_overlays(&mut hand_buf, &mut rec);
+                            if !global_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                continue;
+                            }
+                            &hand_buf
+                        } else {
+                            hand
+                        };
                         if (need_hole_cards || global_filter.only_with_hole_cards) && rec.hole_len == 0 {
                             continue;
                         }
-                        let maybe = seg.with_hand_events(hand, |events| {
-                            eval_hand_entry(seg_id, hand, &rec, events, &mut scratch)
+                        let maybe = seg.with_hand_events(eff_hand, |events| {
+                            eval_hand_entry(seg_id, eff_hand, &rec, events, &mut scratch)
                         });
                         if let Some(entry) = maybe {
                             entries.push(entry);
@@ -1919,14 +1969,22 @@ where
                         continue;
                     };
                     let mut rec = raw_rec;
-                    if has_overlays {
-                        overlays.apply(&mut rec);
+                    let mut hand_buf;
+                    let eff_hand = if has_overlays {
+                        hand_buf = *hand;
+                        overlays.apply_hand(&mut hand_buf, &mut rec);
+                        &hand_buf
+                    } else {
+                        hand
+                    };
+                    if !global_filter.matches_overlay_hand_flags(eff_hand.flags) {
+                        continue;
                     }
                     if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                         continue;
                     }
                     let ev_slice: &[EventV2Rec] =
-                        if hand.event_count > 0 && batch.hand_needs_replay_for_hand(hand, &rec, &global_filter) {
+                        if hand.event_count > 0 && batch.hand_needs_replay_for_hand(eff_hand, &rec, &global_filter) {
                             cursor.read(raw_rec.hand_local_idx, || {
                                 poll_cancel(&cancel_flag, is_cancelled)
                             })?
@@ -1934,7 +1992,7 @@ where
                             &[]
                         };
                     inspected += 1;
-                    done = visit(hand, &rec, ev_slice);
+                    done = visit(eff_hand, &rec, ev_slice);
                     if done || inspected >= max_hands_inspected {
                         break 'outer;
                     }
@@ -2004,18 +2062,30 @@ where
                                 if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                                     continue;
                                 }
-                                if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                                if has_overlays {
+                                    if !global_filter.matches_hand_pre_overlay(hand, &raw_rec) {
+                                        continue;
+                                    }
+                                } else if !global_filter.matches_hand_non_card(hand, &raw_rec) {
                                     continue;
                                 }
                                 let mut rec = raw_rec;
-                                if has_overlays {
-                                    db.apply_card_overlay(&mut rec);
-                                }
+                                let mut hand_buf;
+                                let eff_hand = if has_overlays {
+                                    hand_buf = *hand;
+                                    db.apply_hand_and_player_overlays(&mut hand_buf, &mut rec);
+                                    if !global_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                        continue;
+                                    }
+                                    &hand_buf
+                                } else {
+                                    hand
+                                };
                                 if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                                     continue;
                                 }
                                 inspected += 1;
-                                done = visit(hand, &rec, ev_slice);
+                                done = visit(eff_hand, &rec, ev_slice);
                                 if done || inspected >= max_hands_inspected {
                                     break 'pool;
                                 }
@@ -2100,7 +2170,7 @@ fn collect_seg_member_sample_recs(
                     return false;
                 }
             }
-            global_filter.matches_hand_non_card(hand, raw_rec)
+            global_filter.matches_hand_pre_overlay(hand, raw_rec)
         },
     )?;
     if corrupt_found.load(Ordering::Relaxed) {
@@ -2187,14 +2257,22 @@ where
             continue;
         };
         let mut rec = raw_rec;
-        if has_overlays {
-            overlays.apply(&mut rec);
+        let mut hand_buf;
+        let eff_hand = if has_overlays {
+            hand_buf = *hand;
+            overlays.apply_hand(&mut hand_buf, &mut rec);
+            &hand_buf
+        } else {
+            hand
+        };
+        if !global_filter.matches_overlay_hand_flags(eff_hand.flags) {
+            continue;
         }
         if global_filter.only_with_hole_cards && rec.hole_len == 0 {
             continue;
         }
         let ev_slice: &[EventV2Rec] =
-            if hand.event_count > 0 && batch.hand_needs_replay_for_hand(hand, &rec, global_filter) {
+            if hand.event_count > 0 && batch.hand_needs_replay_for_hand(eff_hand, &rec, global_filter) {
                 cursor.read(raw_rec.hand_local_idx, || {
                     poll_cancel(cancel_flag, is_cancelled)
                 })?
@@ -2203,7 +2281,7 @@ where
             };
         let k = out.inspected;
         out.inspected += 1;
-        if global_filter.matches_hand(hand, &rec) {
+        if global_filter.matches_hand(eff_hand, &rec) {
             epoch = epoch.wrapping_add(1);
             if epoch == 0 {
                 fired.fill(0);
@@ -2213,7 +2291,7 @@ where
                 prev_actions[s] = accs[s].actions;
             }
             batch.eval_hand_into(
-                hand,
+                eff_hand,
                 &rec,
                 ev_slice,
                 global_filter,
@@ -2225,10 +2303,10 @@ where
             for s in 0..n_slots {
                 if local[s].len() < max_per_stat
                     && accs[s].actions > prev_actions[s]
-                    && !local[s].contains(&hand.hand_uid)
+                    && !local[s].contains(&eff_hand.hand_uid)
                 {
-                    local[s].push(hand.hand_uid);
-                    out.hits.push((k as u32, s as u32, hand.hand_uid));
+                    local[s].push(eff_hand.hand_uid);
+                    out.hits.push((k as u32, s as u32, eff_hand.hand_uid));
                     if local[s].len() >= max_per_stat {
                         local_remaining = local_remaining.saturating_sub(1);
                     }

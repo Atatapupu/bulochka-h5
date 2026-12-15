@@ -478,10 +478,30 @@ fn select_side_pot_layers(
         &split.bet_in,
         alive,
     );
+    let (mut selected, uses_ante_levels) = if !has_zero_bet_short_ante {
+        (uncapped, false)
+    } else {
+        let ante_plus_bet: Vec<Units> = (0..split.ante_in.len())
+            .map(|i| split.ante_in[i] + split.bet_in[i])
+            .collect();
+        (
+            build_capped_individual_ante_layers(hand, alive, split, &ante_plus_bet, cfg),
+            true,
+        )
+    };
+
     let tol = pd_model::GameFormat::from_u8(hand.hand_rec.format)
         .chip_tolerance(hand.hand_rec.bb_units);
-    let fees = compute_pot_fees(hand, split.net_pot, cfg);
+    let acct_fees = hand.accounting.rake_units.max(0)
+        + hand.accounting.splash_fee_units.max(0)
+        + hand.accounting.jackpot_units.max(0);
     let splash_drop = hand.accounting.splash_dropped_units.max(0);
+    let eff_g: Vec<i128> = selected
+        .iter()
+        .enumerate()
+        .map(|(r, l)| l.gross_units as i128 + if r == 0 { splash_drop as i128 } else { 0 })
+        .collect();
+    let fees = compute_pot_fees(hand, split.net_pot, cfg);
     let layer_tol = if fees > 0 || splash_drop > 0 { tol } else { 0 };
     let layer_matches = |layer_idx: usize, l: &SidePotLayer, declared: Units| -> bool {
         let net_u = l.net_units.round() as Units;
@@ -491,57 +511,88 @@ fn select_side_pot_layers(
                 && splash_drop > 0
                 && (l.gross_units + splash_drop - declared).abs() <= layer_tol)
     };
-    let pots_match = |layers: &[SidePotLayer], declared_mp: Units, declared_sides: &[Units]| -> bool {
-        if !layers.first().is_some_and(|l| layer_matches(0, l, declared_mp)) {
-            return false;
+
+    let mut applied_declared_net: Option<Vec<Units>> = None;
+    if !hand.accounting.declared_net_layers.is_empty() {
+        let d = &hand.accounting.declared_net_layers;
+        if d.len() != selected.len() {
+            return Err(EvMethod::ConflictingMainPot);
         }
-        if declared_sides.is_empty() {
-            return true;
+        let breakdown = pd_model::pot_layers::DeclaredPotBreakdown {
+            main_pot: Some(d[0]),
+            side_pots: &d[1..],
+        };
+        match pd_model::pot_layers::classify_declared_pot_layers(
+            &eff_g,
+            acct_fees as i128,
+            splash_drop as i128,
+            tol,
+            Some(breakdown),
+        ) {
+            pd_model::pot_layers::ClassifiedDeclaredPots::Net(v) => {
+                applied_declared_net = Some(v);
+            }
+            _ => return Err(EvMethod::ConflictingMainPot),
         }
-        layers.len() == 1 + declared_sides.len()
-            && declared_sides
-                .iter()
-                .enumerate()
-                .all(|(idx, &sd)| layer_matches(1 + idx, &layers[1 + idx], sd))
-    };
+    }
+
     let declared_pots_opt = parse_declared_pots_checked(&hand.raw_text)?;
-    if let Some((mp, ref sides)) = declared_pots_opt {
-        if !sides.is_empty() {
-            let declared_sum = mp + sides.iter().sum::<Units>();
-            let net_after = (split.net_pot - fees).max(0);
-            let sum_ok = (declared_sum - split.net_pot).abs() <= layer_tol
-                || (declared_sum - (split.net_pot + splash_drop)).abs() <= layer_tol
-                || (declared_sum - net_after).abs() <= layer_tol
-                || (declared_sum - (net_after + splash_drop)).abs() <= layer_tol;
-            if !sum_ok {
-                return Err(EvMethod::ConflictingMainPot);
-            }
-        }
-    }
-
-    if !has_zero_bet_short_ante {
-        if let Some((declared_mp, ref declared_sides)) = declared_pots_opt {
-            if !pots_match(&uncapped, declared_mp, declared_sides) {
-                return Err(EvMethod::ConflictingMainPot);
-            }
-        }
-        return Ok((uncapped, false));
-    }
-
-    let ante_plus_bet: Vec<Units> = (0..split.ante_in.len())
-        .map(|i| split.ante_in[i] + split.bet_in[i])
-        .collect();
-    let capped = build_capped_individual_ante_layers(hand, alive, split, &ante_plus_bet, cfg);
     if let Some((declared_mp, ref declared_sides)) = declared_pots_opt {
-        if pots_match(&capped, declared_mp, declared_sides) {
-            return Ok((capped, true));
+        if !declared_sides.is_empty() && selected.len() != 1 + declared_sides.len() {
+            return Err(EvMethod::ConflictingMainPot);
         }
-        return Err(EvMethod::ConflictingMainPot);
+        let breakdown = pd_model::pot_layers::DeclaredPotBreakdown {
+            main_pot: Some(declared_mp),
+            side_pots: declared_sides,
+        };
+        match pd_model::pot_layers::classify_declared_pot_layers(
+            &eff_g,
+            acct_fees as i128,
+            splash_drop as i128,
+            tol,
+            Some(breakdown),
+        ) {
+            pd_model::pot_layers::ClassifiedDeclaredPots::Invalid(_) => {
+                return Err(EvMethod::ConflictingMainPot);
+            }
+            pd_model::pot_layers::ClassifiedDeclaredPots::Net(v) => {
+                if let Some(ref prev) = applied_declared_net {
+                    if *prev != v {
+                        return Err(EvMethod::ConflictingMainPot);
+                    }
+                } else {
+                    applied_declared_net = Some(v);
+                }
+            }
+            pd_model::pot_layers::ClassifiedDeclaredPots::Gross => {
+                if applied_declared_net.is_some() {
+                    return Err(EvMethod::ConflictingMainPot);
+                }
+            }
+            pd_model::pot_layers::ClassifiedDeclaredPots::None => {
+                if selected.is_empty() || !layer_matches(0, &selected[0], declared_mp) {
+                    let lo0 = (eff_g.first().copied().unwrap_or(0) - acct_fees as i128).max(0)
+                        - if splash_drop > 0 { tol as i128 } else { 0 };
+                    let hi0 = eff_g.first().copied().unwrap_or(0)
+                        + if splash_drop > 0 { tol as i128 } else { 0 };
+                    let mp_i = declared_mp as i128;
+                    if !(acct_fees > 0 && declared_sides.is_empty() && mp_i >= lo0 && mp_i <= hi0) {
+                        return Err(EvMethod::ConflictingMainPot);
+                    }
+                }
+            }
+        }
     }
 
-    // Without a room-declared Main pot breakdown on unequal individual antes with a short ante all-in,
-    // use the capped main pot so a 1-chip ante never yields impossible EV above its contribution ceiling.
-    Ok((capped, true))
+    if let Some(dec_net) = applied_declared_net {
+        if cfg.rake_mode == RakeDeductionMode::FromHandAccounting {
+            for (l, &nv) in selected.iter_mut().zip(dec_net.iter()) {
+                l.net_units = nv as f64;
+            }
+        }
+    }
+
+    Ok((selected, uses_ante_levels))
 }
 
 /// Construct exact side-pot layers from pre-split dead forced posts and live bets (`bet_in`).

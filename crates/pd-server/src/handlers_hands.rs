@@ -203,6 +203,8 @@ pub struct PlainViewDto {
 pub struct HandDetailResponse {
     pub hand_uid: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_uuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub room_hand_id: Option<String>,
     pub room: String,
     pub game_type: &'static str,
@@ -484,6 +486,7 @@ fn build_hand_detail_from_stored_with_cancel(
         export_hh,
         target_pid,
         None,
+        Some(db.db_uuid().to_string()),
     )
 }
 
@@ -517,6 +520,7 @@ pub(crate) fn build_hand_detail_from_canonical(
         ch.raw_text.clone(),
         None,
         target_nick,
+        None,
     )
 }
 
@@ -528,6 +532,7 @@ fn build_hand_detail_core(
     export_hh: String,
     target_pid: Option<u64>,
     target_nick: Option<&str>,
+    db_uuid: Option<String>,
 ) -> ApiResult<HandDetailResponse> {
     let room = Room::from_u8(h.room_id);
     let game_type = GameType::from_u8(h.game_type);
@@ -1225,6 +1230,7 @@ fn build_hand_detail_core(
 
     Ok(HandDetailResponse {
         hand_uid: h.hand_uid,
+        db_uuid,
         room_hand_id,
         room: room.as_str().to_string(),
         game_type: game_type_str(game_type),
@@ -2216,6 +2222,8 @@ pub struct OpenHandWindowApiRequest {
     pub title: Option<String>,
     #[serde(default)]
     pub db_path: Option<String>,
+    #[serde(default)]
+    pub db_uuid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2237,6 +2245,8 @@ pub struct OpenPopupWindowApiRequest {
     pub filter_json: Option<String>,
     #[serde(default)]
     pub db_path: Option<String>,
+    #[serde(default)]
+    pub db_uuid: Option<String>,
     #[serde(default)]
     pub zoom: Option<f64>,
     #[serde(default)]
@@ -2330,6 +2340,7 @@ pub async fn open_hand_window(
         }
     }
 
+    let active_pair = state.active_db().ok();
     let resolved_db_path = req
         .db_path
         .as_deref()
@@ -2337,14 +2348,28 @@ pub async fn open_hand_window(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| {
-            state
-                .active_db()
-                .ok()
+            active_pair
+                .as_ref()
                 .map(|(p, _)| crate::dto::strip_windows_unc_prefix_str(&p.display().to_string()))
         });
     if let Some(ref dp) = resolved_db_path {
         q.push_str("&db_path=");
         q.push_str(&url_encode_win_param(dp));
+    }
+    let resolved_db_uuid = req
+        .db_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            active_pair
+                .as_ref()
+                .and_then(|(_, db_arc)| db_arc.read().ok().map(|db| db.db_uuid().to_string()))
+        });
+    if let Some(ref duuid) = resolved_db_uuid {
+        q.push_str("&db_uuid=");
+        q.push_str(&url_encode_win_param(duuid));
     }
 
     let title = req
@@ -2443,6 +2468,7 @@ pub async fn open_popup_window(
         q.push_str("&filter_json=");
         q.push_str(&url_encode_win_param(fjson));
     }
+    let active_pair = state.active_db().ok();
     let resolved_db_path = req
         .db_path
         .as_deref()
@@ -2450,14 +2476,28 @@ pub async fn open_popup_window(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| {
-            state
-                .active_db()
-                .ok()
+            active_pair
+                .as_ref()
                 .map(|(p, _)| crate::dto::strip_windows_unc_prefix_str(&p.display().to_string()))
         });
     if let Some(ref dp) = resolved_db_path {
         q.push_str("&db_path=");
         q.push_str(&url_encode_win_param(dp));
+    }
+    let resolved_db_uuid = req
+        .db_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            active_pair
+                .as_ref()
+                .and_then(|(_, db_arc)| db_arc.read().ok().map(|db| db.db_uuid().to_string()))
+        });
+    if let Some(ref duuid) = resolved_db_uuid {
+        q.push_str("&db_uuid=");
+        q.push_str(&url_encode_win_param(duuid));
     }
     if let Some(zm) = req
         .zoom_mode
@@ -2528,6 +2568,7 @@ pub struct OpenBulochkaAskWindowApiRequest {
     pub study_eval_key: Option<String>,
     pub focus_dec_index: Option<i32>,
     pub db_path: Option<String>,
+    pub db_uuid: Option<String>,
     pub title: Option<String>,
 }
 
@@ -2601,6 +2642,7 @@ pub async fn open_bulochka_ask_window(
         q.push_str(&format!("&focus_dec={fd}"));
     }
 
+    let active_pair = state.active_db().ok();
     let resolved_db_path = req
         .db_path
         .as_deref()
@@ -2608,14 +2650,28 @@ pub async fn open_bulochka_ask_window(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .or_else(|| {
-            state
-                .active_db()
-                .ok()
+            active_pair
+                .as_ref()
                 .map(|(p, _)| crate::dto::strip_windows_unc_prefix_str(&p.display().to_string()))
         });
     if let Some(ref dp) = resolved_db_path {
         q.push_str("&db_path=");
         q.push_str(&url_encode_win_param(dp));
+    }
+    let resolved_db_uuid = req
+        .db_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            active_pair
+                .as_ref()
+                .and_then(|(_, db_arc)| db_arc.read().ok().map(|db| db.db_uuid().to_string()))
+        });
+    if let Some(ref duuid) = resolved_db_uuid {
+        q.push_str("&db_uuid=");
+        q.push_str(&url_encode_win_param(duuid));
     }
 
     let (width, height, min_width, min_height) = (780u32, 820u32, 480u32, 420u32);

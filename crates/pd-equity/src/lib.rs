@@ -2136,4 +2136,159 @@ mod tests {
         assert_eq!(r_hu.layers.len(), 1);
         assert_eq!(r_hu.layers[0].gross_units, units_from_f64(1586.0));
     }
+
+    #[test]
+    fn r8_p1_04_declared_net_layers_match_with_and_without_raw_text() {
+        // 4 seats: Dead ($100 folds), Short ($100 all-in), DeepA ($250 all-in), DeepB ($250 call).
+        // Gross layers: Main $400 (Short, DeepA, DeepB + dead $100), Side $300 (DeepA, DeepB).
+        // Rake = $10; Summary declares net Main $392 | Side $298 (distinct from proportional $394 / $296!).
+        let u = units_from_f64(1.0);
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(0, &parse_cards("2c 7d 9h Js 4s"));
+        let raw_events = vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 50 * u),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 100 * u),
+            RawEvent {
+                actor_seat: 3,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: 100 * u,
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(4, Street::Preflop, ActionKind::Call, 100 * u),
+            RawEvent::simple(1, Street::Preflop, ActionKind::Call, 50 * u),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+            RawEvent {
+                actor_seat: 2,
+                street: Street::Flop,
+                action: ActionKind::AllIn,
+                amount: 150 * u,
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(4, Street::Flop, ActionKind::Call, 150 * u),
+            RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 392 * u),
+            RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 298 * u),
+        ];
+        let raw_summary = "*** SUMMARY ***\nTotal pot $700.00 | Main pot $392.00 | Side pot $298.00 | Rake $10.00\n".to_string();
+        let make_raw = |rt: String| RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "r8_p104".to_string(),
+            tournament_id: None,
+            table_name: "DeclNetT".to_string(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 3,
+            timestamp_utc: 1_797_200_100,
+            sb_units: 50 * u,
+            bb_units: 100 * u,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Usd,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 10 * u,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(700 * u),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Dead".to_string(),
+                    starting_stack: 500 * u,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "DeepA".to_string(),
+                    starting_stack: 250 * u,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Kh Kd"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "Short".to_string(),
+                    starting_stack: 100 * u,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ac"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 4,
+                    player_name: "DeepB".to_string(),
+                    starting_stack: 250 * u,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Qh Qd"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: raw_events.clone(),
+            boards: bs.clone(),
+            raw_text: rt,
+        };
+
+        let mut h_raw = canonicalize_and_verify(make_raw(raw_summary), 801, 1).unwrap();
+        assert_eq!(h_raw.accounting.declared_net_layers, vec![392 * u, 298 * u]);
+        let r_raw = compute_allin_ev(&mut h_raw);
+        assert!(r_raw.applied);
+        assert_ne!(h_raw.hand_rec.flags & hand_flags::HAS_ALLIN_EQUITY, 0);
+
+        let mut h_rawless_decl = canonicalize_and_verify(make_raw(String::new()), 801, 1).unwrap();
+        assert!(h_rawless_decl.accounting.declared_net_layers.is_empty());
+        h_rawless_decl.accounting.declared_net_layers = vec![392 * u, 298 * u];
+        let r_rawless = compute_allin_ev(&mut h_rawless_decl);
+        assert!(r_rawless.applied);
+        assert_ne!(h_rawless_decl.hand_rec.flags & hand_flags::HAS_ALLIN_EQUITY, 0);
+
+        let mut h_prop_fallback = canonicalize_and_verify(make_raw(String::new()), 801, 1).unwrap();
+        let r_prop = compute_allin_ev(&mut h_prop_fallback);
+        assert!(r_prop.applied);
+
+        for i in 0..h_raw.players.len() {
+            assert_eq!(
+                h_raw.players[i].rec.ev_net_units,
+                h_rawless_decl.players[i].rec.ev_net_units,
+                "R7-P1-04 rawless declared_net_layers EV must match raw_text EV for seat idx {i}"
+            );
+        }
+        assert_ne!(
+            h_raw.players[2].rec.ev_net_units,
+            h_prop_fallback.players[2].rec.ev_net_units,
+            "R7-P1-04 declared 392/298 EV must strictly differ from proportional 394/296 fallback"
+        );
+    }
 }

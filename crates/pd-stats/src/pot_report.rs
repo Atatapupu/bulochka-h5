@@ -2608,7 +2608,7 @@ fn compute_pot_report_inner(
                                 }
                             }
                             if has_overlays {
-                                if !compiled_filter.matches_hand_non_card(hand, raw_rec) {
+                                if !compiled_filter.matches_hand_pre_overlay(hand, raw_rec) {
                                     return false;
                                 }
                             } else if !compiled_filter.matches_hand(hand, raw_rec) {
@@ -2639,9 +2639,23 @@ fn compute_pot_report_inner(
                     }
                     if collect_mtt_inline && (seg.header().format_mask & mtt_format_mask) != 0 {
                         let seg_has_th = seg.has_tournament_hashes();
-                        for rec in &recs {
-                            if let Some(hand) = hands.get(rec.hand_local_idx as usize) {
-                                if (mtt_format_mask & (1u32 << (hand.format & 31))) != 0 {
+                        for raw_rec in &recs {
+                            if let Some(raw_hand) = hands.get(raw_rec.hand_local_idx as usize) {
+                                if (mtt_format_mask & (1u32 << (raw_hand.format & 31))) != 0 {
+                                    let mut rec = *raw_rec;
+                                    let mut hand_buf;
+                                    let hand: &HandRec = if has_overlays {
+                                        hand_buf = *raw_hand;
+                                        db.apply_hand_and_player_overlays(&mut hand_buf, &mut rec);
+                                        if !compiled_filter.matches_overlay_hand_flags(hand_buf.flags)
+                                            || (compiled_filter.only_with_hole_cards && rec.hole_len == 0)
+                                        {
+                                            continue;
+                                        }
+                                        &hand_buf
+                                    } else {
+                                        raw_hand
+                                    };
                                     let th = if seg_has_th {
                                         seg.tournament_hash(rec.hand_local_idx)
                                     } else {
@@ -2718,12 +2732,20 @@ fn compute_pot_report_inner(
                                                 continue;
                                             };
                                             let mut rec = raw_rec;
-                                            if has_overlays {
-                                                db.apply_card_overlay(&mut rec);
+                                            let mut hand_buf: HandRec;
+                                            let eff_hand: &HandRec = if has_overlays {
+                                                hand_buf = *hand;
+                                                db.apply_hand_and_player_overlays(&mut hand_buf, &mut rec);
+                                                if !compiled_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                                    continue;
+                                                }
                                                 if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
                                                     continue;
                                                 }
-                                            }
+                                                &hand_buf
+                                            } else {
+                                                hand
+                                            };
                                             if is_v2 {
                                                 let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
                                                 if cur_blk.is_none_or(|(b, _, _)| b != b_idx)
@@ -2734,7 +2756,7 @@ fn compute_pot_report_inner(
                                             }
                                             let events = resolve_hand_events(
                                                 seg,
-                                                hand,
+                                                eff_hand,
                                                 rec.hand_local_idx,
                                                 is_v2,
                                                 &mut cur_blk,
@@ -2742,7 +2764,7 @@ fn compute_pot_report_inner(
                                             )?;
                                             if need_dec_stacks
                                                 && !crate::vm::hand_matches_decision_stacks(
-                                                    hand,
+                                                    eff_hand,
                                                     &rec,
                                                     events,
                                                     &compiled_filter,
@@ -2752,7 +2774,7 @@ fn compute_pot_report_inner(
                                             }
                                             st.scanned += 1;
                                             let a = analyze_hand(
-                                                hand,
+                                                eff_hand,
                                                 &rec,
                                                 events,
                                                 spec.stack_basis,
@@ -2763,7 +2785,7 @@ fn compute_pot_report_inner(
                                                 && passes_stage_x_filter(
                                                     stage_base.as_ref(),
                                                     seg,
-                                                    hand,
+                                                    eff_hand,
                                                     &rec,
                                                     &a,
                                                     spec,
@@ -2771,7 +2793,7 @@ fn compute_pot_report_inner(
                                                 && passes_spot_stat(
                                                     spot_rt.as_ref(),
                                                     &mut spot_scratch,
-                                                    hand,
+                                                    eff_hand,
                                                     &rec,
                                                     events,
                                                 )
@@ -2780,7 +2802,7 @@ fn compute_pot_report_inner(
                                                     &mut st,
                                                     &total_cached_hands,
                                                     seg_idx,
-                                                    hand,
+                                                    eff_hand,
                                                     &rec,
                                                     &a,
                                                     spec,
@@ -2822,12 +2844,20 @@ fn compute_pot_report_inner(
                                 continue;
                             };
                             let mut rec = raw_rec;
-                            if has_overlays {
-                                db.apply_card_overlay(&mut rec);
+                            let mut hand_buf: HandRec;
+                            let eff_hand: &HandRec = if has_overlays {
+                                hand_buf = *hand;
+                                db.apply_hand_and_player_overlays(&mut hand_buf, &mut rec);
+                                if !compiled_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                    continue;
+                                }
                                 if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
                                     continue;
                                 }
-                            }
+                                &hand_buf
+                            } else {
+                                hand
+                            };
                             if is_v2 {
                                 let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
                                 if cur_blk.is_none_or(|(b, _, _)| b != b_idx)
@@ -2838,7 +2868,7 @@ fn compute_pot_report_inner(
                             }
                             let events = resolve_hand_events(
                                 seg,
-                                hand,
+                                eff_hand,
                                 rec.hand_local_idx,
                                 is_v2,
                                 &mut cur_blk,
@@ -2846,7 +2876,7 @@ fn compute_pot_report_inner(
                             )?;
                             if need_dec_stacks
                                 && !crate::vm::hand_matches_decision_stacks(
-                                    hand,
+                                    eff_hand,
                                     &rec,
                                     events,
                                     &compiled_filter,
@@ -2856,7 +2886,7 @@ fn compute_pot_report_inner(
                             }
                             total.scanned += 1;
                             let a = analyze_hand(
-                                hand,
+                                eff_hand,
                                 &rec,
                                 events,
                                 spec.stack_basis,
@@ -2953,7 +2983,7 @@ fn compute_pot_report_inner(
                                             }
                                         }
                                         if has_overlays {
-                                            if !compiled_filter.matches_hand_non_card(hand, raw_rec) {
+                                            if !compiled_filter.matches_hand_pre_overlay(hand, raw_rec) {
                                                 return false;
                                             }
                                         } else if !compiled_filter.matches_hand(hand, raw_rec) {
@@ -2980,9 +3010,23 @@ fn compute_pot_report_inner(
                                     && (seg.header().format_mask & mtt_format_mask) != 0
                                 {
                                     let seg_has_th = seg.has_tournament_hashes();
-                                    for rec in &recs {
-                                        if let Some(hand) = hands.get(rec.hand_local_idx as usize) {
-                                            if (mtt_format_mask & (1u32 << (hand.format & 31))) != 0 {
+                                    for raw_rec in &recs {
+                                        if let Some(raw_hand) = hands.get(raw_rec.hand_local_idx as usize) {
+                                            if (mtt_format_mask & (1u32 << (raw_hand.format & 31))) != 0 {
+                                                let mut rec = *raw_rec;
+                                                let mut hand_buf;
+                                                let hand: &HandRec = if has_overlays {
+                                                    hand_buf = *raw_hand;
+                                                    db.apply_hand_and_player_overlays(&mut hand_buf, &mut rec);
+                                                    if !compiled_filter.matches_overlay_hand_flags(hand_buf.flags)
+                                                        || (compiled_filter.only_with_hole_cards && rec.hole_len == 0)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    &hand_buf
+                                                } else {
+                                                    raw_hand
+                                                };
                                                 let th = if seg_has_th {
                                                     seg.tournament_hash(rec.hand_local_idx)
                                                 } else {
@@ -3026,12 +3070,20 @@ fn compute_pot_report_inner(
                                         continue;
                                     };
                                     let mut rec = raw_rec;
-                                    if has_overlays {
-                                        db.apply_card_overlay(&mut rec);
+                                    let mut hand_buf: HandRec;
+                                    let eff_hand: &HandRec = if has_overlays {
+                                        hand_buf = *hand;
+                                        db.apply_hand_and_player_overlays(&mut hand_buf, &mut rec);
+                                        if !compiled_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                            continue;
+                                        }
                                         if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
                                             continue;
                                         }
-                                    }
+                                        &hand_buf
+                                    } else {
+                                        hand
+                                    };
                                     if is_v2 {
                                         let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
                                         if cur_blk.is_none_or(|(b, _, _)| b != b_idx)
@@ -3042,7 +3094,7 @@ fn compute_pot_report_inner(
                                     }
                                     let events = resolve_hand_events(
                                         seg,
-                                        hand,
+                                        eff_hand,
                                         rec.hand_local_idx,
                                         is_v2,
                                         &mut cur_blk,
@@ -3050,7 +3102,7 @@ fn compute_pot_report_inner(
                                     )?;
                                     if need_dec_stacks
                                         && !crate::vm::hand_matches_decision_stacks(
-                                            hand,
+                                            eff_hand,
                                             &rec,
                                             events,
                                             &compiled_filter,
@@ -3060,7 +3112,7 @@ fn compute_pot_report_inner(
                                     }
                                     st.scanned += 1;
                                     let a = analyze_hand(
-                                        hand,
+                                        eff_hand,
                                         &rec,
                                         events,
                                         spec.stack_basis,
@@ -3071,7 +3123,7 @@ fn compute_pot_report_inner(
                                         && passes_stage_x_filter(
                                             stage_base.as_ref(),
                                             seg,
-                                            hand,
+                                            eff_hand,
                                             &rec,
                                             &a,
                                             spec,
@@ -3079,7 +3131,7 @@ fn compute_pot_report_inner(
                                         && passes_spot_stat(
                                             spot_rt.as_ref(),
                                             &mut spot_scratch,
-                                            hand,
+                                            eff_hand,
                                             &rec,
                                             events,
                                         )
@@ -3088,7 +3140,7 @@ fn compute_pot_report_inner(
                                             &mut st,
                                             &total_cached_hands,
                                             seg_idx,
-                                            hand,
+                                            eff_hand,
                                             &rec,
                                             &a,
                                             spec,
@@ -3183,8 +3235,16 @@ fn compute_pot_report_inner(
                                         *flush_err = Some(crate::error::StatsError::Cancelled);
                                         break;
                                     }
-                                    let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                    let Some(raw_hand) = hands.get(rec.hand_local_idx as usize) else {
                                         continue;
+                                    };
+                                    let mut hand_buf: HandRec;
+                                    let hand: &HandRec = if has_overlays {
+                                        hand_buf = *raw_hand;
+                                        db.apply_ev_to_hand_flags(&mut hand_buf);
+                                        &hand_buf
+                                    } else {
+                                        raw_hand
                                     };
                                     if is_v2 {
                                         let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
@@ -3306,21 +3366,33 @@ fn compute_pot_report_inner(
                                             continue;
                                         }
                                     }
-                                    if !compiled_filter.matches_hand_non_card(hand, &raw_rec) {
+                                    if has_overlays {
+                                        if !compiled_filter.matches_hand_pre_overlay(hand, &raw_rec) {
+                                            continue;
+                                        }
+                                    } else if !compiled_filter.matches_hand(hand, &raw_rec) {
                                         continue;
                                     }
                                     let mut rec = raw_rec;
-                                    if has_overlays {
-                                        db.apply_card_overlay(&mut rec);
+                                    let mut hand_buf: HandRec;
+                                    let eff_hand: &HandRec = if has_overlays {
+                                        hand_buf = *hand;
+                                        db.apply_hand_and_player_overlays(&mut hand_buf, &mut rec);
+                                        if !compiled_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                            continue;
+                                        }
                                         if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
                                             continue;
                                         }
-                                    }
-                                    if !passes_cheap_prefilter(hand, &rec, spec) {
+                                        &hand_buf
+                                    } else {
+                                        hand
+                                    };
+                                    if !passes_cheap_prefilter(eff_hand, &rec, spec) {
                                         continue;
                                     }
                                     if !is_v2 {
-                                        let events = match seg.try_hand_events_v1(hand) {
+                                        let events = match seg.try_hand_events_v1(eff_hand) {
                                             Ok(ev) => ev,
                                             Err(e) => {
                                                 flush_err = Some(crate::error::StatsError::Storage(e));
@@ -3329,7 +3401,7 @@ fn compute_pot_report_inner(
                                         };
                                         if need_dec_stacks
                                             && !crate::vm::hand_matches_decision_stacks(
-                                                hand,
+                                                eff_hand,
                                                 &rec,
                                                 events,
                                                 &compiled_filter,
@@ -3339,7 +3411,7 @@ fn compute_pot_report_inner(
                                         }
                                         st.scanned += 1;
                                         let a = analyze_hand(
-                                            hand,
+                                            eff_hand,
                                             &rec,
                                             events,
                                             spec.stack_basis,
@@ -3350,7 +3422,7 @@ fn compute_pot_report_inner(
                                             && passes_stage_x_filter(
                                                 stage_base.as_ref(),
                                                 seg,
-                                                hand,
+                                                eff_hand,
                                                 &rec,
                                                 &a,
                                                 spec,
@@ -3358,7 +3430,7 @@ fn compute_pot_report_inner(
                                             && passes_spot_stat(
                                                 spot_rt.as_ref(),
                                                 &mut spot_scratch,
-                                                hand,
+                                                eff_hand,
                                                 &rec,
                                                 events,
                                             )
@@ -3367,7 +3439,7 @@ fn compute_pot_report_inner(
                                                 &mut st,
                                                 &total_cached_hands,
                                                 seg_idx,
-                                                hand,
+                                                eff_hand,
                                                 &rec,
                                                 &a,
                                                 spec,
@@ -4063,7 +4135,8 @@ fn compute_mtt_entries_with_tombstones(
     if compiled.format_mask == 0 || compiled.impossible {
         return Ok(None);
     }
-    let overlays = (compiled.only_with_hole_cards && db_has_live_overlays(db))
+    let overlays = (crate::vm::db_has_live_ev_overlays(db)
+        || (compiled.only_with_hole_cards && db_has_live_overlays(db)))
         .then(|| db.card_overlay_view());
     let global_min_ts = filter.min_timestamp_utc;
     let global_max_ts = filter.max_timestamp_utc;
@@ -4163,7 +4236,11 @@ fn compute_mtt_entries_with_tombstones(
                 if has_tombstones && tombstoned.contains(&hand.upload_id) {
                     return false;
                 }
-                if !compiled.matches_hand_non_card(hand, raw_rec) {
+                if overlays.is_some() {
+                    if !compiled.matches_hand_pre_overlay(hand, raw_rec) {
+                        return false;
+                    }
+                } else if !compiled.matches_hand_non_card(hand, raw_rec) {
                     return false;
                 }
                 if compiled.only_with_hole_cards && raw_rec.hole_len == 0 {
@@ -4200,9 +4277,23 @@ fn compute_mtt_entries_with_tombstones(
         let mut cur_blk: Option<(usize, u64, usize)> = None;
         let mut ev_buf: Vec<EventV2Rec> = Vec::new();
         let mut out = Vec::with_capacity(recs.len());
-        for rec in recs {
-            let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+        for mut rec in recs {
+            let Some(raw_hand) = hands.get(rec.hand_local_idx as usize) else {
                 continue;
+            };
+            let mut hand_buf: HandRec;
+            let hand: &HandRec = if let Some(view) = overlays {
+                hand_buf = *raw_hand;
+                view.apply_hand(&mut hand_buf, &mut rec);
+                if !compiled.matches_overlay_hand_flags(hand_buf.flags) {
+                    continue;
+                }
+                if compiled.only_with_hole_cards && rec.hole_len == 0 {
+                    continue;
+                }
+                &hand_buf
+            } else {
+                raw_hand
             };
             if need_events {
                 let events = resolve_hand_events(
@@ -5792,9 +5883,17 @@ where
                         continue;
                     };
                     let mut rec = *raw_rec;
-                    if has_overlays {
-                        db.apply_card_overlay(&mut rec);
-                    }
+                    let mut hand_buf: HandRec;
+                    let eff_hand: &HandRec = if has_overlays {
+                        hand_buf = *hand;
+                        db.apply_hand_and_player_overlays(&mut hand_buf, &mut rec);
+                        if !compiled_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                            continue;
+                        }
+                        &hand_buf
+                    } else {
+                        hand
+                    };
                     if need_hole_cards && rec.hole_len < 2 {
                         continue;
                     }
@@ -5808,7 +5907,7 @@ where
                     }
                     let events = resolve_hand_events(
                         seg,
-                        hand,
+                        eff_hand,
                         rec.hand_local_idx,
                         is_v2,
                         &mut cur_blk,
@@ -5816,7 +5915,7 @@ where
                     )?;
                     if need_dec_stacks
                         && !crate::vm::hand_matches_decision_stacks(
-                            hand,
+                            eff_hand,
                             &rec,
                             events,
                             &compiled_filter,
@@ -5825,7 +5924,7 @@ where
                         continue;
                     }
                     let a = analyze_hand(
-                        hand,
+                        eff_hand,
                         &rec,
                         events,
                         spec.stack_basis,
@@ -5833,11 +5932,11 @@ where
                         strength_street_opt,
                     );
                     if !passes_full_spec(&a, spec, required_stas_mask)
-                        || !passes_stage_x_filter(stage_base.as_ref(), seg, hand, &rec, &a, spec)
+                        || !passes_stage_x_filter(stage_base.as_ref(), seg, eff_hand, &rec, &a, spec)
                         || !passes_spot_stat(
                             spot_rt.as_ref(),
                             &mut spot_scratch,
-                            hand,
+                            eff_hand,
                             &rec,
                             events,
                         )
@@ -5849,11 +5948,11 @@ where
                             continue;
                         }
                     }
-                    let score = sort_key_for_hand(&a, hand.timestamp_utc, sort);
+                    let score = sort_key_for_hand(&a, eff_hand.timestamp_utc, sort);
                     cnt += 1;
                     acc.push(RankedHandRef {
                         score,
-                        hand_uid: hand.hand_uid,
+                        hand_uid: eff_hand.hand_uid,
                         seg_idx,
                         rec,
                     });
@@ -5905,7 +6004,7 @@ where
                                         }
                                     }
                                     if has_overlays {
-                                        if !compiled_filter.matches_hand_non_card(hand, raw_rec) {
+                                        if !compiled_filter.matches_hand_pre_overlay(hand, raw_rec) {
                                             return false;
                                         }
                                     } else if !compiled_filter.matches_hand(hand, raw_rec) {
@@ -6046,8 +6145,16 @@ where
                                         *flush_err = Some(crate::error::StatsError::Cancelled);
                                         break;
                                     }
-                                    let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                    let Some(raw_hand) = hands.get(rec.hand_local_idx as usize) else {
                                         continue;
+                                    };
+                                    let mut hand_buf: HandRec;
+                                    let hand: &HandRec = if has_overlays {
+                                        hand_buf = *raw_hand;
+                                        db.apply_ev_to_hand_flags(&mut hand_buf);
+                                        &hand_buf
+                                    } else {
+                                        raw_hand
                                     };
                                     if is_v2 {
                                         let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
@@ -6170,29 +6277,41 @@ where
                                             continue;
                                         }
                                     }
-                                    if !compiled_filter.matches_hand_non_card(hand, &raw_rec) {
+                                    if has_overlays {
+                                        if !compiled_filter.matches_hand_pre_overlay(hand, &raw_rec) {
+                                            continue;
+                                        }
+                                    } else if !compiled_filter.matches_hand(hand, &raw_rec) {
                                         continue;
                                     }
                                     let mut rec = raw_rec;
-                                    if has_overlays {
-                                        db.apply_card_overlay(&mut rec);
-                                    }
+                                    let mut hand_buf: HandRec;
+                                    let eff_hand: &HandRec = if has_overlays {
+                                        hand_buf = *hand;
+                                        db.apply_hand_and_player_overlays(&mut hand_buf, &mut rec);
+                                        if !compiled_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                            continue;
+                                        }
+                                        &hand_buf
+                                    } else {
+                                        hand
+                                    };
                                     if need_hole_cards && rec.hole_len < 2 {
                                         continue;
                                     }
                                     if let Some(pos_str) = drill_pos_filter {
-                                        if !Position::from_u8(canonical_hero_position(hand, &rec))
+                                        if !Position::from_u8(canonical_hero_position(eff_hand, &rec))
                                             .as_str()
                                             .eq_ignore_ascii_case(pos_str)
                                         {
                                             continue;
                                         }
                                     }
-                                    if !passes_cheap_prefilter(hand, &rec, spec) {
+                                    if !passes_cheap_prefilter(eff_hand, &rec, spec) {
                                         continue;
                                     }
                                     if !is_v2 {
-                                        let events = match seg.try_hand_events_v1(hand) {
+                                        let events = match seg.try_hand_events_v1(eff_hand) {
                                             Ok(ev) => ev,
                                             Err(e) => {
                                                 flush_err = Some(crate::error::StatsError::Storage(e));
@@ -6201,7 +6320,7 @@ where
                                         };
                                         if need_dec_stacks
                                             && !crate::vm::hand_matches_decision_stacks(
-                                                hand,
+                                                eff_hand,
                                                 &rec,
                                                 events,
                                                 &compiled_filter,
@@ -6210,7 +6329,7 @@ where
                                             continue;
                                         }
                                         let a = analyze_hand(
-                                            hand,
+                                            eff_hand,
                                             &rec,
                                             events,
                                             spec.stack_basis,
@@ -6221,7 +6340,7 @@ where
                                             || !passes_stage_x_filter(
                                                 stage_base.as_ref(),
                                                 seg,
-                                                hand,
+                                                eff_hand,
                                                 &rec,
                                                 &a,
                                                 spec,
@@ -6229,7 +6348,7 @@ where
                                             || !passes_spot_stat(
                                                 spot_rt.as_ref(),
                                                 &mut spot_scratch,
-                                                hand,
+                                                eff_hand,
                                                 &rec,
                                                 events,
                                             )
@@ -6241,11 +6360,11 @@ where
                                                 continue;
                                             }
                                         }
-                                        let score = sort_key_for_hand(&a, hand.timestamp_utc, sort);
+                                        let score = sort_key_for_hand(&a, eff_hand.timestamp_utc, sort);
                                         cnt += 1;
                                         acc.push(RankedHandRef {
                                             score,
-                                            hand_uid: hand.hand_uid,
+                                            hand_uid: eff_hand.hand_uid,
                                             seg_idx,
                                             rec,
                                         });
@@ -6641,12 +6760,17 @@ pub fn collect_tournament_hands_with_tail(
         let is_v2 = seg.is_v2();
         let mut cur_blk: Option<(usize, u64, usize)> = None;
         for mut rec in recs {
-            let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+            let Some(raw_hand) = hands.get(rec.hand_local_idx as usize) else {
                 continue;
             };
-            if let Some(ref ov) = overlay_view {
-                ov.apply(&mut rec);
-            }
+            let mut hand_buf: HandRec;
+            let hand: &HandRec = if let Some(ref ov) = overlay_view {
+                hand_buf = *raw_hand;
+                ov.apply_hand(&mut hand_buf, &mut rec);
+                &hand_buf
+            } else {
+                raw_hand
+            };
             let events = resolve_hand_events(
                 seg,
                 hand,

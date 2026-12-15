@@ -162,6 +162,8 @@ pub struct DatabaseInfoDto {
     pub game_types: Vec<GameTypeCountDto>,
     pub game_formats: Vec<GameFormatCountDto>,
     pub summary_dirty: bool,
+    #[serde(default)]
+    pub ev_overlay_backfill_pending: bool,
     pub needs_formats_backfill: bool,
     #[serde(default)]
     pub summary_loading: bool,
@@ -297,6 +299,7 @@ fn summarize_db(db: &Database, path: &Path, is_active: bool) -> ApiResult<Databa
         game_types,
         game_formats,
         summary_dirty: db.is_summary_dirty(),
+        ev_overlay_backfill_pending: db.has_ev_overlay_backfill_pending(),
         needs_formats_backfill: db.needs_formats_buyins_backfill(),
         summary_loading: false,
     })
@@ -389,12 +392,13 @@ fn summarize_lightweight_db(
         game_types,
         game_formats,
         summary_dirty: lw.summary_dirty,
+        ev_overlay_backfill_pending: lw.ev_overlay_backfill_pending,
         needs_formats_backfill: lw.needs_formats_backfill,
         summary_loading: false,
     }
 }
 
-pub(crate) const DB_SUMMARY_CACHE_SCHEMA_V: u32 = 4;
+pub(crate) const DB_SUMMARY_CACHE_SCHEMA_V: u32 = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PersistedDbSummaryEntry {
@@ -423,6 +427,8 @@ pub(crate) struct PersistedDbSummaryEntry {
     pub game_formats: Vec<(String, u64)>,
     #[serde(default)]
     pub summary_dirty: bool,
+    #[serde(default)]
+    pub ev_overlay_backfill_pending: bool,
     #[serde(default)]
     pub needs_formats_backfill: bool,
     #[serde(default)]
@@ -489,6 +495,7 @@ impl PersistedDbSummaryEntry {
                 .map(|f| (f.game_format.to_string(), f.count))
                 .collect(),
             summary_dirty: d.summary_dirty,
+            ev_overlay_backfill_pending: d.ev_overlay_backfill_pending,
             needs_formats_backfill: d.needs_formats_backfill,
             schema_v: DB_SUMMARY_CACHE_SCHEMA_V,
         }
@@ -533,6 +540,7 @@ impl PersistedDbSummaryEntry {
                 })
                 .collect(),
             summary_dirty: self.summary_dirty,
+            ev_overlay_backfill_pending: self.ev_overlay_backfill_pending,
             needs_formats_backfill: self.needs_formats_backfill,
             summary_loading: false,
         }
@@ -609,6 +617,7 @@ fn make_manifest_stub_dto(
         game_types: Vec::new(),
         game_formats: Vec::new(),
         summary_dirty: meta.summary_dirty,
+        ev_overlay_backfill_pending: meta.ev_overlay_backfill_pending,
         needs_formats_backfill: false,
         summary_loading,
     }
@@ -868,6 +877,7 @@ pub async fn list_databases(
                         || e.db_snapshot_sig != dto.db_snapshot_sig
                         || e.db_uuid != dto.db_uuid
                         || e.summary_dirty != dto.summary_dirty
+                        || e.ev_overlay_backfill_pending != dto.ev_overlay_backfill_pending
                         || e.needs_formats_backfill != dto.needs_formats_backfill
                 }) {
                     persisted_upserts
@@ -945,6 +955,7 @@ pub async fn list_databases(
                             format_version: entry.format_version,
                             active_segments: entry.active_segments,
                             summary_dirty: entry.summary_dirty,
+                            ev_overlay_backfill_pending: entry.ev_overlay_backfill_pending,
                             header_backfill_version: 0,
                         };
                         by_key.insert(key, make_manifest_stub_dto(p, &zero_meta, loading));
@@ -1288,22 +1299,25 @@ pub async fn rebuild_database_summary(
         let mut db = db_arc
             .write()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let n = db.rebuild_player_summary_cancellable(None)?;
-        state_cl.update_cached_db_meta(
-            &db_path_cl,
-            db.fast_live_hand_count(),
-            Some(db.db_snapshot_sig()),
-        );
-        Ok(n)
+        let before_sig = db.db_snapshot_sig();
+        let res = db.rebuild_player_summary_cancellable(None);
+        if res.is_ok() || db.db_snapshot_sig() != before_sig {
+            let _ = db.checkpoint_meta_passive();
+            state_cl.update_cached_db_meta(
+                &db_path_cl,
+                db.fast_live_hand_count(),
+                Some(db.db_snapshot_sig()),
+            );
+            let db_str = strip_windows_unc_prefix_str(&db_path_cl.display().to_string());
+            state_cl.invalidate_db_caches(&db_str);
+            if let Ok(mut ic) = state_cl.inactive_db_cache.lock() {
+                ic.remove(&db_path_cl);
+            }
+        }
+        Ok(res?)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
-
-    let db_str = db_path.display().to_string();
-    state.invalidate_db_caches(&db_str);
-    if let Ok(mut ic) = state.inactive_db_cache.lock() {
-        ic.remove(&db_path);
-    }
 
     Ok(Json(RebuildSummaryResponse {
         ok: true,
@@ -2054,11 +2068,32 @@ pub async fn import_hands(
                 let mut db = db_arc
                     .write()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                let mut post_err: Option<ApiError> = None;
                 if fast_deduped > 0 {
-                    db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms)?;
+                    if let Err(e) = db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms) {
+                        post_err.get_or_insert_with(|| ApiError::from(e));
+                    }
                 }
-                let (sums_saved, _) =
-                    crate::importer::finalize_import_summaries(&mut db, collected_sums)?;
+                let sums_saved = if post_err.is_none() {
+                    match crate::importer::finalize_import_summaries(&mut db, collected_sums) {
+                        Ok((n, _)) => n,
+                        Err(e) => {
+                            post_err.get_or_insert_with(|| ApiError::from(e));
+                            0
+                        }
+                    }
+                } else {
+                    0
+                };
+                if let Some(err) = post_err {
+                    let _ = db.cancel_streaming_upload(upload_id, false);
+                    state_bg.update_cached_db_meta(
+                        &db_path,
+                        db.fast_live_hand_count(),
+                        Some(db.db_snapshot_sig()),
+                    );
+                    return Err(err);
+                }
                 let r = db.finish_streaming_upload(upload_id)?;
                 state_bg.update_cached_db_meta(
                     &db_path,
@@ -2358,14 +2393,34 @@ pub async fn start_import_job(
                     .write()
                     .map_err(|_| anyhow::anyhow!("db lock poisoned"))
                     .and_then(|mut db| {
+                        let mut post_err: Option<anyhow::Error> = None;
                         if fast_deduped > 0 {
-                            db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms)
-                                .map_err(|e| anyhow::anyhow!(e))?;
+                            if let Err(e) =
+                                db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms)
+                            {
+                                post_err.get_or_insert_with(|| anyhow::anyhow!(e));
+                            }
                         }
-                        let (sums_saved, _) =
-                            crate::importer::finalize_import_summaries(&mut db, collected_sums)
-                                .map_err(|e| anyhow::anyhow!(e))?;
-                        job_bg.set_summaries_imported(sums_saved);
+                        if post_err.is_none() {
+                            match crate::importer::finalize_import_summaries(
+                                &mut db,
+                                collected_sums,
+                            ) {
+                                Ok((sums_saved, _)) => job_bg.set_summaries_imported(sums_saved),
+                                Err(e) => {
+                                    post_err.get_or_insert_with(|| anyhow::anyhow!(e));
+                                }
+                            }
+                        }
+                        if let Some(err) = post_err {
+                            let _ = db.cancel_streaming_upload(upload_id, false);
+                            state_bg.update_cached_db_meta(
+                                &db_path,
+                                db.fast_live_hand_count(),
+                                Some(db.db_snapshot_sig()),
+                            );
+                            return Err(err);
+                        }
                         let r = db
                             .finish_streaming_upload(upload_id)
                             .map_err(|e| anyhow::anyhow!(e))?;
@@ -2497,6 +2552,8 @@ pub struct UploadDto {
 
 #[derive(Serialize)]
 pub struct ListUploadsResponse {
+    pub db_uuid: String,
+    pub manifest_generation: u64,
     pub uploads: Vec<UploadDto>,
 }
 
@@ -2504,34 +2561,50 @@ pub async fn list_uploads(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<ListUploadsResponse>> {
     let (_p, db_arc) = state.active_db()?;
-    let uploads = tokio::task::spawn_blocking(move || -> ApiResult<Vec<UploadDto>> {
-        let db = db_arc
-            .read()
-            .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let rows = db.list_uploads()?;
-        Ok(rows
-            .into_iter()
-            .map(|u| {
-                let rooms: Vec<String> = serde_json::from_str(&u.rooms_json).unwrap_or_default();
-                UploadDto {
-                    upload_id: u.upload_id,
-                    created_at: u.created_at,
-                    source_path: strip_windows_unc_prefix_str(&u.source_path),
-                    rooms,
-                    hands_parsed: u.hands_parsed,
-                    hands_inserted: u.hands_inserted,
-                    hands_deduped: u.hands_deduped,
-                    cards_merged: u.cards_merged,
-                    hands_quarantined: u.hands_quarantined,
-                    tombstoned: u.tombstoned,
-                }
-            })
-            .collect())
-    })
+    let (db_uuid, manifest_generation, uploads) = tokio::task::spawn_blocking(
+        move || -> ApiResult<(String, u64, Vec<UploadDto>)> {
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let db_uuid = db.db_uuid().to_string();
+            let manifest_generation = db.manifest_generation();
+            let rows = db.list_uploads()?;
+            let uploads = rows
+                .into_iter()
+                .map(|u| {
+                    let rooms: Vec<String> = serde_json::from_str(&u.rooms_json).unwrap_or_default();
+                    UploadDto {
+                        upload_id: u.upload_id,
+                        created_at: u.created_at,
+                        source_path: strip_windows_unc_prefix_str(&u.source_path),
+                        rooms,
+                        hands_parsed: u.hands_parsed,
+                        hands_inserted: u.hands_inserted,
+                        hands_deduped: u.hands_deduped,
+                        cards_merged: u.cards_merged,
+                        hands_quarantined: u.hands_quarantined,
+                        tombstoned: u.tombstoned,
+                    }
+                })
+                .collect();
+            Ok((db_uuid, manifest_generation, uploads))
+        },
+    )
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(ListUploadsResponse { uploads }))
+    Ok(Json(ListUploadsResponse {
+        db_uuid,
+        manifest_generation,
+        uploads,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct RollbackUploadRequest {
+    pub expected_db_uuid: Option<String>,
+    pub expected_generation: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -2543,7 +2616,22 @@ pub struct RollbackResponse {
 pub async fn rollback_upload(
     State(state): State<Arc<AppState>>,
     AxumPath(upload_id): AxumPath<u32>,
+    body: axum::body::Bytes,
 ) -> ApiResult<Json<RollbackResponse>> {
+    let req: RollbackUploadRequest = if body.is_empty() {
+        RollbackUploadRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::bad_request(format!("invalid rollback request: {e}")))?
+    };
+    let expected_db_uuid = req
+        .expected_db_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let expected_generation = req.expected_generation;
+
     let (db_path, db_arc) = state.active_db()?;
     let _mutation_guard = state.try_acquire_import_lock(&db_path)?;
     let state_cl = state.clone();
@@ -2551,13 +2639,39 @@ pub async fn rollback_upload(
         let mut db = db_arc
             .write()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let ok = db.rollback_upload(upload_id)?;
-        state_cl.update_cached_db_meta(
-            &db_path,
-            db.fast_live_hand_count(),
-            Some(db.db_snapshot_sig()),
-        );
-        Ok(ok)
+        let Some(ref exp_uuid) = expected_db_uuid else {
+            return Err(ApiError::conflict(
+                "rollback requires expected_db_uuid — reload uploads list and retry",
+            ));
+        };
+        if exp_uuid != db.db_uuid() {
+            return Err(ApiError::conflict(
+                "активная база данных изменилась — список заливок устарел, обновите страницу",
+            ));
+        }
+        if let Some(exp_gen) = expected_generation {
+            if exp_gen != db.manifest_generation() {
+                return Err(ApiError::conflict(
+                    "состояние базы данных изменилось — обновите список заливок и повторите",
+                ));
+            }
+        }
+        let before_sig = db.db_snapshot_sig();
+        let res = db.rollback_upload(upload_id);
+        if res.is_ok() || db.db_snapshot_sig() != before_sig {
+            let _ = db.checkpoint_meta_passive();
+            state_cl.update_cached_db_meta(
+                &db_path,
+                db.fast_live_hand_count(),
+                Some(db.db_snapshot_sig()),
+            );
+            let db_str = strip_windows_unc_prefix_str(&db_path.display().to_string());
+            state_cl.invalidate_db_caches(&db_str);
+            if let Ok(mut ic) = state_cl.inactive_db_cache.lock() {
+                ic.remove(&db_path);
+            }
+        }
+        res.map_err(ApiError::from)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -2589,23 +2703,30 @@ pub async fn compact_database(
     let db_path_ic = db_path.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<CompactResponse> {
         let t0 = Instant::now();
-        let r = {
+        let (res, changed) = {
             let mut db = db_arc
                 .write()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            let r = db.compact_segments()?;
-            let _ = db.checkpoint_meta_passive();
-            state_cl.update_cached_db_meta(
-                &db_path,
-                db.fast_live_hand_count(),
-                Some(db.db_snapshot_sig()),
-            );
-            r
+            let before_sig = db.db_snapshot_sig();
+            let res = db.compact_segments();
+            let changed = res.is_ok() || db.db_snapshot_sig() != before_sig;
+            if changed {
+                let _ = db.checkpoint_meta_passive();
+                state_cl.update_cached_db_meta(
+                    &db_path,
+                    db.fast_live_hand_count(),
+                    Some(db.db_snapshot_sig()),
+                );
+            }
+            (res, changed)
         };
-        state_cl.invalidate_db_caches(&db_path_str);
-        if let Ok(mut ic) = state_cl.inactive_db_cache.lock() {
-            ic.remove(&db_path_ic);
+        if changed {
+            state_cl.invalidate_db_caches(&db_path_str);
+            if let Ok(mut ic) = state_cl.inactive_db_cache.lock() {
+                ic.remove(&db_path_ic);
+            }
         }
+        let r = res?;
         Ok(CompactResponse {
             segments_before: r.segments_before,
             segments_after: r.segments_after,
@@ -2653,30 +2774,78 @@ pub async fn start_compact_job(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| clean_db_path.clone());
 
-    let (mut plan, disk_bytes_before) = {
+    let (segments_before, hands_total, needs_ev_backfill, disk_bytes_before) = {
         let db_arc_cl = Arc::clone(&db_arc);
         let db_path_cl = db_path.clone();
-        tokio::task::spawn_blocking(move || -> ApiResult<(pd_storage::CompactionPlan, u64)> {
-            let needs_retry = {
+        let state_cl = Arc::clone(&state);
+        let clean_db_path_cl = clean_db_path.clone();
+        tokio::task::spawn_blocking(move || -> ApiResult<(usize, u64, bool, u64)> {
+            let (is_ro, active_up, needs_recover, needs_retry) = {
                 let db = db_arc_cl
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
-                db.has_pending_finishes() && !db.has_active_uploads()
+                (
+                    db.is_read_only(),
+                    db.has_active_uploads(),
+                    db.has_compaction_dedup_pending(),
+                    db.has_pending_finishes() && !db.has_active_uploads(),
+                )
             };
+            if is_ro {
+                return Err(pd_storage::StorageError::ReadOnly.into());
+            }
+            if active_up {
+                return Err(pd_storage::StorageError::Busy(
+                    "cannot compact segments while an import is in progress".into(),
+                )
+                .into());
+            }
+            if needs_recover {
+                let (rec_res, changed) = {
+                    let mut db = db_arc_cl
+                        .write()
+                        .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                    let before_sig = db.db_snapshot_sig();
+                    let rec_res = db.recover_pending_compaction();
+                    let changed = rec_res.as_ref().is_ok_and(|&r| r)
+                        || db.db_snapshot_sig() != before_sig;
+                    if changed {
+                        let _ = db.checkpoint_meta_passive();
+                        state_cl.update_cached_db_meta(
+                            &db_path_cl,
+                            db.fast_live_hand_count(),
+                            Some(db.db_snapshot_sig()),
+                        );
+                    }
+                    (rec_res, changed)
+                };
+                if changed {
+                    state_cl.invalidate_db_caches(&clean_db_path_cl);
+                    if let Ok(mut ic) = state_cl.inactive_db_cache.lock() {
+                        ic.remove(&db_path_cl);
+                    }
+                }
+                rec_res?;
+            }
             if needs_retry {
                 let mut db = db_arc_cl
                     .write()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
                 db.retry_pending_finishes()?;
             }
-            let plan = {
+            let (segs, hands, needs_ev) = {
                 let db = db_arc_cl
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
-                db.begin_compaction_plan()?
+                db.ensure_ready_for_compaction_plan()?;
+                (
+                    db.segments().len(),
+                    db.fast_live_hand_count(),
+                    db.has_ev_overlay_backfill_pending(),
+                )
             };
             let disk = pd_storage::estimate_dir_disk_bytes_fast_for_path(&db_path_cl);
-            Ok((plan, disk))
+            Ok((segs, hands, needs_ev, disk))
         })
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??
@@ -2685,10 +2854,15 @@ pub async fn start_compact_job(
     let job = state.compact_jobs.create_job(
         clean_db_path.clone(),
         db_name,
-        plan.segments_before,
-        plan.hands_total,
+        segments_before,
+        hands_total,
         disk_bytes_before,
     );
+    if needs_ev_backfill {
+        job.update(|s| {
+            s.phase = "backfilling_ev".to_string();
+        });
+    }
     let job_id = job.job_id.clone();
     let job_bg = Arc::clone(&job);
     let state_bg = Arc::clone(&state);
@@ -2697,8 +2871,6 @@ pub async fn start_compact_job(
     tokio::task::spawn_blocking(move || {
         let _guard = mutation_guard; // Held until compaction finishes, cancels, or errors
         let cancel = Arc::clone(&job_bg.cancel);
-        let mut batch = pd_storage::CompactionBatch::new(&plan);
-        let seg_ids = plan.old_seg_ids.clone();
 
         let mark_cancelled = |job_h: &crate::state::CompactJobHandle, disk_before: u64| {
             let elapsed = job_h.started_at.elapsed().as_secs_f64();
@@ -2721,6 +2893,89 @@ pub async fn start_compact_job(
                 s.error = Some(msg);
             });
         };
+
+        let backfill_needed_now = {
+            match db_arc.read() {
+                Ok(g) => g.has_ev_overlay_backfill_pending(),
+                Err(_) => {
+                    mark_error(&job_bg, "db lock poisoned".to_string());
+                    return;
+                }
+            }
+        };
+        if backfill_needed_now {
+            job_bg.update(|s| {
+                s.phase = "backfilling_ev".to_string();
+            });
+            let (bf_res, bf_changed) = match db_arc.write() {
+                Ok(mut db) => {
+                    let before_sig = db.db_snapshot_sig();
+                    let res = db.backfill_missing_ev_overlays_cancellable(true, Some(&cancel));
+                    let changed = res.is_ok() || db.db_snapshot_sig() != before_sig;
+                    if changed {
+                        let _ = db.checkpoint_meta_passive();
+                        state_bg.update_cached_db_meta(
+                            &db_path_bg,
+                            db.fast_live_hand_count(),
+                            Some(db.db_snapshot_sig()),
+                        );
+                    }
+                    (res, changed)
+                }
+                Err(_) => {
+                    mark_error(&job_bg, "db lock poisoned".to_string());
+                    return;
+                }
+            };
+            if bf_changed {
+                state_bg.invalidate_db_caches(&strip_windows_unc_prefix_str(
+                    &db_path_bg.display().to_string(),
+                ));
+                if let Ok(mut ic) = state_bg.inactive_db_cache.lock() {
+                    ic.remove(&db_path_bg);
+                }
+            }
+            match bf_res {
+                Ok(_) => {}
+                Err(pd_storage::StorageError::Cancelled) => {
+                    mark_cancelled(&job_bg, disk_bytes_before);
+                    return;
+                }
+                Err(e) => {
+                    mark_error(&job_bg, e.to_string());
+                    return;
+                }
+            }
+            if cancel.load(Ordering::Relaxed) {
+                mark_cancelled(&job_bg, disk_bytes_before);
+                return;
+            }
+        }
+
+        let mut plan = {
+            let db = match db_arc.read() {
+                Ok(g) => g,
+                Err(_) => {
+                    mark_error(&job_bg, "db lock poisoned".to_string());
+                    return;
+                }
+            };
+            match db.begin_compaction_plan() {
+                Ok(p) => p,
+                Err(e) => {
+                    mark_error(&job_bg, e.to_string());
+                    return;
+                }
+            }
+        };
+        job_bg.update(|s| {
+            s.phase = "repacking".to_string();
+            s.segments_total = plan.segments_before;
+            s.hands_total = plan.hands_total;
+        });
+
+        let mut batch = pd_storage::CompactionBatch::new(&plan);
+        let seg_ids = plan.old_seg_ids.clone();
 
         for seg_id in seg_ids {
             let mut local_idx = 0usize;
@@ -2818,7 +3073,7 @@ pub async fn start_compact_job(
             s.phase = "indexing".to_string();
             s.segments_after = batch.new_seg_ids.len();
         });
-        let commit_res = {
+        let (commit_res, commit_changed) = {
             let mut db = match db_arc.write() {
                 Ok(g) => g,
                 Err(_) => {
@@ -2827,8 +3082,10 @@ pub async fn start_compact_job(
                     return;
                 }
             };
+            let before_sig = db.db_snapshot_sig();
             let res = db.commit_compaction(&plan, batch);
-            if res.is_ok() {
+            let changed = res.is_ok() || db.db_snapshot_sig() != before_sig;
+            if changed {
                 let _ = db.checkpoint_meta_passive();
                 state_bg.update_cached_db_meta(
                     &db_path_bg,
@@ -2836,9 +3093,9 @@ pub async fn start_compact_job(
                     Some(db.db_snapshot_sig()),
                 );
             }
-            res
+            (res, changed)
         };
-        if commit_res.is_ok() {
+        if commit_changed {
             state_bg.invalidate_db_caches(&strip_windows_unc_prefix_str(
                 &db_path_bg.display().to_string(),
             ));

@@ -105,7 +105,7 @@ pub struct AutoImportRuntimeDto {
     pub folder_stats: HashMap<String, FolderRuntimeStats>,
 }
 
-type SeenMap = HashMap<String, [u64; 2]>; // key -> [size_bytes, mtime_secs]
+type SeenMap = HashMap<String, [u64; 2]>; // key -> [size_bytes, mtime_nanos]
 
 pub struct AutoImportRuntime {
     pub scanning: AtomicBool,
@@ -115,7 +115,7 @@ pub struct AutoImportRuntime {
     /// In-memory cache of `config.sqlite::auto_import_seen` so background polls never re-parse
     /// tens of thousands of JSON entries from SQLite every 15 seconds.
     pub seen_cache: Mutex<Option<SeenMap>>,
-    /// Fast pre-`canonicalize()` cache: `"{db_key}|{watch_id}" -> (raw_path -> [size_bytes, mtime_secs])`.
+    /// Fast pre-`canonicalize()` cache: `"v2|{db_uuid}|{db_key}|{watch_id}" -> (raw_path -> [size_bytes, mtime_nanos])`.
     pub raw_seen_fast: Mutex<HashMap<String, HashMap<String, [u64; 2]>>>,
 }
 
@@ -252,7 +252,12 @@ fn load_seen_map_from_sqlite(state: &AppState) -> SeenMap {
         .ok()
         .and_then(|cfg| cfg.get_setting(SETTING_AUTO_IMPORT_SEEN).ok().flatten());
     match raw {
-        Some(s) if !s.trim().is_empty() => serde_json::from_str(&s).unwrap_or_default(),
+        Some(s) if !s.trim().is_empty() => {
+            let mut m: SeenMap = serde_json::from_str(&s).unwrap_or_default();
+            // Upgrade cleanly from v1 path-only keys to v2 db_uuid+mtime_ns keys.
+            m.retain(|k, _| k.starts_with("v2|"));
+            m
+        }
         _ => HashMap::new(),
     }
 }
@@ -304,13 +309,13 @@ fn is_watchable_hand_file(path: &Path) -> bool {
 }
 
 fn file_fp_from_meta(meta: &std::fs::Metadata) -> [u64; 2] {
-    let mtime = meta
+    let mtime_ns = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
         .unwrap_or(0);
-    [meta.len(), mtime]
+    [meta.len(), mtime_ns]
 }
 
 struct ChangedWatchFile {
@@ -322,6 +327,7 @@ struct ChangedWatchFile {
 
 fn collect_changed_files(
     root: &Path,
+    db_uuid_str: &str,
     db_key_str: &str,
     watch_id: &str,
     seen: &SeenMap,
@@ -354,8 +360,8 @@ fn collect_changed_files(
                 continue;
             }
             let fp = file_fp_from_meta(&meta);
-            let mtime = fp[1];
-            if debounce_secs > 0 && (now_secs - mtime as i64).abs() < debounce_secs {
+            let mtime = (fp[1] / 1_000_000_000) as i64;
+            if debounce_secs > 0 && (now_secs - mtime).abs() < debounce_secs {
                 // Skip file actively being written/copied right now; next tick will pick it up cleanly
                 continue;
             }
@@ -367,7 +373,7 @@ fn collect_changed_files(
                 }
             }
             let key = format!(
-                "{db_key_str}|{watch_id}|{}",
+                "v2|{db_uuid_str}|{db_key_str}|{watch_id}|{}",
                 norm_path_key(&p.display().to_string())
             );
             if seen.get(&key).copied() == Some(fp) {
@@ -585,10 +591,10 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
     }
 
     let active_db_norm = norm_path_key(&active_db_path.display().to_string());
-    let active_db_hands = db_arc
+    let (active_db_hands, active_db_uuid) = db_arc
         .read()
-        .map(|db| db.fast_live_hand_count())
-        .unwrap_or_else(|_| state.get_cached_db_hands(&active_db_path));
+        .map(|db| (db.fast_live_hand_count(), db.db_uuid().to_string()))
+        .unwrap_or_else(|_| (state.get_cached_db_hands(&active_db_path), String::new()));
     let now = now_unix_secs();
     let debounce = if force_immediate {
         0
@@ -644,7 +650,7 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             continue;
         }
 
-        let scope_key = format!("{active_db_norm}|{}", folder.id);
+        let scope_key = format!("v2|{active_db_uuid}|{active_db_norm}|{}", folder.id);
         let changed = {
             let seen_guard = state
                 .auto_import
@@ -665,6 +671,7 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             let seen_ref = seen_guard.as_ref().unwrap_or(&empty_map);
             collect_changed_files(
                 &dir_path,
+                &active_db_uuid,
                 &active_db_norm,
                 &folder.id,
                 seen_ref,
@@ -796,26 +803,45 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
 
         let collected_sums = collector.take_summaries();
         match stream_res {
-            Ok((_, fast_deduped, fast_rooms)) => {
-                let finish_res = {
-                    let mut db = match db_arc.write() {
-                        Ok(g) => g,
-                        Err(_) => continue,
-                    };
+            Ok((cancelled, fast_deduped, fast_rooms)) => {
+                let finish_res: anyhow::Result<Option<pd_storage::UploadReceipt>> = (|| {
+                    let mut db = db_arc
+                        .write()
+                        .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+                    let mut post_err: Option<anyhow::Error> = None;
                     if fast_deduped > 0 {
-                        let _ = db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms);
+                        if let Err(e) = db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms)
+                        {
+                            post_err.get_or_insert_with(|| anyhow::anyhow!(e));
+                        }
                     }
-                    let _ = crate::importer::finalize_import_summaries(&mut db, collected_sums);
-                    let r = db.finish_streaming_upload(upload_id);
+                    if !cancelled && post_err.is_none() {
+                        if let Err(e) =
+                            crate::importer::finalize_import_summaries(&mut db, collected_sums)
+                        {
+                            post_err.get_or_insert_with(|| anyhow::anyhow!(e));
+                        }
+                    }
+                    let res = if cancelled || post_err.is_some() {
+                        let _ = db.cancel_streaming_upload(upload_id, false);
+                        match post_err {
+                            Some(e) => Err(e),
+                            None => Ok(None),
+                        }
+                    } else {
+                        db.finish_streaming_upload(upload_id)
+                            .map(Some)
+                            .map_err(|e| anyhow::anyhow!(e))
+                    };
                     state.update_cached_db_meta(
                         &active_db_path,
                         db.fast_live_hand_count(),
                         Some(db.db_snapshot_sig()),
                     );
-                    r
-                };
+                    res
+                })();
                 match finish_res {
-                    Ok(receipt) => {
+                    Ok(Some(receipt)) => {
                         let warnings = obs.take_warnings();
                         let no_hands_msg = obs.take_no_hands_msg();
                         let entry_failed_msgs = obs.take_entry_failed_msgs();
@@ -891,6 +917,14 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                             if receipt.hands_inserted > 0 || receipt.cards_merged > 0 {
                                 entry.last_import_at = Some(imported_now);
                             }
+                        }
+                    }
+                    Ok(None) => {
+                        // Cooperative cancellation: NEVER mark unprocessed files as seen.
+                        if let Ok(mut st) = state.auto_import.status.lock() {
+                            let entry = st.folder_stats.entry(folder.id.clone()).or_default();
+                            entry.exists = true;
+                            entry.last_scan_at = Some(now);
                         }
                     }
                     Err(e) => {

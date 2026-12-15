@@ -34,29 +34,47 @@ pub fn table_has_prefix(raw_hand: &str, prefix: &str) -> bool {
 }
 
 /// Detect currency from symbol or ISO code inside a header/amount fragment.
+/// Checks explicit ISO codes and unlisted currency markers BEFORE bare symbols (such as `¥` or `$`)
+/// so strings like `(¥50/¥100 JPY)` resolve to `Currency::Other` instead of `Currency::Cny`.
 pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
     if is_tournament {
         return Currency::Chips;
     }
-    if s.contains('₮') || s.contains("USDT") || s.contains("CPCC") {
+    if s.contains("USDT") || s.contains("CPCC") {
         Currency::Usdt
-    } else if s.contains('€') || s.contains("EUR") {
+    } else if s.contains("EUR") {
         Currency::Eur
-    } else if s.contains('£') || s.contains("GBP") {
+    } else if s.contains("GBP") {
         Currency::Gbp
-    } else if s.contains('¥') || s.contains("CNY") || s.contains("RMB") {
+    } else if s.contains("CNY") || s.contains("RMB") {
         Currency::Cny
-    } else if s.contains("CAD") || s.contains("C$") {
+    } else if s.contains("CAD") {
         Currency::Cad
-    } else if s.contains("BRL") || s.contains("R$") {
+    } else if s.contains("BRL") {
         Currency::Brl
-    } else if s.contains('₽') || s.contains("RUB") {
+    } else if s.contains("RUB") {
         Currency::Rub
-    } else if s.contains('$') || s.contains("USD") {
+    } else if s.contains("USD") {
         Currency::Usd
     } else if has_unlisted_currency_marker(s) {
-        // Explicit marker we have no variant for: do not claim USD.
+        // Explicit marker we have no variant for: do not claim CNY/USD.
         Currency::Other
+    } else if s.contains('₮') {
+        Currency::Usdt
+    } else if s.contains('€') {
+        Currency::Eur
+    } else if s.contains('£') {
+        Currency::Gbp
+    } else if s.contains('¥') {
+        Currency::Cny
+    } else if s.contains("C$") {
+        Currency::Cad
+    } else if s.contains("R$") {
+        Currency::Brl
+    } else if s.contains('₽') {
+        Currency::Rub
+    } else if s.contains('$') {
+        Currency::Usd
     } else {
         Currency::Usd
     }
@@ -80,9 +98,10 @@ fn has_unlisted_currency_marker(s: &str) -> bool {
         let stripped = raw_tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ':' | '-'));
         !stripped.is_empty()
             && stripped.chars().any(|c| c.is_ascii_digit())
-            && stripped
-                .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '/'))
+            && stripped.chars().all(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, '.' | ',' | '/' | '+' | '(' | ')' | '$' | '€' | '£' | '¥' | '₽' | '₮')
+            })
     };
 
     // Mask single-quoted `'...'` substrings so table names like `Table 'RON'` are skipped,
@@ -570,6 +589,13 @@ pub fn parse_ps_like_hand(
     let header_lo = header.to_ascii_lowercase();
     let is_fast_fold =
         !is_tournament && (header_lo.contains("zoom") || header_lo.contains("snap") || header_lo.contains("fast"));
+
+    if let Some(variant) = crate::group_a::ps_common::detect_unsupported_ps_variant(header) {
+        return Err(QuarantineReason::ParseError(format!(
+            "{}: unsupported game variant ({variant}) in `{header}`",
+            room.as_str()
+        )));
+    }
 
     let game_type = detect_game_type(header);
     let currency = detect_currency(header, is_tournament);

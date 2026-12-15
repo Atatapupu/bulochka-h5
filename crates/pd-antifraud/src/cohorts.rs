@@ -500,10 +500,7 @@ where
     let players_scanned = all_players.len() as u64;
 
     let marks_list = db.list_player_marks(None)?;
-    let marks_map: HashMap<(u8, String), String> = marks_list
-        .into_iter()
-        .map(|m| ((m.room_id, m.player_name.to_lowercase()), m.mark))
-        .collect();
+    let marks_map = crate::PlayerMarkLookup::from_records_with_players(marks_list, &all_players);
 
     // Pre-filter on O(1) hand count floor before entering StatVM
     let pre_candidates: Vec<_> = all_players
@@ -559,9 +556,7 @@ where
             continue;
         }
         let room = Room::from_u8(p.room_id);
-        let mark = marks_map
-            .get(&(p.room_id, p.name.to_lowercase()))
-            .map(String::as_str);
+        let mark = marks_map.get(p.room_id, &p.name).map(|(m, _)| m);
         if rule.eval(eff_hc, room, mark, &stats) {
             matched.push(CohortMemberSummary {
                 player_id: p.player_id,

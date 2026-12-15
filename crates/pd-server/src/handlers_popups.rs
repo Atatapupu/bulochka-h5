@@ -6,7 +6,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::handlers_players::{consolidate_h2n_alias_entries, get_or_scan_h2n_catalog};
 use crate::state::{sanitize_imported_popup, AppState, CachedPopup, CachedPopupListMeta, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use pd_h2n::{
@@ -3328,6 +3328,30 @@ pub struct EvaluatePopupRequest {
     pub filter: Option<FilterSpec>,
     #[serde(default)]
     pub page_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub client_scope: Option<String>,
+}
+
+pub(crate) fn extract_client_scope(
+    req_scope: Option<&str>,
+    headers: Option<&HeaderMap>,
+) -> Option<String> {
+    if let Some(raw) = req_scope {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.chars().take(128).collect());
+        }
+    }
+    let headers = headers?;
+    for name in ["x-h2n5-client-id", "x-h2n5-window-id"] {
+        if let Some(val) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(128).collect());
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -4015,10 +4039,29 @@ pub async fn evaluate_popup(
     AxumPath(popup_id): AxumPath<i64>,
     body: Option<Json<EvaluatePopupRequest>>,
 ) -> ApiResult<Json<EvaluatePopupResponse>> {
+    evaluate_popup_impl(state, popup_id, None, body).await
+}
+
+pub async fn evaluate_popup_http(
+    State(state): State<Arc<AppState>>,
+    AxumPath(popup_id): AxumPath<i64>,
+    headers: HeaderMap,
+    body: Option<Json<EvaluatePopupRequest>>,
+) -> ApiResult<Json<EvaluatePopupResponse>> {
+    evaluate_popup_impl(state, popup_id, Some(headers), body).await
+}
+
+async fn evaluate_popup_impl(
+    state: Arc<AppState>,
+    popup_id: i64,
+    headers: Option<HeaderMap>,
+    body: Option<Json<EvaluatePopupRequest>>,
+) -> ApiResult<Json<EvaluatePopupResponse>> {
     use std::sync::atomic::Ordering;
 
-    let req = body.map(|Json(r)| r).unwrap_or_default();
-    let (db_path, db_arc) = state.active_db()?;
+    let mut req = body.map(|Json(r)| r).unwrap_or_default();
+    let client_scope = extract_client_scope(req.client_scope.take().as_deref(), headers.as_ref());
+    let (db_path, db_arc, start_db_epoch) = state.active_db_with_epoch()?;
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
 
@@ -4041,7 +4084,9 @@ pub async fn evaluate_popup(
 
     let pre = tokio::task::spawn_blocking(move || -> ApiResult<PreEval> {
         let t0 = Instant::now();
-        if cancel_pre.load(Ordering::Relaxed) {
+        if cancel_pre.load(Ordering::Relaxed)
+            || state_pre.active_db_epoch.load(Ordering::Acquire) != start_db_epoch
+        {
             return Err(ApiError::cancelled("popup evaluation cancelled by client"));
         }
         state_pre.sync_external_config_changes();
@@ -4086,6 +4131,9 @@ pub async fn evaluate_popup(
                 &qf,
             ))
             .unwrap_or_default();
+            if state_pre.active_db_epoch.load(Ordering::Acquire) != start_db_epoch {
+                return Err(ApiError::cancelled("active database switched"));
+            }
             if let Ok(mut ecache) = state_pre.popup_eval_cache.lock() {
                 if let Some(mut hit) = ecache.get(&pre_key) {
                     hit.eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4103,10 +4151,23 @@ pub async fn evaluate_popup(
         })
     })
     .await
-    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))?;
+
+    let pre = match pre {
+        Ok(v) => v,
+        Err(e) => {
+            drop(db_arc);
+            state.evict_if_inactive(&db_path);
+            return Err(e);
+        }
+    };
 
     let (cached, start_epoch, qf, sorted_pages, db_path_str, req) = match pre {
-        PreEval::Hit(hit) => return Ok(Json(hit)),
+        PreEval::Hit(hit) => {
+            drop(db_arc);
+            state.evict_if_inactive(&db_path);
+            return Ok(Json(hit));
+        }
         PreEval::Miss {
             cached,
             start_epoch,
@@ -4117,7 +4178,10 @@ pub async fn evaluate_popup(
         } => (cached, start_epoch, qf, sorted_pages, db_path_str, req),
     };
 
-    let (eval_gen_counter, my_gen) = state.next_popup_eval_gen(popup_id);
+    let db_scope_key = strip_windows_unc_prefix_str(&db_path_str);
+    let eval_gen = client_scope
+        .as_deref()
+        .map(|scope| state.next_popup_eval_gen_scoped(&db_scope_key, popup_id, scope));
     let permit = state
         .heavy_query_sem
         .clone()
@@ -4125,112 +4189,131 @@ pub async fn evaluate_popup(
         .await
         .map_err(|_| ApiError::internal("query semaphore closed"))?;
     if client_cancelled.load(Ordering::Relaxed)
-        || eval_gen_counter.load(Ordering::Relaxed) != my_gen
+        || state.active_db_epoch.load(Ordering::Acquire) != start_db_epoch
+        || eval_gen
+            .as_ref()
+            .is_some_and(|(counter, my_gen)| counter.load(Ordering::Relaxed) != *my_gen)
     {
+        drop(permit);
+        drop(db_arc);
+        state.evict_if_inactive(&db_path);
         return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
     }
 
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<EvaluatePopupResponse> {
         let _permit = permit;
-        let t0 = Instant::now();
-        let is_aborted = || {
-            client_cancelled.load(Ordering::Relaxed)
-                || eval_gen_counter.load(Ordering::Relaxed) != my_gen
-        };
-        if is_aborted() {
-            return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
-        }
-
-        let db = db_arc
-            .read()
-            .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        if is_aborted() {
-            return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
-        }
-        let db_sig = db.db_snapshot_sig();
-        state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
-        let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
-        let clean_label = strip_nul(&subject_label);
-
-        // Build collision-free compact JSON tuple cache key over DB snapshot, popup version, subject digest, filter & pages.
-        let compact_subj = compact_subject_cache_key(&subject);
-        let cache_key = serde_json::to_string(&(
-            &db_path_str,
-            &db_sig,
-            popup_id,
-            cached.updated_at,
-            &sorted_pages,
-            &compact_subj,
-            &qf,
-        ))
-        .unwrap_or_default();
-        if let Ok(mut ecache) = state_cl.popup_eval_cache.lock() {
-            if let Some(mut hit) = ecache.get(&cache_key) {
-                hit.subject_label = clean_label;
-                hit.eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                return Ok(hit);
+        let eval_res = (|| -> ApiResult<EvaluatePopupResponse> {
+            let t0 = Instant::now();
+            let is_aborted = || {
+                client_cancelled.load(Ordering::Relaxed)
+                    || state_cl.active_db_epoch.load(Ordering::Acquire) != start_db_epoch
+                    || eval_gen
+                        .as_ref()
+                        .is_some_and(|(counter, my_gen)| counter.load(Ordering::Relaxed) != *my_gen)
+            };
+            if is_aborted() {
+                return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
             }
-        }
 
-        let page_filter: Option<HashSet<String>> = if sorted_pages.is_empty() {
-            None
-        } else {
-            Some(sorted_pages.into_iter().collect())
-        };
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            if is_aborted() {
+                return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
+            }
+            let db_sig = db.db_snapshot_sig();
+            state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
+            let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
+            let clean_label = strip_nul(&subject_label);
 
-        let (o1_player_hands, o1_unique_hands) = if qf.is_unfiltered_for_summary() {
-            exact_subject_hand_counts_o1(&db, &subject)
-        } else {
-            (None, None)
-        };
-
-        let mut stat_ids = collect_popup_stat_ids(&cached, page_filter.as_ref());
-        if o1_player_hands.is_none()
-            && cached.registry.get("HANDS").is_some()
-            && !stat_ids.iter().any(|s| s.eq_ignore_ascii_case("HANDS"))
-        {
-            stat_ids.push("HANDS".to_string());
-        }
-
-        let results = if stat_ids.is_empty() {
-            HashMap::new()
-        } else {
-            let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
-            StatEngine::compute_cancellable_with_cache(
-                &db,
-                &cached.registry,
-                &subject,
+            // Build collision-free compact JSON tuple cache key over DB snapshot, popup version, subject digest, filter & pages.
+            let compact_subj = compact_subject_cache_key(&subject);
+            let cache_key = serde_json::to_string(&(
+                &db_path_str,
+                &db_sig,
+                popup_id,
+                cached.updated_at,
+                &sorted_pages,
+                &compact_subj,
                 &qf,
-                &stat_refs,
-                &is_aborted,
-                Some(&state_cl.popup_events),
-            )?
-        };
-        let player_hands = o1_player_hands
-            .or_else(|| results.get("HANDS").map(|r| r.actions))
-            .unwrap_or(0);
-        let unique_hands = o1_unique_hands.or_else(|| {
-            matches!(subject, pd_stats::Subject::SinglePlayer(_)).then_some(player_hands)
-        });
-        let total_hands = player_hands;
-        let cells = evaluate_popup_cells(&cached, &results, page_filter.as_ref());
-
-        let resp = EvaluatePopupResponse {
-            popup_id,
-            eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            subject_label: clean_label,
-            total_hands,
-            unique_hands,
-            player_hands: Some(player_hands),
-            cells,
-        };
-        if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch {
+            ))
+            .unwrap_or_default();
             if let Ok(mut ecache) = state_cl.popup_eval_cache.lock() {
-                ecache.insert(cache_key, resp.clone());
+                if let Some(mut hit) = ecache.get(&cache_key) {
+                    hit.subject_label = clean_label;
+                    hit.eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(hit);
+                }
             }
-        }
-        Ok(resp)
+
+            let page_filter: Option<HashSet<String>> = if sorted_pages.is_empty() {
+                None
+            } else {
+                Some(sorted_pages.into_iter().collect())
+            };
+
+            let (o1_player_hands, o1_unique_hands) = if qf.is_unfiltered_for_summary() {
+                exact_subject_hand_counts_o1(&db, &subject)
+            } else {
+                (None, None)
+            };
+
+            let mut stat_ids = collect_popup_stat_ids(&cached, page_filter.as_ref());
+            if o1_player_hands.is_none()
+                && cached.registry.get("HANDS").is_some()
+                && !stat_ids.iter().any(|s| s.eq_ignore_ascii_case("HANDS"))
+            {
+                stat_ids.push("HANDS".to_string());
+            }
+
+            let results = if stat_ids.is_empty() {
+                HashMap::new()
+            } else {
+                let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
+                StatEngine::compute_cancellable_with_cache(
+                    &db,
+                    &cached.registry,
+                    &subject,
+                    &qf,
+                    &stat_refs,
+                    &is_aborted,
+                    Some(&state_cl.popup_events),
+                )?
+            };
+            if is_aborted() {
+                return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
+            }
+            let player_hands = o1_player_hands
+                .or_else(|| results.get("HANDS").map(|r| r.actions))
+                .unwrap_or(0);
+            let unique_hands = o1_unique_hands.or_else(|| {
+                matches!(subject, pd_stats::Subject::SinglePlayer(_)).then_some(player_hands)
+            });
+            let total_hands = player_hands;
+            let cells = evaluate_popup_cells(&cached, &results, page_filter.as_ref());
+
+            let resp = EvaluatePopupResponse {
+                popup_id,
+                eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                subject_label: clean_label,
+                total_hands,
+                unique_hands,
+                player_hands: Some(player_hands),
+                cells,
+            };
+            if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch
+                && state_cl.active_db_epoch.load(Ordering::Acquire) == start_db_epoch
+            {
+                if let Ok(mut ecache) = state_cl.popup_eval_cache.lock() {
+                    ecache.insert(cache_key, resp.clone());
+                }
+            }
+            Ok(resp)
+        })();
+        drop(db_arc);
+        state_cl.evict_if_inactive(&db_path);
+        eval_res
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;

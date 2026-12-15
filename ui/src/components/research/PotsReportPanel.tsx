@@ -606,6 +606,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   } | null>(null);
   const resultDbSigRef = useRef<string | null>(null);
   const resultDbUuidRef = useRef<string | null>(null);
+  const resultSubjectHashRef = useRef<string | null>(null);
   const skipNextAutoRunRef = useRef<boolean>(false);
   const hugeAutoRestoreCheckedRef = useRef<string>('');
   const lastAppliedReqRef = useRef<PotsReportRequest | null>(null);
@@ -1154,6 +1155,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         if (ac.signal.aborted || seq !== reportSeqRef.current) return;
         resultDbSigRef.current = res.db_snapshot_sig ?? null;
         resultDbUuidRef.current = res.db_uuid ?? null;
+        resultSubjectHashRef.current = res.resolved_subject_hash ?? null;
         setHydratedSubject(null);
         setResult(res.report);
         setResultScopeKey(`${dbKey}|${JSON.stringify(req.subject)}`);
@@ -1214,6 +1216,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       hugeAutoRestoreCheckedRef.current = '';
       resultDbSigRef.current = null;
       resultDbUuidRef.current = null;
+      resultSubjectHashRef.current = null;
       setHydratedSubject(null);
       setSavedMeta(null);
       return;
@@ -1250,7 +1253,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           .listResearch({ kind: 'pots_report', limit: 1 })
           .then((listRes) => {
             if (seqAtCheck !== reportSeqRef.current || listRes.runs.length === 0) return;
-            return api.getResearchRun(listRes.runs[0].run_id).then((detail) => {
+            return api.getResearchRun(listRes.runs[0].run_id, listRes.current_db_uuid).then((detail) => {
               if (seqAtCheck !== reportSeqRef.current) return;
               hydrateSavedRunRef.current(detail, false);
             });
@@ -1484,6 +1487,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         (typeof params.db_uuid === 'string' ? params.db_uuid : null);
       resultDbSigRef.current = sig;
       resultDbUuidRef.current = dbUuid;
+      resultSubjectHashRef.current =
+        typeof params.resolved_subject_hash === 'string' ? params.resolved_subject_hash : null;
       setError(null);
       setLoading(false);
       setActiveDrill(null);
@@ -1930,6 +1935,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             subject_label: effectiveSubjectLabel,
             db_uuid: resultDbUuidRef.current ?? undefined,
             db_snapshot_sig: resultDbSigRef.current,
+            resolved_subject_hash: resultSubjectHashRef.current || undefined,
           },
           pot_report: result,
           pots_request: reqPayload,

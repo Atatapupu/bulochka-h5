@@ -3,8 +3,8 @@
 
 use chrono::{NaiveDate, NaiveTime};
 use pd_model::pot_layers::{
-    check_joint_payout_feasibility, compute_exact_pot_layers, eval_nlh_7, DeclaredPotBreakdown,
-    ExactPotLayer,
+    check_joint_payout_feasibility_with_currency, compute_exact_pot_layers, eval_nlh_7,
+    DeclaredPotBreakdown, ExactPotLayer,
 };
 pub use pd_model::pot_layers::{parse_summary_pot_line_strict, SummaryPotLine};
 use pd_model::{
@@ -354,13 +354,16 @@ pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
     if is_tournament {
         return Currency::Chips;
     }
+    if s.contains("JPY") {
+        return Currency::Other;
+    }
     if s.contains('₮') || s.contains("CPCC") || s.contains("USDT") {
         Currency::Usdt
     } else if s.contains('€') || s.contains("EUR") {
         Currency::Eur
     } else if s.contains('£') || s.contains("GBP") {
         Currency::Gbp
-    } else if s.contains('¥') || s.contains("CNY") || s.contains("JPY") {
+    } else if s.contains('¥') || s.contains("CNY") {
         Currency::Cny
     } else if s.contains("CAD") {
         Currency::Cad
@@ -373,6 +376,70 @@ pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
     } else {
         Currency::Chips
     }
+}
+
+/// Detect PokerStars-style unsupported split/limit/draw/stud variants from header remainder.
+pub(crate) fn detect_unsupported_ps_variant(rest: &str) -> Option<&'static str> {
+    let before_ts = rest
+        .find(" - 20")
+        .or_else(|| rest.find(" - 19"))
+        .map_or(rest, |i| &rest[..i]);
+    let lo = before_ts
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    for (needle, label) in [
+        ("2-7 triple draw", "2-7 Triple Draw"),
+        ("triple draw", "Triple Draw"),
+        ("2-7 single draw", "2-7 Single Draw"),
+        ("single draw", "Single Draw"),
+        ("5-card draw", "5-Card Draw"),
+        ("5 card draw", "5 Card Draw"),
+        ("five card draw", "Five Card Draw"),
+        ("badugi", "Badugi"),
+        ("7 card stud hi/lo", "7 Card Stud Hi/Lo"),
+        ("7 card stud", "7 Card Stud"),
+        ("7-card stud", "7-Card Stud"),
+        ("seven card stud", "Seven Card Stud"),
+        ("stud hi/lo", "Stud Hi/Lo"),
+        ("stud h/l", "Stud H/L"),
+        ("razz", "Razz"),
+        ("courchevel", "Courchevel"),
+        ("omaha hi/lo", "Omaha Hi/Lo"),
+        ("omaha hi-lo", "Omaha Hi/Lo"),
+        ("omaha h/l", "Omaha H/L"),
+        ("8-game", "8-Game"),
+        ("fixed limit", "Fixed Limit"),
+    ] {
+        if lo.contains(needle) {
+            return Some(label);
+        }
+    }
+    if lo.contains("horse (") || lo.starts_with("horse ") || lo.contains(" horse -") {
+        return Some("HORSE");
+    }
+    for (pat, label) in [
+        ("hold'em limit", "Limit Hold'em"),
+        ("holdem limit", "Limit Hold'em"),
+        ("limit hold'em", "Limit Hold'em"),
+        ("limit holdem", "Limit Hold'em"),
+    ] {
+        let mut scan_from = 0usize;
+        while let Some(rel) = lo[scan_from..].find(pat) {
+            let pos = scan_from + rel;
+            let prefix = lo[..pos].trim_end();
+            let preceded_by_no_or_pot = prefix.ends_with("no")
+                || prefix.ends_with("pot")
+                || prefix.ends_with("no-")
+                || prefix.ends_with("pot-");
+            if !preceded_by_no_or_pot {
+                return Some(label);
+            }
+            scan_from = pos + pat.len();
+        }
+    }
+    None
 }
 
 /// True when `plo` stands as its own token (`PLO`, `PLO4`, `Sunday PLO`), not inside a longer
@@ -893,6 +960,47 @@ pub fn validate_reported_pot_and_buckets(
     nlh_showdown_ranks: Option<&[Option<u32>]>,
     allow_gg_single_layer_side_split: bool,
 ) -> Result<(), pd_model::QuarantineReason> {
+    validate_reported_pot_and_buckets_for_currency(
+        summary_pot,
+        exact_layers,
+        collected_per_seat,
+        base_net_pot,
+        rake_units,
+        splash_fee_units,
+        jackpot_units,
+        splash_dropped_units,
+        is_rit,
+        extra_boards_present,
+        chip_tolerance,
+        chip_tolerance >= UNIT_SCALE,
+        bb_units,
+        collect_buckets,
+        seat_collects,
+        nlh_showdown_ranks,
+        allow_gg_single_layer_side_split,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn validate_reported_pot_and_buckets_for_currency(
+    summary_pot: &SummaryPotLine,
+    exact_layers: &[ExactPotLayer],
+    collected_per_seat: &[Units],
+    base_net_pot: Units,
+    rake_units: Units,
+    splash_fee_units: Units,
+    jackpot_units: Units,
+    splash_dropped_units: Units,
+    is_rit: bool,
+    extra_boards_present: bool,
+    chip_tolerance: Units,
+    is_chip_currency: bool,
+    bb_units: Units,
+    collect_buckets: &[((u8, CollectPotBucket), Units, u32)],
+    seat_collects: &[(u8, CollectPotBucket, usize, Units)],
+    nlh_showdown_ranks: Option<&[Option<u32>]>,
+    allow_gg_single_layer_side_split: bool,
+) -> Result<(), pd_model::QuarantineReason> {
     if let Some(err_msg) = summary_pot.first_error() {
         return Err(pd_model::QuarantineReason::ParseError(err_msg));
     }
@@ -1079,13 +1187,14 @@ pub fn validate_reported_pot_and_buckets(
             }
         }
 
-        joint_split = check_joint_payout_feasibility(
+        joint_split = check_joint_payout_feasibility_with_currency(
             exact_layers,
             collected_per_seat,
             &explicit_seat_layer,
             fees,
             splash_dropped_units,
             chip_tolerance,
+            is_chip_currency,
             Some(DeclaredPotBreakdown {
                 main_pot: declared_main_pot,
                 side_pots: declared_side_pots,

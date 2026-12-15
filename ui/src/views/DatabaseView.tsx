@@ -203,6 +203,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   const [confirmBusy, setConfirmBusy] = useState(false);
 
   const [uploads, setUploads] = useState<UploadRecord[]>([]);
+  const [uploadsDbUuid, setUploadsDbUuid] = useState<string>('');
+  const [uploadsGen, setUploadsGen] = useState<number | null>(null);
   const [uploadSearch, setUploadSearch] = useState('');
   const [dbSearch, setDbSearch] = useState('');
   const [dbSort, setDbSort] = useState<'default' | 'name' | 'hands_desc' | 'size_desc'>('default');
@@ -273,6 +275,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       ]);
       if (seq !== loadSeqRef.current) return; // a newer load or a DB switch superseded this one
       setUploads(uRes.uploads);
+      setUploadsDbUuid(uRes.db_uuid);
+      setUploadsGen(uRes.manifest_generation);
       setQuarantine(qRes.items);
       setQuarantineTotal(qRes.total_live_quarantined);
       setQuarantineOffset(0);
@@ -286,6 +290,9 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     setCompactTargetDb(null);
     setConfirmModal(null);
     setExpandedQId(null);
+    setUploads([]);
+    setUploadsDbUuid('');
+    setUploadsGen(null);
     setQuarantineOffset(0);
     setQuarantineSearch('');
     setQuarantineRoomFilter('');
@@ -298,6 +305,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     if (!activeDbPath) {
       loadSeqRef.current++;
       setUploads([]);
+      setUploadsDbUuid('');
+      setUploadsGen(null);
       setQuarantine([]);
       setQuarantineTotal(0);
       setCohorts([]);
@@ -594,6 +603,18 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
 
   const handleRollback = (upload: UploadRecord) => {
     if (activeImportJob?.status === 'running') return;
+    if (!uploadsDbUuid) {
+      onNotify(
+        'bad',
+        tr(
+          'Список заливок не привязан к активной базе — обновите список',
+          'Uploads list is not bound to the active database — please reload'
+        )
+      );
+      return;
+    }
+    const targetDbUuid = uploadsDbUuid;
+    const targetGen = uploadsGen;
     setConfirmModal({
       title: tr(`Откатить заливку #${upload.upload_id}?`, `Roll back upload #${upload.upload_id}?`),
       body: tr(
@@ -603,8 +624,24 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       confirmLabel: tr('Откатить', 'Rollback'),
       onConfirm: async () => {
         try {
-          await api.rollbackUpload(upload.upload_id);
-          onNotify('info', tr(`Заливка #${upload.upload_id} откачена мгновенно`, `Upload #${upload.upload_id} rolled back`));
+          const res = await api.rollbackUpload(upload.upload_id, {
+            expected_db_uuid: targetDbUuid,
+            expected_generation: targetGen,
+          });
+          if (!res.rolled_back) {
+            onNotify(
+              'info',
+              tr(
+                `Заливка #${upload.upload_id} уже была откачена или отсутствует`,
+                `Upload #${upload.upload_id} was already rolled back or missing`
+              )
+            );
+          } else {
+            onNotify(
+              'info',
+              tr(`Заливка #${upload.upload_id} откачена мгновенно`, `Upload #${upload.upload_id} rolled back`)
+            );
+          }
           await onDatabasesChanged();
           await onSubjectsChanged();
           await loadOperationalData();
@@ -697,6 +734,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       return Math.min(99, Math.round(96 + frac * 3));
     }
     if (j.phase === 'indexing') return 94;
+    if (j.phase === 'backfilling_ev') return 2;
     if (j.hands_total > 0) {
       return Math.min(92, Math.round((j.hands_done / j.hands_total) * 92));
     }
@@ -1246,7 +1284,9 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   ? tr('Компакция остановлена', 'Compaction stopped')
                   : cj.status === 'error'
                     ? tr('Ошибка компакции', 'Compaction error')
-                    : cj.phase === 'flushing'
+                    : cj.phase === 'backfilling_ev'
+                      ? tr('Досчёт EV-оверлеев…', 'Backfilling EV overlays…')
+                      : cj.phase === 'flushing'
                       ? tr('Сжатие нового сегмента…', 'Compressing new segment…')
                       : cj.phase === 'indexing'
                         ? tr('Пересборка индексов…', 'Rebuilding indices…')
@@ -1540,7 +1580,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       ))}
                     </div>
                   ) : null}
-                  {db.is_active && db.summary_dirty ? (
+                  {db.is_active && (db.summary_dirty || db.ev_overlay_backfill_pending) ? (
                     <div
                       style={{
                         display: 'flex',
@@ -1556,10 +1596,20 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       }}
                     >
                       <span>
-                        {tr(
-                          'Сводка игроков устарела после прерванного импорта (попапы точны).',
-                          'Player counters need a refresh after an interrupted import (popups stay exact).'
-                        )}
+                        {db.ev_overlay_backfill_pending && db.summary_dirty
+                          ? tr(
+                              'Нужен пересчёт All-in EV для ранее догруженных карт и обновление сводки игроков (EV в статах, графиках и счётчиках устарел).',
+                              'All-in EV backfill for legacy merged hole cards and player counter refresh are pending (EV in stats, graphs, and counters is stale).'
+                            )
+                          : db.ev_overlay_backfill_pending
+                            ? tr(
+                                'Для ранее догруженных шоудаун-карт не завершён пересчёт All-in EV (EV в статах, графиках и сводке устарел до пересчёта).',
+                                'All-in EV backfill is pending for legacy merged hole cards (EV in stats, graphs, and summary is stale until refreshed).'
+                              )
+                            : tr(
+                                'Сводка игроков устарела после прерванного импорта (попапы точны).',
+                                'Player counters need a refresh after an interrupted import (popups stay exact).'
+                              )}
                       </span>
                       <button
                         type="button"
@@ -1568,10 +1618,22 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                         onClick={() => void handleRebuildSummary()}
                         style={{ flex: 'none' }}
                       >
-                        {rebuildingSummary
-                          ? tr('Обновляю…', 'Refreshing…')
-                          : tr('Обновить счётчики', 'Refresh counters')}
+                        {db.ev_overlay_backfill_pending
+                          ? rebuildingSummary
+                            ? tr('Пересчитываю EV…', 'Recalculating EV…')
+                            : tr('Пересчитать EV', 'Recalculate EV')
+                          : rebuildingSummary
+                            ? tr('Обновляю…', 'Refreshing…')
+                            : tr('Обновить счётчики', 'Refresh counters')}
                       </button>
+                    </div>
+                  ) : null}
+                  {!db.is_active && db.ev_overlay_backfill_pending ? (
+                    <div style={{ fontSize: 11, color: '#f59e0b' }}>
+                      {tr(
+                        'Ожидает пересчёт All-in EV для ранее догруженных карт (откройте базу и нажмите «Пересчитать EV»).',
+                        'All-in EV backfill pending for legacy merged hole cards (activate DB and click "Recalculate EV").'
+                      )}
                     </div>
                   ) : null}
                   {!db.is_active || needsCompaction || (db.is_active && needsFormatsBackfill) ? (

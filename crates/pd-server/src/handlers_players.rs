@@ -139,6 +139,8 @@ pub fn aggregate_all_player_quick_stats_cancellable(
     }
 
     // Legacy fallback only when opening an old read-only v1 DB without `player_summary`
+    let has_ev_overlays = db.has_live_ev_overlays();
+    let overlays = db.card_overlay_view();
     let mut map: HashMap<u64, PlayerQuickStats> = HashMap::new();
     for seg in db.segments() {
         if cancel.load(Ordering::Relaxed) {
@@ -160,10 +162,15 @@ pub fn aggregate_all_player_quick_stats_cancellable(
                 let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                     continue;
                 };
+                let mut hand_buf = *hand;
+                let mut rec_buf = *rec;
+                if has_ev_overlays {
+                    overlays.apply_hand(&mut hand_buf, &mut rec_buf);
+                }
                 seg.with_hand_events(hand, |events| {
-                    let (acted, vpip, pfr) = preflop_acted_vpip_pfr(events, rec.seat_idx);
-                    let bb = hand.bb_units.max(1) as f64;
-                    let entry = map.entry(rec.player_id).or_default();
+                    let (acted, vpip, pfr) = preflop_acted_vpip_pfr(events, rec_buf.seat_idx);
+                    let bb = hand_buf.bb_units.max(1) as f64;
+                    let entry = map.entry(rec_buf.player_id).or_default();
                     entry.hands += 1;
                     if acted {
                         entry.vpip_opps += 1;
@@ -174,8 +181,8 @@ pub fn aggregate_all_player_quick_stats_cancellable(
                             entry.pfr_acts += 1;
                         }
                     }
-                    entry.net_bb += (rec.net_units as f64) / bb;
-                    entry.ev_bb += (rec.ev_net_units as f64) / bb;
+                    entry.net_bb += (rec_buf.net_units as f64) / bb;
+                    entry.ev_bb += (rec_buf.ev_net_units as f64) / bb;
                 });
             }
         }) {
@@ -2478,7 +2485,12 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
         let compiled_qf = qf.compile(&subject);
         let need_dec_stacks = !compiled_qf.decision_stack_filters.is_empty();
         let is_pool_mode = matches!(&subject, Subject::AllPlayers | Subject::RoomFilter(_));
-        let apply_overlays = compiled_qf.only_with_hole_cards && db.has_overlays();
+        let has_ev_overlays = db.has_live_ev_overlays();
+        let touches_mutable_flags = ((compiled_qf.hand_flags_all | compiled_qf.hand_flags_none)
+            & pd_stats::CompiledFilter::EV_OVERLAY_MUTABLE_HAND_FLAGS)
+            != 0;
+        let apply_overlays = has_ev_overlays
+            || (db.has_overlays() && (compiled_qf.only_with_hole_cards || touches_mutable_flags));
         let overlays = db.card_overlay_view();
 
         let alias_map: Option<HashMap<u64, Vec<(Option<i64>, Option<i64>)>>> = match &subject {
@@ -2975,17 +2987,19 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                                 }
                                 Subject::AllPlayers | Subject::RoomFilter(_) => {}
                             }
+                            let mut hand_buf = *hand;
                             let mut rec = *raw_rec;
                             if apply_overlays {
-                                overlays.apply(&mut rec);
+                                overlays.apply_hand(&mut hand_buf, &mut rec);
                             }
-                            if !compiled_qf.matches_hand(hand, &rec) {
+                            let eff_hand = if apply_overlays { &hand_buf } else { hand };
+                            if !compiled_qf.matches_hand(eff_hand, &rec) {
                                 return;
                             }
                             if need_dec_stacks {
                                 seg_pending.push(rec);
                             } else {
-                                push_nonpool_delta(hand, &rec);
+                                push_nonpool_delta(eff_hand, &rec);
                             }
                         };
                         match &subject {
@@ -3058,21 +3072,30 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                             let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                                 continue;
                             };
+                            let mut hand_buf = *hand;
+                            if apply_overlays && touches_mutable_flags {
+                                overlays.apply_ev_to_hand_flags(&mut hand_buf);
+                            }
+                            let eff_hand = if apply_overlays && touches_mutable_flags {
+                                &hand_buf
+                            } else {
+                                hand
+                            };
                             let events = resolve_graph_hand_events(
                                 seg,
-                                hand,
+                                eff_hand,
                                 rec.hand_local_idx,
                                 is_v2,
                                 &mut cur_blk,
                                 &mut ev_buf,
                             )?;
                             if pd_stats::hand_matches_decision_stacks(
-                                hand,
+                                eff_hand,
                                 &rec,
                                 events,
                                 &compiled_qf,
                             ) {
-                                push_nonpool_delta(hand, &rec);
+                                push_nonpool_delta(eff_hand, &rec);
                             }
                         }
                     }
@@ -3126,11 +3149,13 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                                 )));
                                 return;
                             };
+                            let mut hand_buf = *hand;
                             let mut rec = *raw_rec;
                             if apply_overlays {
-                                overlays.apply(&mut rec);
+                                overlays.apply_hand(&mut hand_buf, &mut rec);
                             }
-                            if compiled_qf.matches_hand(hand, &rec) {
+                            let eff_hand = if apply_overlays { &hand_buf } else { hand };
+                            if compiled_qf.matches_hand(eff_hand, &rec) {
                                 pending.push(rec);
                             }
                         }
@@ -3146,16 +3171,25 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                             return Err(ApiError::cancelled("player graph cancelled by client"));
                         }
                         let hand = &hands[rec.hand_local_idx as usize];
+                        let mut hand_buf = *hand;
+                        if apply_overlays && touches_mutable_flags {
+                            overlays.apply_ev_to_hand_flags(&mut hand_buf);
+                        }
+                        let eff_hand = if apply_overlays && touches_mutable_flags {
+                            &hand_buf
+                        } else {
+                            hand
+                        };
                         let events = resolve_graph_hand_events(
                             seg,
-                            hand,
+                            eff_hand,
                             rec.hand_local_idx,
                             is_v2,
                             &mut cur_blk,
                             &mut ev_buf,
                         )?;
-                        if pd_stats::hand_matches_decision_stacks(hand, &rec, events, &compiled_qf) {
-                            accum_rec(hand, &rec);
+                        if pd_stats::hand_matches_decision_stacks(eff_hand, &rec, events, &compiled_qf) {
+                            accum_rec(eff_hand, &rec);
                         }
                     }
                 } else {
@@ -3177,12 +3211,14 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                                 )));
                                 return;
                             };
+                            let mut hand_buf = *hand;
                             let mut rec = *raw_rec;
                             if apply_overlays {
-                                overlays.apply(&mut rec);
+                                overlays.apply_hand(&mut hand_buf, &mut rec);
                             }
-                            if compiled_qf.matches_hand(hand, &rec) {
-                                accum_rec(hand, &rec);
+                            let eff_hand = if apply_overlays { &hand_buf } else { hand };
+                            if compiled_qf.matches_hand(eff_hand, &rec) {
+                                accum_rec(eff_hand, &rec);
                             }
                         }
                     })?;
@@ -3596,17 +3632,19 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                         }
                         Subject::AllPlayers | Subject::RoomFilter(_) => {}
                     }
+                    let mut hand_buf = *hand;
                     let mut rec = *raw_rec;
                     if apply_overlays {
-                        overlays.apply(&mut rec);
+                        overlays.apply_hand(&mut hand_buf, &mut rec);
                     }
-                    if !compiled_qf.matches_hand(hand, &rec) {
+                    let eff_hand = if apply_overlays { &hand_buf } else { hand };
+                    if !compiled_qf.matches_hand(eff_hand, &rec) {
                         return;
                     }
                     if need_dec_stacks {
                         seg_pending.push(rec);
                     } else {
-                        push_matched_rec(hand, &rec);
+                        push_matched_rec(eff_hand, &rec);
                     }
                 };
 
@@ -3678,16 +3716,25 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                     let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                         continue;
                     };
+                    let mut hand_buf = *hand;
+                    if apply_overlays && touches_mutable_flags {
+                        overlays.apply_ev_to_hand_flags(&mut hand_buf);
+                    }
+                    let eff_hand = if apply_overlays && touches_mutable_flags {
+                        &hand_buf
+                    } else {
+                        hand
+                    };
                     let events = resolve_graph_hand_events(
                         seg,
-                        hand,
+                        eff_hand,
                         rec.hand_local_idx,
                         is_v2,
                         &mut cur_blk,
                         &mut ev_buf,
                     )?;
-                    if pd_stats::hand_matches_decision_stacks(hand, &rec, events, &compiled_qf) {
-                        push_matched_rec(hand, &rec);
+                    if pd_stats::hand_matches_decision_stacks(eff_hand, &rec, events, &compiled_qf) {
+                        push_matched_rec(eff_hand, &rec);
                     }
                 }
             }

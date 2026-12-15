@@ -217,7 +217,7 @@ fn assign_non_blind_positions(rem: &[usize], positions: &mut [Position]) {
 /// Central canonicalization, EventV2 enrichment, and strict chip-accounting validator.
 /// Guarantees identical poker rules across ALL 10+ room parsers and ZERO silent drops.
 pub fn canonicalize_and_verify(
-    raw: RawParsedHand,
+    mut raw: RawParsedHand,
     hand_uid: u64,
     upload_id: u32,
 ) -> Result<CanonicalHand, QuarantineReason> {
@@ -274,8 +274,31 @@ pub fn canonicalize_and_verify(
                 }
             }
         }
+        for b1 in 0..num_boards {
+            let s1 = raw.boards.board(b1);
+            for b2 in (b1 + 1)..num_boards {
+                let s2 = raw.boards.board(b2);
+                let shared_prefix = s1
+                    .iter()
+                    .zip(s2.iter())
+                    .take_while(|(ca, cb)| ca.is_valid() && ca == cb)
+                    .count()
+                    .min(4);
+                for &c1 in &s1[shared_prefix..] {
+                    if c1.is_valid() && s2.iter().any(|&c2| c2 == c1) {
+                        return Err(QuarantineReason::DuplicateCard(c1.to_string()));
+                    }
+                }
+                for &c2 in &s2[shared_prefix..] {
+                    if c2.is_valid() && s1.iter().any(|&c1| c1 == c2) {
+                        return Err(QuarantineReason::DuplicateCard(c2.to_string()));
+                    }
+                }
+            }
+        }
     }
 
+    raw.seats.sort_by_key(|s| s.seat_no);
     let n = raw.seats.len();
     let mut seat_no_to_idx = [0xFFu8; 32];
     for (idx, s) in raw.seats.iter().enumerate() {
@@ -607,7 +630,7 @@ pub fn canonicalize_and_verify(
                 let mut live_after = 0usize;
                 let my_rank = pf_rank[idx];
                 for j in 0..n {
-                    if j != idx && !folded[j] && !is_allin_seat[j] && stacks[j] > 0 {
+                    if j != idx && !folded[j] && !sitting_out[j] && !is_allin_seat[j] && stacks[j] > 0 {
                         if pf_rank[j] < my_rank {
                             live_before += 1;
                         } else {
@@ -1176,25 +1199,29 @@ pub fn canonicalize_and_verify(
         - raw.cashout_fee_units;
 
     let fees_total = raw.rake_units + raw.splash_fee_units + raw.jackpot_units;
-    let is_single_board_non_cashout = !raw.is_rit
-        && !raw.is_two_boards
-        && raw.boards.num_boards <= 1
-        && raw.cashout_fee_units == 0
+    let is_non_cashout = raw.cashout_fee_units == 0
         && !raw.events.iter().any(|e| e.action == ActionKind::CashOut);
-    let exact_layers = if is_single_board_non_cashout {
+    let is_single_board_non_cashout =
+        is_non_cashout && !raw.is_rit && !raw.is_two_boards && raw.boards.num_boards <= 1;
+    let exact_layers = if is_non_cashout {
         let mut folded_mask = 0u32;
+        let mut eff_ante = vec![0 as Units; n];
+        let mut eff_dead = vec![0 as Units; n];
         let mut live_in = vec![0 as Units; n];
         for i in 0..n.min(32) {
-            if folded[i] {
+            if folded[i] || sitting_out[i] {
                 folded_mask |= 1u32 << i;
             }
-            live_in[i] =
-                (invested_total[i] - returned_total[i] - ante_in[i] - dead_blind_in[i]).max(0);
+            let net_put = (invested_total[i] - returned_total[i]).max(0);
+            eff_ante[i] = ante_in[i].min(net_put);
+            let rem_after_ante = (net_put - eff_ante[i]).max(0);
+            eff_dead[i] = dead_blind_in[i].min(rem_after_ante);
+            live_in[i] = (rem_after_ante - eff_dead[i]).max(0);
         }
         crate::pot_layers::compute_exact_pot_layers(
             n.min(32),
-            &ante_in,
-            &dead_blind_in,
+            &eff_ante,
+            &eff_dead,
             &live_in,
             folded_mask,
         )
@@ -1244,11 +1271,52 @@ pub fn canonicalize_and_verify(
         });
     }
     if is_single_board_non_cashout && !exact_layers.is_empty() {
+        let has_raked_uncontested_excess = winners_count == 1
+            && fees_total > 0
+            && exact_layers
+                .iter()
+                .any(|l| l.eligible_mask.count_ones() == 1 && l.gross_units <= fees_total);
+        if !has_raked_uncontested_excess {
+            crate::pot_layers::check_joint_payout_feasibility_with_currency(
+                &exact_layers,
+                &collected_total,
+                &[],
+                fees_total,
+                raw.splash_dropped_units,
+                chip_tolerance,
+                raw.currency == crate::Currency::Chips,
+                None,
+                None,
+            )
+            .map_err(|excess| QuarantineReason::ChipImbalance {
+                imbalance_units: excess,
+                bb_units: raw.bb_units,
+            })?;
+        } else {
+            let layer_tol = if allow_rounding { effective_chip_tol } else { 0 };
+            if let Err(excess) = crate::pot_layers::check_payout_allocation_feasible(
+                &exact_layers,
+                &collected_total,
+                raw.splash_dropped_units,
+                layer_tol,
+            ) {
+                return Err(QuarantineReason::ChipImbalance {
+                    imbalance_units: excess,
+                    bb_units: raw.bb_units,
+                });
+            }
+        }
+    } else if is_non_cashout && !exact_layers.is_empty() {
+        let layer_tol = if fees_total > 0 || raw.splash_dropped_units > 0 {
+            effective_chip_tol
+        } else {
+            0
+        };
         if let Err(excess) = crate::pot_layers::check_payout_allocation_feasible(
             &exact_layers,
             &collected_total,
             raw.splash_dropped_units,
-            effective_chip_tol,
+            layer_tol,
         ) {
             return Err(QuarantineReason::ChipImbalance {
                 imbalance_units: excess,
@@ -1256,6 +1324,49 @@ pub fn canonicalize_and_verify(
             });
         }
     }
+
+    let declared_net_layers =
+        if is_single_board_non_cashout && !exact_layers.is_empty() && !raw.raw_text.is_empty() {
+            if let Some(sp) = crate::pot_layers::parse_declared_pots_from_raw_text(&raw.raw_text)
+                .filter(|sp| {
+                    sp.first_error().is_none() && sp.main_pot.is_some() && !sp.side_pots.is_empty()
+                })
+            {
+                if sp.side_pots.len() + 1 == exact_layers.len() {
+                    let eff_g: Vec<i128> = exact_layers
+                        .iter()
+                        .enumerate()
+                        .map(|(r, l)| {
+                            l.gross_units as i128
+                                + if r == 0 {
+                                    raw.splash_dropped_units.max(0) as i128
+                                } else {
+                                    0
+                                }
+                        })
+                        .collect();
+                    match crate::pot_layers::classify_declared_pot_layers(
+                        &eff_g,
+                        fees_total.max(0) as i128,
+                        raw.splash_dropped_units.max(0) as i128,
+                        chip_tolerance,
+                        Some(crate::pot_layers::DeclaredPotBreakdown {
+                            main_pot: sp.main_pot,
+                            side_pots: &sp.side_pots,
+                        }),
+                    ) {
+                        crate::pot_layers::ClassifiedDeclaredPots::Net(v) => v,
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
 
     let accounting = HandAccounting {
         total_put_in,
@@ -1266,6 +1377,7 @@ pub fn canonicalize_and_verify(
         splash_dropped_units: raw.splash_dropped_units,
         jackpot_units: raw.jackpot_units,
         cashout_fee_units: raw.cashout_fee_units,
+        declared_net_layers,
         imbalance_units,
     };
 
@@ -1401,7 +1513,13 @@ pub fn canonicalize_and_verify(
             total_put_in: invested_total[i],
             total_returned: returned_total[i],
             total_collected: collected_total[i],
-            folded_street: folded_street[i],
+            folded_street: if folded_street[i].is_some() {
+                folded_street[i]
+            } else if sitting_out[i] {
+                Some(Street::Preflop)
+            } else {
+                None
+            },
             is_allin: is_allin_seat[i],
             allin_street: allin_street[i],
         });

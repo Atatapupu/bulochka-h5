@@ -23,7 +23,8 @@ use crate::group_a::ps_common::{
     extract_table_name_fast, find_seat_by_name, is_converted_room_table, level_and_stakes,
     merge_hole_cards, parse_bracket_cards, parse_leading_units, parse_ps_seat_line,
     parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line_strict, record_collect_bucket,
-    split_actor_colon, split_actor_space, validate_reported_pot_and_buckets, CollectPotBucket,
+    split_actor_colon, split_actor_space, validate_reported_pot_and_buckets_for_currency,
+    CollectPotBucket,
     StreetProgression, SummaryPotLine,
 };
 use crate::tournament_meta::{detect_tournament_format_canonical, parse_tournament_buyin};
@@ -177,6 +178,11 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
 
     let (tournament_level, stakes) = level_and_stakes(rest);
 
+    if let Some(variant) = super::ps_common::detect_unsupported_ps_variant(rest) {
+        return Err(QuarantineReason::ParseError(format!(
+            "ggpoker: unsupported game variant ({variant}) in `{head}`"
+        )));
+    }
     let (sb_units, bb_units, mut ante_units, stakes_slice) = find_gg_stakes_parens(stakes)
         .or_else(|| find_gg_stakes_parens(rest))
         .ok_or_else(|| QuarantineReason::ParseError(format!("ggpoker: cannot parse stakes in `{head}`")))?;
@@ -248,7 +254,10 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
             if !l.starts_with("Seat ") && has_cashout_keyword(l) {
                 saw_cashout_event = true;
             }
-            if l.len() >= 10 && l[..10].eq_ignore_ascii_case("total pot ") {
+            if l.as_bytes()
+                .get(..10)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"total pot "))
+            {
                 if summary_pot.total_pot.is_some() {
                     if !matches!(summary_pot.total_pot, Some(Err(_))) {
                         summary_pot.total_pot = Some(Err("duplicate Total pot line".to_string()));
@@ -1020,7 +1029,7 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         && cashouts.is_empty()
         && !crate::group_a::ps_common::is_converted_room_table(&table_name)
     {
-        validate_reported_pot_and_buckets(
+        validate_reported_pot_and_buckets_for_currency(
             &summary_pot,
             &exact_layers,
             &collected_by_seat,
@@ -1032,6 +1041,7 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
             is_rit,
             boards.lens[1] > 0,
             format.chip_tolerance(bb_units),
+            currency == Currency::Chips,
             bb_units,
             &collect_buckets,
             &seat_collects,

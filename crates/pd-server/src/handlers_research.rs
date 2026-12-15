@@ -257,6 +257,7 @@ pub async fn list_research_runs(
 pub async fn get_research_run(
     State(state): State<Arc<AppState>>,
     AxumPath(run_id): AxumPath<i64>,
+    Query(q): Query<ExpectedDbUuidQuery>,
 ) -> ApiResult<Json<ResearchRunDetailDto>> {
     let (_p, db_arc) = state.active_db()?;
     let detail = tokio::task::spawn_blocking(move || -> ApiResult<ResearchRunDetailDto> {
@@ -264,6 +265,7 @@ pub async fn get_research_run(
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
         let current_uuid = db.db_uuid().to_string();
+        ensure_expected_db_uuid(&current_uuid, q.expected_db_uuid.as_deref())?;
         let current_sig = db.db_snapshot_sig();
         let rec = db
             .get_research_run(run_id)?
@@ -292,6 +294,12 @@ pub struct SaveResearchRunRequest {
     pub pot_report: Option<PotReportResult>,
     #[serde(default)]
     pub pots_request: Option<PotsReportRequest>,
+}
+
+fn compute_subject_hash(subject: &pd_stats::Subject) -> String {
+    let json = serde_json::to_string(subject).unwrap_or_default();
+    let digest = Sha256::digest(json.as_bytes());
+    format!("{digest:x}")
 }
 
 /// Populate `top_won`, `top_lost`, and `largest_pots` from an existing O(1) pot index without DB scans.
@@ -376,6 +384,15 @@ pub async fn save_research_run(
             serde_json::json!({ "value": req.params })
         };
 
+        let incoming_uuid = extract_db_uuid(&params_val);
+        let incoming_sig = extract_db_snapshot_sig(&params_val);
+        let incoming_subject_hash = params_val
+            .get("resolved_subject_hash")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         if let Some(obj) = params_val.as_object_mut() {
             let has_uuid = obj
                 .get("db_uuid")
@@ -401,7 +418,11 @@ pub async fn save_research_run(
 
         let payload_val = if kind == "pots_report" {
             if let Some(mut report) = req.pot_report {
-                if report.top_won.is_empty()
+                let sig_matches_live = incoming_sig.as_deref() == Some(db_sig.as_str());
+                let uuid_matches_live = incoming_uuid.as_deref().is_none_or(|u| u == db_uuid.as_str());
+                if sig_matches_live
+                    && uuid_matches_live
+                    && report.top_won.is_empty()
                     && report.top_lost.is_empty()
                     && report.largest_pots.is_empty()
                 {
@@ -410,15 +431,31 @@ pub async fn save_research_run(
                             build_pot_report_spec(preq),
                             resolve_subject_global(&state_cl, &db, &preq.subject),
                         ) {
-                            let pots_key =
-                                pots_report_cache_key(&db_path_str, &db_sig, &subj, &spec);
-                            let idx_opt = state_cl
-                                .pots_report_index_cache
-                                .lock()
-                                .ok()
-                                .and_then(|mut c| c.get(&pots_key));
-                            if let Some(idx) = idx_opt {
-                                enrich_pot_report_top_hands_from_idx(&db, &idx, &mut report);
+                            let live_subj_hash = compute_subject_hash(&subj);
+                            let is_dynamic_subject = matches!(
+                                preq.subject,
+                                SubjectSpec::Alias { .. } | SubjectSpec::Cohort { .. }
+                            );
+                            let subj_matches = if is_dynamic_subject {
+                                incoming_subject_hash.as_deref() == Some(live_subj_hash.as_str())
+                            } else {
+                                incoming_subject_hash
+                                    .as_deref()
+                                    .is_none_or(|h| h == live_subj_hash.as_str())
+                            };
+                            if subj_matches {
+                                let pots_key =
+                                    pots_report_cache_key(&db_path_str, &db_sig, &subj, &spec);
+                                let idx_opt = state_cl
+                                    .pots_report_index_cache
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut c| c.get(&pots_key));
+                                if let Some(idx) = idx_opt {
+                                    if idx.hands.len() as u64 == report.matched_hands {
+                                        enrich_pot_report_top_hands_from_idx(&db, &idx, &mut report);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1688,6 +1725,31 @@ pub async fn compare_subjects(
     if req.stats.len() > 150 {
         return Err(ApiError::bad_request("maximum 150 stats per matrix"));
     }
+    let mut seen_subject_ids: HashSet<&str> = HashSet::with_capacity(req.subjects.len());
+    for s in &req.subjects {
+        let sid = s.id.trim();
+        if sid.is_empty() {
+            return Err(ApiError::bad_request("subject id cannot be empty"));
+        }
+        if !seen_subject_ids.insert(sid) {
+            return Err(ApiError::bad_request(format!(
+                "duplicate subject id '{sid}'"
+            )));
+        }
+    }
+    let norm_ref_subject_id = req
+        .reference_subject_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref ref_id) = norm_ref_subject_id {
+        if !seen_subject_ids.contains(ref_id.as_str()) {
+            return Err(ApiError::bad_request(format!(
+                "unknown reference_subject_id '{ref_id}'"
+            )));
+        }
+    }
 
     let (_p, db_arc) = state.active_db()?;
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1786,7 +1848,7 @@ pub async fn compare_subjects(
                     .unwrap_or(&default_label)
                     .to_string();
                 resolved_subjects.push(CompareSubjectSpec {
-                    id: s.id.clone(),
+                    id: s.id.trim().to_string(),
                     label,
                     subject,
                     filter_override: None,
@@ -1831,7 +1893,7 @@ pub async fn compare_subjects(
                 base_filter,
                 subjects: resolved_subjects,
                 stats: resolved_stats,
-                reference_subject_id: req.reference_subject_id.clone(),
+                reference_subject_id: norm_ref_subject_id.clone(),
                 max_sample_hands: req.max_sample_hands.unwrap_or(25).min(60),
             };
 
@@ -2366,12 +2428,15 @@ pub struct PortableResearchReport {
 pub async fn export_research_run(
     State(state): State<Arc<AppState>>,
     AxumPath(run_id): AxumPath<i64>,
+    Query(q): Query<ExpectedDbUuidQuery>,
 ) -> ApiResult<Json<PortableResearchReport>> {
     let (_p, db_arc) = state.active_db()?;
     let report = tokio::task::spawn_blocking(move || -> ApiResult<PortableResearchReport> {
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let current_uuid = db.db_uuid().to_string();
+        ensure_expected_db_uuid(&current_uuid, q.expected_db_uuid.as_deref())?;
         let rec = db
             .get_research_run(run_id)?
             .ok_or_else(|| ApiError::not_found(format!("research run {run_id} not found")))?;
@@ -2585,6 +2650,8 @@ pub struct PotsReportRequest {
     pub initial_hands_limit: Option<usize>,
     #[serde(default)]
     pub initial_hands_drill: Option<PotBucketDrill>,
+    #[serde(default)]
+    pub client_scope: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2597,6 +2664,8 @@ pub struct PotsReportResponse {
     #[serde(default)]
     pub db_uuid: String,
     pub db_snapshot_sig: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub resolved_subject_hash: String,
     pub report: PotReportResult,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initial_hands: Option<PotHandsPageResult>,
@@ -2719,11 +2788,33 @@ pub async fn compute_pots_report(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PotsReportRequest>,
 ) -> ApiResult<Json<PotsReportResponse>> {
-    let (db_path, db_arc) = state.active_db()?;
+    compute_pots_report_impl(state, None, req).await
+}
+
+pub async fn compute_pots_report_http(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<PotsReportRequest>,
+) -> ApiResult<Json<PotsReportResponse>> {
+    compute_pots_report_impl(state, Some(headers), req).await
+}
+
+async fn compute_pots_report_impl(
+    state: Arc<AppState>,
+    headers: Option<HeaderMap>,
+    mut req: PotsReportRequest,
+) -> ApiResult<Json<PotsReportResponse>> {
+    let client_scope = crate::handlers_popups::extract_client_scope(
+        req.client_scope.take().as_deref(),
+        headers.as_ref(),
+    );
+    let (db_path, db_arc, start_db_epoch) = state.active_db_with_epoch()?;
     let db_path_str = crate::dto::strip_windows_unc_prefix_str(&db_path.display().to_string());
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
-    let my_gen = state.pots_report_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let pots_gen = client_scope
+        .as_deref()
+        .map(|scope| state.next_pots_report_gen_scoped(&db_path_str, scope));
     let permit = state
         .heavy_query_sem
         .clone()
@@ -2731,31 +2822,45 @@ pub async fn compute_pots_report(
         .await
         .map_err(|_| ApiError::internal("query semaphore closed"))?;
     if client_cancelled.load(Ordering::Relaxed)
-        || state.pots_report_gen.load(Ordering::Relaxed) != my_gen
+        || state.active_db_epoch.load(Ordering::Acquire) != start_db_epoch
+        || pots_gen
+            .as_ref()
+            .is_some_and(|(counter, my_gen)| counter.load(Ordering::Relaxed) != *my_gen)
     {
+        drop(permit);
+        drop(db_arc);
+        state.evict_if_inactive(&db_path);
         return Err(ApiError::cancelled("pots report cancelled or superseded"));
     }
     let state_cl = state.clone();
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<PotsReportResponse> {
         let _permit = permit;
-        let is_aborted = || {
-            client_cancelled.load(Ordering::Relaxed)
-                || state_cl.pots_report_gen.load(Ordering::Relaxed) != my_gen
-        };
-        if is_aborted() {
-            return Err(ApiError::cancelled("pots report cancelled or superseded"));
-        }
-        let spec = build_pot_report_spec(&req)?;
+        let eval_res = (|| -> ApiResult<PotsReportResponse> {
+            let is_aborted = || {
+                client_cancelled.load(Ordering::Relaxed)
+                    || state_cl.active_db_epoch.load(Ordering::Acquire) != start_db_epoch
+                    || pots_gen
+                        .as_ref()
+                        .is_some_and(|(counter, my_gen)| counter.load(Ordering::Relaxed) != *my_gen)
+            };
+            if is_aborted() {
+                return Err(ApiError::cancelled("pots report cancelled or superseded"));
+            }
+            let spec = build_pot_report_spec(&req)?;
 
-        let (report, initial_hands, db_uuid, db_sig, saved_report_enriched) = {
-            let db = db_arc
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            let db_uuid = db.db_uuid().to_string();
+            let (report, initial_hands, db_uuid, db_sig, subject_hash, saved_report_enriched) = {
+                let db = db_arc
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                if is_aborted() {
+                    return Err(ApiError::cancelled("pots report cancelled or superseded"));
+                }
+                let db_uuid = db.db_uuid().to_string();
             let db_sig = db.db_snapshot_sig();
             state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
             let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
+            let subject_hash = compute_subject_hash(&subject);
             let mtt_key = mtt_entries_cache_key(
                 &db_path_str,
                 &db_sig,
@@ -2801,9 +2906,11 @@ pub async fn compute_pots_report(
 
             let arc_idx = opt_index.map(Arc::new);
             if let Some(ref idx) = arc_idx {
-                let pots_key = pots_report_cache_key(&db_path_str, &db_sig, &subject, &spec);
-                if let Ok(mut pc) = state_cl.pots_report_index_cache.lock() {
-                    pc.insert(pots_key, Arc::clone(idx));
+                if state_cl.active_db_epoch.load(Ordering::Acquire) == start_db_epoch {
+                    let pots_key = pots_report_cache_key(&db_path_str, &db_sig, &subject, &spec);
+                    if let Ok(mut pc) = state_cl.pots_report_index_cache.lock() {
+                        pc.insert(pots_key, Arc::clone(idx));
+                    }
                 }
             }
 
@@ -2843,7 +2950,7 @@ pub async fn compute_pots_report(
                 None
             };
 
-            (report, init_hands, db_uuid, db_sig, saved_report_enriched)
+            (report, init_hands, db_uuid, db_sig, subject_hash, saved_report_enriched)
         };
 
         let eval_ms = report.eval_ms;
@@ -2855,6 +2962,9 @@ pub async fn compute_pots_report(
             .map(str::to_string)
             .unwrap_or_else(|| format!("Банки и позиции · {}", report.subject_label));
 
+        if req.save && state_cl.active_db_epoch.load(Ordering::Acquire) != start_db_epoch {
+            return Err(ApiError::cancelled("active database switched before save"));
+        }
         let saved_run_id = if req.save {
             let report_for_save = saved_report_enriched.as_ref().unwrap_or(&report);
             let dashboard = pot_report_to_dashboard_json(&report_title, report_for_save);
@@ -2869,6 +2979,10 @@ pub async fn compute_pots_report(
                 obj.insert(
                     "db_snapshot_sig".to_string(),
                     serde_json::Value::String(db_sig.clone()),
+                );
+                obj.insert(
+                    "resolved_subject_hash".to_string(),
+                    serde_json::Value::String(subject_hash.clone()),
                 );
             }
             let params_json = serde_json::to_string(&params_val)?;
@@ -2958,15 +3072,24 @@ pub async fn compute_pots_report(
             None
         };
 
-        Ok(PotsReportResponse {
-            eval_ms,
-            saved_run_id,
-            saved_preset,
-            db_uuid,
-            db_snapshot_sig: db_sig,
-            report,
-            initial_hands,
-        })
+            if state_cl.active_db_epoch.load(Ordering::Acquire) != start_db_epoch {
+                return Err(ApiError::cancelled("active database switched"));
+            }
+
+            Ok(PotsReportResponse {
+                eval_ms,
+                saved_run_id,
+                saved_preset,
+                db_uuid,
+                db_snapshot_sig: db_sig,
+                resolved_subject_hash: subject_hash,
+                report,
+                initial_hands,
+            })
+        })();
+        drop(db_arc);
+        state_cl.evict_if_inactive(&db_path);
+        eval_res
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;

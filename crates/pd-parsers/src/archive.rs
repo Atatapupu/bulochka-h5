@@ -718,6 +718,40 @@ fn detect_text_boundary(raw_line: &str) -> Option<(BoundaryKind, Option<&str>)> 
 }
 
 /// Fast path for [`detect_text_boundary`] when the caller already scanned `line[1..]` for `#`.
+#[inline]
+fn find_ascii_ci_after(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nl = needle_lower.len();
+    if nl == 0 || hb.len() < nl {
+        return None;
+    }
+    hb.windows(nl)
+        .position(|w| w.eq_ignore_ascii_case(needle_lower))
+        .map(|idx| idx + nl)
+}
+
+#[inline]
+fn is_xml_game_start(s: &str) -> bool {
+    s.strip_prefix("<game").is_some_and(|after| {
+        after
+            .as_bytes()
+            .first()
+            .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>'))
+    })
+}
+
+fn find_xml_game_open(rest: &str) -> Option<usize> {
+    let mut from = 0usize;
+    while let Some(rel) = rest[from..].find("<game") {
+        let pos = from + rel;
+        if is_xml_game_start(&rest[pos..]) {
+            return Some(pos);
+        }
+        from = pos + 5;
+    }
+    None
+}
+
 fn detect_text_boundary_hint(
     raw_line: &str,
     has_mid_hash: Option<bool>,
@@ -736,11 +770,8 @@ fn detect_text_boundary_hint(
         }
     }
     if line.starts_with("*****") {
-        if let Some(idx) = line
-            .find("Hand History For Game ")
-            .or_else(|| line.find("Hand History for Game "))
-        {
-            let after = &line[idx + "Hand History For Game ".len()..];
+        if let Some(after_idx) = find_ascii_ci_after(line, b"hand history for game ") {
+            let after = &line[after_idx..];
             let id = after.split_whitespace().next();
             return Some((BoundaryKind::P888Banner, id));
         }
@@ -1088,8 +1119,7 @@ fn find_embedded_hand_boundary_with_hash(
                 if bytes[idx - 1] != b'*'
                     && (bytes[idx..].starts_with(b"***** 888poker")
                         || bytes[idx..].starts_with(b"***** Cassava")
-                        || line[idx..].contains("Hand History For Game ")
-                        || line[idx..].contains("Hand History for Game "))
+                        || find_ascii_ci_after(&line[idx..], b"hand history for game ").is_some())
                     && !is_inside_chat_quote(&line[..idx])
                     && detect_text_boundary(&line[idx..]).is_some()
                 {
@@ -1442,12 +1472,7 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String), FS: FnMut(ParsedTournament
             let p_sess = rest.find("<session");
             let p_root = rest.find("<root>");
             let p_gen = rest.find("<general>");
-            let p_game = rest.find("<game ");
-            let p_game2 = rest.find("<game>");
-            let p_any_game = match (p_game, p_game2) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            let p_any_game = find_xml_game_open(rest);
 
             let earliest = [
                 p_sess.map(|p| (p, 0u8)),
@@ -1539,8 +1564,7 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     if trimmed_first.starts_with("<?xml")
         || trimmed_first.starts_with("<session")
         || trimmed_first.starts_with("<root")
-        || trimmed_first.starts_with("<game ")
-        || trimmed_first.starts_with("<game>")
+        || is_xml_game_start(trimmed_first)
     {
         return split_ipoker_xml_stream(&first, &mut lines, &mut on_hand, &mut on_summary);
     }
@@ -1549,11 +1573,13 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     // Large tournament payout lists can run past the ordinary buffer.
     // Allow only the Hero row and finish sentence a small bounded tail.
     const MAX_GG_RESULT_BYTES: usize = 1024;
+    const TRUNCATED_MARKER: &str = "\n*** PD_ERR_TRUNCATED_HAND_EXCEEDS_512K ***";
     let mut emitted = 0usize;
     let mut cur = String::with_capacity(4096);
     let mut cur_kind: Option<BoundaryKind> = None;
     let mut cur_p888_id: Option<String> = None;
     let mut cur_non_empty_lines = 0usize;
+    let mut cur_truncated = false;
     let mut gg_summary_buf = String::new();
     let mut gg_truncated = false;
 
@@ -1567,11 +1593,26 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
         }
     };
 
-    let mut flush = |cur: &mut String, cur_kind: &mut Option<BoundaryKind>, cur_p888_id: &mut Option<String>, cur_non_empty: &mut usize| {
+    let mut flush = |cur: &mut String,
+                     cur_kind: &mut Option<BoundaryKind>,
+                     cur_p888_id: &mut Option<String>,
+                     cur_non_empty: &mut usize,
+                     cur_trunc: &mut bool| {
         if cur_kind.is_some() {
             let trimmed_len = cur.trim_end().len();
             if trimmed_len > 0 {
                 cur.truncate(trimmed_len);
+                if *cur_trunc {
+                    let max_prefix = MAX_SINGLE_HAND_BYTES.saturating_sub(TRUNCATED_MARKER.len());
+                    if cur.len() > max_prefix {
+                        let mut cut = max_prefix;
+                        while !cur.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        cur.truncate(cut);
+                    }
+                    cur.push_str(TRUNCATED_MARKER);
+                }
                 let hand = std::mem::take(cur);
                 on_hand(hand);
                 emitted += 1;
@@ -1581,6 +1622,7 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
             *cur_kind = None;
             *cur_p888_id = None;
             *cur_non_empty = 0;
+            *cur_trunc = false;
         }
     };
 
@@ -1588,7 +1630,7 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
         // Skip non-hand tournament summary blocks (e.g. Winamax `*_summary.txt`) so they never pollute quarantine.
         if clean_seg.starts_with("Winamax Poker - Tournament summary") {
             flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
-            flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
+            flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
             return;
         }
 
@@ -1602,7 +1644,7 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
                 || (tournament.split_once(',').is_some_and(|(id, _)| is_numeric_id(id))
                     && cur.contains("\n*** SUMMARY ***")))
         {
-            flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
+            flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
             flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
             gg_summary_buf.push_str(tr_seg);
             gg_summary_buf.push('\n');
@@ -1635,6 +1677,8 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
                     if !clean_seg.trim().is_empty() {
                         cur_non_empty_lines += 1;
                     }
+                } else {
+                    cur_truncated = true;
                 }
                 return;
             }
@@ -1661,7 +1705,7 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
             if merge_clubgg {
                 cur_kind = Some(kind);
             } else if !merge_888 {
-                flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
+                flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
                 cur_kind = Some(kind);
                 cur_p888_id = id_opt.map(str::to_owned);
             }
@@ -1691,6 +1735,8 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
                 if !clean_seg.trim().is_empty() {
                     cur_non_empty_lines += 1;
                 }
+            } else {
+                cur_truncated = true;
             }
         }
     };
@@ -1720,7 +1766,7 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
         feed_line(line);
     }
     flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
-    flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
+    flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
     Ok(emitted)
 }
 
@@ -3055,7 +3101,7 @@ pub fn stream_hands_from_zip_reader<R: Read + Seek, F: FnMut(&SourceRef, String)
         depth,
         None,
         on_hand,
-        &mut |name, e| {
+        &mut |name: &str, e: &io::Error| {
             if first_err.is_none() {
                 first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
             }
@@ -3095,6 +3141,21 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
     cancel: Option<&AtomicBool>,
     on_hand: &mut F,
 ) -> io::Result<usize> {
+    let mut first_err: Option<io::Error> = None;
+    let total = stream_hands_from_file_ref_core(path, cancel, on_hand, &mut |name, e| {
+        if first_err.is_none() {
+            first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
+        }
+    })?;
+    check_archive_first_err(total, first_err)
+}
+
+fn stream_hands_from_file_ref_core<F: FnMut(&SourceRef, String), FE: FnMut(&str, &io::Error)>(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    on_hand: &mut F,
+    on_entry_err: &mut FE,
+) -> io::Result<usize> {
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
     }
@@ -3106,26 +3167,19 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
 
     if lower.ends_with(".zip") {
         let file = File::open(path)?;
-        let mut first_err: Option<io::Error> = None;
-        let total = stream_hands_from_zip_reader_with_cancel(
+        return stream_hands_from_zip_reader_with_cancel(
             BufReader::new(file),
             path,
             None,
             0,
             cancel,
             on_hand,
-            &mut |name, e| {
-                if first_err.is_none() {
-                    first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
-                }
-            },
-        )?;
-        return check_archive_first_err(total, first_err);
+            on_entry_err,
+        );
     }
     if lower.ends_with(".7z") {
         let file = File::open(path)?;
-        let mut first_err: Option<io::Error> = None;
-        let total = stream_hands_from_7z_reader_with_cancel(
+        return stream_hands_from_7z_reader_with_cancel(
             BufReader::new(file),
             path,
             None,
@@ -3133,24 +3187,13 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
             None,
             cancel,
             on_hand,
-            &mut |name, e| {
-                if first_err.is_none() {
-                    first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
-                }
-            },
-        )?;
-        return check_archive_first_err(total, first_err);
+            on_entry_err,
+        );
     }
     if is_external_archive_name(&lower) {
         let extracted = extract_external_archive_to_temp(path, cancel)?;
-        let mut first_err: Option<io::Error> = None;
-        let mut record_err = |name: &str, e: &io::Error| {
-            if first_err.is_none() {
-                first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
-            }
-        };
-        report_failed_entries(&extracted, &mut record_err);
-        let total = stream_hands_and_summaries_from_extracted_dir(
+        report_failed_entries(&extracted, on_entry_err);
+        return stream_hands_and_summaries_from_extracted_dir(
             extracted.path(),
             path,
             0,
@@ -3158,9 +3201,8 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
             cancel,
             on_hand,
             &mut |_| {},
-            &mut record_err,
-        )?;
-        return check_archive_first_err(total, first_err);
+            on_entry_err,
+        );
     }
     if lower.ends_with(".gz") {
         let file = File::open(path)?;
@@ -3170,8 +3212,7 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
             reads: 0,
         }));
         if lower.ends_with(".zip.gz") {
-            let mut first_err: Option<io::Error> = None;
-            let total = stream_hands_from_zip_gz_reader_in_dir(
+            return stream_hands_from_zip_gz_reader_in_dir(
                 gz,
                 path,
                 None,
@@ -3179,13 +3220,8 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
                 None,
                 cancel,
                 on_hand,
-                &mut |name, e| {
-                    if first_err.is_none() {
-                        first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
-                    }
-                },
-            )?;
-            return check_archive_first_err(total, first_err);
+                on_entry_err,
+            );
         }
         let src_ref = SourceRef::file(path);
         return split_hands_stream(gz, |h| on_hand(&src_ref, h));
@@ -3220,12 +3256,37 @@ pub fn stream_hands_from_path_with_cancel<F: FnMut(&SourceRef, String)>(
     cancel: Option<&AtomicBool>,
     mut on_hand: F,
 ) -> io::Result<usize> {
+    let mut first_err: Option<io::Error> = None;
+    let total = stream_hands_from_path_with_errors(
+        path,
+        cancel,
+        &mut on_hand,
+        &mut |name: &str, e: &io::Error| {
+            if first_err.is_none() {
+                first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
+            }
+        },
+    )?;
+    check_archive_first_err(total, first_err)
+}
+
+/// Stream all hands from a file or directory while reporting every failing archive entry even when
+/// other entries in the same container succeed.
+pub fn stream_hands_from_path_with_errors<
+    F: FnMut(&SourceRef, String),
+    FE: FnMut(&str, &io::Error),
+>(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+    mut on_hand: F,
+    mut on_entry_err: FE,
+) -> io::Result<usize> {
     const MAX_DIR_DEPTH: usize = 32;
     if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
     }
     if path.is_file() {
-        return stream_hands_from_file_ref_with_cancel(path, cancel, &mut on_hand);
+        return stream_hands_from_file_ref_core(path, cancel, &mut on_hand, &mut on_entry_err);
     }
     let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 0usize)];
@@ -3259,7 +3320,7 @@ pub fn stream_hands_from_path_with_cancel<F: FnMut(&SourceRef, String)>(
             } else if meta.is_file() {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if !is_skippable_entry_name(name) {
-                    total += stream_hands_from_file_ref_with_cancel(&p, cancel, &mut on_hand)?;
+                    total += stream_hands_from_file_ref_core(&p, cancel, &mut on_hand, &mut on_entry_err)?;
                 }
             }
         }

@@ -185,6 +185,7 @@ export interface DatabaseInfo {
   game_types?: GameTypeCountDto[];
   game_formats?: GameFormatCountDto[];
   summary_dirty?: boolean;
+  ev_overlay_backfill_pending?: boolean;
   needs_formats_backfill?: boolean;
   summary_loading?: boolean;
 }
@@ -1523,6 +1524,7 @@ export interface PlainAllinEvDto {
 
 export interface HandDetailResponse {
   hand_uid: number;
+  db_uuid?: string | null;
   room_hand_id?: string | null;
   room: Room;
   game_type: GameType;
@@ -2104,6 +2106,7 @@ export interface PotsReportResponse {
   saved_preset?: ResearchPresetDto | null;
   db_uuid?: string;
   db_snapshot_sig?: string;
+  resolved_subject_hash?: string;
   report: PotReportResult;
   initial_hands?: PotHandsPageResult | null;
 }
@@ -2166,6 +2169,10 @@ export interface AntiFraudRosterItem {
 export interface AntiFraudRunResponse {
   profile_id: string;
   profile_name: string;
+  effective_rooms?: string[];
+  profile_room_tag?: string | null;
+  profile_sha256?: string;
+  profile_json?: Record<string, unknown> | null;
   run_ms: number;
   evaluated_players: number;
   flagged_for_review: number;
@@ -2252,6 +2259,7 @@ export interface PlayerMarkDto {
   mark: string;
   note: string;
   updated_at: number;
+  allow_ci_fallback?: boolean;
 }
 
 /* 10. Native Bulochka.gg Integration (Vychitka, 3-Model V7 Eval, Ask Bulochka) */
@@ -2423,6 +2431,7 @@ export interface HandEligibilityDto {
 
 export interface BulochkaHandStateResponse {
   hand_uid: number;
+  db_uuid?: string;
   eligibility: HandEligibilityDto;
   eval: BulochkaEvalPayload | null;
   eval_meta: BulochkaHandEvalMeta | null;

@@ -1860,7 +1860,8 @@ fn eval_dist_replayed_hand(
         state.acc.ev_net_bb_total += ev_net_bb;
         state.acc.ev_from_node_bb_total += ev_node_bb;
         state.acc.net_from_node_bb_total += net_node_bb;
-        for k in 0..4 {
+        let max_k = batch.stats[0].slot_max_ev_street.min(3) as usize;
+        for k in 0..=max_k {
             state.acc.ev_from_street_bb_total[k] +=
                 (player.ev_net_units + scratch.hero_net_invested_at_street[k]) as f64 / bb;
         }
@@ -1915,13 +1916,22 @@ fn eval_dist_replayed_hand(
         if !compiled_stat.opp.eval(&view) {
             return;
         }
+        let mean_val = if let StatValueMode::Mean { field, .. } = def.value_mode {
+            let v = view.read_field(field);
+            if !v.is_finite() {
+                return;
+            }
+            Some(v)
+        } else {
+            None
+        };
         state.acc.opps += 1;
-        let matched = match def.value_mode {
-            StatValueMode::Frequency | StatValueMode::Count => compiled_stat.act.eval(&view),
-            StatValueMode::Mean { field, .. } => {
-                state.acc.value_sum += view.read_field(field);
+        let matched = match mean_val {
+            Some(v) => {
+                state.acc.value_sum += v;
                 true
             }
+            None => compiled_stat.act.eval(&view),
         };
         if matched {
             record_match(state, ev_net_bb, net_bb);
@@ -2190,7 +2200,12 @@ fn eval_dist_replayed_hand(
             }
             let matched = match def.value_mode {
                 StatValueMode::Frequency | StatValueMode::Count => compiled_stat.act.eval(&view),
-                StatValueMode::Mean { .. } => true,
+                StatValueMode::Mean { field, .. } => {
+                    if !view.read_field(field).is_finite() {
+                        continue;
+                    }
+                    true
+                }
             };
             if chosen_single.is_none() {
                 chosen_single = Some((d_idx, matched));
@@ -2259,13 +2274,22 @@ fn eval_dist_replayed_hand(
             if !compiled_stat.opp.eval(&view) {
                 continue;
             }
+            let mean_val = if let StatValueMode::Mean { field, .. } = def.value_mode {
+                let v = view.read_field(field);
+                if !v.is_finite() {
+                    continue;
+                }
+                Some(v)
+            } else {
+                None
+            };
             state.acc.opps += 1;
-            match def.value_mode {
-                StatValueMode::Frequency | StatValueMode::Count => compiled_stat.act.eval(&view),
-                StatValueMode::Mean { field, .. } => {
-                    state.acc.value_sum += view.read_field(field);
+            match mean_val {
+                Some(v) => {
+                    state.acc.value_sum += v;
                     true
                 }
+                None => compiled_stat.act.eval(&view),
             }
         };
 
@@ -2646,20 +2670,25 @@ where
                                         continue;
                                     }
                                     if has_overlays {
-                                        if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                                        if !global_filter.matches_hand_pre_overlay(hand, &raw_rec) {
                                             continue;
                                         }
                                     } else if !global_filter.matches_hand(hand, &raw_rec) {
                                         continue;
                                     }
                                     let mut rec = raw_rec;
-                                    if has_overlays {
-                                        overlays.apply(&mut rec);
-                                        if !global_filter.matches_hand(hand, &rec) {
+                                    let mut hand_buf;
+                                    let eff_hand = if has_overlays {
+                                        hand_buf = *hand;
+                                        overlays.apply_hand(&mut hand_buf, &mut rec);
+                                        if !global_filter.matches_hand(&hand_buf, &rec) {
                                             continue;
                                         }
-                                    }
-                                    if !dist_hand_precheck(hand, &rec, def, batch, global_filter) {
+                                        &hand_buf
+                                    } else {
+                                        hand
+                                    };
+                                    if !dist_hand_precheck(eff_hand, &rec, def, batch, global_filter) {
                                         continue;
                                     }
                                     matched_recs.push(rec);
@@ -2695,7 +2724,15 @@ where
                             while j < matched_recs.len() && matched_recs[j].hand_local_idx == h_local {
                                 j += 1;
                             }
-                            let hand = &hands[h_local as usize];
+                            let raw_hand = &hands[h_local as usize];
+                            let mut hand_buf;
+                            let hand = if has_overlays {
+                                hand_buf = *raw_hand;
+                                overlays.apply_ev_to_hand_flags(&mut hand_buf);
+                                &hand_buf
+                            } else {
+                                raw_hand
+                            };
                             let ev_slice = ev_cursor.read_for_hand(
                                 hand,
                                 h_local,
@@ -2871,17 +2908,22 @@ where
                                         continue;
                                     }
                                     if has_overlays {
-                                        if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                                        if !global_filter.matches_hand_pre_overlay(hand, &raw_rec) {
                                             continue;
                                         }
                                     } else if !global_filter.matches_hand(hand, &raw_rec) {
                                         continue;
                                     }
                                     let mut rec = raw_rec;
-                                    if has_overlays {
-                                        overlays.apply(&mut rec);
-                                    }
-                                    if !dist_hand_precheck(hand, &rec, def, batch, global_filter) {
+                                    let mut hand_buf;
+                                    let eff_hand = if has_overlays {
+                                        hand_buf = *hand;
+                                        overlays.apply_hand(&mut hand_buf, &mut rec);
+                                        &hand_buf
+                                    } else {
+                                        hand
+                                    };
+                                    if !dist_hand_precheck(eff_hand, &rec, def, batch, global_filter) {
                                         continue;
                                     }
                                     let base = hp_offsets[h_local] as usize;
@@ -2982,7 +3024,15 @@ where
                                     if cnt == 0 {
                                         continue;
                                     }
-                                    let hand = &hands[h_idx];
+                                    let raw_hand = &hands[h_idx];
+                                    let mut hand_buf;
+                                    let hand = if has_overlays {
+                                        hand_buf = *raw_hand;
+                                        overlays.apply_ev_to_hand_flags(&mut hand_buf);
+                                        &hand_buf
+                                    } else {
+                                        raw_hand
+                                    };
                                     let base = hp_offsets[h_idx] as usize;
                                     let targets = &hand_order_players[base..base + cnt];
                                     let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
@@ -3043,8 +3093,16 @@ where
                                 if (idx_o & 63) == 0 && poll_cancel(cancel_flag, is_cancelled) {
                                     return Err(StatsError::Cancelled);
                                 }
-                                let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                let Some(raw_hand) = hands.get(rec.hand_local_idx as usize) else {
                                     continue;
+                                };
+                                let mut hand_buf;
+                                let hand = if has_overlays {
+                                    hand_buf = *raw_hand;
+                                    overlays.apply_ev_to_hand_flags(&mut hand_buf);
+                                    &hand_buf
+                                } else {
+                                    raw_hand
                                 };
                                 let ev_slice = ov_cursor.read(rec.hand_local_idx, || {
                                     poll_cancel(cancel_flag, is_cancelled)
@@ -3180,14 +3238,23 @@ where
                             {
                                 continue;
                             }
-                            if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                            if has_overlays {
+                                if !global_filter.matches_hand_pre_overlay(hand, &raw_rec) {
+                                    continue;
+                                }
+                            } else if !global_filter.matches_hand(hand, &raw_rec) {
                                 continue;
                             }
                             let mut rec = raw_rec;
-                            if has_overlays {
-                                overlays.apply(&mut rec);
-                            }
-                            if dist_hand_precheck(hand, &rec, def, batch, global_filter) {
+                            let mut hand_buf;
+                            let eff_hand = if has_overlays {
+                                hand_buf = *hand;
+                                overlays.apply_hand(&mut hand_buf, &mut rec);
+                                &hand_buf
+                            } else {
+                                hand
+                            };
+                            if dist_hand_precheck(eff_hand, &rec, def, batch, global_filter) {
                                 targets_buf.push(rec);
                             }
                         }
@@ -3250,9 +3317,17 @@ where
                             let re = rs.saturating_add(hand.event_count as usize);
                             ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
                         };
+                        let mut hand_buf;
+                        let eff_hand = if has_overlays {
+                            hand_buf = *hand;
+                            overlays.apply_ev_to_hand_flags(&mut hand_buf);
+                            &hand_buf
+                        } else {
+                            hand
+                        };
                         eval_dist_seats_multi_or_single(
                             seg_id,
-                            hand,
+                            eff_hand,
                             targets_buf,
                             ev_slice,
                             def,
@@ -3334,20 +3409,32 @@ where
                 if has_tombstones && tombstoned.contains(&hand.upload_id) {
                     continue;
                 }
-                if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                if has_overlays {
+                    if !global_filter.matches_hand_pre_overlay(hand, &raw_rec) {
+                        continue;
+                    }
+                } else if !global_filter.matches_hand(hand, &raw_rec) {
                     continue;
                 }
                 let mut rec = raw_rec;
-                if has_overlays {
-                    overlays.apply(&mut rec);
-                }
+                let mut hand_buf;
+                let eff_hand = if has_overlays {
+                    hand_buf = *hand;
+                    overlays.apply_hand(&mut hand_buf, &mut rec);
+                    if !global_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                        continue;
+                    }
+                    &hand_buf
+                } else {
+                    hand
+                };
                 if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                     continue;
                 }
-                seg.with_hand_events(hand, |events| {
+                seg.with_hand_events(eff_hand, |events| {
                     eval_dist_hand(
                         seg_id,
-                        hand,
+                        eff_hand,
                         &rec,
                         events,
                         def,
@@ -3487,7 +3574,7 @@ where
                                 return false;
                             }
                             if has_overlays {
-                                if !global_filter.matches_hand_non_card(hand, raw_rec) {
+                                if !global_filter.matches_hand_pre_overlay(hand, raw_rec) {
                                     return false;
                                 }
                             } else if !global_filter.matches_hand(hand, raw_rec) {
@@ -3551,18 +3638,26 @@ where
                                                 continue;
                                             };
                                             let mut rec = raw_rec;
-                                            if has_overlays {
-                                                overlays.apply(&mut rec);
+                                            let mut hand_buf;
+                                            let eff_hand = if has_overlays {
+                                                hand_buf = *hand;
+                                                overlays.apply_hand(&mut hand_buf, &mut rec);
+                                                if !global_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                                    continue;
+                                                }
                                                 if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                                                     continue;
                                                 }
-                                            }
+                                                &hand_buf
+                                            } else {
+                                                hand
+                                            };
                                             let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
                                                 poll_cancel(&cancel_flag, is_cancelled)
                                             })?;
                                             eval_dist_hand(
                                                 seg_id,
-                                                hand,
+                                                eff_hand,
                                                 &rec,
                                                 ev_slice,
                                                 def,
@@ -3599,18 +3694,26 @@ where
                                 continue;
                             };
                             let mut rec = raw_rec;
-                            if has_overlays {
-                                overlays.apply(&mut rec);
+                            let mut hand_buf;
+                            let eff_hand = if has_overlays {
+                                hand_buf = *hand;
+                                overlays.apply_hand(&mut hand_buf, &mut rec);
+                                if !global_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                    continue;
+                                }
                                 if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                                     continue;
                                 }
-                            }
+                                &hand_buf
+                            } else {
+                                hand
+                            };
                             let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
                                 poll_cancel(&cancel_flag, is_cancelled)
                             })?;
                             eval_dist_hand(
                                 seg_id,
-                                hand,
+                                eff_hand,
                                 &rec,
                                 ev_slice,
                                 def,
@@ -3678,7 +3781,7 @@ where
                                             return false;
                                         }
                                         if has_overlays {
-                                            if !global_filter.matches_hand_non_card(hand, raw_rec) {
+                                            if !global_filter.matches_hand_pre_overlay(hand, raw_rec) {
                                                 return false;
                                             }
                                         } else if !global_filter.matches_hand(hand, raw_rec) {
@@ -3706,18 +3809,26 @@ where
                                         continue;
                                     };
                                     let mut rec = raw_rec;
-                                    if has_overlays {
-                                        overlays.apply(&mut rec);
+                                    let mut hand_buf;
+                                    let eff_hand = if has_overlays {
+                                        hand_buf = *hand;
+                                        overlays.apply_hand(&mut hand_buf, &mut rec);
+                                        if !global_filter.matches_overlay_hand_flags(hand_buf.flags) {
+                                            continue;
+                                        }
                                         if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                                             continue;
                                         }
-                                    }
+                                        &hand_buf
+                                    } else {
+                                        hand
+                                    };
                                     let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
                                         poll_cancel(&cancel_flag, is_cancelled)
                                     })?;
                                     eval_dist_hand(
                                         seg_id,
-                                        hand,
+                                        eff_hand,
                                         &rec,
                                         ev_slice,
                                         def,
@@ -3763,7 +3874,9 @@ where
     };
 
     let total_opps = state.acc.opps;
-    let mut stat = state.acc.into_result(def);
+    let mut stat = state
+        .acc
+        .into_result_with_mask(def, batch.stats[0].street_ev_mask());
     stat.won_any_pot_cases = state.extended.won_hand_cases;
     stat.went_to_sd_cases = state.extended.went_to_sd_cases;
     stat.won_at_sd_cases = state.extended.won_at_sd_cases;

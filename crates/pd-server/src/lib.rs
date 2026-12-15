@@ -559,7 +559,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/popups/{id}/raw", get(handlers_popups::get_popup_raw))
         .route("/popups/{id}/duplicate", post(handlers_popups::duplicate_popup))
         .route("/popups/{id}/stats", get(handlers_popups::list_popup_stats))
-        .route("/popups/{id}/evaluate", post(handlers_popups::evaluate_popup))
+        .route("/popups/{id}/evaluate", post(handlers_popups::evaluate_popup_http))
         .route(
             "/popups/{id}/export-xlsx",
             get(handlers_popups::export_popup_xlsx_get)
@@ -793,7 +793,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route(
             "/research/pots-report",
-            post(handlers_research::compute_pots_report),
+            post(handlers_research::compute_pots_report_http),
         )
         .route(
             "/research/pots-report/hands",
@@ -1677,7 +1677,16 @@ Seat 3: VillainBB (big blind) collected ($1.00)
         let res_list = http_request(addr, "GET", "/api/research", None).await;
         assert_eq!(res_list.status, 200);
 
-        let rb = http_request(addr, "POST", "/api/uploads/1/rollback", None).await;
+        let ups_list = http_request(addr, "GET", "/api/uploads", None).await;
+        assert_eq!(ups_list.status, 200);
+        let db_uuid = ups_list.json()["db_uuid"].as_str().unwrap().to_string();
+        let rb = http_request(
+            addr,
+            "POST",
+            "/api/uploads/1/rollback",
+            Some(&serde_json::json!({ "expected_db_uuid": db_uuid })),
+        )
+        .await;
         assert_eq!(rb.status, 200);
         assert_eq!(rb.json()["rolled_back"], true);
 
@@ -3431,8 +3440,10 @@ Seat 3: VilBB (big blind) folded before Flop
         )
         .await;
         assert_eq!(st.status, 200);
-        assert_eq!(st.json()["eligibility"]["can_evaluate"], true);
-        assert!(st.json()["eval"].is_null());
+        let st_j = st.json();
+        assert_eq!(st_j["eligibility"]["can_evaluate"], true);
+        assert!(st_j["eval"].is_null());
+        let db_uuid = st_j["db_uuid"].as_str().unwrap().to_string();
 
         let ev1 = http_request(
             addr,
@@ -3472,7 +3483,11 @@ Seat 3: VilBB (big blind) folded before Flop
             addr,
             "POST",
             &format!("/api/bulochka/hands/{mtt_uid}/ask"),
-            Some(&serde_json::json!({ "target_player_id": hero_pid, "model": "neon" })),
+            Some(&serde_json::json!({
+                "target_player_id": hero_pid,
+                "model": "neon",
+                "expected_db_uuid": db_uuid,
+            })),
         )
         .await;
         assert_eq!(ask1.status, 200);
@@ -4370,11 +4385,14 @@ Seat 2: VillCmp (big blind) folded before Flop\n\n",
         }
 
         // Roll back upload #2 (15 hands tombstoned)
+        let ups_list = http_request(addr, "GET", "/api/uploads", None).await;
+        assert_eq!(ups_list.status, 200);
+        let db_uuid = ups_list.json()["db_uuid"].as_str().unwrap().to_string();
         let rb = http_request(
             addr,
             "POST",
             &format!("/api/uploads/{}/rollback", upload_ids[1]),
-            None,
+            Some(&serde_json::json!({ "expected_db_uuid": db_uuid })),
         )
         .await;
         assert_eq!(rb.status, 200);
@@ -8203,28 +8221,29 @@ Total pot 125 | Rake 0";
         assert_eq!(add_pop.status, 200);
         let p1 = add_pop.json()["popup_id"].as_i64().unwrap();
 
+        let db_scope_key = crate::dto::strip_windows_unc_prefix_str(&db_path.display().to_string());
         let eval_all = http_request(
             addr,
             "POST",
             &format!("/api/popups/{p1}/evaluate"),
-            Some(&serde_json::json!({ "subject": { "kind": "all" } })),
+            Some(&serde_json::json!({ "subject": { "kind": "all" }, "client_scope": "win-1" })),
         )
         .await;
         assert_eq!(eval_all.status, 200);
 
-        let (c1, t1) = state.next_popup_eval_gen(p1);
-        let (c2, t2) = state.next_popup_eval_gen(p1 + 999);
+        let (c1, t1) = state.next_popup_eval_gen_scoped(&db_scope_key, p1, "win-1");
+        let (c2, t2) = state.next_popup_eval_gen_scoped(&db_scope_key, p1 + 999, "win-1");
         assert_eq!(
             c1.load(Ordering::Relaxed),
             t1,
-            "next_popup_eval_gen on another popup must not advance p1"
+            "next_popup_eval_gen_scoped on another popup must not advance p1"
         );
 
         let eval_hit = http_request(
             addr,
             "POST",
             &format!("/api/popups/{p1}/evaluate"),
-            Some(&serde_json::json!({ "subject": { "kind": "all" } })),
+            Some(&serde_json::json!({ "subject": { "kind": "all" }, "client_scope": "win-1" })),
         )
         .await;
         assert_eq!(eval_hit.status, 200);
@@ -8238,14 +8257,17 @@ Total pot 125 | Rake 0";
             addr,
             "POST",
             &format!("/api/popups/{p1}/evaluate"),
-            Some(&serde_json::json!({ "subject": { "kind": "room", "rooms": ["pokerstars"] } })),
+            Some(&serde_json::json!({
+                "subject": { "kind": "room", "rooms": ["pokerstars"] },
+                "client_scope": "win-1"
+            })),
         )
         .await;
         assert_eq!(eval_miss.status, 200);
         assert_eq!(
             c1.load(Ordering::Relaxed),
             t1 + 1,
-            "cache-miss evaluation must advance popup_eval_gens[p1]"
+            "cache-miss evaluation must advance popup_eval_gens[p1] for matching client_scope"
         );
         assert_eq!(
             c2.load(Ordering::Relaxed),
@@ -16545,6 +16567,7 @@ Total pot $4.00 | Rake $0
                     .map(|(i, &f)| (dto::game_format_str(f).to_string(), (i + 1) as u64))
                     .collect(),
                 summary_dirty: false,
+                ev_overlay_backfill_pending: false,
                 needs_formats_backfill: false,
                 schema_v: handlers_db::DB_SUMMARY_CACHE_SCHEMA_V,
             };
@@ -17873,7 +17896,7 @@ Seat 2: VillainCross (big blind) showed [Js Qd] and lost";
         let Json(st_b_hero) = get_hand_bulochka_state(
             State(state.clone()),
             AxumPath(uid_b),
-            Query(HandBulochkaQuery { target_player_id: Some(hero_b_pid), alias_id: None }),
+            Query(HandBulochkaQuery { target_player_id: Some(hero_b_pid), alias_id: None, expected_db_uuid: None }),
         )
         .await
         .unwrap();
@@ -17885,7 +17908,7 @@ Seat 2: VillainCross (big blind) showed [Js Qd] and lost";
         let Json(st_b_villain) = get_hand_bulochka_state(
             State(state.clone()),
             AxumPath(uid_b),
-            Query(HandBulochkaQuery { target_player_id: Some(villain_b_pid), alias_id: None }),
+            Query(HandBulochkaQuery { target_player_id: Some(villain_b_pid), alias_id: None, expected_db_uuid: None }),
         )
         .await
         .unwrap();
@@ -18043,7 +18066,7 @@ Seat 2: VillainCross (big blind) showed [Js Qd] and lost";
         let Json(st_after) = get_hand_bulochka_state(
             State(state.clone()),
             AxumPath(uid_b),
-            Query(HandBulochkaQuery { target_player_id: Some(hero_b_pid), alias_id: None }),
+            Query(HandBulochkaQuery { target_player_id: Some(hero_b_pid), alias_id: None, expected_db_uuid: None }),
         )
         .await
         .unwrap();

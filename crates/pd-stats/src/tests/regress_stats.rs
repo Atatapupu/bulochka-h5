@@ -977,3 +977,319 @@ fn p1_01_chunked_per_player_matches_single_pass_bit_for_bit() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v5103_c4_ev_street_mask_player_set_and_missing_sizing_nan() {
+    let sb = UNIT_SCALE / 2;
+    let bb = UNIT_SCALE;
+    let mut hand = mk_hand(
+        "c4_all",
+        1_700_001_100,
+        Room::PokerStars,
+        GameFormat::Cash,
+        bb,
+        vec![
+            seat(1, "Hero", 15 * bb, "As Kc"),
+            seat(2, "SB", 40 * bb, ""),
+            seat(3, "BB", 50 * bb, ""),
+        ],
+        vec![
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, sb),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+            raise_ev(1, Street::Preflop, 2 * bb),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Call, bb),
+            RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::Bet, 2 * bb),
+            RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 2 * bb),
+            RawEvent::simple(1, Street::Flop, ActionKind::Collect, 9 * bb / 2),
+        ],
+        "Ks 8h 3d",
+        0,
+    );
+    hand.players.sort_by_key(|p| p.rec.seat_no);
+
+    with_hands(vec![hand], |db, hero| {
+        let mut reg = canonical_pack();
+        reg.register_expression(
+            ExpressionStatDef::parse("EV_TOTAL_FLOP", "EVTotalNetBB(HANDS, flop)").unwrap(),
+        );
+        let sb_pid = db.resolve_player_id(Room::PokerStars, "SB").unwrap().unwrap();
+        let q = QueryFilter::default();
+
+        // C4b: SB folded preflop; querying only `CBET_FLOP` MUST still retain SB with 0/0 (same player set as `["HANDS", "CBET_FLOP"]`).
+        let solo_cbet = StatEngine::compute_per_player(
+            db,
+            &reg,
+            &q,
+            &["CBET_FLOP"],
+            0,
+            Some(&std::iter::once(sb_pid).collect()),
+        )
+        .unwrap();
+        assert!(
+            solo_cbet.contains_key(&sb_pid),
+            "C4b: SB must stay in compute_per_player map even with 0 flop opps"
+        );
+        assert_eq!(solo_cbet[&sb_pid]["CBET_FLOP"].opps, 0);
+
+        // C4a: `HANDS` alone has mask bit 0 only; requesting `EV_TOTAL_FLOP` alongside `HANDS` sets flop EV bit only for flop EV,
+        // and `HANDS.ev_from_street_bb_total[1]` never gets polluted across modes.
+        let solo_hands = StatEngine::compute(db, &reg, &Subject::player(hero), &q, &["HANDS"]).unwrap();
+        let mixed = StatEngine::compute(
+            db,
+            &reg,
+            &Subject::player(hero),
+            &q,
+            &["HANDS", "EV_TOTAL_FLOP"],
+        )
+        .unwrap();
+        assert_eq!(
+            mixed["EV_TOTAL_FLOP"].value,
+            Some(4.5),
+            "EV_TOTAL_FLOP must report +4.5 bb from start of flop"
+        );
+        assert!(
+            (mixed["HANDS"].ev_from_street_computed_mask & (1 << 1)) != 0,
+            "HANDS evaluated alongside EV_TOTAL_FLOP must record computed bit for street 1 (Flop)"
+        );
+        assert_eq!(
+            solo_hands["HANDS"].ev_from_street_computed_mask & (1 << 1),
+            0,
+            "HANDS alone must not falsely advertise Flop street EV bit"
+        );
+
+        // C4c: Missing `SizeToPrevActionBp` on first flop bet (no prior bet on street) must NOT coerce to 0 into `[0, 20000)`.
+        let spec_first_bet_prev: crate::custom_spec::PlainBuilderSpec = serde_json::from_value(
+            serde_json::json!({
+                "id": "C4C_FIRST_BET_PREV",
+                "scope": "Flop",
+                "action_kinds": ["bet"],
+                "sizing_basis": "amount_to_prev_action",
+                "min_size_bp": 0,
+                "max_size_bp": 20000
+            }),
+        )
+        .unwrap();
+        let def = crate::custom_spec::build_plain_stat_from_spec(&spec_first_bet_prev).unwrap();
+        reg.register_plain(def);
+        let c4c_res =
+            StatEngine::compute(db, &reg, &Subject::player(hero), &q, &["C4C_FIRST_BET_PREV"])
+                .unwrap();
+        assert_eq!(
+            c4c_res["C4C_FIRST_BET_PREV"].actions, 0,
+            "first flop bet has undefined SizeToPrevActionBp (NaN) and must NEVER match [0, 20000)"
+        );
+    });
+}
+
+#[test]
+fn astra_r1_p1_2_ev_overlay_without_card_filter_and_p2_2_mean_skips_nan() {
+    // P1#2: Hidden -> full reveal writes EvOverlayRec. Querying plain `HANDS` WITHOUT any hole-card
+    // predicate (`only_with_hole_cards: false`) MUST apply EV overlays identically to `only_with_hole_cards: true`.
+    let dir = temp_db_dir("p1_2_ev_overlay");
+    let bb = UNIT_SCALE;
+    let mk_turn_hand = |p2_cards: &str| {
+        let mut ch = mk_hand(
+            "p1_2_ev",
+            1_765_001_100,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 20 * bb, "Ah Ad"),
+                seat(2, "Villain", 20 * bb, p2_cards),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, bb / 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Turn, ActionKind::Bet, 19 * bb),
+                RawEvent::simple(1, Street::Turn, ActionKind::Call, 19 * bb),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 40 * bb),
+            ],
+            "As 7d 2c Ks 9h",
+            0,
+        );
+        let _ = pd_equity::compute_allin_ev_in_place(&mut ch);
+        ch
+    };
+    {
+        let mut db = Database::open_or_create(&dir).unwrap();
+        db.ingest_hands("hidden.txt", vec![mk_turn_hand("")], vec![]).unwrap();
+        db.ingest_hands("full.txt", vec![mk_turn_hand("Kh Kd")], vec![]).unwrap();
+
+        let hero_pid = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+        let stored_ev_bb = db
+            .get_hand_by_uid(1)
+            .unwrap()
+            .unwrap()
+            .players
+            .iter()
+            .find(|p| p.player_id == hero_pid)
+            .unwrap()
+            .ev_net_units as f64
+            / bb as f64;
+        assert!((stored_ev_bb - 19.0909).abs() < 0.001, "stored_ev_bb={stored_ev_bb}");
+
+        let reg = canonical_pack();
+        let q_no_hc = QueryFilter::default();
+        let mut q_hc = QueryFilter::default();
+        q_hc.only_with_hole_cards = true;
+
+        let res_no_hc = StatEngine::compute(&db, &reg, &Subject::player(hero_pid), &q_no_hc, &["HANDS"]).unwrap();
+        let res_hc = StatEngine::compute(&db, &reg, &Subject::player(hero_pid), &q_hc, &["HANDS"]).unwrap();
+        assert!(
+            (res_no_hc["HANDS"].ev_net_bb_total - stored_ev_bb).abs() < 0.001,
+            "P1#2 HANDS without card filter must apply EV overlay: got {} vs stored {}",
+            res_no_hc["HANDS"].ev_net_bb_total,
+            stored_ev_bb
+        );
+        assert!(
+            (res_no_hc["HANDS"].ev_net_bb_total - res_hc["HANDS"].ev_net_bb_total).abs() < 1e-6,
+            "P1#2 EV must match regardless of only_with_hole_cards"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // P2#2: `StatValueMode::Mean` on `SizeToPrevActionBp` skips missing (`NaN`) first-bet decision
+    // instead of incrementing opps and turning mean into NaN/None!
+    let mut bet_raise_hand = mk_hand(
+        "p2_2_nan",
+        1_765_001_200,
+        Room::PokerStars,
+        GameFormat::Cash,
+        bb,
+        vec![
+            seat(1, "Hero", 50 * bb, "As Ks"),
+            seat(2, "Villain", 50 * bb, "Qh Qd"),
+        ],
+        vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+            raise_ev(1, Street::Preflop, 2 * bb),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, bb),
+            RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::Bet, 2 * bb), // SizeToPrevActionBp == NaN
+            raise_ev(2, Street::Flop, 4 * bb),
+            raise_ev(1, Street::Flop, 10 * bb), // SizeToPrevActionBp is finite (10 / 4 = 2.5x = 25000 bp)
+            RawEvent::simple(2, Street::Flop, ActionKind::Fold, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 6 * bb),
+            RawEvent::simple(1, Street::Flop, ActionKind::Collect, 12 * bb),
+        ],
+        "Js 7d 2c",
+        0,
+    );
+    bet_raise_hand.players.sort_by_key(|p| p.rec.seat_no);
+
+    with_hands(vec![bet_raise_hand], |db, hero| {
+        let mut reg = canonical_pack();
+        reg.register_plain(PlainStatDef::mean(
+            "MEAN_PREV_SIZE",
+            StatScope::Flop,
+            Pred::True,
+            NumericField::SizeToPrevActionBp,
+            1.0,
+            "",
+        ));
+        let res = StatEngine::compute(db, &reg, &Subject::player(hero), &QueryFilter::default(), &["MEAN_PREV_SIZE"])
+            .unwrap();
+        let st = &res["MEAN_PREV_SIZE"];
+        assert_eq!(st.opps, 1, "P2#2 NaN sample must be skipped before incrementing opps: {st:?}");
+        assert!(
+            st.value.is_some_and(|v| v.is_finite() && v > 0.0),
+            "P2#2 mean over mix of NaN and valid decision must stay finite: {st:?}"
+        );
+    });
+}
+
+#[test]
+fn astra_r2_p1_2_allin_ev_overlay_hand_flag_filter_and_mean_overflow() {
+    // R1 P1 #2: Hidden -> full reveal sets HAS_ALLIN_EQUITY only in `ev_overlay.log` (raw HandRec.flags == 0).
+    // Filtering by `hand_flags_all: hand_flags::HAS_ALLIN_EQUITY` with `only_with_hole_cards: false`
+    // must match across all 4 engines (drilldown, distributions, VM, pot_report + MTT stubs).
+    let bb = UNIT_SCALE;
+    for (tag, fmt) in [("cash", GameFormat::Cash), ("mtt", GameFormat::Mtt)] {
+        let dir = temp_db_dir(&format!("r2_p1_2_{tag}"));
+        let mk = |p2_cards: &str| {
+            let mut ch = mk_hand(
+                &format!("r2_p1_2_{tag}"),
+                1_765_001_300,
+                Room::PokerStars,
+                fmt,
+                bb,
+                vec![
+                    seat(1, "Hero", 20 * bb, "Ah Ad"),
+                    seat(2, "Villain", 20 * bb, p2_cards),
+                ],
+                vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Call, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Turn, ActionKind::Bet, 19 * bb),
+                    RawEvent::simple(1, Street::Turn, ActionKind::Call, 19 * bb),
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 40 * bb),
+                ],
+                "As 7d 2c Ks 9h",
+                0,
+            );
+            if fmt.is_tournament() {
+                ch.tournament_id = Some(format!("t-{tag}"));
+            }
+            let _ = pd_equity::compute_allin_ev_in_place(&mut ch);
+            ch
+        };
+        {
+            let mut db = Database::open_or_create(&dir).unwrap();
+            db.ingest_hands("hidden.txt", vec![mk("")], vec![]).unwrap();
+            db.ingest_hands("full.txt", vec![mk("Kh Kd")], vec![]).unwrap();
+            let hero = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+            let mut q = QueryFilter::default();
+            q.only_with_hole_cards = false;
+            q.hand_flags_all = pd_model::hand_flags::HAS_ALLIN_EQUITY;
+
+            assert_eq!(
+                hand_counts(&db, hero, &q),
+                [1, 1, 1, 1],
+                "HAS_ALLIN_EQUITY filter after EV overlay must match in all 4 engines ({tag})"
+            );
+            let reg = canonical_pack();
+            let res = StatEngine::compute(&db, &reg, &Subject::player(hero), &q, &["HANDS"]).unwrap();
+            assert!(
+                (res["HANDS"].ev_net_bb_total - 19.0909).abs() < 0.002,
+                "{tag} EV total mismatch: {}",
+                res["HANDS"].ev_net_bb_total
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // R1 P2 #2: StatValueMode::Mean overflow (`value_sum = 1e308, scale = 100.0`) must yield None, not +Inf.
+    let mut def = PlainStatDef::mean(
+        "OVF_MEAN",
+        StatScope::Hand,
+        Pred::True,
+        NumericField::SizeToPrevActionBp,
+        100.0,
+        "",
+    );
+    def.is_missing_stub = false;
+    let acc = StatAccumulator {
+        actions: 1,
+        opps: 1,
+        value_sum: 1e308,
+        ..Default::default()
+    };
+    let out = acc.into_result(&def);
+    assert_eq!(
+        out.value, None,
+        "R1 P2 #2 Mean overflow (`1e308 * 100.0`) must clamp to None rather than Some(+Inf)"
+    );
+}

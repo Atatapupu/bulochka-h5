@@ -301,6 +301,11 @@ pub fn parse_hand_auto(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason
     if trimmed.is_empty() {
         return Err(QuarantineReason::ParseError("empty hand text".into()));
     }
+    if trimmed.contains("PD_ERR_TRUNCATED_HAND_EXCEEDS_512K") {
+        return Err(QuarantineReason::ParseError(
+            "hand block exceeded 512 KiB safety limit and was truncated".into(),
+        ));
+    }
     for p in static_parsers() {
         if p.can_parse(trimmed) {
             return p.parse_hand(trimmed);

@@ -803,6 +803,14 @@ impl RawBlockDraft {
     }
 }
 
+/// Fixed binary sidecar storing per-hand non-default splash/jackpot/cashout accounting atomically inside a segment.
+const ACCOUNTING_EXT_MAGIC: [u8; 4] = *b"PDAC";
+const ACCOUNTING_EXT_VERSION_V1: u32 = 1;
+const ACCOUNTING_EXT_VERSION_V2: u32 = 2;
+const ACCOUNTING_EXT_RECORD_LEN_V1: usize = 40;
+const ACCOUNTING_EXT_RECORD_BASE_V2: usize = 48;
+const ACCOUNTING_EXT_MAX_DECLARED_LAYERS: usize = 16;
+
 /// Builder for writing an immutable `.pddb` v2 compressed segment directory (`segments/seg_XXXXXX/`).
 pub struct SegmentWriter {
     /// Keep the next segment reserved while a compaction writer is outside its batch.
@@ -822,6 +830,7 @@ pub struct SegmentWriter {
     room_hand_ids: Vec<u64>,
     has_any_room_hand_id: bool,
     player_dict_hashes: HashMap<u64, (u8, u64)>,
+    accounting_ext: Vec<(u64, crate::meta::HandAccountingExt)>,
 }
 
 impl SegmentWriter {
@@ -876,7 +885,12 @@ impl SegmentWriter {
             room_hand_ids: Vec::with_capacity(est_hands),
             has_any_room_hand_id: false,
             player_dict_hashes: HashMap::with_capacity(est_players.min(4_096)),
+            accounting_ext: Vec::new(),
         }
+    }
+
+    pub(crate) fn push_accounting_ext(&mut self, hand_uid: u64, ext: crate::meta::HandAccountingExt) {
+        self.accounting_ext.push((hand_uid, ext));
     }
 
     pub fn register_player_dict(&mut self, pid: u64, room_id: u8, name: &str) {
@@ -1457,6 +1471,14 @@ impl SegmentWriter {
             )?;
         }
 
+        if !self.accounting_ext.is_empty() {
+            self.accounting_ext.sort_unstable_by_key(|(uid, _)| *uid);
+            write_accounting_ext_file(
+                &self.segment_dir.join("accounting_ext.bin"),
+                &self.accounting_ext,
+            )?;
+        }
+
         let dict_hash_opt = if !player_csr.is_empty() {
             compute_segment_dict_hash(&player_csr, |pid| {
                 self.player_dict_hashes.get(&pid).copied()
@@ -1514,6 +1536,65 @@ fn write_pod_slice<T: Pod>(path: &Path, slice: &[T]) -> Result<()> {
     Ok(())
 }
 
+fn write_accounting_ext_file(
+    path: &Path,
+    rows: &[(u64, crate::meta::HandAccountingExt)],
+) -> Result<()> {
+    let needs_v2 = rows.iter().any(|(_, ext)| !ext.declared_net_layers.is_empty());
+    let cnt = u32::try_from(rows.len()).map_err(|_| StorageError::Corrupt {
+        path: path.to_path_buf(),
+        detail: "accounting_ext.bin record count overflow".into(),
+    })?;
+    let buf = if !needs_v2 {
+        let mut b = Vec::with_capacity(16 + rows.len() * ACCOUNTING_EXT_RECORD_LEN_V1);
+        b.extend_from_slice(&ACCOUNTING_EXT_MAGIC);
+        b.extend_from_slice(&ACCOUNTING_EXT_VERSION_V1.to_le_bytes());
+        b.extend_from_slice(&cnt.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        for (uid, ext) in rows {
+            b.extend_from_slice(&uid.to_le_bytes());
+            b.extend_from_slice(&ext.splash_fee_units.to_le_bytes());
+            b.extend_from_slice(&ext.splash_dropped_units.to_le_bytes());
+            b.extend_from_slice(&ext.jackpot_units.to_le_bytes());
+            b.extend_from_slice(&ext.cashout_fee_units.to_le_bytes());
+        }
+        b
+    } else {
+        let mut b = Vec::with_capacity(16 + rows.len() * ACCOUNTING_EXT_RECORD_BASE_V2);
+        b.extend_from_slice(&ACCOUNTING_EXT_MAGIC);
+        b.extend_from_slice(&ACCOUNTING_EXT_VERSION_V2.to_le_bytes());
+        b.extend_from_slice(&cnt.to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        for (uid, ext) in rows {
+            if ext.declared_net_layers.len() > ACCOUNTING_EXT_MAX_DECLARED_LAYERS {
+                return Err(StorageError::Corrupt {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "accounting_ext.bin v2 declared_net_layers len {} > {ACCOUNTING_EXT_MAX_DECLARED_LAYERS}",
+                        ext.declared_net_layers.len()
+                    ),
+                });
+            }
+            b.extend_from_slice(&uid.to_le_bytes());
+            b.extend_from_slice(&ext.splash_fee_units.to_le_bytes());
+            b.extend_from_slice(&ext.splash_dropped_units.to_le_bytes());
+            b.extend_from_slice(&ext.jackpot_units.to_le_bytes());
+            b.extend_from_slice(&ext.cashout_fee_units.to_le_bytes());
+            b.push(ext.declared_net_layers.len() as u8);
+            b.extend_from_slice(&[0u8; 7]);
+            for &nv in &ext.declared_net_layers {
+                b.extend_from_slice(&nv.to_le_bytes());
+            }
+        }
+        b
+    };
+    let mut f = File::create(path)?;
+    f.write_all(&buf)?;
+    f.sync_all()?;
+    let _ = buf.len();
+    Ok(())
+}
+
 fn write_hand_players_index(
     path: &Path,
     n_hands: u64,
@@ -1539,7 +1620,7 @@ fn write_hand_players_index(
 /// Safe wrapper over `memmap2::Mmap` that handles 0-byte files cleanly on Windows.
 enum MmapFile {
     Empty,
-    Mapped(Mmap),
+    Mapped(Arc<Mmap>),
 }
 
 impl MmapFile {
@@ -1551,7 +1632,7 @@ impl MmapFile {
         }
         // SAFETY: Segment files are immutable once written and never truncated/mutated while mapped.
         let mmap = unsafe { Mmap::map(&file)? };
-        Ok(Self::Mapped(mmap))
+        Ok(Self::Mapped(Arc::new(mmap)))
     }
 
     #[inline]
@@ -1559,6 +1640,14 @@ impl MmapFile {
         match self {
             Self::Empty => &[],
             Self::Mapped(m) => m.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn clone_arc(&self) -> Option<Arc<Mmap>> {
+        match self {
+            Self::Empty => None,
+            Self::Mapped(m) => Some(Arc::clone(m)),
         }
     }
 }
@@ -1736,6 +1825,9 @@ pub struct SegmentReader {
     events_binding_verified: OnceLock<std::result::Result<(), String>>,
     raw_binding_verified: OnceLock<std::result::Result<(), String>>,
     validated_legacy_peer_pids: RwLock<HashSet<u64>>,
+    accounting_ext: OnceLock<
+        std::result::Result<Option<(u64, HashMap<u64, crate::meta::HandAccountingExt>)>, String>,
+    >,
     raw_cache: Mutex<RawBlockCache>,
 }
 
@@ -1939,6 +2031,7 @@ impl SegmentReader {
             events_binding_verified: OnceLock::new(),
             raw_binding_verified: OnceLock::new(),
             validated_legacy_peer_pids: RwLock::new(HashSet::new()),
+            accounting_ext: OnceLock::new(),
             raw_cache: Mutex::new(RawBlockCache::new()),
         })
     }
@@ -2224,6 +2317,28 @@ impl SegmentReader {
         }
     }
 
+    /// Re-verify `player_hands` logical hash against `PDBIND02` for legacy v1 payload-bound
+    /// segments lacking `player_hands.zst` integrity metadata (fast sequential check on v1 mmap).
+    pub fn check_v1_player_hands_binding(&self) -> Result<()> {
+        if self.is_v2() || !self.has_payload_binding() {
+            return Ok(());
+        }
+        let Some(sb) = self.segment_binding else {
+            return Ok(());
+        };
+        let actual = self.compute_actual_player_hands_logical_hash()?;
+        if actual != sb.player_hands_logical_hash {
+            return Err(StorageError::Corrupt {
+                path: self.dir.join("player_hands.bin"),
+                detail: format!(
+                    "segment {} player_hands_logical_hash mismatch vs segment_binding.bin",
+                    self.header.segment_id
+                ),
+            });
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn is_v2(&self) -> bool {
         matches!(self.payload, SegmentPayload::V2 { .. })
@@ -2239,6 +2354,149 @@ impl SegmentReader {
                 event_blocks_mmap, ..
             } => bytemuck::cast_slice::<u8, EventBlockEntry>(event_blocks_mmap.as_bytes()).len(),
         }
+    }
+
+    fn load_accounting_ext_cached(
+        &self,
+    ) -> Result<Option<(u64, &HashMap<u64, crate::meta::HandAccountingExt>)>> {
+        let path = self.dir.join("accounting_ext.bin");
+        let res = self.accounting_ext.get_or_init(|| {
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(format!("io error reading accounting_ext.bin: {e}")),
+            };
+            if bytes.len() < 16 || bytes[0..4] != ACCOUNTING_EXT_MAGIC {
+                return Err(format!(
+                    "segment {} invalid accounting_ext.bin magic/header",
+                    self.header.segment_id
+                ));
+            }
+            let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+            let cnt = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+            let mut map = HashMap::with_capacity(cnt);
+            if ver == ACCOUNTING_EXT_VERSION_V1 {
+                let expected_len =
+                    16usize.saturating_add(cnt.saturating_mul(ACCOUNTING_EXT_RECORD_LEN_V1));
+                if bytes.len() != expected_len {
+                    return Err(format!(
+                        "segment {} truncated or padded accounting_ext.bin v1 (len={}, expected {expected_len})",
+                        self.header.segment_id,
+                        bytes.len()
+                    ));
+                }
+                for idx in 0..cnt {
+                    let off = 16 + idx * ACCOUNTING_EXT_RECORD_LEN_V1;
+                    let uid = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                    let splash_fee_units =
+                        i64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                    let splash_dropped_units =
+                        i64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+                    let jackpot_units =
+                        i64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
+                    let cashout_fee_units =
+                        i64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap());
+                    map.insert(
+                        uid,
+                        crate::meta::HandAccountingExt {
+                            splash_fee_units,
+                            splash_dropped_units,
+                            jackpot_units,
+                            cashout_fee_units,
+                            declared_net_layers: Vec::new(),
+                        },
+                    );
+                }
+            } else if ver == ACCOUNTING_EXT_VERSION_V2 {
+                let mut off = 16usize;
+                for _ in 0..cnt {
+                    if off + ACCOUNTING_EXT_RECORD_BASE_V2 > bytes.len() {
+                        return Err(format!(
+                            "segment {} truncated accounting_ext.bin v2",
+                            self.header.segment_id
+                        ));
+                    }
+                    let uid = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                    let splash_fee_units =
+                        i64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                    let splash_dropped_units =
+                        i64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+                    let jackpot_units =
+                        i64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
+                    let cashout_fee_units =
+                        i64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap());
+                    let n_layers = bytes[off + 40] as usize;
+                    if bytes[off + 41..off + 48] != [0u8; 7]
+                        || n_layers > ACCOUNTING_EXT_MAX_DECLARED_LAYERS
+                    {
+                        return Err(format!(
+                            "segment {} corrupt accounting_ext.bin v2 layer header",
+                            self.header.segment_id
+                        ));
+                    }
+                    off += ACCOUNTING_EXT_RECORD_BASE_V2;
+                    let layers_bytes = n_layers * 8;
+                    if off + layers_bytes > bytes.len() {
+                        return Err(format!(
+                            "segment {} truncated accounting_ext.bin v2 layers",
+                            self.header.segment_id
+                        ));
+                    }
+                    let mut declared_net_layers = Vec::with_capacity(n_layers);
+                    for l in 0..n_layers {
+                        let lo = off + l * 8;
+                        declared_net_layers
+                            .push(i64::from_le_bytes(bytes[lo..lo + 8].try_into().unwrap()));
+                    }
+                    off += layers_bytes;
+                    map.insert(
+                        uid,
+                        crate::meta::HandAccountingExt {
+                            splash_fee_units,
+                            splash_dropped_units,
+                            jackpot_units,
+                            cashout_fee_units,
+                            declared_net_layers,
+                        },
+                    );
+                }
+                if off != bytes.len() {
+                    return Err(format!(
+                        "segment {} trailing bytes in accounting_ext.bin v2 (off={off}, len={})",
+                        self.header.segment_id,
+                        bytes.len()
+                    ));
+                }
+            } else {
+                return Err(format!(
+                    "segment {} unsupported accounting_ext.bin version {ver}",
+                    self.header.segment_id
+                ));
+            }
+            let hash = xxhash_rust::xxh3::xxh3_64(&bytes);
+            Ok(Some((hash, map)))
+        });
+        match res {
+            Ok(Some((h, map))) => Ok(Some((*h, map))),
+            Ok(None) => Ok(None),
+            Err(detail) => Err(StorageError::Corrupt {
+                path,
+                detail: detail.clone(),
+            }),
+        }
+    }
+
+    pub(crate) fn accounting_ext_hash(&self) -> Result<Option<u64>> {
+        Ok(self.load_accounting_ext_cached()?.map(|(h, _)| h))
+    }
+
+    pub(crate) fn accounting_ext_for(
+        &self,
+        hand_uid: u64,
+    ) -> Result<Option<crate::meta::HandAccountingExt>> {
+        Ok(self
+            .load_accounting_ext_cached()?
+            .and_then(|(_, map)| map.get(&hand_uid).cloned()))
     }
 
     /// Checked zero-copy view of `hand_players.idx` `(offsets, positions)` when present on disk.
@@ -3120,6 +3378,11 @@ impl SegmentReader {
     #[inline]
     pub fn hands(&self) -> &[HandRec] {
         bytemuck::cast_slice(self.hands_mmap.as_bytes())
+    }
+
+    #[inline]
+    pub(crate) fn hands_mmap_arc(&self) -> Option<Arc<Mmap>> {
+        self.hands_mmap.clone_arc()
     }
 
     #[inline]
@@ -7588,6 +7851,78 @@ impl SegmentReader {
         }
         let decompressed = self.decompress_raw_block(&entry)?;
         slice_raw_text(&decompressed, &entry, &self.dir)
+    }
+
+    /// Batch-read raw hand texts for `(out_slot_idx, local_idx)` pairs in this segment, sorting
+    /// accesses by `raw_blocks.zst` block offset so each touched Zstd block is decoded AT MOST ONCE
+    /// regardless of timestamp/UID ordering (eliminates 500x export read amplification).
+    pub fn read_raw_hands_indexed_batch(
+        &self,
+        reqs: &[(usize, u32)],
+        out: &mut [Option<Option<String>>],
+    ) -> Result<()> {
+        if reqs.is_empty() {
+            return Ok(());
+        }
+        self.ensure_raw_binding_valid()?;
+        if !self.has_raw_text {
+            for &(out_idx, local_idx) in reqs {
+                if (local_idx as u64) >= self.header.n_hands {
+                    return Err(StorageError::InvalidIndex(format!(
+                        "local_idx {local_idx} out of range ({}) in segment {}",
+                        self.header.n_hands, self.header.segment_id
+                    )));
+                }
+                if let Some(slot) = out.get_mut(out_idx) {
+                    *slot = Some(None);
+                }
+            }
+            return Ok(());
+        }
+        let idx = self.raw_index_checked()?;
+        let mut by_block: Vec<(u64, usize, u32, RawIndexEntry)> = Vec::with_capacity(reqs.len());
+        for &(out_idx, local_idx) in reqs {
+            let entry = *idx.get(local_idx as usize).ok_or_else(|| {
+                StorageError::InvalidIndex(format!(
+                    "local_idx {local_idx} out of range ({}) in segment {}",
+                    self.header.n_hands, self.header.segment_id
+                ))
+            })?;
+            if entry.raw_len == 0 {
+                if let Some(slot) = out.get_mut(out_idx) {
+                    *slot = Some(Some(String::new()));
+                }
+            } else {
+                by_block.push((entry.block_offset, out_idx, local_idx, entry));
+            }
+        }
+        if by_block.is_empty() {
+            return Ok(());
+        }
+        by_block.sort_unstable_by_key(|&(blk_off, _, local_idx, _)| (blk_off, local_idx));
+        let mut cur_blk: Option<(u64, u32, u32, Vec<u8>)> = None;
+        for (blk_off, out_idx, _, entry) in by_block {
+            let need_load = !cur_blk.as_ref().is_some_and(|(o, clen, ulen, _)| {
+                *o == blk_off
+                    && *clen == entry.block_compressed_len
+                    && *ulen == entry.block_uncompressed_len
+            });
+            if need_load {
+                let buf = self.decompress_raw_block(&entry)?;
+                cur_blk = Some((
+                    blk_off,
+                    entry.block_compressed_len,
+                    entry.block_uncompressed_len,
+                    buf,
+                ));
+            }
+            let block_data = cur_blk.as_ref().unwrap().3.as_slice();
+            let raw = slice_raw_text(block_data, &entry, &self.dir)?;
+            if let Some(slot) = out.get_mut(out_idx) {
+                *slot = Some(Some(raw));
+            }
+        }
+        Ok(())
     }
 
     fn decompress_event_block_into(

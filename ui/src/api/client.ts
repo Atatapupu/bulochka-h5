@@ -156,12 +156,26 @@ export function formatSaveResearchError(
   return err instanceof Error ? err.message : tr('Ошибка сохранения отчёта', 'Failed to save report');
 }
 
+const CLIENT_WINDOW_ID: string = (() => {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch {
+    // fallback below
+  }
+  return `win-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+})();
+
 function getApiAuthHeaders(): Record<string, string> {
   const tok =
     typeof window !== 'undefined'
       ? (window as unknown as { __H2N5_API_TOKEN__?: unknown }).__H2N5_API_TOKEN__
       : undefined;
-  return typeof tok === 'string' && tok.length > 0 ? { 'X-H2N5-Token': tok } : {};
+  return {
+    'X-H2N5-Client-Id': CLIENT_WINDOW_ID,
+    ...(typeof tok === 'string' && tok.length > 0 ? { 'X-H2N5-Token': tok } : {}),
+  };
 }
 
 async function requestJson<T>(
@@ -471,11 +485,18 @@ export const api = {
   discoverRoomFolders: () =>
     requestJson<{ detected: DetectedRoomFolderDto[] }>('/api/auto-import/discover'),
 
-  listUploads: () => requestJson<{ uploads: UploadRecord[] }>('/api/uploads'),
+  listUploads: () =>
+    requestJson<{ db_uuid: string; manifest_generation: number; uploads: UploadRecord[] }>(
+      '/api/uploads'
+    ),
 
-  rollbackUpload: (uploadId: number) =>
+  rollbackUpload: (
+    uploadId: number,
+    payload: { expected_db_uuid: string; expected_generation?: number | null }
+  ) =>
     requestJson<{ upload_id: number; rolled_back: boolean }>(`/api/uploads/${uploadId}/rollback`, {
       method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   compactDatabase: () =>
@@ -1021,6 +1042,7 @@ export const api = {
     study_eval_key?: string | null;
     focus_dec_index?: number | null;
     db_path?: string | null;
+    db_uuid?: string | null;
     title?: string | null;
   }) =>
     requestJson<{
@@ -1147,10 +1169,15 @@ export const api = {
       }
     ),
 
-  getResearchRun: (runId: number) => requestJson<ResearchRunDetail>(`/api/research/${runId}`),
+  getResearchRun: (runId: number, expectedDbUuid?: string | null) =>
+    requestJson<ResearchRunDetail>(
+      `/api/research/${runId}${buildQuery({ expected_db_uuid: expectedDbUuid || undefined })}`
+    ),
 
-  exportResearchRun: (runId: number) =>
-    requestJson<PortableResearchReport>(`/api/research/${runId}/export`),
+  exportResearchRun: (runId: number, expectedDbUuid?: string | null) =>
+    requestJson<PortableResearchReport>(
+      `/api/research/${runId}/export${buildQuery({ expected_db_uuid: expectedDbUuid || undefined })}`
+    ),
 
   importResearchRun: (payload: {
     report?: PortableResearchReport;
@@ -1390,12 +1417,14 @@ export const api = {
     handUid: number,
     targetPlayerId?: number | null,
     signal?: AbortSignal,
-    aliasId?: number | null
+    aliasId?: number | null,
+    expectedDbUuid?: string | null
   ) =>
     requestJson<BulochkaHandStateResponse>(
       `/api/bulochka/hands/${handUid}${buildQuery({
         target_player_id: targetPlayerId,
         alias_id: aliasId,
+        expected_db_uuid: expectedDbUuid,
       })}`,
       { signal }
     ),
@@ -1414,6 +1443,7 @@ export const api = {
     payload: {
       target_player_id?: number | null;
       alias_id?: number | null;
+      expected_db_uuid?: string | null;
       question?: string | null;
       model?: string | null;
       effort?: string | null;

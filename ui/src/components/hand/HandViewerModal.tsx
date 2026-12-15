@@ -368,6 +368,15 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
         if (ac.signal.aborted) return;
         setHand(data);
         setStepIdx(getReplayStartStepIdx(data.steps));
+        // Lightweight local SQLite + cross-DB cabinet check for cached Bulochka eval/asks bound to this DB UUID
+        api
+          .bulochkaHandState(handUid, targetPlayerId, ac.signal, aliasId, data.db_uuid ?? null)
+          .then((st) => {
+            if (!ac.signal.aborted) syncHandStateAndBadge(st);
+          })
+          .catch(() => {
+            // ignore
+          });
       })
       .catch((err: unknown) => {
         if (ac.signal.aborted) return;
@@ -375,15 +384,6 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
       })
       .finally(() => {
         if (!ac.signal.aborted) setLoading(false);
-      });
-    // Lightweight local SQLite + cross-DB cabinet check for cached Bulochka eval/asks
-    api
-      .bulochkaHandState(handUid, targetPlayerId, ac.signal, aliasId)
-      .then((st) => {
-        if (!ac.signal.aborted) syncHandStateAndBadge(st);
-      })
-      .catch(() => {
-        // ignore
       });
     return () => ac.abort();
   }, [handUid, targetPlayerId, aliasId, syncHandStateAndBadge]);

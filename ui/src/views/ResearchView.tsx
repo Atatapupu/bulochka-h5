@@ -509,6 +509,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     setKindFilter('');
     setRuns([]);
     setCurrentDbSig('');
+    setCurrentDbUuid('');
+    setRunsDbUuid('');
     setSelectedRunId(null);
     setDetail(null);
     setLoadedCompareRun(null);
@@ -636,7 +638,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     }
     let cancelled = false;
     api
-      .getResearchRun(selectedRunId)
+      .getResearchRun(selectedRunId, runsDbUuid || currentDbUuid || undefined)
       .then((d) => {
         if (!cancelled) {
           lastLoadedRunMetaRef.current = selectedRunMetaKey;
@@ -1178,7 +1180,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const handleExportSingleReport = async (runId: number, title: string) => {
     try {
       const safe = `${title.replace(/[^a-zA-Z0-9а-яА-ЯёЁ _-]+/g, '_').trim() || `report_${runId}`}.pdreport.json`;
-      const data = await api.exportResearchRun(runId);
+      const data = await api.exportResearchRun(runId, runsDbUuid || currentDbUuid || undefined);
       triggerJsonDownload(safe, data);
       onNotify('good', tr(`Экспортирован отчёт «${title}» (.pdreport.json)`, `Exported report "${title}" (.pdreport.json)`));
     } catch (err: unknown) {

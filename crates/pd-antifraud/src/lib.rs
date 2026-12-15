@@ -85,6 +85,103 @@ pub(crate) fn list_all_players_paginated(
     Ok(out)
 }
 
+/// Exact-first, unambiguous-case-insensitive lookup for human player marks within each room.
+pub(crate) struct PlayerMarkLookup {
+    exact: std::collections::HashMap<u8, std::collections::HashMap<String, (String, String)>>,
+    ci: std::collections::HashMap<
+        u8,
+        std::collections::HashMap<String, Option<(String, String, String)>>,
+    >,
+    player_ci_counts: std::collections::HashMap<u8, std::collections::HashMap<String, usize>>,
+}
+
+impl PlayerMarkLookup {
+    /// Build from `list_player_marks` (ordered `updated_at DESC`) plus room candidate players.
+    pub fn from_records_with_players(
+        records: Vec<pd_storage::PlayerMarkRecord>,
+        players: &[pd_storage::PlayerInfo],
+    ) -> Self {
+        use std::collections::{hash_map::Entry, HashMap};
+
+        let mut player_ci_counts: HashMap<u8, HashMap<String, usize>> = HashMap::new();
+        for p in players {
+            if !p.name.is_ascii() {
+                continue;
+            }
+            *player_ci_counts
+                .entry(p.room_id)
+                .or_default()
+                .entry(p.name.to_ascii_lowercase())
+                .or_insert(0) += 1;
+        }
+
+        let mut exact: HashMap<u8, HashMap<String, (String, String)>> = HashMap::new();
+        let mut ci: HashMap<u8, HashMap<String, Option<(String, String, String)>>> =
+            HashMap::new();
+
+        for m in records {
+            // Keep first-seen record per exact name (`list_player_marks` sorts `updated_at DESC`).
+            exact
+                .entry(m.room_id)
+                .or_default()
+                .entry(m.player_name.clone())
+                .or_insert_with(|| (m.mark.clone(), m.note.clone()));
+
+            if m.player_name.is_ascii() {
+                let lower = m.player_name.to_ascii_lowercase();
+                let ci_room = ci.entry(m.room_id).or_default();
+                match ci_room.entry(lower) {
+                    Entry::Vacant(e) => {
+                        e.insert(Some((m.player_name, m.mark, m.note)));
+                    }
+                    Entry::Occupied(mut e) => {
+                        if let Some((ref existing_name, _, _)) = *e.get() {
+                            if existing_name != &m.player_name {
+                                *e.get_mut() = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            exact,
+            ci,
+            player_ci_counts,
+        }
+    }
+
+    pub fn get(&self, room_id: u8, player_name: &str) -> Option<(&str, &str)> {
+        if let Some((mark, note)) = self
+            .exact
+            .get(&room_id)
+            .and_then(|room_map| room_map.get(player_name))
+        {
+            return Some((mark.as_str(), note.as_str()));
+        }
+        if !player_name.is_ascii() {
+            return None;
+        }
+        let lower = player_name.to_ascii_lowercase();
+        if self
+            .player_ci_counts
+            .get(&room_id)
+            .and_then(|counts| counts.get(&lower))
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            return None;
+        }
+        self.ci
+            .get(&room_id)
+            .and_then(|room_map| room_map.get(&lower))
+            .and_then(|v| v.as_ref())
+            .map(|(_, mark, note)| (mark.as_str(), note.as_str()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1248,6 +1345,7 @@ mod tests {
                 ev_net_bb_total: 0.0,
                 ev_from_node_bb_total: 0.0,
                 ev_from_street_bb_total: [0.0; 4],
+                ev_from_street_computed_mask: 0x0F,
                 net_bb_total: 0.0,
                 net_from_node_bb_total: 0.0,
                 net_currency_total: 0.0,
@@ -1467,8 +1565,9 @@ mod tests {
                 multiplier_x100: Some(200),
                 hero_name: "HeroSpin".into(),
                 hero_place: Some(3),
-                // GG omits prize line for 3rd unpaid place -> must count as $0 won!
-                hero_prize_cents: None,
+                // `parse_gg_tournament_summary` emits `Some(0)` for untruncated unpaid 3rd place;
+                // `None` means unknown/truncated payout and stays out of ROI denominator per S05.
+                hero_prize_cents: Some(0),
                 started_at_ts: Some(1_750_000_100),
                 updated_at: 0,
             },

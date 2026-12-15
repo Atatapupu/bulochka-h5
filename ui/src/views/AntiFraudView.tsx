@@ -135,6 +135,14 @@ function profileMinHands(p?: AntiFraudProfileSummary | null): number {
   return p.min_hands_default || alt || 0;
 }
 
+function parseMinHands(text: string, fallback: number): number {
+  const trimmed = text.trim();
+  if (!trimmed) return fallback;
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.floor(n);
+}
+
 function countCoveredComponents(c: SimilarityPair['components']): number {
   let n = 0;
   if (c.pre_stats != null) n++;
@@ -192,7 +200,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
   const [customJsonPath, setCustomJsonPath] = useState('');
   const [pickingJson, setPickingJson] = useState(false);
   const [minHandsText, setMinHandsText] = useState('500');
-  const minHands = Math.max(1, Math.floor(Number(minHandsText) || 500));
+  const minHands = parseMinHands(minHandsText, 500);
 
   const [runData, setRunData] = useState<AntiFraudRunResponse | null>(null);
   const [running, setRunning] = useState(false);
@@ -212,6 +220,10 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     filter: FilterSpec | null;
     dbUuid: string | null;
     dbSig: string | null;
+    effectiveRooms?: string[] | null;
+    profileRoomTag?: string | null;
+    profileSha256?: string | null;
+    profileJson?: Record<string, unknown> | null;
   } | null>(null);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [saveTitle, setSaveTitle] = useState('');
@@ -244,26 +256,57 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
   const hydrateScreeningRun = useCallback(
     (
       detail: ResearchRunDetail,
-      liveMarks?: Array<{ room: string; player_name: string; mark: string; note: string }>
+      liveMarks?: Array<{ room: string; player_name: string; mark: string; note: string; allow_ci_fallback?: boolean }>
     ): boolean => {
       const raw = detail.payload as unknown as AntiFraudRunResponse | null;
       if (!raw || !Array.isArray(raw.roster) || !raw.pool_summary) {
         return false;
       }
       userRanScreeningRef.current = true;
-      const markMap = new Map<string, { mark: string; note: string }>();
+      const isAsciiStr = (s: string): boolean => /^[\x00-\x7F]*$/.test(s);
+      const toAsciiLower = (s: string): string =>
+        s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+      const exactMarks = new Map<string, { mark: string; note: string }>();
+      const ciMarks = new Map<string, { exactName: string; mark: string; note: string } | null>();
+      const rosterCiCounts = new Map<string, number>();
       if (liveMarks) {
+        for (const r of raw.roster) {
+          if (!isAsciiStr(r.player_name)) continue;
+          const k = `${toAsciiLower(r.room)}\0${toAsciiLower(r.player_name)}`;
+          rosterCiCounts.set(k, (rosterCiCounts.get(k) ?? 0) + 1);
+        }
         for (const m of liveMarks) {
-          markMap.set(`${m.room.toLowerCase()}::${m.player_name.toLowerCase()}`, {
-            mark: m.mark,
-            note: m.note,
-          });
+          const roomLower = toAsciiLower(m.room);
+          const exactKey = `${roomLower}\0${m.player_name}`;
+          if (!exactMarks.has(exactKey)) {
+            exactMarks.set(exactKey, { mark: m.mark, note: m.note });
+          }
+          if (m.allow_ci_fallback === true && isAsciiStr(m.player_name)) {
+            const ciKey = `${roomLower}\0${toAsciiLower(m.player_name)}`;
+            if (!ciMarks.has(ciKey)) {
+              ciMarks.set(ciKey, { exactName: m.player_name, mark: m.mark, note: m.note });
+            } else {
+              const prev = ciMarks.get(ciKey);
+              if (prev && prev.exactName !== m.player_name) {
+                ciMarks.set(ciKey, null);
+              }
+            }
+          }
         }
       }
       const overlaidRoster = liveMarks
         ? raw.roster.map((r) => {
-            const hit = markMap.get(`${r.room.toLowerCase()}::${r.player_name.toLowerCase()}`);
-            return hit ? { ...r, mark: hit.mark, note: hit.note } : { ...r, mark: null, note: '' };
+            const roomLower = toAsciiLower(r.room);
+            const exactHit = exactMarks.get(`${roomLower}\0${r.player_name}`);
+            if (exactHit) {
+              return { ...r, mark: exactHit.mark, note: exactHit.note };
+            }
+            if (!isAsciiStr(r.player_name)) {
+              return { ...r, mark: null, note: '' };
+            }
+            const ciKey = `${roomLower}\0${toAsciiLower(r.player_name)}`;
+            const ciHit = (rosterCiCounts.get(ciKey) ?? 0) <= 1 ? ciMarks.get(ciKey) : null;
+            return ciHit ? { ...r, mark: ciHit.mark, note: ciHit.note } : { ...r, mark: null, note: '' };
           })
         : raw.roster;
       const hydrated: AntiFraudRunResponse = { ...raw, roster: overlaidRoster };
@@ -286,7 +329,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
           setProfileId('');
         }
       }
-      if (typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands > 0) {
+      if (typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands >= 0) {
         setMinHandsText(String(Math.round(p.min_hands)));
       }
       const restoredFilter =
@@ -301,17 +344,44 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
         detail.db_snapshot_sig ??
         raw.db_snapshot_sig ??
         (typeof p.db_snapshot_sig === 'string' ? p.db_snapshot_sig : null);
+      const restoredEffectiveRooms = Array.isArray(p.effective_rooms)
+        ? (p.effective_rooms as string[])
+        : Array.isArray(raw.effective_rooms)
+          ? raw.effective_rooms
+          : null;
+      const restoredRoomTag =
+        typeof p.profile_room_tag === 'string'
+          ? p.profile_room_tag
+          : typeof raw.profile_room_tag === 'string'
+            ? raw.profile_room_tag
+            : null;
+      const restoredSha256 =
+        typeof p.profile_sha256 === 'string' && p.profile_sha256
+          ? p.profile_sha256
+          : typeof raw.profile_sha256 === 'string' && raw.profile_sha256
+            ? raw.profile_sha256
+            : null;
+      const restoredProfileJson =
+        p.profile_json && typeof p.profile_json === 'object' && !Array.isArray(p.profile_json)
+          ? (p.profile_json as Record<string, unknown>)
+          : raw.profile_json && typeof raw.profile_json === 'object' && !Array.isArray(raw.profile_json)
+            ? raw.profile_json
+            : null;
       setComputedSnap({
         profileId: typeof p.profile_id === 'string' ? p.profile_id : hydrated.profile_id,
         profileName: typeof p.profile_name === 'string' ? p.profile_name : hydrated.profile_name,
         profilePath: typeof p.profile_path === 'string' && p.profile_path.trim() ? p.profile_path : null,
         minHands:
-          typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands > 0
+          typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands >= 0
             ? Math.round(p.min_hands)
             : 500,
         filter: restoredFilter,
         dbUuid: restoredDbUuid,
         dbSig: restoredDbSig,
+        effectiveRooms: restoredEffectiveRooms,
+        profileRoomTag: restoredRoomTag,
+        profileSha256: restoredSha256,
+        profileJson: restoredProfileJson,
       });
       setRunData(hydrated);
       if (hydrated.roster.length > 0) {
@@ -407,7 +477,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       .then((listRes) => {
         if (cancelled || userRanScreeningRef.current || listRes.runs.length === 0) return;
         return Promise.all([
-          api.getResearchRun(listRes.runs[0].run_id),
+          api.getResearchRun(listRes.runs[0].run_id, listRes.current_db_uuid),
           api.listMarks().catch(() => null),
         ]).then(([detail, marksRes]) => {
           if (cancelled || userRanScreeningRef.current) return;
@@ -503,6 +573,10 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
         filter: snapFilter,
         dbUuid: res.db_uuid ?? null,
         dbSig: res.db_snapshot_sig ?? null,
+        effectiveRooms: res.effective_rooms ?? null,
+        profileRoomTag: res.profile_room_tag ?? null,
+        profileSha256: res.profile_sha256 ?? null,
+        profileJson: res.profile_json ?? null,
       });
       setRunData(res);
       if (res.roster.length > 0) {
@@ -549,11 +623,12 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
 
   const openScreeningSaveModal = () => {
     if (!runData) return;
+    const snapMin = computedSnap?.minHands ?? minHands;
     setSaveTitle(
       savedMeta?.title?.trim() ||
         tr(
-          `Скрининг · ${runData.profile_name} (≥${minHands} рук)`,
-          `Screening · ${runData.profile_name} (≥${minHands} hands)`
+          `Скрининг · ${runData.profile_name} (≥${snapMin} рук)`,
+          `Screening · ${runData.profile_name} (≥${snapMin} hands)`
         )
     );
     setSaveModalOpen(true);
@@ -574,6 +649,10 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
           profile_name: computedSnap?.profileName ?? runData.profile_name,
           profile_path: computedSnap ? computedSnap.profilePath : customJsonPath.trim() || null,
           min_hands: computedSnap?.minHands ?? minHands,
+          effective_rooms: computedSnap?.effectiveRooms ?? runData.effective_rooms ?? undefined,
+          profile_room_tag: computedSnap?.profileRoomTag ?? runData.profile_room_tag ?? undefined,
+          profile_sha256: computedSnap?.profileSha256 ?? runData.profile_sha256 ?? undefined,
+          profile_json: computedSnap?.profileJson ?? runData.profile_json ?? undefined,
           filter: computedSnap ? computedSnap.filter : (filter ?? null),
           evaluated_players: runData.evaluated_players,
           flagged_for_review: runData.flagged_for_review,
@@ -815,7 +894,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
             <input
               className="pd-input"
               type="number"
-              min={1}
+              min={0}
               style={{ width: 84, height: 29 }}
               value={minHandsText}
               onChange={(e) => setMinHandsText(e.target.value)}
@@ -1518,7 +1597,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
   const [playerBId, setPlayerBId] = useState<string>('');
   const [scanTargetId, setScanTargetId] = useState<string>('');
   const [minHandsText, setMinHandsText] = useState('100');
-  const minHands = Math.max(1, Math.floor(Number(minHandsText) || 100));
+  const minHands = parseMinHands(minHandsText, 100);
 
   const [pairSim, setPairSim] = useState<SimilarityPair | null>(null);
   const [pairSimMs, setPairSimMs] = useState<number | null>(null);
@@ -1643,7 +1722,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       }
       userScannedRef.current = true;
       const p = (detail.params ?? {}) as Record<string, unknown>;
-      if (typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands > 0) {
+      if (typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands >= 0) {
         setMinHandsText(String(Math.round(p.min_hands)));
       }
       if (p.scan_limit === 200 || p.scan_limit === 120 || p.scan_limit === 60) {
@@ -1657,9 +1736,9 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       const targetId = typeof p.focus_player_id === 'number' ? p.focus_player_id : null;
       const restoredLimit = p.scan_limit === 200 || p.scan_limit === 120 || p.scan_limit === 60 ? p.scan_limit : 120;
       const restoredMinHands =
-        typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands > 0
+        typeof p.min_hands === 'number' && Number.isFinite(p.min_hands) && p.min_hands >= 0
           ? Math.round(p.min_hands)
-          : 500;
+          : 100;
       const restoredFilter =
         p.filter && typeof p.filter === 'object' && !Array.isArray(p.filter)
           ? (p.filter as FilterSpec)
@@ -1764,7 +1843,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       .listResearch({ kind: 'antifraud_similarity', limit: 1 })
       .then((listRes) => {
         if (cancelled || userScannedRef.current || listRes.runs.length === 0) return;
-        return api.getResearchRun(listRes.runs[0].run_id).then((detail) => {
+        return api.getResearchRun(listRes.runs[0].run_id, listRes.current_db_uuid).then((detail) => {
           if (cancelled || userScannedRef.current) return;
           hydrateSimilarityRun(detail, !initialPlayerId);
         });
@@ -2388,7 +2467,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
               <input
                 className="pd-input"
                 type="number"
-                min={1}
+                min={0}
                 style={{ width: 76, height: 29 }}
                 value={minHandsText}
                 onChange={(e) => setMinHandsText(e.target.value)}

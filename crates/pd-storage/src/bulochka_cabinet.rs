@@ -530,6 +530,28 @@ pub fn compute_global_eval_key(
     hand_uid: u64,
     hero_player_id: u64,
 ) -> String {
+    compute_global_eval_key_for_room(
+        dedup_key,
+        "",
+        room_hand_id,
+        hero_nick,
+        source_db_key,
+        hand_uid,
+        hero_player_id,
+    )
+}
+
+/// Room-aware deterministic `eval_key` ensuring two different rooms sharing the same
+/// hand ID and hero nick with `dedup_key == 0` never collide on `rh:` keys.
+pub fn compute_global_eval_key_for_room(
+    dedup_key: u64,
+    room: &str,
+    room_hand_id: &str,
+    hero_nick: &str,
+    source_db_key: &str,
+    hand_uid: u64,
+    hero_player_id: u64,
+) -> String {
     let nick_norm = hero_nick.trim().to_lowercase();
     let nick_hash = fnv1a_64(nick_norm.as_bytes());
     if dedup_key != 0 {
@@ -538,7 +560,13 @@ pub fn compute_global_eval_key(
         let rid = room_hand_id.trim();
         if !rid.is_empty() {
             let rid_hash = fnv1a_64(rid.as_bytes());
-            format!("rh:{rid_hash:016x}:{nick_hash:016x}")
+            let room_norm = room.trim().to_ascii_lowercase();
+            if !room_norm.is_empty() && room_norm != "unknown" {
+                let room_hash = fnv1a_64(room_norm.as_bytes());
+                format!("rh:{room_hash:016x}:{rid_hash:016x}:{nick_hash:016x}")
+            } else {
+                format!("rh:{rid_hash:016x}:{nick_hash:016x}")
+            }
         } else {
             let db_hash = fnv1a_64(source_db_key.as_bytes());
             format!("db:{db_hash:016x}:{hand_uid}:{hero_player_id}")
@@ -2021,26 +2049,56 @@ impl BulochkaCabinetStore {
         hero_nicks: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<BulochkaGlobalEvalRecord>> {
+        let scopes: Option<Vec<(Option<String>, String)>> =
+            hero_nicks.map(|nicks| nicks.iter().map(|n| (None, n.clone())).collect());
+        let (rows, _) = self.list_global_single_eval_hands_scoped(scopes.as_deref(), limit)?;
+        Ok(rows)
+    }
+
+    pub fn list_global_single_eval_hands_scoped(
+        &self,
+        hero_scopes: Option<&[(Option<String>, String)]>,
+        limit: usize,
+    ) -> Result<(Vec<BulochkaGlobalEvalRecord>, u64)> {
         let mut conds = vec!["source = 'evaluate'".to_string()];
         let mut vals: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(nicks) = hero_nicks {
-            let clean: Vec<&str> = nicks
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if clean.is_empty() {
-                return Ok(Vec::new());
+        if let Some(scopes) = hero_scopes {
+            let mut scope_parts: Vec<String> = Vec::new();
+            for (rm_opt, nick_raw) in scopes {
+                let n = nick_raw.trim();
+                if n.is_empty() {
+                    continue;
+                }
+                vals.push(rusqlite::types::Value::Text(n.to_string()));
+                let nick_idx = vals.len();
+                let rm_clean = rm_opt
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
+                if let Some(rm) = rm_clean {
+                    vals.push(rusqlite::types::Value::Text(rm.to_string()));
+                    let rm_idx = vals.len();
+                    scope_parts.push(format!(
+                        "(LOWER(hero_nick) = LOWER(?{nick_idx}) AND LOWER(room) = LOWER(?{rm_idx}))"
+                    ));
+                } else {
+                    scope_parts.push(format!("LOWER(hero_nick) = LOWER(?{nick_idx})"));
+                }
             }
-            let phs: Vec<String> = clean
-                .into_iter()
-                .map(|n| {
-                    vals.push(rusqlite::types::Value::Text(n.to_string()));
-                    format!("LOWER(?{})", vals.len())
-                })
-                .collect();
-            conds.push(format!("LOWER(hero_nick) IN ({})", phs.join(",")));
+            if scope_parts.is_empty() {
+                return Ok((Vec::new(), 0));
+            }
+            conds.push(format!("({})", scope_parts.join(" OR ")));
         }
+        let where_sql = conds.join(" AND ");
+        let total_sql = format!("SELECT COUNT(*) FROM global_hand_evals WHERE {where_sql}");
+        let total_matched: u64 = self
+            .conn
+            .query_row(&total_sql, rusqlite::params_from_iter(vals.iter()), |r| {
+                r.get::<_, i64>(0)
+            })?
+            .max(0) as u64;
+
         vals.push(rusqlite::types::Value::Integer(limit.clamp(1, 5_000) as i64));
         let sql = format!(
             "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
@@ -2049,17 +2107,16 @@ impl BulochkaCabinetStore {
                     reviewed, starred, payload_json, raw_text, source_db_path,
                     source_hand_uid, source_hero_pid, updated_at
              FROM global_hand_evals
-             WHERE {}
+             WHERE {where_sql}
              ORDER BY updated_at DESC, timestamp_utc DESC
              LIMIT ?{}",
-            conds.join(" AND "),
             vals.len()
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), map_global_eval_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok((rows, total_matched))
     }
 
     pub fn list_global_eval_badges_by_dedups(
@@ -2832,6 +2889,100 @@ impl BulochkaCabinetStore {
                           updated_at DESC
                  LIMIT 1",
                 params![rid, nick],
+                map_global_eval_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn find_global_eval_by_room_hand_and_hero_scoped(
+        &self,
+        room: &str,
+        room_hand_id: &str,
+        hero_nick: &str,
+        dedup_key: u64,
+    ) -> Result<Option<BulochkaGlobalEvalRecord>> {
+        let rid = room_hand_id.trim();
+        if rid.is_empty() {
+            return Ok(None);
+        }
+        let room_norm = room.trim();
+        let room_filter = if room_norm.eq_ignore_ascii_case("unknown") {
+            ""
+        } else {
+            room_norm
+        };
+        let nick = hero_nick.trim();
+        let dk_i64 = dedup_key as i64;
+        if nick.is_empty() {
+            let sql = "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                              hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                              primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                              reviewed, starred, payload_json, raw_text, source_db_path,
+                              source_hand_uid, source_hero_pid, updated_at
+                       FROM global_hand_evals
+                       WHERE room_hand_id = ?1
+                         AND hero_nick = ''
+                         AND (?2 = '' OR LOWER(room) = LOWER(?2))
+                         AND (?3 = 0 OR dedup_key = 0 OR dedup_key = ?3)
+                       ORDER BY (LOWER(room) = LOWER(?2)) DESC,
+                                (source = 'evaluate') DESC,
+                                updated_at DESC";
+            if room_filter.is_empty() && dedup_key == 0 {
+                let mut stmt = self.conn.prepare(sql)?;
+                let mut rows = Vec::new();
+                let mut rooms = std::collections::HashSet::new();
+                for r in stmt.query_map(params![rid, room_filter, dk_i64], map_global_eval_row)? {
+                    let rec = r?;
+                    rooms.insert(rec.room.trim().to_ascii_lowercase());
+                    rows.push(rec);
+                }
+                if rooms.len() > 1 {
+                    return Ok(None);
+                }
+                return Ok(rows.into_iter().next());
+            }
+            let limited = format!("{sql}\nLIMIT 1");
+            return self
+                .conn
+                .query_row(&limited, params![rid, room_filter, dk_i64], map_global_eval_row)
+                .optional()
+                .map_err(Into::into);
+        }
+        let sql = "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                          hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                          primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                          reviewed, starred, payload_json, raw_text, source_db_path,
+                          source_hand_uid, source_hero_pid, updated_at
+                   FROM global_hand_evals
+                   WHERE room_hand_id = ?1
+                     AND (LOWER(hero_nick) = LOWER(?2) OR (hero_nick = '' AND ?3 != '' AND LOWER(room) = LOWER(?3)))
+                     AND (?3 = '' OR room = '' OR LOWER(room) = LOWER(?3))
+                     AND (?4 = 0 OR dedup_key = 0 OR dedup_key = ?4)
+                   ORDER BY CASE WHEN LOWER(room) = LOWER(?3) AND LOWER(hero_nick) = LOWER(?2) THEN 0
+                                 WHEN LOWER(hero_nick) = LOWER(?2) THEN 1
+                                 ELSE 2 END,
+                            (source = 'evaluate') DESC,
+                            updated_at DESC";
+        if room_filter.is_empty() && dedup_key == 0 {
+            let mut stmt = self.conn.prepare(sql)?;
+            let mut rows = Vec::new();
+            let mut rooms = std::collections::HashSet::new();
+            for r in stmt.query_map(params![rid, nick, room_filter, dk_i64], map_global_eval_row)? {
+                let rec = r?;
+                rooms.insert(rec.room.trim().to_ascii_lowercase());
+                rows.push(rec);
+            }
+            if rooms.len() > 1 {
+                return Ok(None);
+            }
+            return Ok(rows.into_iter().next());
+        }
+        let limited = format!("{sql}\nLIMIT 1");
+        self.conn
+            .query_row(
+                &limited,
+                params![rid, nick, room_filter, dk_i64],
                 map_global_eval_row,
             )
             .optional()

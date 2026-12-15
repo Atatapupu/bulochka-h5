@@ -736,8 +736,12 @@ goto wait_exit
 :wait_ps
 powershell -NoProfile -NonInteractive -Command "for ($i = 0; $i -lt 30; $i++) { if (-not (Get-Process -Id ([int]$env:PD_WAIT_PID) -ErrorAction SilentlyContinue)) { exit 0 }; Start-Sleep -Seconds 1 }" >nul 2>&1
 :wait_settle
-del /q "%TL_TMP%" 2>nul
+if defined TL_TMP del /q "%TL_TMP%" 2>nul
 ping -n 2 127.0.0.1 >nul
+if not defined PD_WAIT_PID goto run_verify
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -InputFormat None -Command "if (Get-Process -Id ([int]$env:PD_WAIT_PID) -ErrorAction SilentlyContinue) { exit 1 } else { exit 0 }" <nul >nul 2>&1
+if errorlevel 1 goto wait_timeout
+:run_verify
 call :verify_msi
 if errorlevel 1 goto cleanup
 set /a LOCK_TRIES=0
@@ -794,6 +798,9 @@ set "PD_MSI_SIZE="
 set "PD_RELAUNCH_EXE="
 set "PD_UPDATE_LOG="
 start "" /D "%PD_TARGET_DIR%" "%PD_TARGET_EXE%"
+goto cleanup
+:wait_timeout
+if defined PD_UPDATE_LOG echo [%DATE% %TIME%] Updater abort: target PID %PD_WAIT_PID% is still running after wait timeout >>"%PD_UPDATE_LOG%" 2>nul
 :cleanup
 set "PD_MSI_SHA256="
 set "PD_MSI_SIZE="
@@ -1259,6 +1266,9 @@ mod tests {
             "\"%MSI_RC%\"==\"3010\"",
             "\"%MSI_RC%\"==\"1602\"",
             "\"%MSI_RC%\"==\"1638\"",
+            "wait_timeout",
+            ":wait_timeout",
+            "if not defined PD_WAIT_PID goto run_verify",
             "start \"\" /D \"%PD_TARGET_DIR%\" \"%PD_TARGET_EXE%\"",
             "ping -n 2 127.0.0.1",
             "findstr /C:",
@@ -1329,7 +1339,7 @@ mod tests {
                 "powershell -NoProfile -NonInteractive -Command \"$n=0; while ($n -lt 30 -and (Get-Process -Id ([int]$env:PD_WAIT_PID) -ErrorAction SilentlyContinue)) { $n++; Start-Sleep -Seconds 1 }; exit $n\" >nul 2>&1\r\n",
                 "set /a TRIES=%ERRORLEVEL%\r\n",
                 ":done_wait\r\n",
-                "del /q \"%TL_TMP%\" 2>nul\r\n",
+                "if defined TL_TMP del /q \"%TL_TMP%\" 2>nul\r\n",
                 "> \"%PD_OUT_FILE%\" echo tries=%TRIES%\r\n",
                 "if exist \"%PD_UNICODE_ARG%\" >> \"%PD_OUT_FILE%\" echo unicode_ok=yes\r\n",
                 "exit /b 0\r\n",
@@ -1422,6 +1432,70 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(!st_bad_size.success(), ":verify_msi must fail on size mismatch");
+
+            // D-06: Wait-timeout guard before `:run_verify` must log abort and never enter install.
+            let wait_idx = WINDOWS_UPDATE_RELAUNCH_CMD
+                .find("\n:wait_settle")
+                .map(|i| i + 1)
+                .expect(":wait_settle label must exist");
+            let run_verify_idx = WINDOWS_UPDATE_RELAUNCH_CMD
+                .find("\n:run_verify")
+                .map(|i| i + 1)
+                .expect(":run_verify label must exist");
+            let timeout_idx = WINDOWS_UPDATE_RELAUNCH_CMD
+                .find("\n:wait_timeout")
+                .map(|i| i + 1)
+                .expect(":wait_timeout label must exist");
+            let wait_slice = &WINDOWS_UPDATE_RELAUNCH_CMD[wait_idx..run_verify_idx];
+            let timeout_slice = &WINDOWS_UPDATE_RELAUNCH_CMD[timeout_idx..];
+            let marker_file = dir.join("ran_verify_marker.txt");
+            let abort_log = dir.join("abort_timeout.log");
+            let timeout_probe_cmd = dir.join("wait_timeout_probe.cmd");
+            let timeout_script = format!(
+                "@echo off\r\nchcp 65001 >nul\r\nsetlocal DisableDelayedExpansion\r\n{}\r\n:run_verify\r\necho REACHED_VERIFY >\"%PD_MARKER_FILE%\"\r\ngoto cleanup\r\n{}",
+                wait_slice.replace("\r\n", "\n").replace('\n', "\r\n"),
+                timeout_slice
+                    .replace("del /f /q \"%~f0\" >nul 2>&1", "exit /b 0")
+                    .replace("\r\n", "\n")
+                    .replace('\n', "\r\n")
+            );
+            fs::write(&timeout_probe_cmd, timeout_script.as_bytes()).unwrap();
+            assert!(timeout_probe_cmd.is_file(), "timeout probe script must exist on disk");
+
+            let mut still_alive = Command::new("cmd.exe")
+                .args(["/D", "/C", "ping -n 15 127.0.0.1 >nul"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            let alive_pid = still_alive.id();
+            let out_timeout = Command::new("cmd.exe")
+                .current_dir(&dir)
+                .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
+                .env("PD_CMD_PATH", timeout_probe_cmd.as_os_str())
+                .env("PD_WAIT_PID", alive_pid.to_string())
+                .env("PD_UPDATE_LOG", abort_log.as_os_str())
+                .env("PD_MARKER_FILE", marker_file.as_os_str())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            let _ = still_alive.kill();
+            let _ = still_alive.wait();
+            assert!(
+                out_timeout.status.success(),
+                "wait_timeout branch should exit cleanly (code={:?} stdout={} stderr={})",
+                out_timeout.status.code(),
+                String::from_utf8_lossy(&out_timeout.stdout),
+                String::from_utf8_lossy(&out_timeout.stderr)
+            );
+            assert!(
+                !marker_file.exists(),
+                "must NOT reach :run_verify / msiexec when PD_WAIT_PID stays alive"
+            );
+            let abort_txt = fs::read_to_string(&abort_log).unwrap_or_default();
+            assert!(
+                abort_txt.contains("still running after wait timeout"),
+                "expected timeout abort line in log, got: {abort_txt}"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);

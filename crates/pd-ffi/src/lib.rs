@@ -874,11 +874,14 @@ fn parse_optional_query(obj: &Value) -> Result<QueryFilter, String> {
     }
 }
 
-fn parse_hand_set_str(s: &str) -> HandSet {
+fn parse_hand_set_str(s: &str) -> Result<HandSet, String> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "miss" => HandSet::Miss,
-        "opp" | "opportunity" => HandSet::Opportunity,
-        _ => HandSet::Action,
+        "action" => Ok(HandSet::Action),
+        "miss" => Ok(HandSet::Miss),
+        "opp" | "opportunity" => Ok(HandSet::Opportunity),
+        other => Err(format!(
+            "invalid hand_set '{other}': expected 'action', 'miss', or 'opp'"
+        )),
     }
 }
 
@@ -1151,7 +1154,10 @@ pub extern "C" fn pd_list_players_json(
         } else {
             None
         };
-        let q = cstr_to_str(query).filter(|s| !s.is_empty());
+        let q = match cstr_to_opt_str(query, "query") {
+            Ok(v) => v.filter(|s| !s.is_empty()),
+            Err(e) => return err_json(format!("pd_list_players_json: {e}")),
+        };
         let lim = if limit == 0 { 100 } else { limit as usize };
         match db_guard.list_players(room_filter, q, lim, offset as usize) {
             Ok(list) => {
@@ -2890,15 +2896,15 @@ fn impl_eval_stats_json(
         Ok(q) => q,
         Err(e) => return err_json(e),
     };
-    let req_stat_ids: Vec<String> = req
-        .get("stat_ids")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let req_stat_ids: Vec<String> = match req.get("stat_ids").filter(|v| !v.is_null()) {
+        None => Vec::new(),
+        Some(v) => match serde_json::from_value::<Vec<String>>(v.clone()) {
+            Ok(ids) => ids,
+            Err(e) => {
+                return err_json(format!("invalid stat_ids: expected array of strings ({e})"));
+            }
+        },
+    };
     let pack_val = req.get("pack").filter(|v| !v.is_null());
     let pack = if let Some(pv) = pack_val {
         let Some(s) = pv.as_str() else {
@@ -3055,11 +3061,16 @@ fn impl_inspect_cell_json(
         .get("include_hands")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let hand_set = req
-        .get("hand_set")
-        .and_then(|v| v.as_str())
-        .map(parse_hand_set_str)
-        .unwrap_or(HandSet::Action);
+    let hand_set = match req.get("hand_set").filter(|v| !v.is_null()) {
+        None => HandSet::Action,
+        Some(v) => match v.as_str() {
+            Some(s) => match parse_hand_set_str(s) {
+                Ok(hs) => hs,
+                Err(e) => return err_json(e),
+            },
+            None => return err_json("invalid hand_set: expected string"),
+        },
+    };
     let minus_stat_id = req.get("minus_stat_id").and_then(|v| v.as_str());
     let dd_filter: DrilldownFilter = match req.get("drilldown_filter").filter(|v| !v.is_null()) {
         Some(v) => match serde_json::from_value(v.clone()) {
@@ -3333,8 +3344,7 @@ pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c
 // Research Runs Persistence (`meta.sqlite::research_runs`)
 // ============================================================================
 
-#[unsafe(no_mangle)]
-pub extern "C" fn pd_save_research_run_json(
+fn save_research_run_impl(
     db: *mut PdDbHandle,
     title: *const c_char,
     kind: *const c_char,
@@ -3342,20 +3352,43 @@ pub extern "C" fn pd_save_research_run_json(
     script_hash: *const c_char,
     params_json: *const c_char,
     payload_json: *const c_char,
+    folder: *const c_char,
+    fn_name: &str,
 ) -> *mut c_char {
-    ffi_guard_json("pd_save_research_run_json", || {
-        let db_guard = match read_db(db, "pd_save_research_run_json") {
+    ffi_guard_json(fn_name, || {
+        let db_guard = match read_db(db, fn_name) {
             Ok(g) => g,
             Err(e) => return err_json(e),
         };
-        let Some(title) = cstr_to_str(title) else {
-            return err_json("pd_save_research_run_json: title is null");
+        let title = match cstr_to_opt_str(title, "title") {
+            Ok(Some(s)) => s,
+            Ok(None) => return err_json(format!("{fn_name}: title is null")),
+            Err(e) => return err_json(e),
         };
-        let kind = cstr_to_str(kind).unwrap_or("table");
-        let script_path = cstr_to_str(script_path).unwrap_or("");
-        let script_hash = cstr_to_str(script_hash).unwrap_or("");
-        let raw_params = cstr_to_str(params_json).unwrap_or("{}");
-        let raw_payload = cstr_to_str(payload_json).unwrap_or("{}");
+        let kind = match cstr_to_opt_str(kind, "kind") {
+            Ok(opt) => opt.unwrap_or("table"),
+            Err(e) => return err_json(e),
+        };
+        let script_path = match cstr_to_opt_str(script_path, "script_path") {
+            Ok(opt) => opt.unwrap_or(""),
+            Err(e) => return err_json(e),
+        };
+        let script_hash = match cstr_to_opt_str(script_hash, "script_hash") {
+            Ok(opt) => opt.unwrap_or(""),
+            Err(e) => return err_json(e),
+        };
+        let raw_params = match cstr_to_opt_str(params_json, "params_json") {
+            Ok(opt) => opt.unwrap_or("{}"),
+            Err(e) => return err_json(e),
+        };
+        let raw_payload = match cstr_to_opt_str(payload_json, "payload_json") {
+            Ok(opt) => opt.unwrap_or("{}"),
+            Err(e) => return err_json(e),
+        };
+        let folder = match cstr_to_opt_str(folder, "folder") {
+            Ok(opt) => opt.unwrap_or(""),
+            Err(e) => return err_json(e),
+        };
 
         let mut params_val: Value = match serde_json::from_str(raw_params) {
             Ok(v) => v,
@@ -3372,13 +3405,14 @@ pub extern "C" fn pd_save_research_run_json(
         }
         let normalized_params = params_val.to_string();
 
-        match db_guard.create_research_run(
+        match db_guard.create_research_run_in_folder(
             title,
             kind,
             script_path,
             script_hash,
             &normalized_params,
             raw_payload,
+            folder,
         ) {
             Ok(rec) => ok_value(serde_json::json!({
                 "ok": true,
@@ -3387,6 +3421,53 @@ pub extern "C" fn pd_save_research_run_json(
             Err(e) => err_json(format!("create_research_run failed: {e}")),
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_save_research_run_json(
+    db: *mut PdDbHandle,
+    title: *const c_char,
+    kind: *const c_char,
+    script_path: *const c_char,
+    script_hash: *const c_char,
+    params_json: *const c_char,
+    payload_json: *const c_char,
+) -> *mut c_char {
+    save_research_run_impl(
+        db,
+        title,
+        kind,
+        script_path,
+        script_hash,
+        params_json,
+        payload_json,
+        ptr::null(),
+        "pd_save_research_run_json",
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_save_research_run_in_folder_json(
+    db: *mut PdDbHandle,
+    title: *const c_char,
+    kind: *const c_char,
+    script_path: *const c_char,
+    script_hash: *const c_char,
+    params_json: *const c_char,
+    payload_json: *const c_char,
+    folder: *const c_char,
+) -> *mut c_char {
+    save_research_run_impl(
+        db,
+        title,
+        kind,
+        script_path,
+        script_hash,
+        params_json,
+        payload_json,
+        folder,
+        "pd_save_research_run_in_folder_json",
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -3401,7 +3482,10 @@ pub extern "C" fn pd_list_research_runs_json(
             Ok(g) => g,
             Err(e) => return err_json(e),
         };
-        let kind_opt = cstr_to_str(kind).filter(|s| !s.is_empty());
+        let kind_opt = match cstr_to_opt_str(kind, "kind") {
+            Ok(v) => v.filter(|s| !s.is_empty()),
+            Err(e) => return err_json(format!("pd_list_research_runs_json: {e}")),
+        };
         let lim = if limit == 0 { 50 } else { limit as usize };
         match db_guard.list_research_runs(kind_opt, lim, offset as usize) {
             Ok(runs) => ok_value(serde_json::json!({

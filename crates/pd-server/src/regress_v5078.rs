@@ -592,7 +592,7 @@ async fn v5078_k36_hand_state_and_badges_share_exact_ranking_and_nick_guard() {
     let Json(hero_state) = get_hand_bulochka_state(
         State(state.clone()),
         AxumPath(1),
-        Query(HandBulochkaQuery { target_player_id: Some(hero_pid), alias_id: None }),
+        Query(HandBulochkaQuery { target_player_id: Some(hero_pid), alias_id: None, expected_db_uuid: None }),
     )
     .await
     .unwrap();
@@ -609,7 +609,7 @@ async fn v5078_k36_hand_state_and_badges_share_exact_ranking_and_nick_guard() {
     let Json(vill_state) = get_hand_bulochka_state(
         State(state.clone()),
         AxumPath(1),
-        Query(HandBulochkaQuery { target_player_id: Some(vill_pid), alias_id: None }),
+        Query(HandBulochkaQuery { target_player_id: Some(vill_pid), alias_id: None, expected_db_uuid: None }),
     )
     .await
     .unwrap();

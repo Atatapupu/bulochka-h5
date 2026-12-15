@@ -21,7 +21,7 @@ use pd_model::{
     canonicalize_and_verify, ActionKind, Card, Currency, GameFormat, GameType, Position,
     QuarantineReason, Room, Street, UNIT_SCALE,
 };
-use pd_parsers::archive::{parse_hands_parallel, stream_hands_from_path};
+use pd_parsers::archive::{parse_hands_parallel, stream_hands_from_path_with_errors};
 use pd_server::handlers_antifraud::discover_real_antifraud_profiles;
 use pd_server::importer::{
     clamp_import_threads, dir_size_bytes, enrich_chunk_from_summaries, finalize_import_summaries,
@@ -996,14 +996,33 @@ fn cmd_verify_money(
     let t0 = Instant::now();
     let mut raw_blocks = Vec::new();
     let mut source_hints = Vec::new();
+    let mut archive_entry_errors = 0u64;
+    let mut sample_issues: Vec<serde_json::Value> = Vec::new();
     for p in paths {
         if !p.exists() {
             bail!("verify-money path not found: {}", p.display());
         }
-        stream_hands_from_path(p, |src, raw| {
-            source_hints.push(pd_parsers::detect_source_ref_format_hint(&src));
-            raw_blocks.push(raw);
-        })
+        stream_hands_from_path_with_errors(
+            p,
+            None,
+            |src, raw| {
+                source_hints.push(pd_parsers::detect_source_ref_format_hint(&src));
+                raw_blocks.push(raw);
+            },
+            |entry_name, err| {
+                archive_entry_errors += 1;
+                if sample_issues.len() < show_errors {
+                    sample_issues.push(serde_json::json!({
+                        "index": serde_json::Value::Null,
+                        "stage": "archive",
+                        "room": "archive",
+                        "entry": entry_name,
+                        "reason": err.to_string(),
+                        "snippet": entry_name,
+                    }));
+                }
+            },
+        )
         .with_context(|| format!("streaming {}", p.display()))?;
     }
     let total = raw_blocks.len() as u64;
@@ -1014,7 +1033,6 @@ fn cmd_verify_money(
     let mut chip_imbalances = 0u64;
     let mut other_quarantine = 0u64;
     let mut by_room: BTreeMap<String, u64> = BTreeMap::new();
-    let mut sample_issues: Vec<serde_json::Value> = Vec::new();
 
     for (idx, ((raw_text, res), src_hint)) in raw_blocks
         .into_iter()
@@ -1040,6 +1058,7 @@ fn cmd_verify_money(
                         if sample_issues.len() < show_errors {
                             sample_issues.push(serde_json::json!({
                                 "index": idx,
+                                "stage": "canonicalize",
                                 "room": room,
                                 "hand_id": hid,
                                 "reason": reason.to_string(),
@@ -1050,10 +1069,14 @@ fn cmd_verify_money(
                 }
             }
             Err(reason) => {
-                parse_errors += 1;
+                match &reason {
+                    QuarantineReason::ChipImbalance { .. } => chip_imbalances += 1,
+                    _ => parse_errors += 1,
+                }
                 if sample_issues.len() < show_errors {
                     sample_issues.push(serde_json::json!({
                         "index": idx,
+                        "stage": "parse",
                         "room": pd_parsers::detect_room_hint(&raw_text),
                         "reason": reason.to_string(),
                         "snippet": raw_text.lines().take(3).collect::<Vec<_>>().join(" | "),
@@ -1079,6 +1102,7 @@ fn cmd_verify_money(
                 "parse_errors": parse_errors,
                 "chip_imbalances": chip_imbalances,
                 "other_quarantine": other_quarantine,
+                "archive_entry_errors": archive_entry_errors,
                 "by_room": by_room,
                 "duration_ms": elapsed * 1000.0,
                 "hands_per_sec": hps,
@@ -1087,7 +1111,7 @@ fn cmd_verify_money(
         );
     } else {
         println!(
-            "Verified {verified_ok}/{total} hands ({:.1} ms, {:.0} h/s) | chip_imbalances={chip_imbalances} parse_errors={parse_errors} other={other_quarantine}",
+            "Verified {verified_ok}/{total} hands ({:.1} ms, {:.0} h/s) | chip_imbalances={chip_imbalances} parse_errors={parse_errors} other={other_quarantine} archive_entry_errors={archive_entry_errors}",
             elapsed * 1000.0,
             hps
         );
@@ -1100,6 +1124,9 @@ fn cmd_verify_money(
                 issue["index"], issue["room"], issue["reason"]
             );
         }
+    }
+    if archive_entry_errors > 0 {
+        bail!("verify-money encountered {archive_entry_errors} archive entry error(s)");
     }
     Ok(())
 }

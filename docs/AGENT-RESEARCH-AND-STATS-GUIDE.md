@@ -91,7 +91,12 @@ from pokerdesk import PokerDesk, save_custom_stat, add_stat_to_popup
 with PokerDesk(r"D:\Hand2Note5\my_base.pddb", read_only=True) as db:
     prev = db.preview_stat(
         mode="plain",
-        plain={"scope": "Flop", "is_pfa": True, "unopened": True, "action_kinds": ["bet"]},
+        plain={
+            "scope": "Flop",
+            "is_pfa": True,
+            "field_comparisons": ["n_bets == 0", "to_call_bb == 0", "n_short == 0", "nth == 0"],
+            "action_kinds": ["bet"],
+        },
     )
     print("Preview:", prev["stat"]["actions"], "/", prev["stat"]["opps"])
 
@@ -99,7 +104,12 @@ save_custom_stat(
     "OFFLINE_CBET_F",
     name="Offline Flop CBet",
     kind="plain",
-    plain={"scope": "Flop", "is_pfa": True, "unopened": True, "action_kinds": ["bet"]},
+    plain={
+        "scope": "Flop",
+        "is_pfa": True,
+        "field_comparisons": ["n_bets == 0", "to_call_bb == 0", "n_short == 0", "nth == 0"],
+        "action_kinds": ["bet"],
+    },
 )
 add_stat_to_popup("OFFLINE_CBET_F", new_popup_name="Мои статы", new_page_title="Flop")
 ```
@@ -154,7 +164,7 @@ POST /api/stats/custom
 
 **Допустимые поля `plain`:**
 - `scope`: `"Hand"`, `"Preflop"`, `"Flop"`, `"Turn"`, `"River"`, `"Postflop"`, `"AnyStreet"` (или `"AnyDecision"`).
-- `positions` / `villain_positions` / `opener_positions` / `aggressor_positions`: массивы позиций (`"UTG"`, `"UTG+1"`, `"UTG+2"`, `"LJ"`, `"HJ"`, `"CO"`, `"BTN"`, `"SB"`, `"BB"`; алиасы: `"EP"→UTG`, `"MP"→LJ`, `"MP1"`/`"MP2"→HJ`, `"BU"→BTN`).
+- `positions` / `villain_positions` / `opener_positions` / `aggressor_positions`: массивы канонических позиций (`"EP"`, `"EP1"`, `"EP2"`, `"MP"`, `"LJ"`, `"HJ"`, `"CO"`, `"BTN"`, `"SB"`, `"BB"`; алиасы парсера: `"EP"→Ep`, `"EP1"`/`"UTG"→Utg`, `"EP2"`/`"UTG+1"→Utg1`, `"MP"`/`"UTG+2"→Utg2`, `"LJ"`/`"MP1"→Lj`, `"HJ"`/`"MP2"→Hj`, `"BTN"`/`"BU"→Btn`). На столах меньше 10-max ранние позиции сдвигаются слева (например, на 9-max первые места — `EP1`, `EP2`; на 8-max — `EP2`, `MP`; на 7-max — `MP`, `LJ`).
 - `pot_types`: `"Limp"`, `"Srp"`, `"Iso"`, `"3bp"`, `"4bp"`.
 - `ip_mode`: `"any"`, `"ip"`, `"oop"`, `"mid"`.
 - `players_mode`: `"any"`, `"hu"`, `"multiway"`.
@@ -174,9 +184,9 @@ POST /api/stats/custom
 
 **5 готовых рецептов `plain` под ключевые споты:**
 1. **RFI CO:** `{"scope":"Preflop","positions":["CO"],"unopened":true,"raise_available":true,"action_kinds":["raise"]}`
-2. **3-Bet BTN vs CO Open:** `{"scope":"Preflop","positions":["BTN"],"opener_positions":["CO"],"line_dsl":"O1.r","line_anchor":"Suffix","field_comparisons":["n_bets == 1"],"action_kinds":["raise","allin"]}`
+2. **3-Bet BTN vs CO Open:** `{"scope":"Preflop","positions":["BTN"],"opener_positions":["CO"],"line_dsl":"O1.r","line_anchor":"Suffix","field_comparisons":["n_bets == 1"],"raise_available":true,"action_kinds":["raise"]}`
 3. **Fold vs Flop CBet OOP:** `{"scope":"Flop","ip_mode":"oop","is_pfa":false,"line_dsl":"PFA.b","line_anchor":"Suffix","action_kinds":["fold"]}`
-4. **Flop Check-Raise vs PFR:** `{"scope":"Flop","ip_mode":"oop","is_pfa":false,"line_dsl":"H.x PFA.b","line_anchor":"Suffix","action_kinds":["raise","allin"]}`
+4. **Flop Check-Raise vs PFR:** `{"scope":"Flop","ip_mode":"oop","is_pfa":false,"line_dsl":"H.x PFA.b","line_anchor":"Suffix","raise_available":true,"action_kinds":["raise"]}`
 5. **River Overbet (≥120% pot):** `{"scope":"River","action_kinds":["bet"],"sizing_basis":"amount_to_pot","min_size_bp":12000}`
 
 #### Пример B: формульный стат (`kind: "expression"`)
@@ -282,13 +292,14 @@ def main() -> None:
                 h = items_ptr[i].hand.contents
                 if len(sample_uids) < 20:
                     sample_uids.append(int(h.hand_uid))
-                if h.bb_units > 0 and items_ptr[i].player_count > 0:
-                    p0 = items_ptr[i].players[0]
-                    st_bb = p0.starting_stack / float(h.bb_units)
-                    stack_n += 1
-                    stack_sum += st_bb
-                    stack_min = st_bb if stack_min is None or st_bb < stack_min else stack_min
-                    stack_max = st_bb if stack_max is None or st_bb > stack_max else stack_max
+                if h.bb_units > 0:
+                    for j in range(items_ptr[i].player_count):
+                        pj = items_ptr[i].players[j]
+                        st_bb = pj.starting_stack / float(h.bb_units)
+                        stack_n += 1
+                        stack_sum += st_bb
+                        stack_min = st_bb if stack_min is None or st_bb < stack_min else stack_min
+                        stack_max = st_bb if stack_max is None or st_bb > stack_max else stack_max
             return False  # True = досрочная остановка
 
         db.scan_hands_raw(on_hands, game_type=game_code, min_players=2, batch_size=256, player_id=0)
@@ -300,6 +311,7 @@ def main() -> None:
                 {
                     "name": f"Просканировано раздач ({args.game.upper()})",
                     "count": scanned_hands,
+                    "stack_n": stack_n,
                     "mean_starting_stack_bb": mean_bb,
                     "min_starting_stack_bb": stack_min,
                     "max_starting_stack_bb": stack_max,
@@ -586,14 +598,17 @@ with PokerDesk(os.environ["POKERDESK_DB"], read_only=True, dll_path=os.environ.g
             "description": "RFI Check",
             "scope": "Preflop",
             "unopened": True,
-            "action_kinds": ["raise", "allin"],
+            "raise_available": True,
+            "action_kinds": ["raise"],
         },
         player_id=pid,
+        query={"game_types": ["Nlh"]},
         sample_limit=5,
     )
     st = prev["stat"]
     print(f"actions={st['actions']} opps={st['opps']} value={st['value']}")
-    # Ручная верификация конкретных UID из action_hands и miss_hands:
+    # Для приёмки сверяйте выдачу не только по `get_hand()`, но и с заранее размеченным
+    # независимым эталоном множеств Action / Miss / Excluded (обе разности `A - B` и `B - A`):
     for item in prev.get("action_hands", [])[:2]:
         hand = db.get_hand(int(item["hand_uid"]))
         assert hand["hand_uid"] == int(item["hand_uid"])

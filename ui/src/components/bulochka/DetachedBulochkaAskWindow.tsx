@@ -70,6 +70,7 @@ function parseAskWindowParams(): {
       studyEvalKey: evalKey,
       focusDecIndex,
       dbPath: sp.get('db_path')?.trim() || null,
+      dbUuid: sp.get('db_uuid')?.trim() || null,
     },
     windowId,
   };
@@ -93,19 +94,39 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const [askModel, setAskModel] = useState<string>('neon');
-  const [question, setQuestion] = useState('');
-  const [followupText, setFollowupText] = useState('');
+  const [draftsByKey, setDraftsByKey] = useState<Record<string, { q: string; f: string }>>({});
   const [asking, setAsking] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const pollTimerRef = useRef<number | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const reqSeqRef = useRef(0);
+  const askReqSeqRef = useRef(0);
   const activeKey = useMemo(() => bulochkaHandTargetKey(activeTarget), [activeTarget]);
   const activeKeyRef = useRef(activeKey);
   activeKeyRef.current = activeKey;
 
+  const question = draftsByKey[activeKey]?.q ?? '';
+  const followupText = draftsByKey[activeKey]?.f ?? '';
+  const setQuestion = useCallback(
+    (next: string) => {
+      const k = activeKeyRef.current;
+      if (!k) return;
+      setDraftsByKey((prev) => ({ ...prev, [k]: { q: next, f: prev[k]?.f ?? '' } }));
+    },
+    []
+  );
+  const setFollowupText = useCallback(
+    (next: string) => {
+      const k = activeKeyRef.current;
+      if (!k) return;
+      setDraftsByKey((prev) => ({ ...prev, [k]: { q: prev[k]?.q ?? '', f: next } }));
+    },
+    []
+  );
+
   useEffect(() => {
+    askReqSeqRef.current += 1;
     setHandState(null);
     setHandDetail(null);
     setErrorText(null);
@@ -160,28 +181,100 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
       try {
         const cabId = target.cabinetHandId?.trim() || null;
         const studyKey = target.studyEvalKey?.trim() || null;
-        const [stRes, handRes] = await Promise.all([
-          target.src === 'cabinet' && cabId
-            ? api.bulochkaCabinetHandState(cabId, signal)
-            : target.src === 'study' && studyKey
-              ? api.bulochkaStudyHandState(studyKey, signal)
-              : api.bulochkaHandState(
-                  target.handUid ?? 0,
-                  target.targetPlayerId ?? null,
-                  signal,
-                  target.aliasId ?? null
-                ),
-          (target.src === 'cabinet' && cabId
-            ? api.bulochkaCabinetHand(cabId, signal)
-            : target.src === 'study' && studyKey
-              ? api.bulochkaStudyHand(studyKey, signal)
-              : api.getHand(target.handUid ?? 0, target.targetPlayerId ?? null, signal, target.aliasId ?? null)
-          ).catch(() => null),
-        ]);
+        let stRes: BulochkaHandStateResponse;
+        let handRes: HandDetailResponse | null;
+        if (target.src === 'cabinet' && cabId) {
+          [stRes, handRes] = await Promise.all([
+            api.bulochkaCabinetHandState(cabId, signal),
+            api.bulochkaCabinetHand(cabId, signal).catch(() => null),
+          ]);
+        } else if (target.src === 'study' && studyKey) {
+          [stRes, handRes] = await Promise.all([
+            api.bulochkaStudyHandState(studyKey, signal),
+            api.bulochkaStudyHand(studyKey, signal).catch(() => null),
+          ]);
+        } else {
+          const explicitDbUuid = target.dbUuid?.trim() || null;
+          if (explicitDbUuid) {
+            [stRes, handRes] = await Promise.all([
+              api.bulochkaHandState(
+                target.handUid ?? 0,
+                target.targetPlayerId ?? null,
+                signal,
+                target.aliasId ?? null,
+                explicitDbUuid
+              ),
+              api
+                .getHand(target.handUid ?? 0, target.targetPlayerId ?? null, signal, target.aliasId ?? null)
+                .catch(() => null),
+            ]);
+            if (signal?.aborted || reqSeqRef.current !== seq) return;
+            if (stRes.db_uuid?.trim() !== explicitDbUuid) {
+              setHandState(null);
+              setHandDetail(null);
+              setErrorText(
+                tr(
+                  'База раздачи изменилась — выберите раздачу заново',
+                  'Hand database changed — reselect this hand'
+                )
+              );
+              return;
+            }
+            if (handRes?.db_uuid && handRes.db_uuid.trim() !== explicitDbUuid) {
+              setHandState(null);
+              setHandDetail(null);
+              setErrorText(
+                tr(
+                  'База раздачи изменилась — выберите раздачу заново',
+                  'Hand database changed — reselect this hand'
+                )
+              );
+              return;
+            }
+            if (handRes?.db_uuid?.trim() !== explicitDbUuid) {
+              handRes = null;
+            }
+          } else {
+            handRes = await api
+              .getHand(target.handUid ?? 0, target.targetPlayerId ?? null, signal, target.aliasId ?? null)
+              .catch(() => null);
+            if (signal?.aborted || reqSeqRef.current !== seq) return;
+            const pinnedDbUuid = handRes?.db_uuid?.trim() || null;
+            if (!pinnedDbUuid) {
+              setHandState(null);
+              setHandDetail(null);
+              setErrorText(
+                tr(
+                  'Не удалось определить базу раздачи — выберите раздачу заново',
+                  'Could not verify hand database — reselect this hand'
+                )
+              );
+              return;
+            }
+            stRes = await api.bulochkaHandState(
+              target.handUid ?? 0,
+              target.targetPlayerId ?? null,
+              signal,
+              target.aliasId ?? null,
+              pinnedDbUuid
+            );
+            if (signal?.aborted || reqSeqRef.current !== seq) return;
+            if (stRes.db_uuid?.trim() !== pinnedDbUuid) {
+              setHandState(null);
+              setHandDetail(null);
+              setErrorText(
+                tr(
+                  'База раздачи изменилась — выберите раздачу заново',
+                  'Hand database changed — reselect this hand'
+                )
+              );
+              return;
+            }
+          }
+        }
         if (signal?.aborted || reqSeqRef.current !== seq) return;
         setHandState(stRes);
-        if (handRes) setHandDetail(handRes);
-        else if (!silent) setHandDetail(null);
+        setHandDetail(handRes);
       } catch (err: unknown) {
         if (!signal?.aborted && !silent && reqSeqRef.current === seq) {
           setErrorText(
@@ -191,7 +284,7 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
           );
         }
       } finally {
-        if (!signal?.aborted && !silent && reqSeqRef.current === seq) {
+        if (!signal?.aborted && reqSeqRef.current === seq) {
           setLoading(false);
         }
       }
@@ -284,15 +377,32 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
     }
   };
 
+  const effectiveDbUuid = activeTarget.dbUuid?.trim() || handState?.db_uuid?.trim() || null;
+
   const handleAsk = async (threadId?: string | null, customText?: string) => {
-    const q = (customText ?? question).trim();
+    const rawSubmitted = customText ?? (threadId ? followupText : question);
+    const q = rawSubmitted.trim();
     if (threadId && !q) return;
     const curKey = activeKey;
     const target = activeTarget;
+    const cabId = target.cabinetHandId?.trim() || null;
+    const studyKey = target.studyEvalKey?.trim() || null;
+    const reqDbUuid = target.dbUuid?.trim() || handState?.db_uuid?.trim() || null;
+    if (!(target.src === 'cabinet' && cabId) && !(target.src === 'study' && studyKey)) {
+      if (!reqDbUuid || Boolean(errorText)) {
+        notify(
+          'bad',
+          tr(
+            'База раздачи изменилась или состояние не загружено — выберите раздачу заново',
+            'Hand database changed or state failed to load — reselect this hand'
+          )
+        );
+        return;
+      }
+    }
+    const askSeq = ++askReqSeqRef.current;
     setAsking(true);
     try {
-      const cabId = target.cabinetHandId?.trim() || null;
-      const studyKey = target.studyEvalKey?.trim() || null;
       const eff = bulochkaStatus?.ask_effort || 'high';
       const rec =
         target.src === 'cabinet' && cabId
@@ -316,6 +426,7 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
             : await api.bulochkaAskHand(target.handUid ?? 0, {
                 target_player_id: target.targetPlayerId ?? null,
                 alias_id: target.aliasId ?? null,
+                expected_db_uuid: reqDbUuid,
                 question: q || null,
                 model: askModel,
                 effort: eff,
@@ -324,24 +435,31 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
                 focus_dec_index: target.focusDecIndex ?? null,
               });
       broadcastBulochkaAskUpdated(curKey, instanceId);
-      if (activeKeyRef.current !== curKey) return;
+      if (askReqSeqRef.current !== askSeq || activeKeyRef.current !== curKey) return;
+      setDraftsByKey((prev) => {
+        const cur = prev[curKey] ?? { q: '', f: '' };
+        if (threadId) {
+          if (cur.f !== rawSubmitted) return prev;
+          return { ...prev, [curKey]: { q: cur.q, f: '' } };
+        }
+        if (cur.q !== rawSubmitted) return prev;
+        return { ...prev, [curKey]: { q: '', f: cur.f } };
+      });
       setHandState((prev) => (prev ? { ...prev, asks: [...prev.asks, rec] } : prev));
-      if (threadId) setFollowupText('');
-      else setQuestion('');
       window.setTimeout(() => {
         if (scrollRef.current) {
           scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
         }
       }, 40);
     } catch (err: unknown) {
-      if (activeKeyRef.current === curKey) {
+      if (askReqSeqRef.current === askSeq && activeKeyRef.current === curKey) {
         notify(
           'bad',
           err instanceof Error ? err.message : tr('Не удалось спросить Булочку', 'Failed to ask Bulochka')
         );
       }
     } finally {
-      if (activeKeyRef.current === curKey) {
+      if (askReqSeqRef.current === askSeq && activeKeyRef.current === curKey) {
         setAsking(false);
       }
     }
@@ -472,7 +590,7 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
           onFollowupChange={setFollowupText}
           asking={asking}
           connected={connected}
-          canAsk={!loading && !errorText && (elig == null || elig.can_ask)}
+          canAsk={!loading && !errorText && (activeTarget.src !== 'local' || Boolean(effectiveDbUuid)) && (elig == null || elig.can_ask)}
           creditsCost={selectedModelObj.credits}
           onSubmit={(tid, text) => void handleAsk(tid, text)}
           maxHeightPx={200}

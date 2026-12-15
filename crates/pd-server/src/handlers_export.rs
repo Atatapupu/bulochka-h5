@@ -584,8 +584,17 @@ fn build_export_plan(
     req: &ExportHandsFilterRequest,
     limit: ExportPlanLimit,
 ) -> ApiResult<ExportPlan> {
-    let mode = ExportSourceMode::parse(req.source_mode.as_deref())?;
     let qf = build_query_filter(req.filter.as_ref())?;
+    build_export_plan_with_qf(state, req, qf, limit)
+}
+
+fn build_export_plan_with_qf(
+    state: &AppState,
+    req: &ExportHandsFilterRequest,
+    qf: pd_stats::QueryFilter,
+    limit: ExportPlanLimit,
+) -> ApiResult<ExportPlan> {
+    let mode = ExportSourceMode::parse(req.source_mode.as_deref())?;
     let count_only = matches!(limit, ExportPlanLimit::CountOnly);
     let max_cap = match limit {
         ExportPlanLimit::Capped(c) => Some(c),
@@ -723,6 +732,10 @@ fn build_export_plan(
         let cf = qf.compile(&subject);
         let tombstoned = db.tombstoned_uploads();
         let overlays = db.card_overlay_view();
+        let touches_mutable_flags = ((cf.hand_flags_all | cf.hand_flags_none)
+            & pd_stats::CompiledFilter::EV_OVERLAY_MUTABLE_HAND_FLAGS)
+            != 0;
+        let apply_ev_flags = touches_mutable_flags && db.has_live_ev_overlays();
         let mut seen = HashSet::with_capacity(req_uids.len());
         let mut items = if count_only {
             Vec::new()
@@ -741,7 +754,11 @@ fn build_export_plan(
             };
             db.validate_segment_all_player_rooms_and_recs(seg)?;
             seg.ensure_events_binding_valid()?;
-            if !cf.matches_hand_header(&hand) {
+            let mut hand_buf = hand;
+            if apply_ev_flags {
+                overlays.apply_ev_to_hand_flags(&mut hand_buf);
+            }
+            if !cf.matches_hand_header(&hand_buf) {
                 continue;
             }
             let mut players = seg.try_hand_players_cached(local_idx, &mut hp_blk_cache)?;
@@ -749,7 +766,7 @@ fn build_export_plan(
                 db.validate_player_room_cached(
                     &mut room_cache,
                     p.player_id,
-                    hand.room_id,
+                    hand_buf.room_id,
                     "export_preview",
                 )?;
             }
@@ -759,16 +776,16 @@ fn build_export_plan(
                 || cf.has_decision_stack_filter()
             {
                 for p in &mut players {
-                    overlays.apply(p);
+                    overlays.apply_hand(&mut hand_buf, p);
                 }
                 let mut matched_pid = None;
                 for p in &players {
                     let member_ok = target_members.as_ref().is_none_or(|by_pid| {
                         by_pid.get(&p.player_id).is_some_and(|ms| {
-                            ms.iter().any(|m| m.matches_timestamp(hand.timestamp_utc))
+                            ms.iter().any(|m| m.matches_timestamp(hand_buf.timestamp_utc))
                         })
                     });
-                    if member_ok && export_hand_matches_filter(seg, &hand, p, &cf)? {
+                    if member_ok && export_hand_matches_filter(seg, &hand_buf, p, &cf)? {
                         matched_pid = Some(p.player_id);
                         break;
                     }
@@ -872,6 +889,11 @@ fn build_export_plan(
     let mut count = 0u64;
     let tombstoned = db.tombstoned_uploads();
     let overlays = db.card_overlay_view();
+    let has_card_overlays = db.has_overlays();
+    let touches_mutable_flags = ((cf.hand_flags_all | cf.hand_flags_none)
+        & pd_stats::CompiledFilter::EV_OVERLAY_MUTABLE_HAND_FLAGS)
+        != 0;
+    let apply_ev_flags = touches_mutable_flags && db.has_live_ev_overlays();
 
     if let Some(member_list) = members {
         let mut member_rooms: HashMap<u64, Option<u8>> = HashMap::with_capacity(member_list.len());
@@ -924,19 +946,25 @@ fn build_export_plan(
                     if !m.matches_timestamp(hand.timestamp_utc) {
                         return Ok(true);
                     }
-                    if !cf.matches_hand_non_card(hand, &raw_rec) {
+                    if !cf.matches_hand_pre_overlay(hand, &raw_rec) {
                         return Ok(true);
                     }
+                    let mut hand_buf = *hand;
                     let mut rec = raw_rec;
+                    if apply_ev_flags
+                        || (cf.only_with_hole_cards && has_card_overlays && rec.hole_len == 0)
+                    {
+                        overlays.apply_hand(&mut hand_buf, &mut rec);
+                    }
+                    if !cf.matches_overlay_hand_flags(hand_buf.flags) {
+                        return Ok(true);
+                    }
                     if cf.only_with_hole_cards && rec.hole_len == 0 {
-                        overlays.apply(&mut rec);
-                        if rec.hole_len == 0 {
-                            return Ok(true);
-                        }
+                        return Ok(true);
                     }
                     if cf.has_decision_stack_filter() {
-                        match seg.try_with_hand_events(hand, |evs| {
-                            pd_stats::hand_matches_decision_stacks(hand, &rec, evs, &cf)
+                        match seg.try_with_hand_events(&hand_buf, |evs| {
+                            pd_stats::hand_matches_decision_stacks(&hand_buf, &rec, evs, &cf)
                         }) {
                             Ok(true) => {}
                             Ok(false) => return Ok(true),
@@ -1042,8 +1070,15 @@ fn build_export_plan(
                         if has_tombstones && tombstoned.contains(&hand.upload_id) {
                             continue;
                         }
-                        if !cf.matches_hand_header(hand) {
+                        if !cf.matches_hand_header(hand) && !apply_ev_flags {
                             continue;
+                        }
+                        let mut hand_buf = *hand;
+                        if apply_ev_flags {
+                            overlays.apply_ev_to_hand_flags(&mut hand_buf);
+                            if !cf.matches_hand_header(&hand_buf) {
+                                continue;
+                            }
                         }
                         if !track_seen || seen_uids.insert(hand.hand_uid) {
                             count += 1;
@@ -1066,7 +1101,11 @@ fn build_export_plan(
                 if has_tombstones && tombstoned.contains(&hand.upload_id) {
                     continue;
                 }
-                if !cf.matches_hand_header(hand) {
+                let mut hand_buf = *hand;
+                if apply_ev_flags {
+                    overlays.apply_ev_to_hand_flags(&mut hand_buf);
+                }
+                if !cf.matches_hand_header(&hand_buf) {
                     continue;
                 }
                 let mut players = seg.try_hand_players_cached(idx as u32, &mut all_hp_blk_cache)?;
@@ -1074,22 +1113,22 @@ fn build_export_plan(
                     db.validate_player_room_cached(
                         &mut all_room_cache,
                         p.player_id,
-                        hand.room_id,
+                        hand_buf.room_id,
                         "export_preview",
                     )?;
                 }
                 let target_pid = if need_players {
                     for p in &mut players {
-                        overlays.apply(p);
+                        overlays.apply_hand(&mut hand_buf, p);
                     }
                     if let Some(ref vm) = vychitka_matcher {
                         let Some(pid) = vm.find_matching_seat_for_hand(
                             &db,
                             seg,
-                            hand.hand_uid,
-                            hand.dedup_key,
+                            hand_buf.hand_uid,
+                            hand_buf.dedup_key,
                             &cf,
-                            hand,
+                            &hand_buf,
                             &players,
                         )? else {
                             continue;
@@ -1098,7 +1137,7 @@ fn build_export_plan(
                     } else {
                         let mut matched_pid = None;
                         for p in &players {
-                            if export_hand_matches_filter(seg, hand, p, &cf)? {
+                            if export_hand_matches_filter(seg, &hand_buf, p, &cf)? {
                                 matched_pid = Some(p.player_id);
                                 break;
                             }
@@ -1330,31 +1369,73 @@ where
             }
         }
         ExportPlan::Db { items, db_arc, .. } => {
-            // Batch read lock in chunks of 256 hands so UI readers are never blocked for long.
+            // Batch read lock in chunks of 2048 when fast original-HH batch reading applies
+            // (decompressed once per raw Zstd block instead of full per-hand `get_hand_by_uid`).
+            let use_raw_batch = !hh_opts.force_ps_format && !hh_opts.anonymize;
+            let batch_len = if use_raw_batch { 2048 } else { 256 };
             let mut pos = 0usize;
             while pos < items.len() {
                 if is_cancelled() {
                     return Err("CANCELLED".to_string());
                 }
-                let end = (pos + 256).min(items.len());
+                let end = (pos + batch_len).min(items.len());
+                let slice = &items[pos..end];
                 let db = db_arc
                     .read()
                     .map_err(|_| "db lock poisoned".to_string())?;
-                for item in &items[pos..end] {
-                    let stored_opt = db
-                        .get_hand_by_uid(item.hand_uid)
+                if use_raw_batch {
+                    let uids: Vec<u64> = slice.iter().map(|it| it.hand_uid).collect();
+                    let raw_batch = db
+                        .read_raw_hands_batch_for_export(&uids)
                         .map_err(|e| e.to_string())?;
-                    let Some(stored) = stored_opt else {
-                        stats.skipped += 1;
-                        continue;
-                    };
-                    let hh =
-                        build_export_hh_with_options(&db, &stored, item.target_player_id, hh_opts);
-                    let trimmed = hh.trim();
-                    if trimmed.is_empty() {
-                        stats.skipped += 1;
-                    } else {
-                        write_hand_text(item.timestamp_utc, trimmed, &mut stats)?;
+                    for (item, raw_slot) in slice.iter().zip(raw_batch.into_iter()) {
+                        match raw_slot {
+                            None => {
+                                stats.skipped += 1;
+                            }
+                            Some(Some(raw)) if !raw.trim().is_empty() => {
+                                write_hand_text(item.timestamp_utc, raw.trim(), &mut stats)?;
+                            }
+                            Some(_) => {
+                                let stored_opt = db
+                                    .get_hand_by_uid(item.hand_uid)
+                                    .map_err(|e| e.to_string())?;
+                                let Some(stored) = stored_opt else {
+                                    stats.skipped += 1;
+                                    continue;
+                                };
+                                let hh = build_export_hh_with_options(
+                                    &db,
+                                    &stored,
+                                    item.target_player_id,
+                                    hh_opts,
+                                );
+                                let trimmed = hh.trim();
+                                if trimmed.is_empty() {
+                                    stats.skipped += 1;
+                                } else {
+                                    write_hand_text(item.timestamp_utc, trimmed, &mut stats)?;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for item in slice {
+                        let stored_opt = db
+                            .get_hand_by_uid(item.hand_uid)
+                            .map_err(|e| e.to_string())?;
+                        let Some(stored) = stored_opt else {
+                            stats.skipped += 1;
+                            continue;
+                        };
+                        let hh =
+                            build_export_hh_with_options(&db, &stored, item.target_player_id, hh_opts);
+                        let trimmed = hh.trim();
+                        if trimmed.is_empty() {
+                            stats.skipped += 1;
+                        } else {
+                            write_hand_text(item.timestamp_utc, trimmed, &mut stats)?;
+                        }
                     }
                 }
                 drop(db);
@@ -2175,6 +2256,206 @@ mod tests {
         ] {
             assert!(build_export_plan(&state, &req, ExportPlanLimit::CountOnly).is_err());
             assert!(build_export_plan(&state, &req, ExportPlanLimit::Full).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_p1_10_export_and_graph_hand_flags_overlay_parity() {
+        use crate::handlers_players::compute_player_graph_sync_with_threshold;
+        use pd_model::{
+            canonicalize_and_verify, hand_flags, ActionKind, BoardSet, Currency, GameFormat,
+            GameType, HoleCards, RawEvent, RawParsedHand, RawSeat, Room, Street, UNIT_SCALE,
+        };
+
+        let make_overlay_ev_hand = |p2_cards: &str| {
+            let bb = UNIT_SCALE;
+            let mut boards = BoardSet::EMPTY;
+            let bc: Vec<_> = ["As", "7d", "2c", "Ks", "9h"]
+                .into_iter()
+                .map(|s| pd_model::Card::parse(s).unwrap())
+                .collect();
+            boards.set_board(0, &bc);
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: "909001".to_string(),
+                tournament_id: None,
+                table_name: "ExpOv".to_string(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_765_200_100,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(40 * bb),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "HeroExp".to_string(),
+                        starting_stack: 20 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Ah Ad"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "VilExp".to_string(),
+                        starting_stack: 20 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens(p2_cards),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: !p2_cards.is_empty(),
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Call, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Turn, ActionKind::Bet, 19 * bb),
+                    RawEvent::simple(1, Street::Turn, ActionKind::Call, 19 * bb),
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 40 * bb),
+                ],
+                boards,
+                raw_text: format!("ExpOv:{p2_cards}"),
+            };
+            let mut ch = canonicalize_and_verify(raw, 1, 1).unwrap();
+            pd_equity::classify::enrich_hand(&mut ch);
+            let _ = pd_equity::compute_allin_ev_in_place(&mut ch);
+            ch
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd_srv_r4_exp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::state::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let db_path = dir.join("exp.pddb");
+        let (_p, db_arc) = state.open_or_create_db(&db_path, true, true).unwrap();
+        let hero_pid = {
+            let mut db = db_arc.write().unwrap();
+            db.ingest_hands("h.txt", vec![make_overlay_ev_hand("")], vec![])
+                .unwrap();
+            db.ingest_hands("r.txt", vec![make_overlay_ev_hand("Kh Kd")], vec![])
+                .unwrap();
+            db.resolve_player_id(Room::PokerStars, "HeroExp")
+                .unwrap()
+                .unwrap()
+        };
+
+        let mut qf = pd_stats::QueryFilter::new();
+        qf.hand_flags_all = hand_flags::HAS_ALLIN_EQUITY;
+
+        let req_all = ExportHandsFilterRequest {
+            subject: Some(SubjectSpec::All),
+            ..Default::default()
+        };
+        match build_export_plan_with_qf(&state, &req_all, qf.clone(), ExportPlanLimit::Full).unwrap() {
+            ExportPlan::Db { items, .. } => {
+                assert_eq!(items.len(), 1, "export AllPlayers + HAS_ALLIN_EQUITY must match overlaid hand");
+            }
+            _ => panic!("expected Db plan"),
+        }
+
+        let req_pl = ExportHandsFilterRequest {
+            subject: Some(SubjectSpec::Player { player_id: hero_pid }),
+            ..Default::default()
+        };
+        match build_export_plan_with_qf(&state, &req_pl, qf.clone(), ExportPlanLimit::Full).unwrap() {
+            ExportPlan::Db { items, .. } => {
+                assert_eq!(items.len(), 1, "export Player + HAS_ALLIN_EQUITY must match overlaid hand");
+            }
+            _ => panic!("expected Db plan"),
+        }
+
+        let req_uids = ExportHandsFilterRequest {
+            source_mode: Some("hand_uids".to_string()),
+            hand_uids: Some(vec![1]),
+            subject: Some(SubjectSpec::Player { player_id: hero_pid }),
+            ..Default::default()
+        };
+        match build_export_plan_with_qf(&state, &req_uids, qf.clone(), ExportPlanLimit::Full).unwrap() {
+            ExportPlan::Db { items, .. } => {
+                assert_eq!(items.len(), 1, "export HandUids + HAS_ALLIN_EQUITY must match overlaid hand");
+            }
+            _ => panic!("expected Db plan"),
+        }
+
+        {
+            let db = db_arc.read().unwrap();
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let t0 = std::time::Instant::now();
+            let gr_single = compute_player_graph_sync_with_threshold(
+                &db,
+                pd_stats::Subject::player(hero_pid),
+                "HeroExp".into(),
+                "player".into(),
+                &qf,
+                100,
+                &cancel,
+                1000,
+                t0,
+            )
+            .unwrap();
+            assert_eq!(gr_single.total_hands, 1);
+            assert!(
+                (gr_single.ev_bb - 19.0909).abs() < 0.02,
+                "single-player graph filtered by HAS_ALLIN_EQUITY must return overlaid ~19.0909 bb, got {}",
+                gr_single.ev_bb
+            );
+
+            let gr_pool = compute_player_graph_sync_with_threshold(
+                &db,
+                pd_stats::Subject::AllPlayers,
+                "All".into(),
+                "all".into(),
+                &qf,
+                100,
+                &cancel,
+                1000,
+                t0,
+            )
+            .unwrap();
+            assert_eq!(gr_pool.total_hands, 1);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

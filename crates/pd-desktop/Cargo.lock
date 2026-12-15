@@ -2777,6 +2777,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "memmap2",
+ "pd-equity",
  "pd-model",
  "rayon",
  "rusqlite",

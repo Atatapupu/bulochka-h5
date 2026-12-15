@@ -28,6 +28,7 @@ export interface ActiveBulochkaHandTarget {
   studyEvalKey?: string | null;
   focusDecIndex?: number | null;
   dbPath?: string | null;
+  dbUuid?: string | null;
   summary?: BulochkaHandSummarySnapshot | null;
 }
 
@@ -142,7 +143,8 @@ export function bulochkaHandTargetKey(t: ActiveBulochkaHandTarget): string {
   if (ev) return `study:${ev}`;
   const uid = t.handUid ?? 0;
   if (uid > 0) {
-    return `local:${normalizeAskDbPath(t.dbPath)}:${uid}:${t.targetPlayerId ?? 0}:${t.aliasId ?? 0}`;
+    const dbIdent = t.dbUuid?.trim() || normalizeAskDbPath(t.dbPath);
+    return `local:${dbIdent}:${uid}:${t.targetPlayerId ?? 0}:${t.aliasId ?? 0}`;
   }
   return '';
 }
@@ -198,6 +200,7 @@ export async function detachBulochkaAskToWindow(opts: {
   studyEvalKey?: string | null;
   focusDecIndex?: number | null;
   dbPath?: string | null;
+  dbUuid?: string | null;
   title?: string | null;
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }): Promise<void> {
@@ -215,6 +218,7 @@ export async function detachBulochkaAskToWindow(opts: {
       study_eval_key: study,
       focus_dec_index: opts.focusDecIndex ?? null,
       db_path: opts.dbPath ?? null,
+      db_uuid: opts.dbUuid ?? null,
       title: opts.title ?? null,
     });
     if (!res.native) {

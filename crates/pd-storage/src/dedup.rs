@@ -1,6 +1,7 @@
 use crate::error::{atomic_write_file, Result, StorageError};
 use bytemuck::{Pod, Zeroable};
-use pd_model::{pf_flags, GameType, PlayerHandRec};
+use memmap2::Mmap;
+use pd_model::{hand_flags, pf_flags, GameType, HandRec, PlayerHandRec};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -47,6 +48,7 @@ fn dedup_shard_idx(dedup_key: u64) -> usize {
 const DEDUP_MAGIC: [u8; 8] = *b"PDDBDED1";
 const DEDUP_MASK_MAGIC: [u8; 8] = *b"PDDBMSK1";
 const OVERLAY_MAGIC: [u8; 8] = *b"PDDBOVL1";
+const EV_OVERLAY_MAGIC: [u8; 8] = *b"PDEVOV01";
 const FILE_VERSION: u32 = 1;
 const HEADER_LEN: usize = 16;
 
@@ -101,10 +103,15 @@ pub struct DedupReadHandle {
     all_segments_live: bool,
     /// When `all_segments_live == false`, contains segment IDs guaranteed to hold zero tombstoned hands.
     guaranteed_live_segments: Arc<HashSet<u32>>,
+    /// Memory-mapped `hands.bin` buffers per segment ID for O(1) cross-verification against `dedup.idx`.
+    segment_hands: Arc<HashMap<u32, Arc<Mmap>>>,
+    /// Optional set of live overlaid `hand_uid`s awaiting deferred `ev_overlay.log` backfill.
+    ev_backfill_pending_uids: Option<Arc<HashSet<u64>>>,
 }
 
 impl DedupReadHandle {
     /// Returns `true` iff `dedup_key` is guaranteed to already exist as a live committed hand
+    /// AND the target segment `HandRec` matches `(dedup_key, hand_uid)`
     /// AND `incoming_any_mask` exposes NO seat that isn't already fully stored in `.pddb`.
     #[inline]
     pub fn can_fast_skip_duplicate(&self, dedup_key: u64, incoming_any_mask: u16) -> bool {
@@ -118,6 +125,30 @@ impl DedupReadHandle {
             return false;
         };
         if !self.all_segments_live && !self.guaranteed_live_segments.contains(&loc.segment_id) {
+            return false;
+        }
+        let Some(mmap) = self.segment_hands.get(&loc.segment_id) else {
+            return false;
+        };
+        let rec_size = std::mem::size_of::<HandRec>();
+        let Some(start) = (loc.local_idx as usize).checked_mul(rec_size) else {
+            return false;
+        };
+        let Some(bytes) = start
+            .checked_add(rec_size)
+            .and_then(|end| mmap.get(start..end))
+        else {
+            return false;
+        };
+        let seg_hand: HandRec = bytemuck::pod_read_unaligned(bytes);
+        if seg_hand.dedup_key != dedup_key || seg_hand.hand_uid != loc.hand_uid {
+            return false;
+        }
+        if self
+            .ev_backfill_pending_uids
+            .as_ref()
+            .is_some_and(|s| s.contains(&loc.hand_uid))
+        {
             return false;
         }
         incoming_any_mask == 0
@@ -140,16 +171,40 @@ pub struct CardOverlayRec {
 
 const _: () = assert!(std::mem::size_of::<CardOverlayRec>() == 24);
 
-/// In-memory + persistent deduplication index (`dedup.idx`) and shared-table card overlay log (`card_overlay.log`).
+pub const EV_OVERLAY_FLAG_HAS_ALLIN_EQUITY: u8 = 1 << 0;
+pub const EV_OVERLAY_FLAG_CONFLICTING_POT: u8 = 1 << 1;
+pub const EV_OVERLAY_FLAG_HAS_EXPOSED_CARDS: u8 = 1 << 2;
+
+/// Non-destructive append-only record in `ev_overlay.log` storing recomputed All-in EV and
+/// postflop hand classes whenever duplicate uploads merge newly exposed hole cards onto a hand.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable, Eq, PartialEq)]
+pub struct EvOverlayRec {
+    pub hand_uid: u64,
+    pub ev_net_units: i64,
+    pub upload_id: u32,
+    pub seat_no: u8,
+    pub flags: u8,
+    pub flop_hand_class: u8,
+    pub turn_hand_class: u8,
+    pub river_hand_class: u8,
+    pub _pad: [u8; 3],
+    pub ev_seq: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<EvOverlayRec>() == 32);
+
+/// In-memory + persistent deduplication index (`dedup.idx`) and shared-table card/EV overlay logs.
 ///
 /// Sharded 16-way on cache-line boundaries and loaded **lazily** on first write (`append_upload_chunk` /
 /// `ensure_dedup_loaded`) so opening a 10M–100M-hand database for read/analytics starts in <100 ms with ~30 MB RAM.
-/// Card overlays live in flat sorted `Vec<CardOverlayRec>` (`24 B/rec`, zero per-record `Vec` allocations)
-/// paired with an `OverlayBloom` + O(|tombstoned|) per-upload stats map.
+/// Card/EV overlays live in flat sorted `Vec`s (`24 B/rec` & `32 B/rec`, zero per-record `Vec` allocations)
+/// paired with `OverlayBloom` + O(|tombstoned|) per-upload stats maps.
 pub struct DedupStore {
     dedup_path: PathBuf,
     masks_path: PathBuf,
     overlay_path: PathBuf,
+    ev_overlay_path: PathBuf,
     dedup_loaded: bool,
     shards: Arc<[AlignedDedupShard; DEDUP_SHARDS]>,
     entry_count: Arc<AtomicU64>,
@@ -159,6 +214,13 @@ pub struct DedupStore {
     by_upload_stats: HashMap<u32, (u64, u64)>,
     total_overlay_count: u64,
     total_overlay_hash_sum: u64,
+    ev_overlays_base: Vec<EvOverlayRec>,
+    ev_overlays_tail: Vec<EvOverlayRec>,
+    ev_overlay_bloom: OverlayBloom,
+    by_upload_ev_stats: HashMap<u32, (u64, u64)>,
+    total_ev_overlay_count: u64,
+    total_ev_overlay_hash_sum: u64,
+    next_ev_seq: u32,
 }
 
 impl DedupStore {
@@ -167,7 +229,14 @@ impl DedupStore {
         overlay_path: PathBuf,
         read_only: bool,
     ) -> Result<Self> {
-        Self::open_or_create_cancellable(dedup_path, overlay_path, read_only, None)
+        Self::open_or_create_cancellable_with_limits(
+            dedup_path,
+            overlay_path,
+            read_only,
+            None,
+            None,
+            None,
+        )
     }
 
     pub fn open_or_create_cancellable(
@@ -176,7 +245,26 @@ impl DedupStore {
         read_only: bool,
         cancel: Option<&AtomicBool>,
     ) -> Result<Self> {
+        Self::open_or_create_cancellable_with_limits(
+            dedup_path,
+            overlay_path,
+            read_only,
+            None,
+            None,
+            cancel,
+        )
+    }
+
+    pub fn open_or_create_cancellable_with_limits(
+        dedup_path: PathBuf,
+        overlay_path: PathBuf,
+        read_only: bool,
+        committed_overlays: Option<u64>,
+        committed_ev_overlays: Option<u64>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
         let masks_path = dedup_path.with_file_name("dedup_masks.bin");
+        let ev_overlay_path = overlay_path.with_file_name("ev_overlay.log");
         let shards = Arc::new(std::array::from_fn(|_| {
             AlignedDedupShard(RwLock::new(DedupHashMap::default()))
         }));
@@ -195,8 +283,28 @@ impl DedupStore {
             true
         };
 
+        if let Some(exp_ov) = committed_overlays {
+            if exp_ov > 0 {
+                let on_disk = on_disk_pod_count(&overlay_path, std::mem::size_of::<CardOverlayRec>());
+                if !overlay_path.exists() || on_disk < exp_ov {
+                    return Err(StorageError::Corrupt {
+                        path: overlay_path.clone(),
+                        detail: format!(
+                            "card_overlay.log truncated ({on_disk} < manifest overlay_committed_count {exp_ov})"
+                        ),
+                    });
+                }
+            }
+            if !read_only && overlay_path.exists() {
+                truncate_pod_log_to_committed(
+                    &overlay_path,
+                    std::mem::size_of::<CardOverlayRec>(),
+                    exp_ov,
+                )?;
+            }
+        }
         let mut overlays_base: Vec<CardOverlayRec> = if overlay_path.exists() {
-            stream_overlay_log_cancellable(&overlay_path, cancel)?
+            stream_pod_log_cancellable(&overlay_path, &OVERLAY_MAGIC, committed_overlays, cancel)?
         } else {
             if !read_only {
                 init_log_file(&overlay_path, &OVERLAY_MAGIC)?;
@@ -220,13 +328,65 @@ impl DedupStore {
             return Err(StorageError::Cancelled);
         }
 
+        if let Some(exp_ev) = committed_ev_overlays {
+            if exp_ev > 0 {
+                let on_disk = on_disk_pod_count(&ev_overlay_path, std::mem::size_of::<EvOverlayRec>());
+                if !ev_overlay_path.exists() || on_disk < exp_ev {
+                    return Err(StorageError::Corrupt {
+                        path: ev_overlay_path.clone(),
+                        detail: format!(
+                            "ev_overlay.log truncated ({on_disk} < manifest ev_overlay_committed_count {exp_ev})"
+                        ),
+                    });
+                }
+            }
+            if !read_only && ev_overlay_path.exists() {
+                truncate_pod_log_to_committed(
+                    &ev_overlay_path,
+                    std::mem::size_of::<EvOverlayRec>(),
+                    exp_ev,
+                )?;
+            }
+        }
+        let mut ev_overlays_base: Vec<EvOverlayRec> = if ev_overlay_path.exists() {
+            stream_pod_log_cancellable(
+                &ev_overlay_path,
+                &EV_OVERLAY_MAGIC,
+                committed_ev_overlays,
+                cancel,
+            )?
+        } else {
+            Vec::new()
+        };
+        if !ev_overlays_base.is_empty() {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(StorageError::Cancelled);
+            }
+            let already_sorted = ev_overlays_base.windows(2).all(|w| {
+                (w[0].hand_uid, w[0].seat_no, w[0].ev_seq, w[0].upload_id)
+                    <= (w[1].hand_uid, w[1].seat_no, w[1].ev_seq, w[1].upload_id)
+            });
+            if !already_sorted {
+                ev_overlays_base
+                    .sort_by_key(|r| (r.hand_uid, r.seat_no, r.ev_seq, r.upload_id));
+            }
+        }
+        let max_ev_seq_seen = ev_overlays_base.iter().map(|r| r.ev_seq).max().unwrap_or(0);
+        let next_ev_seq = (max_ev_seq_seen as u64)
+            .max(ev_overlays_base.len() as u64)
+            .saturating_add(1)
+            .min(u32::MAX as u64) as u32;
+
         let (by_upload_stats, total_overlay_count, total_overlay_hash_sum, overlay_bloom) =
             build_overlay_indices(&overlays_base);
+        let (by_upload_ev_stats, total_ev_overlay_count, total_ev_overlay_hash_sum, ev_overlay_bloom) =
+            build_ev_overlay_indices(&ev_overlays_base);
 
         Ok(Self {
             dedup_path,
             masks_path,
             overlay_path,
+            ev_overlay_path,
             dedup_loaded,
             shards,
             entry_count,
@@ -236,7 +396,24 @@ impl DedupStore {
             by_upload_stats,
             total_overlay_count,
             total_overlay_hash_sum,
+            ev_overlays_base,
+            ev_overlays_tail: Vec::new(),
+            ev_overlay_bloom,
+            by_upload_ev_stats,
+            total_ev_overlay_count,
+            total_ev_overlay_hash_sum,
+            next_ev_seq,
         })
+    }
+
+    #[inline]
+    pub fn on_disk_overlay_count(&self) -> u64 {
+        on_disk_pod_count(&self.overlay_path, std::mem::size_of::<CardOverlayRec>())
+    }
+
+    #[inline]
+    pub fn on_disk_ev_overlay_count(&self) -> u64 {
+        on_disk_pod_count(&self.ev_overlay_path, std::mem::size_of::<EvOverlayRec>())
     }
 
     #[inline]
@@ -424,12 +601,16 @@ impl DedupStore {
         &self,
         all_segments_live: bool,
         guaranteed_live_segments: HashSet<u32>,
+        segment_hands: HashMap<u32, Arc<Mmap>>,
+        ev_backfill_pending_uids: Option<Arc<HashSet<u64>>>,
     ) -> DedupReadHandle {
         DedupReadHandle {
             shards: Arc::clone(&self.shards),
             entry_count: Arc::clone(&self.entry_count),
             all_segments_live,
             guaranteed_live_segments: Arc::new(guaranteed_live_segments),
+            segment_hands: Arc::new(segment_hands),
+            ev_backfill_pending_uids,
         }
     }
 
@@ -631,12 +812,202 @@ impl DedupStore {
 
     #[inline]
     pub fn has_overlays(&self) -> bool {
-        self.total_overlay_count > 0
+        self.total_overlay_count > 0 || self.total_ev_overlay_count > 0
     }
 
     #[inline]
     pub fn has_live_overlays(&self, tombstoned: &HashSet<u32>) -> bool {
-        self.live_overlay_count(tombstoned) > 0
+        self.live_overlay_count(tombstoned) > 0 || self.live_ev_overlay_count(tombstoned) > 0
+    }
+
+    #[inline]
+    pub fn has_ev_overlays(&self) -> bool {
+        self.total_ev_overlay_count > 0
+    }
+
+    #[inline]
+    pub fn has_live_ev_overlays(&self, tombstoned: &HashSet<u32>) -> bool {
+        self.live_ev_overlay_count(tombstoned) > 0
+    }
+
+    #[inline]
+    pub fn has_ev_overlays_for_upload(&self, upload_id: u32) -> bool {
+        self.by_upload_ev_stats
+            .get(&upload_id)
+            .is_some_and(|&(cnt, _)| cnt > 0)
+    }
+
+    pub fn ev_overlays_for_upload(&self, upload_id: u32) -> Vec<EvOverlayRec> {
+        if !self.has_ev_overlays_for_upload(upload_id) {
+            return Vec::new();
+        }
+        self.ev_overlays_base
+            .iter()
+            .chain(self.ev_overlays_tail.iter())
+            .filter(|r| r.upload_id == upload_id)
+            .copied()
+            .collect()
+    }
+
+    /// Return all unique `hand_uid` values touched by `upload_id` in either `card_overlay.log`
+    /// or `ev_overlay.log`.
+    pub fn overlay_hand_uids_for_upload(&self, upload_id: u32) -> HashSet<u64> {
+        let mut uids = HashSet::new();
+        if self.has_overlays_for_upload(upload_id) {
+            for r in self.overlays_base.iter().chain(self.overlays_tail.iter()) {
+                if r.upload_id == upload_id {
+                    uids.insert(r.hand_uid);
+                }
+            }
+        }
+        if self.has_ev_overlays_for_upload(upload_id) {
+            for r in self.ev_overlays_base.iter().chain(self.ev_overlays_tail.iter()) {
+                if r.upload_id == upload_id {
+                    uids.insert(r.hand_uid);
+                }
+            }
+        }
+        uids
+    }
+
+    /// Return `true` if `hand_uid` has any non-tombstoned record in `card_overlay.log`.
+    pub fn has_live_card_overlay_for_hand(&self, hand_uid: u64, tombstoned: &HashSet<u32>) -> bool {
+        if self.total_overlay_count == 0 || !self.overlay_bloom.might_contain(hand_uid) {
+            return false;
+        }
+        for slice in [&self.overlays_base, &self.overlays_tail] {
+            let start = slice.partition_point(|r| r.hand_uid < hand_uid);
+            for rec in &slice[start..] {
+                if rec.hand_uid != hand_uid {
+                    break;
+                }
+                if !tombstoned.contains(&rec.upload_id) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Highest non-tombstoned `upload_id` among `card_overlay.log` records for `hand_uid` (`0` if none).
+    pub fn max_live_card_overlay_upload_id(&self, hand_uid: u64, tombstoned: &HashSet<u32>) -> u32 {
+        if self.total_overlay_count == 0 || !self.overlay_bloom.might_contain(hand_uid) {
+            return 0;
+        }
+        let mut best = 0u32;
+        for slice in [&self.overlays_base, &self.overlays_tail] {
+            let start = slice.partition_point(|r| r.hand_uid < hand_uid);
+            for rec in &slice[start..] {
+                if rec.hand_uid != hand_uid {
+                    break;
+                }
+                if !tombstoned.contains(&rec.upload_id) {
+                    best = best.max(rec.upload_id);
+                }
+            }
+        }
+        best
+    }
+
+    /// Return all unique `hand_uid`s that have a live `card_overlay.log` record without a live `ev_overlay.log` record.
+    pub fn unbackfilled_card_overlay_hand_uids(&self, tombstoned: &HashSet<u32>) -> HashSet<u64> {
+        let mut out = HashSet::new();
+        let mut seen = HashSet::new();
+        for rec in self.overlays_base.iter().chain(self.overlays_tail.iter()) {
+            if !tombstoned.contains(&rec.upload_id) && seen.insert(rec.hand_uid) {
+                if !self.has_live_ev_overlay_for_hand(rec.hand_uid, tombstoned) {
+                    out.insert(rec.hand_uid);
+                }
+            }
+        }
+        out
+    }
+
+    /// Return `true` if `hand_uid` has any non-tombstoned record in `ev_overlay.log`.
+    pub fn has_live_ev_overlay_for_hand(&self, hand_uid: u64, tombstoned: &HashSet<u32>) -> bool {
+        if self.total_ev_overlay_count == 0 || !self.ev_overlay_bloom.might_contain(hand_uid) {
+            return false;
+        }
+        for slice in [&self.ev_overlays_base, &self.ev_overlays_tail] {
+            let start = slice.partition_point(|r| r.hand_uid < hand_uid);
+            for rec in &slice[start..] {
+                if rec.hand_uid != hand_uid {
+                    break;
+                }
+                if !tombstoned.contains(&rec.upload_id) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Collect all unique `hand_uid` values currently present in live (non-tombstoned) `card_overlay.log`.
+    pub fn live_card_overlay_hand_uids(&self, tombstoned: &HashSet<u32>) -> Vec<u64> {
+        let mut set = HashSet::new();
+        for rec in self.overlays_base.iter().chain(self.overlays_tail.iter()) {
+            if !tombstoned.contains(&rec.upload_id) {
+                set.insert(rec.hand_uid);
+            }
+        }
+        let mut out: Vec<u64> = set.into_iter().collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn stamp_ev_seq(&self, ev_overlays: &[EvOverlayRec]) -> (Vec<EvOverlayRec>, u32) {
+        let mut stamped = ev_overlays.to_vec();
+        let mut seq = self.next_ev_seq.max(1);
+        for rec in &mut stamped {
+            if rec.ev_seq == 0 {
+                rec.ev_seq = seq;
+                seq = seq.saturating_add(1);
+            } else {
+                seq = seq.max(rec.ev_seq.saturating_add(1));
+            }
+        }
+        (stamped, seq)
+    }
+
+    /// Append rollback/backfill EV overlay records to `ev_overlay.log` non-destructively, run
+    /// `commit(new_ev_committed_count)` inside SQLite WAL, and rewind `ev_overlay.log` automatically
+    /// if SQLite returns `Err` or `Ok(false)`.
+    pub(crate) fn commit_ev_overlays_append(
+        &mut self,
+        ev_overlays: &[EvOverlayRec],
+        commit: impl FnOnce(u64) -> Result<bool>,
+    ) -> Result<bool> {
+        let prev_cnt = self.on_disk_ev_overlay_count();
+        let (stamped, next_seq) = if ev_overlays.is_empty() {
+            (Vec::new(), self.next_ev_seq)
+        } else {
+            self.stamp_ev_seq(ev_overlays)
+        };
+        let new_cnt = prev_cnt + stamped.len() as u64;
+        let mut logs = ChunkAppends::default();
+        let res = (|| -> Result<bool> {
+            if !stamped.is_empty() {
+                append_pod_records(&mut logs, &self.ev_overlay_path, &EV_OVERLAY_MAGIC, &stamped)?;
+            }
+            commit(new_cnt)
+        })();
+        match res {
+            Ok(true) => {
+                if !stamped.is_empty() {
+                    self.next_ev_seq = next_seq;
+                    self.index_ev_overlays(&stamped);
+                }
+                Ok(true)
+            }
+            Ok(false) => {
+                logs.rollback()?;
+                Ok(false)
+            }
+            Err(e) => {
+                let _ = logs.rollback();
+                Err(e)
+            }
+        }
     }
 
     /// Returns `true` if `upload_id` contributed any record in `card_overlay.log` (O(1)).
@@ -759,7 +1130,7 @@ impl DedupStore {
     /// Append newly committed hands to `dedup.idx` (and aligned `dedup_masks.bin` when present)
     /// and update in-memory index with known seat exposure masks.
     pub fn append_dedup_entries_with_masks(&mut self, entries: &[DedupEntry], masks: &[u16]) -> Result<()> {
-        self.commit_chunk_logs(entries, masks, &[], |_| Ok(()))
+        self.commit_chunk_logs(entries, masks, &[], &[], |_| Ok(()))
     }
 
     /// Keep each original log length until SQLite accepts the chunk. In particular, parallel
@@ -769,13 +1140,22 @@ impl DedupStore {
         entries: &[DedupEntry],
         masks: &[u16],
         overlays: &[CardOverlayRec],
+        ev_overlays: &[EvOverlayRec],
         commit: impl FnOnce(&mut ChunkAppends) -> Result<()>,
     ) -> Result<()> {
+        let (stamped_ev, next_seq) = if ev_overlays.is_empty() {
+            (Vec::new(), self.next_ev_seq)
+        } else {
+            self.stamp_ev_seq(ev_overlays)
+        };
         let mut logs = ChunkAppends::default();
         let result = (|| {
             self.write_dedup_records(&mut logs, entries, masks)?;
             if !overlays.is_empty() {
                 append_pod_records(&mut logs, &self.overlay_path, &OVERLAY_MAGIC, overlays)?;
+            }
+            if !stamped_ev.is_empty() {
+                append_pod_records(&mut logs, &self.ev_overlay_path, &EV_OVERLAY_MAGIC, &stamped_ev)?;
             }
             commit(&mut logs)
         })();
@@ -785,6 +1165,10 @@ impl DedupStore {
         }
         self.index_dedup_records(entries, masks);
         self.index_overlays(overlays);
+        if !stamped_ev.is_empty() {
+            self.next_ev_seq = next_seq;
+            self.index_ev_overlays(&stamped_ev);
+        }
         Ok(())
     }
 
@@ -854,7 +1238,7 @@ impl DedupStore {
 
     /// Append newly revealed shared-table hole cards to `card_overlay.log` non-destructively.
     pub fn append_overlays(&mut self, recs: &[CardOverlayRec]) -> Result<()> {
-        self.commit_chunk_logs(&[], &[], recs, |_| Ok(()))
+        self.commit_chunk_logs(&[], &[], recs, &[], |_| Ok(()))
     }
 
     fn index_overlays(&mut self, recs: &[CardOverlayRec]) {
@@ -959,6 +1343,200 @@ impl DedupStore {
         best
     }
 
+    fn index_ev_overlays(&mut self, recs: &[EvOverlayRec]) {
+        if recs.is_empty() {
+            return;
+        }
+        for &rec in recs {
+            let h = ev_overlay_record_hash(&rec);
+            let entry = self.by_upload_ev_stats.entry(rec.upload_id).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.wrapping_add(h);
+            self.total_ev_overlay_count += 1;
+            self.total_ev_overlay_hash_sum = self.total_ev_overlay_hash_sum.wrapping_add(h);
+            self.ev_overlays_tail.push(rec);
+        }
+        if self.ev_overlays_tail.len() >= 8192 {
+            self.ev_overlays_base.append(&mut self.ev_overlays_tail);
+            self.ev_overlays_base
+                .sort_by_key(|r| (r.hand_uid, r.seat_no, r.ev_seq, r.upload_id));
+        } else {
+            self.ev_overlays_tail
+                .sort_by_key(|r| (r.hand_uid, r.seat_no, r.ev_seq, r.upload_id));
+        }
+        if self.ev_overlay_bloom.is_empty()
+            || (self.total_ev_overlay_count as usize) > self.ev_overlay_bloom.max_entries
+        {
+            self.rebuild_ev_overlay_bloom();
+        } else {
+            for rec in recs {
+                self.ev_overlay_bloom.insert(rec.hand_uid);
+            }
+        }
+    }
+
+    fn rebuild_ev_overlay_bloom(&mut self) {
+        let mut bloom = OverlayBloom::new_for_count(self.total_ev_overlay_count as usize);
+        if !bloom.is_empty() {
+            for rec in self.ev_overlays_base.iter().chain(self.ev_overlays_tail.iter()) {
+                bloom.insert(rec.hand_uid);
+            }
+        }
+        self.ev_overlay_bloom = bloom;
+    }
+
+    /// Find the latest non-tombstoned [`EvOverlayRec`] for `(hand_uid, seat_no)`.
+    #[inline]
+    pub fn best_ev_overlay_excluding(
+        &self,
+        hand_uid: u64,
+        seat_no: u8,
+        tombstoned: &HashSet<u32>,
+        exclude_upload: Option<u32>,
+    ) -> Option<&EvOverlayRec> {
+        if self.total_ev_overlay_count == 0 || !self.ev_overlay_bloom.might_contain(hand_uid) {
+            return None;
+        }
+        let mut best: Option<&EvOverlayRec> = None;
+
+        #[inline]
+        fn scan_sorted<'a>(
+            slice: &'a [EvOverlayRec],
+            hand_uid: u64,
+            seat_no: u8,
+            tombstoned: &HashSet<u32>,
+            exclude_upload: Option<u32>,
+            best: &mut Option<&'a EvOverlayRec>,
+        ) {
+            if slice.is_empty() {
+                return;
+            }
+            let start = slice.partition_point(|r| (r.hand_uid, r.seat_no) < (hand_uid, seat_no));
+            for rec in &slice[start..] {
+                if rec.hand_uid != hand_uid || rec.seat_no != seat_no {
+                    break;
+                }
+                if Some(rec.upload_id) == exclude_upload || tombstoned.contains(&rec.upload_id) {
+                    continue;
+                }
+                if best.is_none_or(|b| ev_rec_order_key(rec) >= ev_rec_order_key(b)) {
+                    *best = Some(rec);
+                }
+            }
+        }
+
+        scan_sorted(
+            &self.ev_overlays_base,
+            hand_uid,
+            seat_no,
+            tombstoned,
+            exclude_upload,
+            &mut best,
+        );
+        if !self.ev_overlays_tail.is_empty() {
+            scan_sorted(
+                &self.ev_overlays_tail,
+                hand_uid,
+                seat_no,
+                tombstoned,
+                exclude_upload,
+                &mut best,
+            );
+        }
+        best
+    }
+
+    #[inline]
+    pub fn best_ev_overlay(
+        &self,
+        hand_uid: u64,
+        seat_no: u8,
+        tombstoned: &HashSet<u32>,
+    ) -> Option<&EvOverlayRec> {
+        self.best_ev_overlay_excluding(hand_uid, seat_no, tombstoned, None)
+    }
+
+    /// Merge any non-tombstoned EV & hand-class overlay into `rec` (and update `hand_flags_out` if provided).
+    #[inline]
+    pub fn apply_ev_overlay(
+        &self,
+        rec: &mut PlayerHandRec,
+        hand_flags_out: Option<&mut u32>,
+        tombstoned: &HashSet<u32>,
+    ) -> bool {
+        if self.total_ev_overlay_count == 0 {
+            return false;
+        }
+        if let Some(ev) = self.best_ev_overlay(rec.hand_uid, rec.seat_no, tombstoned) {
+            rec.ev_net_units = ev.ev_net_units;
+            rec.flop_hand_class = ev.flop_hand_class;
+            rec.turn_hand_class = ev.turn_hand_class;
+            rec.river_hand_class = ev.river_hand_class;
+            if let Some(hf) = hand_flags_out {
+                apply_ev_rec_flags_to_u32(ev, hf);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn apply_hand_and_player_overlays(
+        &self,
+        hand: &mut HandRec,
+        rec: &mut PlayerHandRec,
+        tombstoned: &HashSet<u32>,
+    ) -> bool {
+        let a = self.apply_overlay(rec, tombstoned);
+        let b = self.apply_ev_overlay(rec, Some(&mut hand.flags), tombstoned);
+        a || b
+    }
+
+    #[inline]
+    pub fn apply_ev_to_hand_flags(&self, hand: &mut HandRec, tombstoned: &HashSet<u32>) -> bool {
+        if self.total_ev_overlay_count == 0 || !self.ev_overlay_bloom.might_contain(hand.hand_uid) {
+            return false;
+        }
+        let mut best: Option<&EvOverlayRec> = None;
+        for slice in [&self.ev_overlays_base, &self.ev_overlays_tail] {
+            if slice.is_empty() {
+                continue;
+            }
+            let start = slice.partition_point(|r| r.hand_uid < hand.hand_uid);
+            for rec in &slice[start..] {
+                if rec.hand_uid != hand.hand_uid {
+                    break;
+                }
+                if !tombstoned.contains(&rec.upload_id)
+                    && best.is_none_or(|b| ev_rec_order_key(rec) >= ev_rec_order_key(b))
+                {
+                    best = Some(rec);
+                }
+            }
+        }
+        if let Some(ev) = best {
+            apply_ev_rec_flags_to_u32(ev, &mut hand.flags);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub fn live_ev_overlay_count(&self, tombstoned: &HashSet<u32>) -> u64 {
+        if self.total_ev_overlay_count == 0 || tombstoned.is_empty() {
+            return self.total_ev_overlay_count;
+        }
+        let mut sub = 0u64;
+        for uid in tombstoned {
+            if let Some(&(cnt, _)) = self.by_upload_ev_stats.get(uid) {
+                sub += cnt;
+            }
+        }
+        self.total_ev_overlay_count.saturating_sub(sub)
+    }
+
     /// Merge any non-tombstoned overlay cards into `rec` in place. Returns `true` if updated.
     #[inline]
     pub fn apply_overlay(&self, rec: &mut PlayerHandRec, tombstoned: &HashSet<u32>) -> bool {
@@ -990,33 +1568,35 @@ impl DedupStore {
         self.total_overlay_count.saturating_sub(sub)
     }
 
-    /// Order-independent 64-bit checksum over all live (non-tombstoned) overlay contents
-    /// (used in `db_snapshot_sig()` so overlay changes always invalidate popup caches).
+    /// Order-independent 64-bit checksum over all live (non-tombstoned) `card_overlay.log` contents.
     #[inline]
     pub fn live_overlay_checksum(&self, tombstoned: &HashSet<u32>) -> u64 {
-        if self.total_overlay_count == 0 {
-            return 0;
-        }
-        let mut acc = self.total_overlay_hash_sum;
-        let mut cnt = self.total_overlay_count;
-        for uid in tombstoned {
-            if let Some(&(u_cnt, u_acc)) = self.by_upload_stats.get(uid) {
-                acc = acc.wrapping_sub(u_acc);
-                cnt = cnt.saturating_sub(u_cnt);
-            }
-        }
-        if cnt == 0 {
-            0
-        } else {
-            acc ^ cnt.wrapping_mul(0x94D0_49BB_1331_11EB)
-        }
+        accumulate_overlay_checksum(
+            self.total_overlay_count,
+            self.total_overlay_hash_sum,
+            &self.by_upload_stats,
+            tombstoned,
+            0x94D0_49BB_1331_11EB,
+        )
+    }
+
+    /// Order-independent 64-bit checksum over all live (non-tombstoned) `ev_overlay.log` contents.
+    #[inline]
+    pub fn live_ev_overlay_checksum(&self, tombstoned: &HashSet<u32>) -> u64 {
+        accumulate_overlay_checksum(
+            self.total_ev_overlay_count,
+            self.total_ev_overlay_hash_sum,
+            &self.by_upload_ev_stats,
+            tombstoned,
+            0xBF58_476D_1CE4_E5B9,
+        )
     }
 
     /// Streams `card_overlay.log` sequentially from disk and computes the exact same
     /// order-independent checksum as [`DedupStore::live_overlay_checksum`] without loading
-    /// all records into RAM (returns `0` when missing, empty, or all entries tombstoned).
-    pub fn live_overlay_checksum_from_path(path: &Path, tombstoned: &HashSet<u32>) -> u64 {
-        Self::live_overlay_checksum_and_count_from_path(path, tombstoned).0
+    /// all records into RAM (returns `Ok(0)` when missing, empty, or all entries tombstoned).
+    pub fn live_overlay_checksum_from_path(path: &Path, tombstoned: &HashSet<u32>) -> Result<u64> {
+        Ok(Self::live_overlay_checksum_and_count_from_path(path, tombstoned)?.0)
     }
 
     /// Streams `card_overlay.log` once and returns `(checksum, live_record_count)` excluding
@@ -1024,65 +1604,68 @@ impl DedupStore {
     pub fn live_overlay_checksum_and_count_from_path(
         path: &Path,
         tombstoned: &HashSet<u32>,
-    ) -> (u64, u64) {
-        let Ok(file) = File::open(path) else {
-            return (0, 0);
-        };
-        let Ok(meta) = file.metadata() else {
-            return (0, 0);
-        };
-        let file_len = meta.len() as usize;
-        if file_len < HEADER_LEN {
-            return (0, 0);
-        }
-        let mut reader = BufReader::with_capacity(256 * 1024, file);
-        let mut hdr = [0u8; HEADER_LEN];
-        if reader.read_exact(&mut hdr).is_err() {
-            return (0, 0);
-        }
-        if &hdr[0..8] != OVERLAY_MAGIC.as_slice() {
-            return (0, 0);
-        }
-        let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
-        if version != FILE_VERSION {
-            return (0, 0);
-        }
-        let rec_size = std::mem::size_of::<CardOverlayRec>();
-        let complete_count = (file_len - HEADER_LEN) / rec_size;
-        if complete_count == 0 {
-            return (0, 0);
-        }
-        const BATCH_RECS: usize = 8192;
-        let mut buf = vec![0u8; BATCH_RECS * rec_size];
-        let mut remaining = complete_count * rec_size;
-        let mut acc = 0u64;
-        let mut cnt = 0u64;
-        while remaining > 0 {
-            let to_read = remaining.min(buf.len());
-            if reader.read_exact(&mut buf[..to_read]).is_err() {
-                return (0, 0);
-            }
-            for chunk in buf[..to_read].chunks_exact(rec_size) {
-                let rec: CardOverlayRec = bytemuck::pod_read_unaligned(chunk);
-                if tombstoned.contains(&rec.upload_id) {
-                    continue;
-                }
-                acc = acc.wrapping_add(overlay_record_hash(&rec));
-                cnt += 1;
-            }
-            remaining -= to_read;
-        }
-        if cnt == 0 {
-            (0, 0)
-        } else {
-            (acc ^ cnt.wrapping_mul(0x94D0_49BB_1331_11EB), cnt)
-        }
+    ) -> Result<(u64, u64)> {
+        Self::live_overlay_checksum_and_count_from_path_bounded(path, tombstoned, None)
     }
 
-    /// Return unique `hand_uid` values currently referenced by any card overlay record.
+    /// Streams `card_overlay.log` bounded to `max_records` (manifest committed count) and
+    /// returns `(checksum, live_record_count)` excluding tombstoned uploads.
+    pub fn live_overlay_checksum_and_count_from_path_bounded(
+        path: &Path,
+        tombstoned: &HashSet<u32>,
+        max_records: Option<u64>,
+    ) -> Result<(u64, u64)> {
+        stream_overlay_log_checksum::<CardOverlayRec, _, _>(
+            path,
+            OVERLAY_MAGIC,
+            tombstoned,
+            max_records,
+            |rec| rec.upload_id,
+            overlay_record_hash,
+            0x94D0_49BB_1331_11EB,
+        )
+    }
+
+    /// Streams `ev_overlay.log` sequentially from disk and computes the exact same
+    /// order-independent checksum as [`DedupStore::live_ev_overlay_checksum`].
+    pub fn live_ev_overlay_checksum_from_path(
+        path: &Path,
+        tombstoned: &HashSet<u32>,
+    ) -> Result<u64> {
+        Self::live_ev_overlay_checksum_from_path_bounded(path, tombstoned, None)
+    }
+
+    /// Streams `ev_overlay.log` bounded to `max_records` (manifest/SQLite committed count)
+    /// and returns its order-independent checksum.
+    pub fn live_ev_overlay_checksum_from_path_bounded(
+        path: &Path,
+        tombstoned: &HashSet<u32>,
+        max_records: Option<u64>,
+    ) -> Result<u64> {
+        Ok(stream_overlay_log_checksum::<EvOverlayRec, _, _>(
+            path,
+            EV_OVERLAY_MAGIC,
+            tombstoned,
+            max_records,
+            |rec| rec.upload_id,
+            ev_overlay_record_hash,
+            0xBF58_476D_1CE4_E5B9,
+        )?
+        .0)
+    }
+
+    /// Return unique `hand_uid` values currently referenced by any card or EV overlay record.
     pub fn overlay_hand_uids_set(&self) -> HashSet<u64> {
-        let mut set = HashSet::with_capacity(self.overlays_base.len() + self.overlays_tail.len());
+        let mut set = HashSet::with_capacity(
+            self.overlays_base.len()
+                + self.overlays_tail.len()
+                + self.ev_overlays_base.len()
+                + self.ev_overlays_tail.len(),
+        );
         for ov in self.overlays_base.iter().chain(self.overlays_tail.iter()) {
+            set.insert(ov.hand_uid);
+        }
+        for ov in self.ev_overlays_base.iter().chain(self.ev_overlays_tail.iter()) {
             set.insert(ov.hand_uid);
         }
         set
@@ -1110,19 +1693,45 @@ impl DedupStore {
         kept_overlays.sort_unstable_by_key(|r| (r.hand_uid, r.seat_no, r.upload_id));
         let overlay_tmp = write_pod_log_tmp(&self.overlay_path, &OVERLAY_MAGIC, &kept_overlays)?;
 
+        let mut kept_ev_overlays: Vec<EvOverlayRec> = Vec::new();
+        for &ov in self.ev_overlays_base.iter().chain(self.ev_overlays_tail.iter()) {
+            let hand_live = live_hand_uids.is_none_or(|live| live.contains(&ov.hand_uid));
+            if hand_live && !tombstoned.contains(&ov.upload_id) {
+                kept_ev_overlays.push(ov);
+            }
+        }
+        kept_ev_overlays.sort_by_key(|r| (r.hand_uid, r.seat_no, r.ev_seq, r.upload_id));
+        let ev_overlay_tmp = if !kept_ev_overlays.is_empty() || self.ev_overlay_path.exists() {
+            Some(write_pod_log_tmp(
+                &self.ev_overlay_path,
+                &EV_OVERLAY_MAGIC,
+                &kept_ev_overlays,
+            )?)
+        } else {
+            None
+        };
+
         let (by_upload_stats, total_overlay_count, total_overlay_hash_sum, overlay_bloom) =
             build_overlay_indices(&kept_overlays);
+        let (by_upload_ev_stats, total_ev_overlay_count, total_ev_overlay_hash_sum, ev_overlay_bloom) =
+            build_ev_overlay_indices(&kept_ev_overlays);
 
         Ok(StagedCompactedDedup {
             dedup_tmp,
             masks_tmp,
             remove_masks,
             overlay_tmp,
+            ev_overlay_tmp,
             overlays_base: kept_overlays,
             by_upload_stats,
             total_overlay_count,
             total_overlay_hash_sum,
             overlay_bloom,
+            ev_overlays_base: kept_ev_overlays,
+            by_upload_ev_stats,
+            total_ev_overlay_count,
+            total_ev_overlay_hash_sum,
+            ev_overlay_bloom,
             purged_overlays,
             new_entries_empty,
         })
@@ -1193,6 +1802,12 @@ impl DedupStore {
         self.total_overlay_count = stage.total_overlay_count;
         self.total_overlay_hash_sum = stage.total_overlay_hash_sum;
         self.overlay_bloom = stage.overlay_bloom;
+        self.ev_overlays_base = stage.ev_overlays_base;
+        self.ev_overlays_tail.clear();
+        self.by_upload_ev_stats = stage.by_upload_ev_stats;
+        self.total_ev_overlay_count = stage.total_ev_overlay_count;
+        self.total_ev_overlay_hash_sum = stage.total_ev_overlay_hash_sum;
+        self.ev_overlay_bloom = stage.ev_overlay_bloom;
 
         Ok((self.total_overlay_count, stage.purged_overlays))
     }
@@ -1219,11 +1834,17 @@ pub struct StagedCompactedDedup {
     masks_tmp: Option<PathBuf>,
     remove_masks: bool,
     overlay_tmp: PathBuf,
+    ev_overlay_tmp: Option<PathBuf>,
     overlays_base: Vec<CardOverlayRec>,
     by_upload_stats: HashMap<u32, (u64, u64)>,
     total_overlay_count: u64,
     total_overlay_hash_sum: u64,
     overlay_bloom: OverlayBloom,
+    ev_overlays_base: Vec<EvOverlayRec>,
+    by_upload_ev_stats: HashMap<u32, (u64, u64)>,
+    total_ev_overlay_count: u64,
+    total_ev_overlay_hash_sum: u64,
+    ev_overlay_bloom: OverlayBloom,
     purged_overlays: u64,
     new_entries_empty: bool,
 }
@@ -1315,6 +1936,14 @@ impl StagedCompactedDedup {
         self.remove_masks
     }
 
+    pub fn kept_overlay_count(&self) -> u64 {
+        self.total_overlay_count
+    }
+
+    pub fn kept_ev_overlay_count(&self) -> u64 {
+        self.total_ev_overlay_count
+    }
+
     /// Remove staged temporary files if compaction fails before commit.
     pub fn cleanup_tmp(self) {
         let _ = fs::remove_file(&self.dedup_tmp);
@@ -1322,6 +1951,9 @@ impl StagedCompactedDedup {
             let _ = fs::remove_file(mt);
         }
         let _ = fs::remove_file(&self.overlay_tmp);
+        if let Some(ref et) = self.ev_overlay_tmp {
+            let _ = fs::remove_file(et);
+        }
     }
 }
 
@@ -1332,9 +1964,11 @@ pub fn promote_compacted_tmp_files(
     remove_masks: bool,
 ) -> Result<()> {
     let masks_path = dedup_path.with_file_name("dedup_masks.bin");
+    let ev_overlay_path = overlay_path.with_file_name("ev_overlay.log");
     let dedup_tmp = dedup_path.with_file_name("dedup.idx.tmp");
     let masks_tmp = dedup_path.with_file_name("dedup_masks.bin.tmp");
     let overlay_tmp = overlay_path.with_file_name("card_overlay.log.tmp");
+    let ev_overlay_tmp = overlay_path.with_file_name("ev_overlay.log.tmp");
     if dedup_tmp.exists() {
         fs::rename(&dedup_tmp, dedup_path)?;
     }
@@ -1346,6 +1980,9 @@ pub fn promote_compacted_tmp_files(
     if overlay_tmp.exists() {
         fs::rename(&overlay_tmp, overlay_path)?;
     }
+    if ev_overlay_tmp.exists() {
+        fs::rename(&ev_overlay_tmp, &ev_overlay_path)?;
+    }
     Ok(())
 }
 
@@ -1354,6 +1991,7 @@ pub fn cleanup_orphan_compacted_tmp_files(dedup_path: &Path, overlay_path: &Path
     let _ = fs::remove_file(dedup_path.with_file_name("dedup.idx.tmp"));
     let _ = fs::remove_file(dedup_path.with_file_name("dedup_masks.bin.tmp"));
     let _ = fs::remove_file(overlay_path.with_file_name("card_overlay.log.tmp"));
+    let _ = fs::remove_file(overlay_path.with_file_name("ev_overlay.log.tmp"));
 }
 
 #[inline]
@@ -1362,6 +2000,173 @@ fn overlay_record_hash(r: &CardOverlayRec) -> u64 {
     h ^= (r.upload_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     h ^= ((r.seat_no as u64) << 8) | (r.hole_len as u64);
     h
+}
+
+#[inline]
+pub(crate) fn ev_rec_order_key(r: &EvOverlayRec) -> (u32, u32) {
+    (r.ev_seq, r.upload_id)
+}
+
+#[inline]
+pub(crate) fn apply_ev_rec_flags_to_u32(ev: &EvOverlayRec, hf: &mut u32) {
+    if (ev.flags & EV_OVERLAY_FLAG_HAS_ALLIN_EQUITY) != 0 {
+        *hf |= hand_flags::HAS_ALLIN_EQUITY;
+    } else {
+        *hf &= !hand_flags::HAS_ALLIN_EQUITY;
+    }
+    if (ev.flags & EV_OVERLAY_FLAG_CONFLICTING_POT) != 0 {
+        *hf |= hand_flags::ALLIN_EV_CONFLICTING_POT;
+    } else {
+        *hf &= !hand_flags::ALLIN_EV_CONFLICTING_POT;
+    }
+    if (ev.flags & EV_OVERLAY_FLAG_HAS_EXPOSED_CARDS) != 0 {
+        *hf |= hand_flags::HAS_EXPOSED_CARDS;
+    } else if ev.ev_seq > 0 {
+        *hf &= !hand_flags::HAS_EXPOSED_CARDS;
+    }
+}
+
+#[inline]
+fn ev_overlay_record_hash(r: &EvOverlayRec) -> u64 {
+    let mut h = r.hand_uid.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (r.upload_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= (r.ev_seq as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    h ^= (r.ev_net_units as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= ((r.seat_no as u64) << 32)
+        | ((r.flags as u64) << 24)
+        | ((r.flop_hand_class as u64) << 16)
+        | ((r.turn_hand_class as u64) << 8)
+        | (r.river_hand_class as u64);
+    h
+}
+
+#[inline]
+fn accumulate_overlay_checksum(
+    total_count: u64,
+    total_hash_sum: u64,
+    by_upload: &HashMap<u32, (u64, u64)>,
+    tombstoned: &HashSet<u32>,
+    count_mul: u64,
+) -> u64 {
+    if total_count == 0 {
+        return 0;
+    }
+    let mut acc = total_hash_sum;
+    let mut cnt = total_count;
+    for uid in tombstoned {
+        if let Some(&(u_cnt, u_acc)) = by_upload.get(uid) {
+            acc = acc.wrapping_sub(u_acc);
+            cnt = cnt.saturating_sub(u_cnt);
+        }
+    }
+    if cnt == 0 {
+        0
+    } else {
+        acc ^ cnt.wrapping_mul(count_mul)
+    }
+}
+
+fn stream_overlay_log_checksum<T: bytemuck::Pod, FUpload, FHash>(
+    path: &Path,
+    magic: [u8; 8],
+    tombstoned: &HashSet<u32>,
+    max_records: Option<u64>,
+    upload_id_fn: FUpload,
+    hash_fn: FHash,
+    count_mul: u64,
+) -> Result<(u64, u64)>
+where
+    FUpload: Fn(&T) -> u32,
+    FHash: Fn(&T) -> u64,
+{
+    if max_records == Some(0) {
+        return Ok((0, 0));
+    }
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(exp) = max_records {
+                if exp > 0 {
+                    return Err(StorageError::Corrupt {
+                        path: path.to_path_buf(),
+                        detail: format!(
+                            "overlay log missing (0 < expected committed count {exp})"
+                        ),
+                    });
+                }
+            }
+            return Ok((0, 0));
+        }
+        Err(e) => return Err(StorageError::Io(e)),
+    };
+    let file_len = file.metadata()?.len() as usize;
+    if file_len < HEADER_LEN {
+        if max_records.is_some_and(|exp| exp > 0) || file_len > 0 {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!("truncated overlay log header ({file_len} < {HEADER_LEN})"),
+            });
+        }
+        return Ok((0, 0));
+    }
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut hdr = [0u8; HEADER_LEN];
+    reader.read_exact(&mut hdr)?;
+    if hdr[0..8] != magic {
+        return Err(StorageError::Corrupt {
+            path: path.to_path_buf(),
+            detail: "invalid overlay log magic".into(),
+        });
+    }
+    let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    if version != FILE_VERSION {
+        return Err(StorageError::UnsupportedVersion {
+            path: path.to_path_buf(),
+            found: version,
+            expected: FILE_VERSION,
+        });
+    }
+    let rec_size = std::mem::size_of::<T>();
+    let avail_on_disk = (file_len - HEADER_LEN) / rec_size;
+    if let Some(exp) = max_records {
+        if (avail_on_disk as u64) < exp {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "overlay log truncated ({avail_on_disk} < expected committed count {exp})"
+                ),
+            });
+        }
+    }
+    let complete_count = max_records
+        .map(|m| m as usize)
+        .unwrap_or(avail_on_disk);
+    if complete_count == 0 {
+        return Ok((0, 0));
+    }
+    const BATCH_RECS: usize = 8192;
+    let mut buf = vec![0u8; BATCH_RECS * rec_size];
+    let mut remaining = complete_count * rec_size;
+    let mut acc = 0u64;
+    let mut cnt = 0u64;
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len());
+        reader.read_exact(&mut buf[..to_read])?;
+        for chunk in buf[..to_read].chunks_exact(rec_size) {
+            let rec: T = bytemuck::pod_read_unaligned(chunk);
+            if tombstoned.contains(&upload_id_fn(&rec)) {
+                continue;
+            }
+            acc = acc.wrapping_add(hash_fn(&rec));
+            cnt += 1;
+        }
+        remaining -= to_read;
+    }
+    if cnt == 0 {
+        Ok((0, 0))
+    } else {
+        Ok((acc ^ cnt.wrapping_mul(count_mul), cnt))
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1434,6 +2239,42 @@ impl OverlayBloom {
         }
         true
     }
+}
+
+fn build_ev_overlay_indices(
+    overlays: &[EvOverlayRec],
+) -> (HashMap<u32, (u64, u64)>, u64, u64, OverlayBloom) {
+    let mut by_upload_stats: HashMap<u32, (u64, u64)> = HashMap::new();
+    let mut total_count = 0u64;
+    let mut total_hash_sum = 0u64;
+    let mut bloom = OverlayBloom::new_for_count(overlays.len());
+    for rec in overlays {
+        let h = ev_overlay_record_hash(rec);
+        let e = by_upload_stats.entry(rec.upload_id).or_insert((0, 0));
+        e.0 += 1;
+        e.1 = e.1.wrapping_add(h);
+        total_count += 1;
+        total_hash_sum = total_hash_sum.wrapping_add(h);
+        bloom.insert(rec.hand_uid);
+    }
+    (by_upload_stats, total_count, total_hash_sum, bloom)
+}
+
+fn on_disk_pod_count(path: &Path, rec_size: usize) -> u64 {
+    fs::metadata(path)
+        .map(|m| m.len().saturating_sub(HEADER_LEN as u64) / (rec_size as u64))
+        .unwrap_or(0)
+}
+
+fn truncate_pod_log_to_committed(path: &Path, rec_size: usize, committed_count: u64) -> Result<()> {
+    let target_len = (HEADER_LEN as u64).saturating_add(committed_count * (rec_size as u64));
+    let cur = fs::metadata(path)?.len();
+    if cur > target_len && cur >= HEADER_LEN as u64 {
+        let f = OpenOptions::new().write(true).open(path)?;
+        f.set_len(target_len)?;
+        f.sync_all()?;
+    }
+    Ok(())
 }
 
 fn build_overlay_indices(
@@ -1527,6 +2368,12 @@ impl ChunkAppends {
         Ok(&mut self.0.last_mut().unwrap().0)
     }
 
+    pub(crate) fn track_with_len(&mut self, mut file: File) -> Result<(&mut File, u64)> {
+        let len = file.seek(SeekFrom::End(0))?;
+        self.0.push((file, len));
+        Ok((&mut self.0.last_mut().unwrap().0, len))
+    }
+
     fn rollback(self) -> Result<()> {
         let mut result = Ok(());
         for (file, len) in self.0.into_iter().rev() {
@@ -1577,10 +2424,12 @@ fn append_pod_records<T: Pod>(
     Ok(())
 }
 
-fn stream_overlay_log_cancellable(
+fn stream_pod_log_cancellable<T: Pod>(
     path: &Path,
+    expected_magic: &[u8; 8],
+    max_records: Option<u64>,
     cancel: Option<&AtomicBool>,
-) -> Result<Vec<CardOverlayRec>> {
+) -> Result<Vec<T>> {
     let file = File::open(path)?;
     let file_len = file.metadata()?.len() as usize;
     if file_len == 0 {
@@ -1595,7 +2444,7 @@ fn stream_overlay_log_cancellable(
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut hdr = [0u8; HEADER_LEN];
     reader.read_exact(&mut hdr)?;
-    if &hdr[0..8] != OVERLAY_MAGIC.as_slice() {
+    if &hdr[0..8] != expected_magic.as_slice() {
         return Err(StorageError::Corrupt {
             path: path.to_path_buf(),
             detail: "invalid log file magic".into(),
@@ -1609,9 +2458,12 @@ fn stream_overlay_log_cancellable(
             expected: FILE_VERSION,
         });
     }
-    let rec_size = std::mem::size_of::<CardOverlayRec>();
+    let rec_size = std::mem::size_of::<T>();
     let payload_len = file_len - HEADER_LEN;
-    let complete_count = payload_len / rec_size;
+    let complete_on_disk = payload_len / rec_size;
+    let complete_count = max_records
+        .map(|m| complete_on_disk.min(m as usize))
+        .unwrap_or(complete_on_disk);
     if complete_count == 0 {
         return Ok(Vec::new());
     }
@@ -1627,7 +2479,7 @@ fn stream_overlay_log_cancellable(
         let to_read = remaining.min(buf.len());
         reader.read_exact(&mut buf[..to_read])?;
         for chunk in buf[..to_read].chunks_exact(rec_size) {
-            let rec: CardOverlayRec = bytemuck::pod_read_unaligned(chunk);
+            let rec: T = bytemuck::pod_read_unaligned(chunk);
             out.push(rec);
         }
         remaining -= to_read;
@@ -1635,30 +2487,56 @@ fn stream_overlay_log_cancellable(
     Ok(out)
 }
 
-/// Stream `card_overlay.log` sequentially once and return ONLY overlay records whose
-/// `hand_uid` is in `target_uids` (O(N) 24-byte scan with tiny allocation, zero full index build).
-pub fn read_overlays_for_uids(
+fn read_pod_log_for_uids_bounded<T: Pod, F>(
     path: &Path,
+    expected_magic: &[u8; 8],
     target_uids: &HashSet<u64>,
-) -> Result<Vec<CardOverlayRec>> {
-    if target_uids.is_empty() || !path.is_file() {
+    max_records: Option<u64>,
+    uid_fn: F,
+) -> Result<Vec<T>>
+where
+    F: Fn(&T) -> u64,
+{
+    if max_records == Some(0) {
+        return Ok(Vec::new());
+    }
+    if let Some(exp) = max_records {
+        if exp > 0 && !path.is_file() {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!("overlay log missing with expected committed count {exp}"),
+            });
+        }
+    }
+    if !path.is_file() || target_uids.is_empty() {
+        if let Some(exp) = max_records {
+            if exp > 0 {
+                let on_disk = on_disk_pod_count(path, std::mem::size_of::<T>());
+                if on_disk < exp {
+                    return Err(StorageError::Corrupt {
+                        path: path.to_path_buf(),
+                        detail: format!("overlay log truncated ({on_disk} < expected {exp})"),
+                    });
+                }
+            }
+        }
         return Ok(Vec::new());
     }
     let file = File::open(path)?;
     let file_len = file.metadata()?.len() as usize;
-    if file_len == 0 {
-        return Ok(Vec::new());
-    }
     if file_len < HEADER_LEN {
-        return Err(StorageError::Corrupt {
-            path: path.to_path_buf(),
-            detail: format!("file too small ({file_len} bytes)"),
-        });
+        if max_records.is_some_and(|e| e > 0) || file_len > 0 {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!("file too small ({file_len} bytes)"),
+            });
+        }
+        return Ok(Vec::new());
     }
     let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut hdr = [0u8; HEADER_LEN];
     reader.read_exact(&mut hdr)?;
-    if &hdr[0..8] != OVERLAY_MAGIC.as_slice() {
+    if &hdr[0..8] != expected_magic.as_slice() {
         return Err(StorageError::Corrupt {
             path: path.to_path_buf(),
             detail: "invalid log file magic".into(),
@@ -1672,8 +2550,21 @@ pub fn read_overlays_for_uids(
             expected: FILE_VERSION,
         });
     }
-    let rec_size = std::mem::size_of::<CardOverlayRec>();
-    let complete_count = (file_len - HEADER_LEN) / rec_size;
+    let rec_size = std::mem::size_of::<T>();
+    let complete_on_disk = (file_len - HEADER_LEN) / rec_size;
+    if let Some(exp) = max_records {
+        if (complete_on_disk as u64) < exp {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "overlay log truncated ({complete_on_disk} < expected committed count {exp})"
+                ),
+            });
+        }
+    }
+    let complete_count = max_records
+        .map(|m| m as usize)
+        .unwrap_or(complete_on_disk);
     if complete_count == 0 {
         return Ok(Vec::new());
     }
@@ -1686,12 +2577,99 @@ pub fn read_overlays_for_uids(
         let to_read = remaining.min(buf.len());
         reader.read_exact(&mut buf[..to_read])?;
         for chunk in buf[..to_read].chunks_exact(rec_size) {
-            let rec: CardOverlayRec = bytemuck::pod_read_unaligned(chunk);
-            if target_uids.contains(&rec.hand_uid) {
+            let rec: T = bytemuck::pod_read_unaligned(chunk);
+            if target_uids.contains(&uid_fn(&rec)) {
                 out.push(rec);
             }
         }
         remaining -= to_read;
     }
     Ok(out)
+}
+
+/// Stream `card_overlay.log` sequentially up to `max_records` (manifest `overlay_committed_count`)
+/// and return ONLY overlay records whose `hand_uid` is in `target_uids`.
+pub fn read_overlays_for_uids_bounded(
+    path: &Path,
+    target_uids: &HashSet<u64>,
+    max_records: Option<u64>,
+) -> Result<Vec<CardOverlayRec>> {
+    read_pod_log_for_uids_bounded(path, &OVERLAY_MAGIC, target_uids, max_records, |r: &CardOverlayRec| r.hand_uid)
+}
+
+/// Stream `card_overlay.log` sequentially once and return ONLY overlay records whose
+/// `hand_uid` is in `target_uids` (O(N) 24-byte scan with tiny allocation, zero full index build).
+pub fn read_overlays_for_uids(
+    path: &Path,
+    target_uids: &HashSet<u64>,
+) -> Result<Vec<CardOverlayRec>> {
+    read_overlays_for_uids_bounded(path, target_uids, None)
+}
+
+/// Stream `ev_overlay.log` sequentially up to `max_records` (manifest `ev_overlay_committed_count`)
+/// and return ONLY EV overlay records whose `hand_uid` is in `target_uids`.
+pub fn read_ev_overlays_for_uids_bounded(
+    path: &Path,
+    target_uids: &HashSet<u64>,
+    max_records: Option<u64>,
+) -> Result<Vec<EvOverlayRec>> {
+    read_pod_log_for_uids_bounded(path, &EV_OVERLAY_MAGIC, target_uids, max_records, |r: &EvOverlayRec| r.hand_uid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn astra_r2_ev_hash_and_bounded_log_corruption_checks() {
+        let base = EvOverlayRec {
+            hand_uid: 42,
+            ev_net_units: 123_456,
+            upload_id: 3,
+            seat_no: 1,
+            flags: EV_OVERLAY_FLAG_HAS_ALLIN_EQUITY,
+            flop_hand_class: 2,
+            turn_hand_class: 4,
+            river_hand_class: 7,
+            _pad: [0; 3],
+            ev_seq: 9,
+        };
+        let mut diff_turn = base;
+        diff_turn.turn_hand_class = 5;
+        assert_ne!(
+            ev_overlay_record_hash(&base),
+            ev_overlay_record_hash(&diff_turn),
+            "NEW-P2-02 turn_hand_class must contribute to ev_overlay_record_hash"
+        );
+        let mut diff_seq = base;
+        diff_seq.ev_seq = 10;
+        assert_ne!(
+            ev_overlay_record_hash(&base),
+            ev_overlay_record_hash(&diff_seq),
+            "NEW-P2-02 ev_seq must contribute to ev_overlay_record_hash"
+        );
+
+        let dir = std::env::temp_dir().join(format!("pd_dedup_r2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ev_path = dir.join("ev_overlay.log");
+        let uids: HashSet<u64> = [42].into_iter().collect();
+
+        // Missing ev_overlay.log with expected > 0 must fail closed as Corrupt.
+        assert!(matches!(
+            read_ev_overlays_for_uids_bounded(&ev_path, &uids, Some(1)),
+            Err(StorageError::Corrupt { .. })
+        ));
+
+        // Truncated (header-only) ev_overlay.log with expected > 0 must fail closed as Corrupt.
+        let mut hdr = [0u8; HEADER_LEN];
+        hdr[0..8].copy_from_slice(&EV_OVERLAY_MAGIC);
+        hdr[8..12].copy_from_slice(&FILE_VERSION.to_le_bytes());
+        fs::write(&ev_path, hdr).unwrap();
+        assert!(matches!(
+            read_ev_overlays_for_uids_bounded(&ev_path, &uids, Some(1)),
+            Err(StorageError::Corrupt { .. })
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

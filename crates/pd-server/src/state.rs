@@ -279,6 +279,10 @@ impl PopupEvalCache {
         self.order.clear();
     }
 
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
     pub fn invalidate_db(&mut self, db_path_str: &str) {
         let prefix = format!(
             "[{},",
@@ -601,12 +605,14 @@ pub struct AppState {
         Mutex<HashMap<(String, u64, u8), crate::handlers_players::PlayerQuickStats>>,
     /// Monotonic epoch bumped by `invalidate_popup_caches()` so stale background evaluations cannot repopulate caches.
     pub cache_epoch: AtomicU64,
+    /// Monotonic epoch bumped atomically under `db_mgr.write()` whenever active DB switches.
+    pub active_db_epoch: AtomicU64,
     /// Bounded semaphore capping concurrent heavy `.pddb` scans (prevents 38-thread pool thrash).
     pub heavy_query_sem: Arc<tokio::sync::Semaphore>,
-    /// Per-popup monotonic generation counters for cooperative cancellation of superseded popup evaluations.
-    pub popup_eval_gens: Mutex<HashMap<i64, Arc<AtomicU64>>>,
-    /// Monotonic generation counter for cooperative cancellation of superseded Pots Report scans.
-    pub pots_report_gen: AtomicU64,
+    /// Per-(db, popup, client_scope) monotonic generation counters for cooperative cancellation of superseded popup evaluations.
+    pub popup_eval_gens: Mutex<HashMap<(String, i64, String), Arc<AtomicU64>>>,
+    /// Per-(db, client_scope) monotonic generation counters for cooperative cancellation of superseded Pots Report scans.
+    pub pots_report_gens: Mutex<HashMap<(String, String), Arc<AtomicU64>>>,
     /// Cached summary DTOs for inactive saved databases (`recent_dbs`) keyed by canonical path
     /// and `(manifest_stamp, meta_stamp)` so `GET /api/databases` is < 1ms with ZERO file locks.
     pub inactive_db_cache: Mutex<HashMap<PathBuf, (u64, crate::handlers_db::DatabaseInfoDto)>>,
@@ -732,6 +738,7 @@ impl AppState {
             mtt_entries_cache: Mutex::new(LruDbCache::with_cap(16)),
             quick_stats_game_cache: Mutex::new(HashMap::new()),
             cache_epoch: AtomicU64::new(0),
+            active_db_epoch: AtomicU64::new(0),
             heavy_query_sem: Arc::new(tokio::sync::Semaphore::new(
                 std::env::var("POKERDESK_MAX_CONCURRENT_SCANS")
                     .ok()
@@ -740,7 +747,7 @@ impl AppState {
                     .clamp(1, 4),
             )),
             popup_eval_gens: Mutex::new(HashMap::new()),
-            pots_report_gen: AtomicU64::new(0),
+            pots_report_gens: Mutex::new(HashMap::new()),
             inactive_db_cache: Mutex::new(HashMap::new()),
             inactive_db_refreshing: Arc::new(Mutex::new(HashSet::new())),
             inactive_db_refresh_queue: Mutex::new(VecDeque::new()),
@@ -823,11 +830,24 @@ impl AppState {
         self.bound_port.load(Ordering::Acquire)
     }
 
-    /// Bumps and returns the per-popup evaluation generation counter + assigned ticket.
+    /// Bumps and returns the default per-popup evaluation generation counter + assigned ticket.
     pub fn next_popup_eval_gen(&self, popup_id: i64) -> (Arc<AtomicU64>, u64) {
+        self.next_popup_eval_gen_scoped("", popup_id, "default")
+    }
+
+    /// Bumps and returns a `(db_key, popup_id, client_scope)` evaluation generation counter + ticket.
+    pub fn next_popup_eval_gen_scoped(
+        &self,
+        db_key: &str,
+        popup_id: i64,
+        client_scope: &str,
+    ) -> (Arc<AtomicU64>, u64) {
         let counter = if let Ok(mut map) = self.popup_eval_gens.lock() {
+            if map.len() > 2048 {
+                map.clear();
+            }
             Arc::clone(
-                map.entry(popup_id)
+                map.entry((db_key.to_string(), popup_id, client_scope.to_string()))
                     .or_insert_with(|| Arc::new(AtomicU64::new(0))),
             )
         } else {
@@ -835,6 +855,41 @@ impl AppState {
         };
         let ticket = counter.fetch_add(1, Ordering::AcqRel) + 1;
         (counter, ticket)
+    }
+
+    /// Bumps and returns a `(db_key, client_scope)` Pots Report evaluation generation counter + ticket.
+    pub fn next_pots_report_gen_scoped(
+        &self,
+        db_key: &str,
+        client_scope: &str,
+    ) -> (Arc<AtomicU64>, u64) {
+        let counter = if let Ok(mut map) = self.pots_report_gens.lock() {
+            if map.len() > 1024 {
+                map.clear();
+            }
+            Arc::clone(
+                map.entry((db_key.to_string(), client_scope.to_string()))
+                    .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+            )
+        } else {
+            Arc::new(AtomicU64::new(0))
+        };
+        let ticket = counter.fetch_add(1, Ordering::AcqRel) + 1;
+        (counter, ticket)
+    }
+
+    /// Evicts idle inactive `.pddb` handles if `db_path` is no longer the active DB.
+    /// Must only be called AFTER the caller has dropped its `Arc<RwLock<Database>>`.
+    pub fn evict_if_inactive(&self, db_path: &Path) {
+        let active_other = self.db_mgr.read().ok().and_then(|mgr| {
+            mgr.active_path
+                .as_ref()
+                .filter(|a| !Self::same_db_path(a, db_path))
+                .cloned()
+        });
+        if let Some(keep_active) = active_other {
+            self.evict_idle_inactive_dbs(&keep_active);
+        }
     }
 
     /// Acquire exclusive import lock for `db_path`, returning `409 Conflict` if an import or delete is already active.
@@ -1062,6 +1117,9 @@ impl AppState {
                 mgr.databases.get(&norm).cloned().map(|existing| {
                     if activate || mgr.active_path.is_none() {
                         mgr.active_path = Some(norm.clone());
+                        if switched_active {
+                            self.active_db_epoch.fetch_add(1, Ordering::AcqRel);
+                        }
                         record_recent = true;
                     }
                     (norm.clone(), existing, switched_active)
@@ -1156,6 +1214,9 @@ impl AppState {
             };
             let act = if activate || mgr.active_path.is_none() {
                 mgr.active_path = Some(canonical_norm.clone());
+                if switched_active {
+                    self.active_db_epoch.fetch_add(1, Ordering::AcqRel);
+                }
                 true
             } else {
                 false
@@ -1728,6 +1789,9 @@ impl AppState {
                     .is_none_or(|p| !Self::same_db_path(p, &norm));
                 let ex = mgr.databases.get(&norm).cloned().map(|existing| {
                     mgr.active_path = Some(norm.clone());
+                    if switched {
+                        self.active_db_epoch.fetch_add(1, Ordering::AcqRel);
+                    }
                     existing
                 });
                 (ex, switched)
@@ -1812,6 +1876,21 @@ impl AppState {
             return Err(ApiError::no_active_db());
         };
         Ok((active.clone(), db))
+    }
+
+    pub fn active_db_with_epoch(&self) -> ApiResult<(PathBuf, Arc<RwLock<Database>>, u64)> {
+        let mgr = self
+            .db_mgr
+            .read()
+            .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
+        let Some(ref active) = mgr.active_path else {
+            return Err(ApiError::no_active_db());
+        };
+        let Some(db) = mgr.databases.get(active).cloned() else {
+            return Err(ApiError::no_active_db());
+        };
+        let epoch = self.active_db_epoch.load(Ordering::Acquire);
+        Ok((active.clone(), db, epoch))
     }
 
     pub fn list_registered_dbs(
