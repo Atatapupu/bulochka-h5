@@ -1357,10 +1357,11 @@ pub struct HandSummariesResponse {
     pub items: Vec<HandPreviewItemDto>,
 }
 
-fn build_hand_preview_item(
+fn build_hand_preview_item_with_names(
     db: &Database,
     stored: &StoredHand,
     target_pid: Option<u64>,
+    player_names: Option<&HashMap<u64, (Room, String)>>,
 ) -> HandPreviewItemDto {
     let h = stored.hand;
     let uid = h.hand_uid;
@@ -1390,9 +1391,9 @@ fn build_hand_preview_item(
         .or_else(|| stored.players.first());
 
     let (position, player_name, hole_cards, net_bb) = if let Some(p) = focus {
-        let name = db
-            .player_name_owned(p.player_id)
-            .map(|(_, n)| n)
+        let name = player_names
+            .and_then(|m| m.get(&p.player_id).map(|(_, n)| n.clone()))
+            .or_else(|| db.player_name_owned(p.player_id).map(|(_, n)| n))
             .unwrap_or_else(|| format!("Seat {}", p.seat_no));
         let mut hc = Vec::with_capacity(p.hole_len as usize);
         for i in 0..(p.hole_len as usize).min(6) {
@@ -1449,6 +1450,14 @@ fn build_hand_preview_item(
     }
 }
 
+fn build_hand_preview_item(
+    db: &Database,
+    stored: &StoredHand,
+    target_pid: Option<u64>,
+) -> HandPreviewItemDto {
+    build_hand_preview_item_with_names(db, stored, target_pid, None)
+}
+
 fn select_deal_seat_for_export<'a>(
     players_sorted: &'a [PlayerHandRec],
     hero_seat_no: Option<u8>,
@@ -1491,18 +1500,43 @@ pub async fn batch_hand_summaries(
                 .and_then(|(s, _)| s.explicit_members())
                 .map(|ms| ms.into_iter().map(|m| m.player_id).collect())
             });
-        let mut out = Vec::with_capacity(uids.len());
-        for uid in uids {
-            let Some(stored) = db.get_hand_by_uid(uid)? else {
-                continue;
-            };
+        let batch = db.get_hand_records_batch_no_raw(&uids)?;
+        let mut resolved: Vec<(StoredHand, Option<u64>)> = Vec::with_capacity(uids.len());
+        let mut focus_pids: Vec<u64> = Vec::with_capacity(uids.len());
+        for stored in batch.into_iter().flatten() {
             let resolved_pid =
                 crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
                     &stored,
                     target_pid,
                     alias_pids.as_ref(),
                 );
-            out.push(build_hand_preview_item(&db, &stored, resolved_pid));
+            let focus_pid = resolved_pid
+                .and_then(|pid| stored.players.iter().find(|p| p.player_id == pid))
+                .or_else(|| {
+                    stored
+                        .players
+                        .iter()
+                        .find(|p| (p.preflop_flags & pf_flags::IS_HERO) != 0)
+                })
+                .or_else(|| stored.players.iter().find(|p| p.hole_len >= 2))
+                .or_else(|| stored.players.first())
+                .map(|p| p.player_id);
+            if let Some(pid) = focus_pid {
+                focus_pids.push(pid);
+            }
+            resolved.push((stored, resolved_pid));
+        }
+        focus_pids.sort_unstable();
+        focus_pids.dedup();
+        let names_map = db.player_names_batch(&focus_pids);
+        let mut out = Vec::with_capacity(resolved.len());
+        for (stored, resolved_pid) in resolved {
+            out.push(build_hand_preview_item_with_names(
+                &db,
+                &stored,
+                resolved_pid,
+                Some(&names_map),
+            ));
         }
         Ok(out)
     })
@@ -4144,6 +4178,69 @@ Seat 8: tuktuk1 (button) folded on the Pre-Flop";
         assert!(
             !exported.contains("Dealt to HeroNoCards ["),
             "hidden hero must not fabricate Dealt to:\n{exported}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5106_batch_hand_summaries_matches_single_get_hand_preview() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5106_batch_summaries_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = pd_storage::Database::open_or_create(&dir).unwrap();
+        let hh1 = "PokerStars Hand #2500088001: Hold'em No Limit ($0.50/$1.00 USD) - 2025/05/01 12:00:00 UTC\nTable 'T1' 6-max Seat #1 is the button\nSeat 1: AlphaP (100 in chips)\nSeat 2: BetaP (100 in chips)\nAlphaP: posts small blind $0.50\nBetaP: posts big blind $1.00\n*** HOLE CARDS ***\nDealt to AlphaP [As Ks]\nAlphaP: raises $2.00 to $2.50\nBetaP: calls $1.50\n*** FLOP *** [2c 7d 9h]\nBetaP: checks\nAlphaP: bets $3.00\nBetaP: folds\nUncalled bet ($3.00) returned to AlphaP\nAlphaP collected $4.75 from pot\n*** SUMMARY ***\nTotal pot $5.00 | Rake $0.25\nBoard [2c 7d 9h]\nSeat 1: AlphaP (button) (small blind) collected ($4.75)\nSeat 2: BetaP (big blind) folded on the Flop";
+        let hh2 = "PokerStars Hand #2500088002: Hold'em No Limit ($0.50/$1.00 USD) - 2025/05/01 12:01:00 UTC\nTable 'T1' 6-max Seat #2 is the button\nSeat 1: AlphaP (102.25 in chips)\nSeat 2: BetaP (97.50 in chips)\nBetaP: posts small blind $0.50\nAlphaP: posts big blind $1.00\n*** HOLE CARDS ***\nDealt to BetaP [Qh Qd]\nBetaP: folds\nUncalled bet ($0.50) returned to AlphaP\nAlphaP collected $1.00 from pot\n*** SUMMARY ***\nTotal pot $1.00 | Rake $0\nSeat 1: AlphaP (big blind) collected ($1.00)\nSeat 2: BetaP (button) (small blind) folded before Flop";
+        let (c1, q1) = crate::importer::process_hand_chunk(vec![hh1.into()], true, 1);
+        let r1 = db.ingest_hands("b1.txt", c1, q1).unwrap();
+        let (c2, q2) = crate::importer::process_hand_chunk(vec![hh2.into()], true, 2);
+        let r2 = db.ingest_hands("b2.txt", c2, q2).unwrap();
+
+        let alpha_pid = db.resolve_player_id(pd_model::Room::PokerStars, "AlphaP").unwrap().unwrap();
+        let beta_pid = db.resolve_player_id(pd_model::Room::PokerStars, "BetaP").unwrap().unwrap();
+        let alias_pids: HashSet<u64> = [alpha_pid, beta_pid].into_iter().collect();
+        let uid1 = r1.first_hand_uid.unwrap();
+        let uid2 = r2.first_hand_uid.unwrap();
+        let uids = [uid2, 999_999_999u64, uid1, uid2];
+
+        let batch = db.get_hand_records_batch_no_raw(&uids).unwrap();
+        let mut focus_pids = Vec::new();
+        let mut resolved = Vec::new();
+        for stored in batch.into_iter().flatten() {
+            let rp = crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
+                &stored,
+                None,
+                Some(&alias_pids),
+            );
+            if let Some(p) = rp
+                .and_then(|pid| stored.players.iter().find(|p| p.player_id == pid))
+                .or_else(|| stored.players.first())
+            {
+                focus_pids.push(p.player_id);
+            }
+            resolved.push((stored, rp));
+        }
+        let names_map = db.player_names_batch(&focus_pids);
+        let got: Vec<HandPreviewItemDto> = resolved
+            .into_iter()
+            .map(|(s, rp)| build_hand_preview_item_with_names(&db, &s, rp, Some(&names_map)))
+            .collect();
+
+        let mut expected = Vec::new();
+        for &uid in &uids {
+            if let Some(s) = db.get_hand_by_uid(uid).unwrap() {
+                let rp = crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
+                    &s,
+                    None,
+                    Some(&alias_pids),
+                );
+                expected.push(build_hand_preview_item(&db, &s, rp));
+            }
+        }
+        assert_eq!(
+            serde_json::to_string(&got).unwrap(),
+            serde_json::to_string(&expected).unwrap()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

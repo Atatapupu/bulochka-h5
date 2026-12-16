@@ -8,7 +8,7 @@ use pd_model::{
 };
 use rayon::prelude::*;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufWriter, Write};
@@ -174,8 +174,12 @@ pub const ZSTD_COLUMN_LEVEL: i32 = 1;
 /// Zstd compression level for raw hand text blocks (high ratio + fast decompression).
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
-/// Number of decompressed blocks cached in each v2 segment's LRU block cache.
-pub const BLOCK_LRU_SLOTS: usize = 4;
+/// Number of decompressed blocks cached per block kind for each v2 segment in the global LRU cache.
+pub const BLOCK_LRU_SLOTS: usize = 16;
+const BLOCK_LRU_MAX_BYTES_PER_SEG: usize = 4 * 1024 * 1024;
+const GLOBAL_LRU_MAX_BYTES: usize = 128 * 1024 * 1024;
+const BLOCK_KIND_EVENT: u8 = 0;
+const BLOCK_KIND_PLAYER: u8 = 1;
 
 const HAND_PLAYERS_MAGIC: [u8; 8] = *b"PDDBHPI1";
 const CSR_INTEGRITY_MAGIC: [u8; 8] = *b"PDCSR001";
@@ -1698,37 +1702,259 @@ impl RawBlockCache {
     }
 }
 
-/// Bounded 16-slot true LRU cache for decompressed v2 columnar blocks.
-struct TypedBlockLru<T> {
-    slots: Vec<(usize, Arc<[T]>)>,
+type BlockKey = (u64, u8, usize);
+
+#[derive(Clone)]
+enum CachedBlock {
+    Events(Arc<[EventV2Rec]>),
+    Players(Arc<[PlayerHandRec]>),
 }
 
-impl<T> TypedBlockLru<T> {
-    fn new() -> Self {
+struct CachedEntry {
+    data: CachedBlock,
+    bytes: usize,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct SegLruState {
+    total_bytes: usize,
+    event_slots: usize,
+    player_slots: usize,
+    keys: Vec<(u8, usize)>,
+}
+
+impl SegLruState {
+    #[inline]
+    fn kind_slots(&self, kind: u8) -> usize {
+        if kind == BLOCK_KIND_EVENT {
+            self.event_slots
+        } else {
+            self.player_slots
+        }
+    }
+}
+
+/// Process-wide true LRU block cache shared across all open v2 segments.
+/// Enforces per-kind slot cap (16), combined event+player per-segment cap (4 MiB),
+/// and true cross-segment global eviction (128 MiB) so cold segments never starve new ones.
+struct BlockCache {
+    map: HashMap<BlockKey, CachedEntry>,
+    seg_usage: HashMap<u64, SegLruState>,
+    lru_queue: VecDeque<(BlockKey, u64)>,
+    total_bytes: usize,
+    next_seq: u64,
+    max_total_bytes: usize,
+    max_seg_bytes: usize,
+    max_seg_kind_slots: usize,
+}
+
+impl BlockCache {
+    fn new(max_total_bytes: usize, max_seg_bytes: usize, max_seg_kind_slots: usize) -> Self {
         Self {
-            slots: Vec::with_capacity(BLOCK_LRU_SLOTS),
+            map: HashMap::new(),
+            seg_usage: HashMap::new(),
+            lru_queue: VecDeque::new(),
+            total_bytes: 0,
+            next_seq: 0,
+            max_total_bytes,
+            max_seg_bytes,
+            max_seg_kind_slots,
         }
     }
 
-    fn get(&mut self, block_idx: usize) -> Option<Arc<[T]>> {
-        let pos = self.slots.iter().position(|(idx, _)| *idx == block_idx)?;
-        let entry = self.slots.remove(pos);
-        let cloned = Arc::clone(&entry.1);
-        self.slots.push(entry);
-        Some(cloned)
-    }
-
-    fn insert(&mut self, block_idx: usize, data: Arc<[T]>) {
-        if let Some(pos) = self.slots.iter().position(|(idx, _)| *idx == block_idx) {
-            self.slots.remove(pos);
-        } else if self.slots.len() >= BLOCK_LRU_SLOTS {
-            self.slots.remove(0);
+    fn maybe_compact_queue(&mut self) {
+        let limit = self.map.len().saturating_mul(4).saturating_add(64);
+        if self.lru_queue.len() > limit {
+            self.lru_queue
+                .retain(|&(k, s)| self.map.get(&k).is_some_and(|e| e.seq == s));
         }
-        self.slots.push((block_idx, data));
     }
 
-    fn clear(&mut self) {
-        self.slots.clear();
+    fn get(&mut self, reader_id: u64, kind: u8, block_idx: usize) -> Option<CachedBlock> {
+        let key = (reader_id, kind, block_idx);
+        let entry = self.map.get_mut(&key)?;
+        if self.lru_queue.back().is_none_or(|&(k, _)| k != key) {
+            self.next_seq = self.next_seq.saturating_add(1);
+            entry.seq = self.next_seq;
+            self.lru_queue.push_back((key, entry.seq));
+            let cloned = entry.data.clone();
+            self.maybe_compact_queue();
+            return Some(cloned);
+        }
+        Some(entry.data.clone())
+    }
+
+    fn get_events(&mut self, reader_id: u64, block_idx: usize) -> Option<Arc<[EventV2Rec]>> {
+        match self.get(reader_id, BLOCK_KIND_EVENT, block_idx)? {
+            CachedBlock::Events(arc) => Some(arc),
+            CachedBlock::Players(_) => None,
+        }
+    }
+
+    fn get_players(&mut self, reader_id: u64, block_idx: usize) -> Option<Arc<[PlayerHandRec]>> {
+        match self.get(reader_id, BLOCK_KIND_PLAYER, block_idx)? {
+            CachedBlock::Players(arc) => Some(arc),
+            CachedBlock::Events(_) => None,
+        }
+    }
+
+    fn remove_entry(&mut self, key: BlockKey) -> bool {
+        let Some(old) = self.map.remove(&key) else {
+            return false;
+        };
+        self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+        let remove_seg = if let Some(seg) = self.seg_usage.get_mut(&key.0) {
+            seg.total_bytes = seg.total_bytes.saturating_sub(old.bytes);
+            if key.1 == BLOCK_KIND_EVENT {
+                seg.event_slots = seg.event_slots.saturating_sub(1);
+            } else {
+                seg.player_slots = seg.player_slots.saturating_sub(1);
+            }
+            if let Some(pos) = seg.keys.iter().position(|&k| k == (key.1, key.2)) {
+                seg.keys.swap_remove(pos);
+            }
+            seg.keys.is_empty()
+        } else {
+            false
+        };
+        if remove_seg {
+            self.seg_usage.remove(&key.0);
+        }
+        true
+    }
+
+    fn evict_oldest_in_segment(&mut self, reader_id: u64, kind_filter: Option<u8>) -> bool {
+        let best = self.seg_usage.get(&reader_id).and_then(|seg| {
+            seg.keys
+                .iter()
+                .filter(|&&(k, _)| kind_filter.is_none_or(|kf| k == kf))
+                .filter_map(|&(k, b)| {
+                    self.map
+                        .get(&(reader_id, k, b))
+                        .map(|e| ((k, b), e.seq))
+                })
+                .min_by_key(|&(_, seq)| seq)
+                .map(|(kb, _)| kb)
+        });
+        match best {
+            Some((k, b)) => self.remove_entry((reader_id, k, b)),
+            None => false,
+        }
+    }
+
+    fn evict_global_oldest(&mut self) -> bool {
+        while let Some((k, s)) = self.lru_queue.pop_front() {
+            if self.map.get(&k).is_some_and(|e| e.seq == s) {
+                return self.remove_entry(k);
+            }
+        }
+        false
+    }
+
+    fn insert(
+        &mut self,
+        reader_id: u64,
+        kind: u8,
+        block_idx: usize,
+        data: CachedBlock,
+        item_bytes: usize,
+    ) {
+        let key = (reader_id, kind, block_idx);
+        self.remove_entry(key);
+        if item_bytes > self.max_seg_bytes || item_bytes > self.max_total_bytes {
+            return;
+        }
+        while self
+            .seg_usage
+            .get(&reader_id)
+            .is_some_and(|s| s.kind_slots(kind) >= self.max_seg_kind_slots)
+        {
+            if !self.evict_oldest_in_segment(reader_id, Some(kind)) {
+                break;
+            }
+        }
+        while self
+            .seg_usage
+            .get(&reader_id)
+            .is_some_and(|s| s.total_bytes.saturating_add(item_bytes) > self.max_seg_bytes)
+        {
+            if !self.evict_oldest_in_segment(reader_id, None) {
+                break;
+            }
+        }
+        while self.total_bytes.saturating_add(item_bytes) > self.max_total_bytes {
+            if !self.evict_global_oldest() {
+                break;
+            }
+        }
+        if self.total_bytes.saturating_add(item_bytes) > self.max_total_bytes {
+            return;
+        }
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        self.total_bytes = self.total_bytes.saturating_add(item_bytes);
+        let seg = self.seg_usage.entry(reader_id).or_default();
+        seg.total_bytes = seg.total_bytes.saturating_add(item_bytes);
+        if kind == BLOCK_KIND_EVENT {
+            seg.event_slots += 1;
+        } else {
+            seg.player_slots += 1;
+        }
+        seg.keys.push((kind, block_idx));
+        self.map.insert(
+            key,
+            CachedEntry {
+                data,
+                bytes: item_bytes,
+                seq,
+            },
+        );
+        self.lru_queue.push_back((key, seq));
+        self.maybe_compact_queue();
+    }
+
+    fn insert_events(&mut self, reader_id: u64, block_idx: usize, data: Arc<[EventV2Rec]>) {
+        let bytes = data.len().saturating_mul(std::mem::size_of::<EventV2Rec>());
+        self.insert(reader_id, BLOCK_KIND_EVENT, block_idx, CachedBlock::Events(data), bytes);
+    }
+
+    fn insert_players(&mut self, reader_id: u64, block_idx: usize, data: Arc<[PlayerHandRec]>) {
+        let bytes = data.len().saturating_mul(std::mem::size_of::<PlayerHandRec>());
+        self.insert(reader_id, BLOCK_KIND_PLAYER, block_idx, CachedBlock::Players(data), bytes);
+    }
+
+    fn remove_segment(&mut self, reader_id: u64) {
+        if let Some(seg) = self.seg_usage.remove(&reader_id) {
+            for (kind, block_idx) in seg.keys {
+                if let Some(old) = self.map.remove(&(reader_id, kind, block_idx)) {
+                    self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
+                }
+            }
+            self.maybe_compact_queue();
+        }
+    }
+}
+
+static GLOBAL_BLOCK_CACHE: OnceLock<Mutex<BlockCache>> = OnceLock::new();
+
+#[inline]
+fn global_block_cache() -> &'static Mutex<BlockCache> {
+    GLOBAL_BLOCK_CACHE.get_or_init(|| {
+        Mutex::new(BlockCache::new(
+            GLOBAL_LRU_MAX_BYTES,
+            BLOCK_LRU_MAX_BYTES_PER_SEG,
+            BLOCK_LRU_SLOTS,
+        ))
+    })
+}
+
+#[inline]
+fn remove_segment_from_global_cache(reader_id: u64) {
+    if let Some(cache) = GLOBAL_BLOCK_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.remove_segment(reader_id);
+        }
     }
 }
 
@@ -1744,12 +1970,6 @@ enum SegmentPayload {
         player_hands_zst_file: File,
         player_hands_zst_len: u64,
         player_blocks_mmap: MmapFile,
-        /// Bounded 16-slot LRU cache for streaming/block event reads (used by `for_each_player_hand`,
-        /// `for_each_hand`, `get_hand_by_uid`, `compact_segments`, `read_hand_events`).
-        event_lru: Mutex<TypedBlockLru<EventV2Rec>>,
-        /// Bounded 16-slot LRU cache for streaming/block player_hands reads (used by `hand_players`,
-        /// `for_each_player_hand`, `read_player_hands`).
-        player_lru: Mutex<TypedBlockLru<PlayerHandRec>>,
         /// Lock-free lazy per-block slots backing `&self -> &[EventV2Rec]` (`hand_events`).
         /// Empty on open & ingest; only touched blocks are decompressed.
         event_slice_slots: Vec<OnceLock<Arc<[EventV2Rec]>>>,
@@ -1974,8 +2194,6 @@ impl SegmentReader {
                     player_hands_zst_file,
                     player_hands_zst_len,
                     player_blocks_mmap,
-                    event_lru: Mutex::new(TypedBlockLru::new()),
-                    player_lru: Mutex::new(TypedBlockLru::new()),
                     event_slice_slots,
                     player_slice_slots,
                     player_span_slots,
@@ -2678,10 +2896,9 @@ impl SegmentReader {
             .get_or_init(|| self.dir.join("tournament_hashes.bin").is_file())
     }
 
-    /// O(1) lookup of the precomputed 64-bit `tournament_hash` for `local_idx` (`0` when cash/absent).
-    /// Lazily maps `tournament_hashes.bin` on first access; transient I/O errors are never cached forever.
+    /// Returns the full validated mmap slice of `tournament_hashes.bin` if present, caching once per segment.
     #[inline]
-    pub fn tournament_hash(&self, local_idx: u32) -> u64 {
+    pub fn tournament_hashes_slice(&self) -> Option<&[u64]> {
         let mm_opt = if let Some(cached) = self.tournament_hashes_mmap.get() {
             cached.as_ref()
         } else {
@@ -2704,15 +2921,20 @@ impl SegmentReader {
                 }
                 Err(_) => {
                     // Transient I/O error: do NOT poison OnceLock forever.
-                    return 0;
+                    return None;
                 }
             }
         };
-        let Some(mm) = mm_opt else {
-            return 0;
-        };
-        let hashes: &[u64] = bytemuck::cast_slice(mm.as_bytes());
-        hashes.get(local_idx as usize).copied().unwrap_or(0)
+        mm_opt.map(|mm| bytemuck::cast_slice(mm.as_bytes()))
+    }
+
+    /// O(1) lookup of the precomputed 64-bit `tournament_hash` for `local_idx` (`0` when cash/absent).
+    /// Lazily maps `tournament_hashes.bin` on first access; transient I/O errors are never cached forever.
+    #[inline]
+    pub fn tournament_hash(&self, local_idx: u32) -> u64 {
+        self.tournament_hashes_slice()
+            .and_then(|hashes| hashes.get(local_idx as usize).copied())
+            .unwrap_or(0)
     }
 
     /// Drop cached `tournament_hashes.bin` mmap and presence flag (e.g. after atomic backfill).
@@ -5393,9 +5615,10 @@ impl SegmentReader {
         if let Ok(mut rc) = self.raw_cache.lock() {
             rc.clear();
         }
+        if matches!(self.payload, SegmentPayload::V2 { .. }) {
+            remove_segment_from_global_cache(self.reader_id);
+        }
         if let SegmentPayload::V2 {
-            event_lru,
-            player_lru,
             event_slice_slots,
             player_slice_slots,
             player_span_slots,
@@ -5404,12 +5627,6 @@ impl SegmentReader {
             ..
         } = &mut self.payload
         {
-            if let Ok(mut lru) = event_lru.lock() {
-                lru.clear();
-            }
-            if let Ok(mut lru) = player_lru.lock() {
-                lru.clear();
-            }
             for s in event_slice_slots.iter_mut() {
                 let _ = s.take();
             }
@@ -8022,18 +8239,18 @@ impl SegmentReader {
     }
 
     fn load_event_block_cached(&self, block_idx: usize) -> Result<Arc<[EventV2Rec]>> {
-        let SegmentPayload::V2 { event_lru, .. } = &self.payload else {
+        if !matches!(self.payload, SegmentPayload::V2 { .. }) {
             return Ok(Arc::from(Vec::new()));
-        };
-        if let Ok(mut lru) = event_lru.lock() {
-            if let Some(hit) = lru.get(block_idx) {
+        }
+        if let Ok(mut cache) = global_block_cache().lock() {
+            if let Some(hit) = cache.get_events(self.reader_id, block_idx) {
                 return Ok(hit);
             }
         }
         let decompressed: Arc<[EventV2Rec]> =
             Arc::from(self.decompress_event_block_raw(block_idx)?);
-        if let Ok(mut lru) = event_lru.lock() {
-            lru.insert(block_idx, Arc::clone(&decompressed));
+        if let Ok(mut cache) = global_block_cache().lock() {
+            cache.insert_events(self.reader_id, block_idx, Arc::clone(&decompressed));
         }
         Ok(decompressed)
     }
@@ -8130,18 +8347,18 @@ impl SegmentReader {
     }
 
     fn load_player_block_cached(&self, block_idx: usize) -> Result<Arc<[PlayerHandRec]>> {
-        let SegmentPayload::V2 { player_lru, .. } = &self.payload else {
+        if !matches!(self.payload, SegmentPayload::V2 { .. }) {
             return Ok(Arc::from(Vec::new()));
-        };
-        if let Ok(mut lru) = player_lru.lock() {
-            if let Some(hit) = lru.get(block_idx) {
+        }
+        if let Ok(mut cache) = global_block_cache().lock() {
+            if let Some(hit) = cache.get_players(self.reader_id, block_idx) {
                 return Ok(hit);
             }
         }
         let decompressed: Arc<[PlayerHandRec]> =
             Arc::from(self.decompress_player_block_raw(block_idx)?);
-        if let Ok(mut lru) = player_lru.lock() {
-            lru.insert(block_idx, Arc::clone(&decompressed));
+        if let Ok(mut cache) = global_block_cache().lock() {
+            cache.insert_players(self.reader_id, block_idx, Arc::clone(&decompressed));
         }
         Ok(decompressed)
     }
@@ -8211,6 +8428,14 @@ impl SegmentReader {
             seen_player_ids,
             seen_player_count,
         )
+    }
+}
+
+impl Drop for SegmentReader {
+    fn drop(&mut self) {
+        if matches!(self.payload, SegmentPayload::V2 { .. }) {
+            remove_segment_from_global_cache(self.reader_id);
+        }
     }
 }
 
@@ -8561,4 +8786,89 @@ where
         base_off: cur_base,
         total_bytes: (end_off - cur_base) as usize,
     }))
+}
+
+#[cfg(test)]
+mod lru_cap_tests {
+    use super::*;
+    use bytemuck::Zeroable;
+
+    fn mk_events_bytes(target_bytes: usize) -> Arc<[EventV2Rec]> {
+        let n = target_bytes.div_ceil(std::mem::size_of::<EventV2Rec>());
+        Arc::from(vec![EventV2Rec::zeroed(); n])
+    }
+
+    fn mk_players_bytes(target_bytes: usize) -> Arc<[PlayerHandRec]> {
+        let n = target_bytes.div_ceil(std::mem::size_of::<PlayerHandRec>());
+        Arc::from(vec![PlayerHandRec::zeroed(); n])
+    }
+
+    #[test]
+    fn block_cache_enforces_combined_seg_cap_and_global_cross_segment_eviction() {
+        let mut cache = BlockCache::new(
+            GLOBAL_LRU_MAX_BYTES,
+            BLOCK_LRU_MAX_BYTES_PER_SEG,
+            BLOCK_LRU_SLOTS,
+        );
+
+        // 1) Per-kind 16-slot limit
+        for b in 0..20 {
+            cache.insert_events(1, b, mk_events_bytes(1024));
+        }
+        assert_eq!(cache.seg_usage.get(&1).unwrap().event_slots, BLOCK_LRU_SLOTS);
+        assert!(cache.get_events(1, 0).is_none(), "oldest event block must evict");
+        assert!(cache.get_events(1, 19).is_some());
+
+        // 2) Combined event + player bytes per segment strictly <= 4 MiB (Astra repro)
+        let seg2 = 2u64;
+        for b in 0..6 {
+            cache.insert_events(seg2, b, mk_events_bytes(700 * 1024));
+            cache.insert_players(seg2, b, mk_players_bytes(700 * 1024));
+            let s = cache.seg_usage.get(&seg2).unwrap();
+            assert!(
+                s.total_bytes <= BLOCK_LRU_MAX_BYTES_PER_SEG,
+                "combined event+player bytes {} exceeded 4 MiB",
+                s.total_bytes
+            );
+        }
+
+        // 3) Global 128 MiB cap across 32 cold segments must evict oldest cold segments so #33 caches all 4 blocks cleanly
+        cache.remove_segment(1);
+        cache.remove_segment(seg2);
+        assert_eq!(cache.total_bytes, 0);
+        for rid in 10..=42u64 {
+            for b in 0..4usize {
+                cache.insert_events(rid, b, mk_events_bytes(1000 * 1024));
+            }
+            assert!(cache.total_bytes <= GLOBAL_LRU_MAX_BYTES);
+        }
+        // Now insert 4 blocks (4 MiB) for new segment 999 while cache is near 128 MiB: all 4 MUST cache!
+        for b in 0..4usize {
+            cache.insert_events(999, b, mk_events_bytes(950 * 1024));
+        }
+        assert!(cache.total_bytes <= GLOBAL_LRU_MAX_BYTES);
+        for b in 0..4usize {
+            assert!(
+                cache.get_events(999, b).is_some(),
+                "new segment block {b} was starved at full global cache"
+            );
+        }
+        assert!(
+            cache.get_events(10, 0).is_none(),
+            "oldest cold segment 10 should have been evicted globally"
+        );
+
+        // 4) Segment removal releases bytes cleanly
+        let before = cache.total_bytes;
+        let seg999_bytes = cache.seg_usage.get(&999).unwrap().total_bytes;
+        cache.remove_segment(999);
+        assert_eq!(cache.total_bytes, before - seg999_bytes);
+        assert!(!cache.seg_usage.contains_key(&999));
+
+        // 5) Oversized single block > 4 MiB is skipped cleanly
+        let before_huge = cache.total_bytes;
+        cache.insert_events(500, 0, mk_events_bytes(5 * 1024 * 1024));
+        assert!(cache.get_events(500, 0).is_none());
+        assert_eq!(cache.total_bytes, before_huge);
+    }
 }

@@ -897,6 +897,117 @@ mod tests {
     }
 
     #[test]
+    fn v5106_coseat_bitset_pass1_and_pass2_match_full_and_cancel() {
+        let dir = TempDb::new("v5106_coseat_bitset");
+        let mut db = Database::open_or_create(&dir.0).unwrap();
+
+        let base_ts = 1_736_000_000i64;
+        let mut recs = Vec::new();
+        // 21 distinct opponents (plus TargetZero = 22 players >= 16 triggers bitset serial path in Pass 1 & Pass 2).
+        for opp in 1..=21u32 {
+            for k in 0..2i64 {
+                recs.push(mk_hu_hand(
+                    &format!("cs_{opp}_{k}"),
+                    base_ts + ((opp as i64 * 10 + k) * 60),
+                    "TargetZero",
+                    "Ah Kh",
+                    &format!("Opp_{opp:02}"),
+                    "Qs Js",
+                    true,
+                    false,
+                    25_000,
+                    Some(25_000),
+                ));
+            }
+        }
+        db.ingest_hands("coseat_bitset.txt", recs, vec![]).unwrap();
+
+        let target_pid = db
+            .resolve_players_by_exact_name("TargetZero")
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap()
+            .0;
+        let all_pids = db.list_all_player_ids().unwrap();
+        assert_eq!(all_pids.len(), 22);
+
+        let full = detect_coseat(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 1,
+                min_ratio: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(full.edges.len(), 21);
+        let mut full_edges = full.edges.clone();
+        full_edges.sort_by_key(|e| (e.player_a_id, e.player_b_id));
+
+        // Pass 1 bitset (>= 16 present focus players)
+        let focus_all = detect_coseat(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 1,
+                min_ratio: 0.0,
+                focus_player_ids: Some(all_pids),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(focus_all.edges.len(), full_edges.len());
+        let mut focus_edges = focus_all.edges.clone();
+        focus_edges.sort_by_key(|e| (e.player_a_id, e.player_b_id));
+        for (a, b) in focus_edges.iter().zip(full_edges.iter()) {
+            assert_eq!((a.player_a_id, a.player_b_id), (b.player_a_id, b.player_b_id));
+            assert_eq!(a.shared_hands, b.shared_hands);
+            assert_eq!(a.hands_a, b.hands_a);
+            assert_eq!(a.hands_b, b.hands_b);
+            assert!((a.expected_hands - b.expected_hands).abs() < 1e-11);
+        }
+
+        // Pass 2 bitset (>= 16 qualifying opps for target_player_id)
+        let target_res = detect_coseat(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 1,
+                min_ratio: 0.0,
+                target_player_id: Some(target_pid),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(target_res.edges.len(), 21);
+        let mut target_edges = target_res.edges.clone();
+        target_edges.sort_by_key(|e| (e.player_a_id, e.player_b_id));
+        for (a, b) in target_edges.iter().zip(full_edges.iter()) {
+            assert_eq!((a.player_a_id, a.player_b_id), (b.player_a_id, b.player_b_id));
+            assert_eq!(a.shared_hands, b.shared_hands);
+            assert_eq!(a.hands_a, b.hands_a);
+            assert_eq!(a.hands_b, b.hands_b);
+            assert!((a.expected_hands - b.expected_hands).abs() < 1e-11);
+        }
+
+        // Pre-cancelled hook must abort cleanly with Cancelled
+        let cancelled_err = detect_coseat_cancellable(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 1,
+                min_ratio: 0.0,
+                target_player_id: Some(target_pid),
+                ..Default::default()
+            },
+            &|| true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            cancelled_err,
+            crate::AntiFraudError::Stats(pd_stats::StatsError::Cancelled)
+        ));
+    }
+
+    #[test]
     fn spin_blast_profile_entropy_cev_and_preset_compare() {
         let dir = TempDb::new("spin_blast");
         let mut db = Database::open_or_create(&dir.0).unwrap();

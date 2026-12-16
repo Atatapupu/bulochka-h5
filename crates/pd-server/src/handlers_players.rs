@@ -2823,17 +2823,11 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
 
             #[derive(Default, Clone, Copy)]
             struct HandAgg {
-                seen: bool,
                 seats: u32,
                 rake_units: i64,
-                net_bb: f64,
-                ev_bb: f64,
-                sd_bb: f64,
-                nsd_bb: f64,
-                net_cash: f64,
-                ev_cash: f64,
-                sd_cash: f64,
-                nsd_cash: f64,
+                net_units: i64,
+                ev_units: i64,
+                sd_units: i64,
             }
 
             #[repr(C)]
@@ -2868,14 +2862,15 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                     .ok()
                     .and_then(|s| s.trim().parse::<usize>().ok())
                     .filter(|&n| n > 0)
-                    .map(|n| n.clamp(1, 6));
+                    .map(|n| n.clamp(1, 16));
                 let threads = env_threads.unwrap_or_else(|| {
                     std::thread::available_parallelism()
-                        .map(|n| n.get().clamp(2, 6))
+                        .map(|n| ((n.get() * 2) / 3).clamp(4, 12))
                         .unwrap_or(4)
                 });
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
+                    .stack_size(8 * 1024 * 1024)
                     .build()
                     .expect("failed to build graph rayon pool")
             });
@@ -3047,6 +3042,7 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                 }
                 let seg = &segments[si];
                 let hands = seg.hands();
+                let t_hashes = seg.tournament_hashes_slice();
                 if !is_pool_mode {
                     let mut deltas: Vec<OrderedHandDelta> = Vec::new();
                     let mut seg_pending: Vec<pd_model::PlayerHandRec> = Vec::new();
@@ -3077,7 +3073,9 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                             let (sd_bb, nsd_bb) = if is_sd { (net_bb, 0.0) } else { (0.0, net_bb) };
                             let (sd_cash, nsd_cash) =
                                 if is_sd { (net_cash, 0.0) } else { (0.0, net_cash) };
-                            let tournament_hash = seg.tournament_hash(rec.hand_local_idx);
+                            let tournament_hash = t_hashes
+                                .and_then(|s| s.get(rec.hand_local_idx as usize).copied())
+                                .unwrap_or(0);
                             let is_tourney = u8::from(
                                 tournament_hash != 0
                                     || pd_model::GameFormat::from_u8(hand.format).is_tournament(),
@@ -3170,7 +3168,7 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                                     visit_rec(&rec);
                                 }
                             }
-                            Subject::Cohort { player_ids, .. } if player_ids.len() <= 32 => {
+                            Subject::Cohort { player_ids, .. } if player_ids.len() <= 256 => {
                                 let members: Vec<(u64, Option<i64>, Option<i64>)> =
                                     player_ids.iter().map(|&pid| (pid, None, None)).collect();
                                 for rec in db.read_multi_player_hands_checked(
@@ -3185,7 +3183,7 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                                 }
                             }
                             Subject::Alias { .. }
-                                if alias_map.as_ref().is_some_and(|m| m.len() <= 32) =>
+                                if alias_map.as_ref().is_some_and(|m| m.len() <= 256) =>
                             {
                                 if let Some(ref m) = alias_map {
                                     let members: Vec<(u64, Option<i64>, Option<i64>)> =
@@ -3254,33 +3252,26 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                             }
                         }
                     }
-                    deltas.sort_unstable_by_key(|d| (d.ts, d.uid, d.seat_tie));
+                    if !deltas
+                        .windows(2)
+                        .all(|w| (w[0].ts, w[0].uid, w[0].seat_tie) <= (w[1].ts, w[1].uid, w[1].seat_tie))
+                    {
+                        deltas.sort_unstable_by_key(|d| (d.ts, d.uid, d.seat_tie));
+                    }
                     return Ok(deltas);
                 }
                 db.validate_segment_all_player_rooms_and_recs(seg)?;
                 let mut aggs = vec![HandAgg::default(); hands.len()];
                 let inv_scale = 1.0 / scale;
-                let mut accum_rec = |hand: &pd_model::HandRec, rec: &pd_model::PlayerHandRec| {
-                    let inv_bb = 1.0 / (hand.bb_units.max(1) as f64);
-                    let n_bb = (rec.net_units as f64) * inv_bb;
-                    let e_bb = (rec.ev_net_units as f64) * inv_bb;
-                    let n_c = (rec.net_units as f64) * inv_scale;
-                    let e_c = (rec.ev_net_units as f64) * inv_scale;
+                let mut accum_rec = |rec: &pd_model::PlayerHandRec| {
                     let is_sd = (rec.preflop_flags & pf_flags::WENT_TO_SD) != 0;
                     let a = &mut aggs[rec.hand_local_idx as usize];
-                    a.seen = true;
                     a.seats += 1;
-                    a.rake_units += rec.rake_units.max(0);
-                    a.net_bb += n_bb;
-                    a.ev_bb += e_bb;
-                    a.net_cash += n_c;
-                    a.ev_cash += e_c;
+                    a.rake_units = a.rake_units.saturating_add(rec.rake_units.max(0));
+                    a.net_units = a.net_units.saturating_add(rec.net_units);
+                    a.ev_units = a.ev_units.saturating_add(rec.ev_net_units);
                     if is_sd {
-                        a.sd_bb += n_bb;
-                        a.sd_cash += n_c;
-                    } else {
-                        a.nsd_bb += n_bb;
-                        a.nsd_cash += n_c;
+                        a.sd_units = a.sd_units.saturating_add(rec.net_units);
                     }
                 };
                 if need_dec_stacks {
@@ -3344,7 +3335,7 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                             &mut ev_buf,
                         )?;
                         if pd_stats::hand_matches_decision_stacks(eff_hand, &rec, events, &compiled_qf) {
-                            accum_rec(eff_hand, &rec);
+                            accum_rec(&rec);
                         }
                     }
                 } else {
@@ -3373,7 +3364,7 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                             }
                             let eff_hand = if apply_overlays { &hand_buf } else { hand };
                             if compiled_qf.matches_hand(eff_hand, &rec) {
-                                accum_rec(eff_hand, &rec);
+                                accum_rec(&rec);
                             }
                         }
                     })?;
@@ -3384,15 +3375,21 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                 let mut order: Vec<usize> = aggs
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, a)| if a.seen { Some(i) } else { None })
+                    .filter_map(|(i, a)| if a.seats > 0 { Some(i) } else { None })
                     .collect();
-                order.sort_unstable_by_key(|&i| (hands[i].timestamp_utc, hands[i].hand_uid));
+                if !order
+                    .windows(2)
+                    .all(|w| (hands[w[0]].timestamp_utc, hands[w[0]].hand_uid) <= (hands[w[1]].timestamp_utc, hands[w[1]].hand_uid))
+                {
+                    order.sort_unstable_by_key(|&i| (hands[i].timestamp_utc, hands[i].hand_uid));
+                }
 
                 let mut deltas = Vec::with_capacity(order.len());
                 for hidx in order {
                     let h = &hands[hidx];
                     let a = aggs[hidx];
                     let inv_bb = 1.0 / (h.bb_units.max(1) as f64);
+                    let nsd_units = a.net_units.saturating_sub(a.sd_units);
                     let table_rake = h.rake_units.max(0) as f64;
                     let table_net_splash = ((-h.splash_units) - (-h.rake_units).max(0)) as f64;
                     let full_table = a.seats >= h.n_players.max(1) as u32;
@@ -3415,7 +3412,9 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                     let rake_cash = rake_u * inv_scale;
                     let splash_bb = splash_u * inv_bb;
                     let splash_cash = splash_u * inv_scale;
-                    let tournament_hash = seg.tournament_hash(hidx as u32);
+                    let tournament_hash = t_hashes
+                        .and_then(|s| s.get(hidx).copied())
+                        .unwrap_or(0);
                     deltas.push(OrderedHandDelta {
                         ts: h.timestamp_utc,
                         uid: h.hand_uid,
@@ -3427,16 +3426,16 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                         seat_tie: 0,
                         currency: h.currency,
                         seats: a.seats,
-                        net_bb: a.net_bb,
-                        ev_bb: a.ev_bb,
-                        sd_bb: a.sd_bb,
-                        nsd_bb: a.nsd_bb,
+                        net_bb: (a.net_units as f64) * inv_bb,
+                        ev_bb: (a.ev_units as f64) * inv_bb,
+                        sd_bb: (a.sd_units as f64) * inv_bb,
+                        nsd_bb: (nsd_units as f64) * inv_bb,
                         rake_bb,
                         splash_bb,
-                        net_cash: a.net_cash,
-                        ev_cash: a.ev_cash,
-                        sd_cash: a.sd_cash,
-                        nsd_cash: a.nsd_cash,
+                        net_cash: (a.net_units as f64) * inv_scale,
+                        ev_cash: (a.ev_units as f64) * inv_scale,
+                        sd_cash: (a.sd_units as f64) * inv_scale,
+                        nsd_cash: (nsd_units as f64) * inv_scale,
                         rake_cash,
                         splash_cash,
                     });
@@ -3707,6 +3706,7 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                 continue;
             }
             let hands = seg.hands();
+            let t_hashes = seg.tournament_hashes_slice();
             let mut seg_pending: Vec<pd_model::PlayerHandRec> = Vec::new();
             let mut push_matched_rec = |hand: &pd_model::HandRec, rec: &pd_model::PlayerHandRec| {
                 let bb = hand.bb_units.max(1) as f64;
@@ -3734,7 +3734,9 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
 
                 let ci = (hand.currency as usize).min(15);
                 currency_counts[ci] += 1;
-                let thash = seg.tournament_hash(rec.hand_local_idx);
+                let thash = t_hashes
+                    .and_then(|s| s.get(rec.hand_local_idx as usize).copied())
+                    .unwrap_or(0);
                 if thash != 0 {
                     distinct_tournaments.insert((hand.room_id, thash));
                 }
@@ -4308,6 +4310,69 @@ mod tests {
                 "streaming non-pool graph for {kind} must match in-memory bit-for-bit"
             );
         }
+
+        // Verify CSR cohort path (<= 256) matches Pool seat totals AND > 256 fallback path bit-for-bit.
+        let mut all_pids: Vec<u64> = db.list_all_player_ids().unwrap();
+        all_pids.sort_unstable();
+        let all_cohort = Subject::Cohort {
+            name: Some("AllAsCohort".into()),
+            player_ids: all_pids.clone(),
+        };
+        let mut padded_pids = all_pids;
+        padded_pids.extend(900_000u64..900_260u64);
+        let padded_cohort = Subject::Cohort {
+            name: Some("AllAsCohort".into()),
+            player_ids: padded_pids,
+        };
+        let mut cohort_g = compute_player_graph_sync_with_threshold(
+            &db,
+            all_cohort,
+            "AllAsCohort".into(),
+            "cohort".into(),
+            &pd_stats::QueryFilter::new(),
+            450,
+            &AtomicBool::new(false),
+            u64::MAX,
+            Instant::now(),
+        )
+        .unwrap();
+        let mut padded_g = compute_player_graph_sync_with_threshold(
+            &db,
+            padded_cohort,
+            "AllAsCohort".into(),
+            "cohort".into(),
+            &pd_stats::QueryFilter::new(),
+            450,
+            &AtomicBool::new(false),
+            u64::MAX,
+            Instant::now(),
+        )
+        .unwrap();
+        let pool_g = compute_player_graph_sync_with_threshold(
+            &db,
+            Subject::AllPlayers,
+            "Pool".into(),
+            "pool".into(),
+            &pd_stats::QueryFilter::new(),
+            450,
+            &AtomicBool::new(false),
+            u64::MAX,
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(cohort_g.total_hands, pool_g.seat_hands);
+        assert_eq!(cohort_g.seat_hands, pool_g.seat_hands);
+        assert!((cohort_g.net_bb - pool_g.net_bb).abs() <= 1e-11);
+        assert!((cohort_g.sd_bb - pool_g.sd_bb).abs() <= 1e-11);
+        assert!((cohort_g.nsd_bb - pool_g.nsd_bb).abs() <= 1e-11);
+        assert_eq!(cohort_g.tournaments_count, pool_g.tournaments_count);
+        cohort_g.eval_ms = 0.0;
+        padded_g.eval_ms = 0.0;
+        assert_eq!(
+            serde_json::to_value(&cohort_g).unwrap(),
+            serde_json::to_value(&padded_g).unwrap(),
+            "CSR cohort path (<= 256) must match > 256 fallback path bit-for-bit"
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

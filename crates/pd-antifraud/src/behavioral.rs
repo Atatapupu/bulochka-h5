@@ -30,6 +30,39 @@ fn ordered_pair(a: u64, b: u64) -> (u64, u64) {
     }
 }
 
+const PID_BITSET_MAX_ID: u64 = 4_000_000;
+
+enum PidFilter<'a> {
+    Bitset { words: Vec<u64>, max_pid: u64 },
+    Set(&'a HashSet<u64>),
+}
+
+impl<'a> PidFilter<'a> {
+    fn build(ids: &[u64], set: &'a HashSet<u64>) -> Self {
+        let max_pid = ids.iter().copied().max().unwrap_or(0);
+        if max_pid <= PID_BITSET_MAX_ID {
+            let word_len = (max_pid as usize / 64) + 1;
+            let mut words = vec![0u64; word_len];
+            for &pid in ids {
+                words[(pid as usize) >> 6] |= 1u64 << (pid & 63);
+            }
+            Self::Bitset { words, max_pid }
+        } else {
+            Self::Set(set)
+        }
+    }
+
+    #[inline]
+    fn contains(&self, pid: u64) -> bool {
+        match self {
+            Self::Bitset { words, max_pid } => {
+                pid <= *max_pid && (words[(pid as usize) >> 6] & (1u64 << (pid & 63))) != 0
+            }
+            Self::Set(s) => s.contains(&pid),
+        }
+    }
+}
+
 fn resolve_name(db: &Database, pid: u64) -> String {
     db.player_name(pid)
         .map(|(_, n)| n.to_string())
@@ -236,6 +269,10 @@ pub fn detect_coseat_cancellable(
     let focus_set: Option<HashSet<u64>> = focus_ids
         .as_ref()
         .map(|v| v.iter().copied().collect());
+    let focus_filter: Option<PidFilter<'_>> = match (focus_ids.as_ref(), focus_set.as_ref()) {
+        (Some(ids), Some(set)) => Some(PidFilter::build(ids, set)),
+        _ => None,
+    };
 
     let candidate_segs: Vec<&SegmentReader> = db
         .segments()
@@ -380,37 +417,93 @@ pub fn detect_coseat_cancellable(
                     }
 
                     let f_ids = focus_ids.as_ref().unwrap();
+                    let f_filter = focus_filter.as_ref().unwrap();
+                    let present_ids: Vec<u64> = f_ids
+                        .iter()
+                        .copied()
+                        .filter(|&pid| seg.player_csr_entry(pid).is_some())
+                        .collect();
+                    if present_ids.is_empty() {
+                        return Ok(acc);
+                    }
                     let mut focus_entries: Vec<(u32, u64)> = Vec::new();
-                    for &pid in f_ids {
-                        if is_cancelled() {
-                            return Err(AntiFraudError::Stats(
-                                pd_stats::StatsError::Cancelled,
-                            ));
-                        }
-                        if seg.player_csr_entry(pid).is_none() {
-                            continue;
-                        }
-                        let recs = db.read_player_hands_checked(seg, pid)?;
-                        for (rec_idx, rec) in recs.into_iter().enumerate() {
-                            if (rec_idx & 0xFF) == 0 && is_cancelled() {
+                    if present_ids.len() < 16 {
+                        for pid in present_ids {
+                            if is_cancelled() {
                                 return Err(AntiFraudError::Stats(
                                     pd_stats::StatsError::Cancelled,
                                 ));
                             }
-                            if db.is_upload_tombstoned(rec.upload_id) {
-                                continue;
+                            let recs = db.read_player_hands_checked(seg, pid)?;
+                            for (rec_idx, rec) in recs.into_iter().enumerate() {
+                                if (rec_idx & 0xFF) == 0 && is_cancelled() {
+                                    return Err(AntiFraudError::Stats(
+                                        pd_stats::StatsError::Cancelled,
+                                    ));
+                                }
+                                if db.is_upload_tombstoned(rec.upload_id) {
+                                    continue;
+                                }
+                                let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                    continue;
+                                };
+                                if db.is_upload_tombstoned(hand.upload_id)
+                                    || hand.n_players < 2
+                                    || (cfg.hu_only && hand.n_players != 2)
+                                    || !compiled.matches_hand_header(hand)
+                                {
+                                    continue;
+                                }
+                                focus_entries.push((rec.hand_local_idx, pid));
                             }
-                            let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
-                                continue;
-                            };
-                            if db.is_upload_tombstoned(hand.upload_id)
-                                || hand.n_players < 2
-                                || (cfg.hu_only && hand.n_players != 2)
-                                || !compiled.matches_hand_header(hand)
-                            {
-                                continue;
+                        }
+                    } else {
+                        db.validate_segment_all_player_rooms_and_recs(seg)?;
+                        let local_cancel = std::sync::atomic::AtomicBool::new(false);
+                        let scan_res = seg.for_each_player_block_serial_cancellable(
+                            Some(&local_cancel),
+                            |blk| {
+                                if is_cancelled() {
+                                    local_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                                for rec in blk {
+                                    if !f_filter.contains(rec.player_id) {
+                                        continue;
+                                    }
+                                    if db.is_upload_tombstoned(rec.upload_id) {
+                                        continue;
+                                    }
+                                    let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                        continue;
+                                    };
+                                    if db.is_upload_tombstoned(hand.upload_id)
+                                        || hand.n_players < 2
+                                        || (cfg.hu_only && hand.n_players != 2)
+                                        || !compiled.matches_hand_header(hand)
+                                    {
+                                        continue;
+                                    }
+                                    focus_entries.push((rec.hand_local_idx, rec.player_id));
+                                }
+                            },
+                        );
+                        match scan_res {
+                            Ok(()) => {
+                                if is_cancelled()
+                                    || local_cancel.load(std::sync::atomic::Ordering::Relaxed)
+                                {
+                                    return Err(AntiFraudError::Stats(
+                                        pd_stats::StatsError::Cancelled,
+                                    ));
+                                }
                             }
-                            focus_entries.push((rec.hand_local_idx, pid));
+                            Err(pd_storage::StorageError::Cancelled) => {
+                                return Err(AntiFraudError::Stats(
+                                    pd_stats::StatsError::Cancelled,
+                                ));
+                            }
+                            Err(e) => return Err(e.into()),
                         }
                     }
 
@@ -619,6 +712,8 @@ pub fn detect_coseat_cancellable(
             qualifying_opps.dedup();
 
             if !qualifying_opps.is_empty() {
+                let opp_set: HashSet<u64> = qualifying_opps.iter().copied().collect();
+                let opp_filter = PidFilter::build(&qualifying_opps, &opp_set);
                 let opp_parts: Vec<(HashMap<u64, u64>, HashMap<(u64, Stratum), u64>)> =
                     antifraud_pool().install(|| {
                         candidate_segs
@@ -635,42 +730,112 @@ pub fn detect_coseat_cancellable(
                                 if hands.is_empty() {
                                     return Ok((pt, ps));
                                 }
-                                let mut opp_h: Vec<u32> = Vec::new();
-                                for &opp in &qualifying_opps {
-                                    if is_cancelled() {
-                                        return Err(AntiFraudError::Stats(
-                                            pd_stats::StatsError::Cancelled,
-                                        ));
-                                    }
-                                    if seg.player_csr_entry(opp).is_none() {
-                                        continue;
-                                    }
-                                    opp_h.clear();
-                                    let recs = db.read_player_hands_checked(seg, opp)?;
-                                    for (r_idx, rec) in recs.into_iter().enumerate() {
-                                        if (r_idx & 0xFF) == 0 && is_cancelled() {
+                                let present_opps: Vec<u64> = qualifying_opps
+                                    .iter()
+                                    .copied()
+                                    .filter(|&opp| seg.player_csr_entry(opp).is_some())
+                                    .collect();
+                                if present_opps.is_empty() {
+                                    return Ok((pt, ps));
+                                }
+                                if present_opps.len() < 16 {
+                                    let mut opp_h: Vec<u32> = Vec::new();
+                                    for opp in present_opps {
+                                        if is_cancelled() {
                                             return Err(AntiFraudError::Stats(
                                                 pd_stats::StatsError::Cancelled,
                                             ));
                                         }
-                                        if db.is_upload_tombstoned(rec.upload_id) {
-                                            continue;
+                                        opp_h.clear();
+                                        let recs = db.read_player_hands_checked(seg, opp)?;
+                                        for (r_idx, rec) in recs.into_iter().enumerate() {
+                                            if (r_idx & 0xFF) == 0 && is_cancelled() {
+                                                return Err(AntiFraudError::Stats(
+                                                    pd_stats::StatsError::Cancelled,
+                                                ));
+                                            }
+                                            if db.is_upload_tombstoned(rec.upload_id) {
+                                                continue;
+                                            }
+                                            let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                                continue;
+                                            };
+                                            if db.is_upload_tombstoned(hand.upload_id)
+                                                || hand.n_players < 2
+                                                || (cfg.hu_only && hand.n_players != 2)
+                                                || !compiled.matches_hand_header(hand)
+                                            {
+                                                continue;
+                                            }
+                                            opp_h.push(rec.hand_local_idx);
                                         }
-                                        let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
-                                            continue;
-                                        };
-                                        if db.is_upload_tombstoned(hand.upload_id)
-                                            || hand.n_players < 2
-                                            || (cfg.hu_only && hand.n_players != 2)
-                                            || !compiled.matches_hand_header(hand)
-                                        {
-                                            continue;
+                                        opp_h.sort_unstable();
+                                        opp_h.dedup();
+                                        for &h_idx in &opp_h {
+                                            let hand = &hands[h_idx as usize];
+                                            let stratum: Stratum =
+                                                (hand.room_id, hand.format, hand.bb_units);
+                                            *pt.entry(opp).or_insert(0) += 1;
+                                            *ps.entry((opp, stratum)).or_insert(0) += 1;
                                         }
-                                        opp_h.push(rec.hand_local_idx);
                                     }
-                                    opp_h.sort_unstable();
-                                    opp_h.dedup();
-                                    for &h_idx in &opp_h {
+                                } else {
+                                    db.validate_segment_all_player_rooms_and_recs(seg)?;
+                                    let local_cancel = std::sync::atomic::AtomicBool::new(false);
+                                    let mut opp_entries: Vec<(u64, u32)> = Vec::new();
+                                    let scan_res = seg.for_each_player_block_serial_cancellable(
+                                        Some(&local_cancel),
+                                        |blk| {
+                                            if is_cancelled() {
+                                                local_cancel.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                return;
+                                            }
+                                            for rec in blk {
+                                                if !opp_filter.contains(rec.player_id) {
+                                                    continue;
+                                                }
+                                                if db.is_upload_tombstoned(rec.upload_id) {
+                                                    continue;
+                                                }
+                                                let Some(hand) = hands.get(rec.hand_local_idx as usize)
+                                                else {
+                                                    continue;
+                                                };
+                                                if db.is_upload_tombstoned(hand.upload_id)
+                                                    || hand.n_players < 2
+                                                    || (cfg.hu_only && hand.n_players != 2)
+                                                    || !compiled.matches_hand_header(hand)
+                                                {
+                                                    continue;
+                                                }
+                                                opp_entries.push((rec.player_id, rec.hand_local_idx));
+                                            }
+                                        },
+                                    );
+                                    match scan_res {
+                                        Ok(()) => {
+                                            if is_cancelled()
+                                                || local_cancel
+                                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                            {
+                                                return Err(AntiFraudError::Stats(
+                                                    pd_stats::StatsError::Cancelled,
+                                                ));
+                                            }
+                                        }
+                                        Err(pd_storage::StorageError::Cancelled) => {
+                                            return Err(AntiFraudError::Stats(
+                                                pd_stats::StatsError::Cancelled,
+                                            ));
+                                        }
+                                        Err(e) => return Err(e.into()),
+                                    }
+                                    opp_entries.sort_unstable();
+                                    opp_entries.dedup();
+                                    for (opp, h_idx) in opp_entries {
                                         let hand = &hands[h_idx as usize];
                                         let stratum: Stratum =
                                             (hand.room_id, hand.format, hand.bb_units);

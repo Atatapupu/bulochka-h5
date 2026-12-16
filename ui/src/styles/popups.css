@@ -431,7 +431,7 @@
 
 .pop-toolbar {
   padding: 4px 10px;
-  min-height: 38px;
+  min-height: 34px;
   box-sizing: border-box;
   border-bottom: 1px solid var(--line);
   display: flex;

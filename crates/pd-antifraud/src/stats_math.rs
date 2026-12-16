@@ -17,6 +17,7 @@ pub(crate) fn antifraud_pool() -> &'static rayon::ThreadPool {
             .unwrap_or(4);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
+            .stack_size(8 * 1024 * 1024)
             .thread_name(|i| format!("pd-antifraud-{i}"))
             .build()
             .expect("failed to build pd-antifraud thread pool")

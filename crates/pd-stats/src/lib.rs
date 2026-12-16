@@ -63,7 +63,7 @@ pub use query::{
 pub use vm::{
     evaluate_expression_formula, hand_matches_decision_stacks, parse_expression, pos_bit,
     redact_stat_map_for_pending_ev, redact_stat_result_for_pending_ev, stat_result_to_api_json,
-    ActionMask, ArithExpr, CmpOp, EvScopeArg, ExprAst, ExprBinOp, ExpressionStatDef,
+    stats_pool, ActionMask, ArithExpr, CmpOp, EvScopeArg, ExprAst, ExprBinOp, ExpressionStatDef,
     HeroPrevMatch, LineAction, LineActor, LineAnchor, LinePattern, LineStep, NumericField,
     PlainStatDef, PotType, Pred, StatAccumulator, StatDef, StatEngine, StatRegistry, StatResult,
     StatScope, StatValueMode, StreetLineMatch, StreetRole, BLINDS_POS_MASK,

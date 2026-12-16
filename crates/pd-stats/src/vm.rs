@@ -88,7 +88,7 @@ fn vm_corrupt_rec_err(seg: &SegmentReader, hand_local_idx: u32, rec: &PlayerHand
 }
 
 /// Parallel thread pool for stat scans (up to 20 threads on 32-thread CPUs, keeping headroom <= 70%).
-pub(crate) fn stats_pool() -> &'static rayon::ThreadPool {
+pub fn stats_pool() -> &'static rayon::ThreadPool {
     static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let default_threads = std::thread::available_parallelism()

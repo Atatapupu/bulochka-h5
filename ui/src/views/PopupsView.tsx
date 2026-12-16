@@ -2437,8 +2437,9 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       if (typeof zoomMode === 'number') {
         scale = zoomMode;
       } else if (zoomMode === 'fit-width') {
-        if (frameOuterW > 0 && availW > 0 && frameOuterW > availW) {
-          scale = Math.max(0.52, Math.min(1.0, Math.floor((availW / frameOuterW) * 1000) / 1000));
+        const rawW = frameOuterW > 0 && availW > 0 ? availW / frameOuterW : 1.0;
+        if (rawW < 0.995) {
+          scale = Math.max(0.52, Math.min(1.0, Math.floor(rawW * 1000) / 1000));
         }
       } else {
         // 'fit': fit BOTH width AND height into the popup viewport so 56×45 dashboards (TA_2026)
@@ -2446,7 +2447,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         const sx = frameOuterW > 0 && availW > 0 ? availW / frameOuterW : 1.0;
         const sy = frameOuterH > 0 && availH > 0 ? availH / frameOuterH : 1.0;
         const raw = Math.min(1.0, sx, sy);
-        if (raw < 1.0) {
+        if (raw < 0.995) {
           scale = Math.max(0.52, Math.floor(raw * 1000) / 1000);
         }
       }
@@ -2466,7 +2467,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         sizer.style.height = `${Math.ceil(frameOuterH * scale)}px`;
       }
       if (frame) {
-        frame.style.transform = Math.abs(scale - 1) < 0.001 ? 'none' : `scale(${scale})`;
+        frame.style.transform = Math.abs(scale - 1) < 0.005 ? 'none' : `scale(${scale})`;
       }
       const lbl = zoomLabelRef.current;
       if (lbl) {

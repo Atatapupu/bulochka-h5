@@ -6,6 +6,8 @@ use crate::dto::{
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 pub use pd_h2n::resolve_stat_id_in_registry;
 use pd_model::{ev_flags, ActionKind, Card, Street};
@@ -2296,6 +2298,101 @@ pub struct StatsByPlayerResponse {
     pub players: Vec<PlayerStatsRowDto>,
 }
 
+/// Custom Axum response wrapper serializing large `players` vectors in parallel
+/// via `pd_stats::stats_pool()` while keeping small responses (< 512 rows) direct.
+pub struct StatsByPlayerJson(pub StatsByPlayerResponse);
+
+impl StatsByPlayerJson {
+    pub fn to_json_bytes(&self) -> std::result::Result<Vec<u8>, serde_json::Error> {
+        const PARALLEL_THRESHOLD: usize = 512;
+        const CHUNK_ROWS: usize = 256;
+
+        let resp = &self.0;
+        if resp.players.len() < PARALLEL_THRESHOLD {
+            return serde_json::to_vec(resp);
+        }
+
+        #[derive(Serialize)]
+        struct StatsByPlayerHeader<'a> {
+            eval_ms: f64,
+            total_players: usize,
+            truncated: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            limit: Option<usize>,
+            offset: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            next_offset: Option<usize>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            ev_backfill_pending: bool,
+            players: &'a [PlayerStatsRowDto],
+        }
+
+        let header_stub = serde_json::to_vec(&StatsByPlayerHeader {
+            eval_ms: resp.eval_ms,
+            total_players: resp.total_players,
+            truncated: resp.truncated,
+            limit: resp.limit,
+            offset: resp.offset,
+            next_offset: resp.next_offset,
+            ev_backfill_pending: resp.ev_backfill_pending,
+            players: &[],
+        })?;
+        debug_assert!(header_stub.ends_with(b"[]}"));
+        let prefix_len = header_stub.len().saturating_sub(2);
+
+        use rayon::prelude::*;
+        let chunks: Vec<std::result::Result<Vec<u8>, serde_json::Error>> =
+            pd_stats::stats_pool().install(|| {
+                resp.players
+                    .par_chunks(CHUNK_ROWS)
+                    .map(|slice| {
+                        let mut out = Vec::with_capacity(slice.len() * 256);
+                        for (i, row) in slice.iter().enumerate() {
+                            if i > 0 {
+                                out.push(b',');
+                            }
+                            serde_json::to_writer(&mut out, row)?;
+                        }
+                        Ok(out)
+                    })
+                    .collect()
+            });
+
+        let mut total_body_len = 0usize;
+        let mut rendered = Vec::with_capacity(chunks.len());
+        for c in chunks {
+            let bytes = c?;
+            total_body_len = total_body_len.saturating_add(bytes.len());
+            rendered.push(bytes);
+        }
+        let comma_count = rendered.len().saturating_sub(1);
+        let mut out = Vec::with_capacity(prefix_len + total_body_len + comma_count + 2);
+        out.extend_from_slice(&header_stub[..prefix_len]);
+        for (i, chunk_bytes) in rendered.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(chunk_bytes);
+        }
+        out.extend_from_slice(b"]}");
+        Ok(out)
+    }
+}
+
+impl IntoResponse for StatsByPlayerJson {
+    fn into_response(self) -> Response {
+        match self.to_json_bytes() {
+            Ok(bytes) => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => Json(self.0).into_response(),
+        }
+    }
+}
+
 /// Use the same in-flight deltas as point reads. If a batch fails, preserve
 /// the original best-effort behavior for every other player in the selection.
 fn selected_summaries(db: &Database, ids: &[u64]) -> ApiResult<HashMap<u64, PlayerSummaryRecord>> {
@@ -2435,7 +2532,7 @@ fn try_stats_by_player_summary_fast_path(
 pub async fn stats_by_player(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StatsByPlayerRequest>,
-) -> ApiResult<Json<StatsByPlayerResponse>> {
+) -> ApiResult<StatsByPlayerJson> {
     if req.stat_ids.is_empty() {
         return Err(ApiError::bad_request("stat_ids cannot be empty"));
     }
@@ -2679,5 +2776,54 @@ pub async fn stats_by_player(
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(resp))
+    Ok(StatsByPlayerJson(resp))
+}
+
+#[cfg(test)]
+mod stats_by_player_json_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_stats_by_player_json_matches_serde_json_byte_for_byte() {
+        for (limit, next_offset, ev_backfill_pending) in [
+            (Some(640), Some(640), false),
+            (None, None, true),
+        ] {
+            let mut players = Vec::with_capacity(640);
+            for i in 0..640u64 {
+                let mut stats = std::collections::BTreeMap::new();
+                stats.insert(
+                    "VPIP".to_string(),
+                    PlayerStatCellDto {
+                        value: Some(24.5 + (i as f64) * 0.01),
+                        pct: Some(24.5 + (i as f64) * 0.01),
+                        actions: 10 + i,
+                        opps: 40 + i,
+                        ev_from_node_bb_total: if ev_backfill_pending { None } else { Some(12.25) },
+                        net_bb_total: -3.5 + (i as f64) * 0.1,
+                    },
+                );
+                players.push(PlayerStatsRowDto {
+                    player_id: i + 1,
+                    room: "PokerStars".to_string(),
+                    name: format!("Player_{i}_\"quoted\"\\n"),
+                    hands: 1000 + i,
+                    stats,
+                });
+            }
+            let resp = StatsByPlayerResponse {
+                eval_ms: 12.345,
+                total_players: 2000,
+                truncated: next_offset.is_some(),
+                limit,
+                offset: 0,
+                next_offset,
+                ev_backfill_pending,
+                players,
+            };
+            let expected = serde_json::to_vec(&resp).unwrap();
+            let got = StatsByPlayerJson(resp).to_json_bytes().unwrap();
+            assert_eq!(got, expected);
+        }
+    }
 }

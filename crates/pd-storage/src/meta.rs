@@ -1998,6 +1998,16 @@ impl MetaStore {
         Ok(c as u64)
     }
 
+    pub fn max_player_id(&self) -> Result<u64> {
+        let conn = self.conn();
+        let m: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(player_id), 0) FROM players",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(m.max(0) as u64)
+    }
+
     /// Fast count of players with live hands (`player_summary` excludes tombstoned / purged players).
     pub fn count_live_players(&self, has_live_hands: bool) -> Result<u64> {
         if !has_live_hands {

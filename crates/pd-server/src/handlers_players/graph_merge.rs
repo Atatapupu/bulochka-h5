@@ -36,6 +36,73 @@ fn merge_runs<T, K: Ord + Copy>(
     mut emit: impl FnMut(&T) -> ApiResult<()>,
     mut refill: impl FnMut(usize, &mut Vec<T>) -> ApiResult<()>,
 ) -> ApiResult<()> {
+    match runs.len() {
+        0 => return Ok(()),
+        1 => {
+            let r0 = &mut runs[0];
+            loop {
+                if r0.is_empty() {
+                    refill(0, r0)?;
+                    if r0.is_empty() {
+                        break;
+                    }
+                }
+                for row in r0.iter() {
+                    emit(row)?;
+                }
+                r0.clear();
+            }
+            return Ok(());
+        }
+        2 => {
+            let (left, right) = runs.split_at_mut(1);
+            let r0 = &mut left[0];
+            let r1 = &mut right[0];
+            let (mut p0, mut p1) = (0usize, 0usize);
+            let (mut done0, mut done1) = (false, false);
+            loop {
+                if p0 == r0.len() && !done0 {
+                    r0.clear();
+                    p0 = 0;
+                    refill(0, r0)?;
+                    if r0.is_empty() {
+                        done0 = true;
+                    }
+                }
+                if p1 == r1.len() && !done1 {
+                    r1.clear();
+                    p1 = 0;
+                    refill(1, r1)?;
+                    if r1.is_empty() {
+                        done1 = true;
+                    }
+                }
+                match (r0.get(p0), r1.get(p1)) {
+                    (Some(a), Some(b)) => {
+                        if key(a) <= key(b) {
+                            emit(a)?;
+                            p0 += 1;
+                        } else {
+                            emit(b)?;
+                            p1 += 1;
+                        }
+                    }
+                    (Some(a), None) => {
+                        emit(a)?;
+                        p0 += 1;
+                    }
+                    (None, Some(b)) => {
+                        emit(b)?;
+                        p1 += 1;
+                    }
+                    (None, None) => break,
+                }
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+
     let mut heads = BinaryHeap::with_capacity(runs.len());
     for (i, run) in runs.iter_mut().enumerate() {
         if run.is_empty() {
@@ -412,5 +479,72 @@ mod tests {
         .unwrap();
         assert_eq!(actual, expected);
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn graph_merge_fast_paths_match_heap_tie_breaking() {
+        let mut out0 = Vec::new();
+        merge_runs::<(i64, u64), i64>(
+            vec![],
+            |r| r.0,
+            |r| {
+                out0.push(*r);
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        assert!(out0.is_empty());
+
+        let chunks1 = [vec![(1, 10u64), (2, 20)], vec![(3, 30)]];
+        let mut c1_idx = 0usize;
+        let mut out1 = Vec::new();
+        merge_runs(
+            vec![vec![]],
+            |r: &(i64, u64)| r.0,
+            |r: &(i64, u64)| {
+                out1.push(*r);
+                Ok(())
+            },
+            |_, buf| {
+                if c1_idx < chunks1.len() {
+                    buf.extend_from_slice(&chunks1[c1_idx]);
+                    c1_idx += 1;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out1, vec![(1, 10), (2, 20), (3, 30)]);
+
+        // 2-way with duplicate keys: run 0 element must precede run 1 element cleanly across refills.
+        let r0_chunks = [vec![(1, 100u64), (5, 101)], vec![(5, 102), (9, 103)]];
+        let r1_chunks = [vec![(2, 200u64), (5, 201)], vec![(7, 202)]];
+        let mut idx0 = 1usize;
+        let mut idx1 = 1usize;
+        let mut out2 = Vec::new();
+        merge_runs(
+            vec![r0_chunks[0].clone(), r1_chunks[0].clone()],
+            |r| r.0,
+            |r| {
+                out2.push(*r);
+                Ok(())
+            },
+            |run_i, buf| {
+                if run_i == 0 && idx0 < r0_chunks.len() {
+                    buf.extend_from_slice(&r0_chunks[idx0]);
+                    idx0 += 1;
+                } else if run_i == 1 && idx1 < r1_chunks.len() {
+                    buf.extend_from_slice(&r1_chunks[idx1]);
+                    idx1 += 1;
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            out2,
+            vec![(1, 100), (2, 200), (5, 101), (5, 102), (5, 201), (7, 202), (9, 103)]
+        );
     }
 }

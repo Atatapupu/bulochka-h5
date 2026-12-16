@@ -6540,6 +6540,96 @@ fn rebuild_canonical_hand_from_stored(
         }))
     }
 
+    /// Batch retrieval of `StoredHand` records (`HandRec`, `Vec<EventV2Rec>`, `Vec<PlayerHandRec>`)
+    /// sorted by `(segment_id, local_idx)` so adjacent hands reuse decompressed zstd blocks,
+    /// while skipping `raw_blocks.zst` decompression (`raw_text` is empty).
+    pub fn get_hand_records_batch_no_raw(
+        &self,
+        hand_uids: &[u64],
+    ) -> Result<Vec<Option<StoredHand>>> {
+        let mut out: Vec<Option<StoredHand>> = vec![None; hand_uids.len()];
+        if hand_uids.is_empty() {
+            return Ok(out);
+        }
+        let mut locs: Vec<(u32, u32, usize)> = Vec::with_capacity(hand_uids.len());
+        for (pos, &uid) in hand_uids.iter().enumerate() {
+            if let Some(loc) = self.find_hand_location_by_uid(uid) {
+                locs.push((loc.segment_id, loc.local_idx, pos));
+            }
+        }
+        locs.sort_unstable();
+
+        let mut cur_seg_id: u32 = u32::MAX;
+        let mut cur_seg: Option<&SegmentReader> = None;
+        let mut player_blk_cache: HashMap<(u32, usize), Vec<PlayerHandRec>> = HashMap::new();
+        let mut last_key: Option<(u32, u32)> = None;
+        let mut last_stored: Option<StoredHand> = None;
+
+        for (seg_id, local_idx, pos) in locs {
+            if last_key == Some((seg_id, local_idx)) {
+                out[pos] = last_stored.clone();
+                continue;
+            }
+            if seg_id != cur_seg_id {
+                cur_seg_id = seg_id;
+                player_blk_cache.clear();
+                cur_seg = self.segment_by_id(seg_id);
+                if let Some(seg) = cur_seg {
+                    self.validate_segment_csr_rooms_core(seg)?;
+                }
+            }
+            let Some(seg) = cur_seg else {
+                last_key = Some((seg_id, local_idx));
+                last_stored = None;
+                continue;
+            };
+            let Some(&base_hand) = seg.hand(local_idx) else {
+                last_key = Some((seg_id, local_idx));
+                last_stored = None;
+                continue;
+            };
+            if self.tombstoned_uploads.contains(&base_hand.upload_id) {
+                last_key = Some((seg_id, local_idx));
+                last_stored = None;
+                continue;
+            }
+
+            let mut hand = base_hand;
+            let events = seg.read_hand_events(&hand)?;
+            let mut players =
+                seg.try_hand_players_ephemeral_cached(local_idx, &mut player_blk_cache)?;
+            let mut exposed_cnt = 0usize;
+            for p in &mut players {
+                self.validate_player_room(
+                    p.player_id,
+                    base_hand.room_id,
+                    "get_hand_records_batch_no_raw",
+                )?;
+                self.dedup
+                    .apply_hand_and_player_overlays(&mut hand, p, &self.tombstoned_uploads);
+                if p.hole_len > 0 {
+                    exposed_cnt += 1;
+                }
+            }
+            if exposed_cnt >= 2 {
+                hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
+            }
+            let stored = StoredHand {
+                hand,
+                events,
+                players,
+                raw_text: String::new(),
+                segment_id: seg_id,
+                local_idx,
+                room_hand_id_num: seg.room_hand_id_u64(local_idx),
+            };
+            last_key = Some((seg_id, local_idx));
+            last_stored = Some(stored.clone());
+            out[pos] = Some(stored);
+        }
+        Ok(out)
+    }
+
     /// Extract full `StoredHand` records by `hand_uid` from a closed `.pddb` directory WITHOUT
     /// opening the full database (zero `dedup.idx` load, zero scanning unrelated segments).
     /// Reads `manifest.json`, binary-searches segment UID bounds via 2-seek `hands.bin` probes,
@@ -9943,6 +10033,19 @@ fn rebuild_canonical_hand_from_stored(
 
     pub fn list_all_player_ids(&self) -> Result<Vec<u64>> {
         self.meta.list_all_player_ids()
+    }
+
+    /// O(log P) lookup of the highest assigned `player_id` without scanning all rows.
+    pub fn max_player_id_fast(&self) -> u64 {
+        let mut max_id = self.meta.max_player_id().unwrap_or(0);
+        if let Some(cache) = self.player_cache.as_ref() {
+            for map in cache.values() {
+                for &pid in map.values() {
+                    max_id = max_id.max(pid);
+                }
+            }
+        }
+        max_id
     }
 
     pub fn resolve_player_id(&self, room: Room, name: &str) -> Result<Option<u64>> {
@@ -16252,5 +16355,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn v5106_batch_no_raw_tournament_slice_and_max_pid_parity() {
+        let tmp = TempDbDir::new("v5106_batch_no_raw");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "992001",
+            1_797_300_000,
+            "Alpha",
+            "Ah Ad",
+            "Bravo",
+            "",
+            "Charlie",
+            "",
+            "raw_hand_992001".to_string(),
+        );
+        let h2 = make_sample_hand(
+            Room::PokerStars,
+            "992002",
+            1_797_300_060,
+            "Alpha",
+            "Kh Kd",
+            "Bravo",
+            "Qh Qd",
+            "Charlie",
+            "",
+            "raw_hand_992002".to_string(),
+        );
+        let h3 = make_sample_hand(
+            Room::PokerStars,
+            "992003",
+            1_797_300_120,
+            "Alpha",
+            "Jh Js",
+            "Bravo",
+            "",
+            "Charlie",
+            "",
+            "raw_hand_992003".to_string(),
+        );
+        let r1 = db.ingest_hands("u1.txt", vec![h1, h2], vec![]).unwrap();
+        let r2 = db.ingest_hands("u2.txt", vec![h3], vec![]).unwrap();
+        // Overlay on u1's first hand via duplicate ingest, plus tombstone u2 cleanly.
+        let h1_ov = make_sample_hand(
+            Room::PokerStars,
+            "992001",
+            1_797_300_000,
+            "Alpha",
+            "",
+            "Bravo",
+            "Jh Jd",
+            "Charlie",
+            "Th Td",
+            "raw_hand_992001_ov".to_string(),
+        );
+        let _r3 = db.ingest_hands("u3.txt", vec![h1_ov], vec![]).unwrap();
+        db.rollback_upload(r2.upload_id).unwrap();
+
+        let uid_alive_1 = r1.first_hand_uid.unwrap();
+        let uid_alive_2 = uid_alive_1 + 1;
+        let uid_dead = r2.first_hand_uid.unwrap();
+        let query_uids = [uid_alive_2, 999_999_999, uid_dead, uid_alive_1, uid_alive_2];
+        let batch = db.get_hand_records_batch_no_raw(&query_uids).unwrap();
+        assert_eq!(batch.len(), query_uids.len());
+        assert!(batch[1].is_none(), "missing uid must be None");
+        assert!(batch[2].is_none(), "tombstoned uid must be None");
+
+        for (slot, uid) in [(0, uid_alive_2), (3, uid_alive_1), (4, uid_alive_2)] {
+            let expected = db.get_hand_by_uid(uid).unwrap().unwrap();
+            let got = batch[slot].as_ref().unwrap();
+            assert_eq!(got.hand.hand_uid, expected.hand.hand_uid);
+            assert_eq!(got.hand.flags, expected.hand.flags);
+            assert_eq!(got.events.len(), expected.events.len());
+            assert_eq!(got.players.len(), expected.players.len());
+            assert_eq!(got.room_hand_id_num, expected.room_hand_id_num);
+            assert!(got.raw_text.is_empty(), "batch no_raw must skip raw_text");
+            for (gp, ep) in got.players.iter().zip(expected.players.iter()) {
+                assert_eq!(gp.player_id, ep.player_id);
+                assert_eq!(gp.hole_len, ep.hole_len);
+                assert_eq!(gp.hole_cards, ep.hole_cards);
+                assert_eq!(gp.ev_net_units, ep.ev_net_units);
+            }
+        }
+
+        // Verify tournament_hashes_slice agrees with per-index tournament_hash().
+        for seg in db.segments() {
+            let expected_hashes: Vec<u64> = (0..seg.header().n_hands as u32)
+                .map(|idx| seg.tournament_hash(idx))
+                .collect();
+            if let Some(slice) = seg.tournament_hashes_slice() {
+                assert_eq!(slice, expected_hashes.as_slice());
+            } else {
+                assert!(expected_hashes.iter().all(|&v| v == 0));
+            }
+        }
+
+        // Verify max_player_id_fast matches actual max player ID.
+        let expected_max = db.list_all_player_ids().unwrap().into_iter().max().unwrap_or(0);
+        assert_eq!(db.max_player_id_fast(), expected_max);
     }
 }
