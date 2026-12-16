@@ -16,3 +16,6 @@ rusqlite.workspace = true
 bytemuck.workspace = true
 xxhash-rust.workspace = true
 rayon.workspace = true
+
+[dev-dependencies]
+pd-parsers = { path = "../pd-parsers" }

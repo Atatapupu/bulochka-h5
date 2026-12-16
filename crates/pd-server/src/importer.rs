@@ -588,7 +588,7 @@ fn process_one_raw_hand_with_dedup_and_obs(
                 if let Some(prefilter) = dedup {
                     if !raw_hand.room_hand_id.is_empty() {
                         let dkey = compute_hand_dedup_key(raw_hand.room, &raw_hand.room_hand_id);
-                        let mut incoming_any_mask: u16 = 0;
+                        let mut incoming_any_mask: u64 = 0;
                         for s in &raw_hand.seats {
                             if !s.hole_cards.is_empty() {
                                 incoming_any_mask |= seat_exposed_bit(s.seat_no);

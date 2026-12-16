@@ -149,26 +149,16 @@ impl Subject {
     /// Accepts `members_json` as either `[1, 2, 3]` or `[{"player_id": 1, "min_timestamp_utc": ..., "max_timestamp_utc": ...}]`
     /// or `[{"room_id": 1, "name": "Hero", "min_timestamp_utc": ..., "max_timestamp_utc": ...}]`.
     pub fn from_alias_record(db: &Database, rec: &AliasRecord) -> Result<Self> {
-        let val: serde_json::Value = serde_json::from_str(&rec.members_json)?;
-        let arr = val.as_array().ok_or_else(|| {
-            StatsError::InvalidQuery(format!("alias '{}' members_json must be an array", rec.name))
-        })?;
+        let arr = pd_storage::parse_alias_members_array(&rec.name, &rec.members_json)
+            .map_err(|e| StatsError::InvalidQuery(e.to_string()))?;
         let mut pairs: Vec<(u8, String)> = Vec::new();
-        for item in arr {
-            if let Some(obj) = item.as_object() {
-                if let (Some(rid), Some(name)) = (
-                    obj.get("room_id").and_then(|v| v.as_u64()),
-                    obj.get("name")
-                        .or_else(|| obj.get("player_name"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty()),
-                ) {
-                    let room = Room::from_u8(rid as u8);
-                    if room != Room::Unknown {
-                        pairs.push((room as u8, name.to_string()));
-                    }
-                }
+        for item in &arr {
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let name_opt = pd_storage::resolve_alias_member_name(obj);
+            if let (Some(room), Some(name)) = (pd_storage::resolve_alias_member_room(obj), name_opt) {
+                pairs.push((room as u8, name.to_string()));
             }
         }
         let pid_map = if pairs.is_empty() {
@@ -189,23 +179,14 @@ impl Subject {
                     .get("max_timestamp_utc")
                     .or_else(|| obj.get("to_ts"))
                     .and_then(|v| v.as_i64());
-                // Prefer portable `(room_id, name)` lookup against the ACTIVE database so global
+                // Prefer portable `(room, name)` lookup against the ACTIVE database so global
                 // aliases work reliably across any `.pddb` (where numeric `player_id` differs!).
-                // Fall back to numeric `player_id` ONLY for legacy entries lacking `(room_id, name)`.
-                let resolved_by_name = if let (Some(rid), Some(name)) = (
-                    obj.get("room_id").and_then(|v| v.as_u64()),
-                    obj.get("name")
-                        .or_else(|| obj.get("player_name"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty()),
+                // Fall back to numeric `player_id` ONLY for legacy entries lacking `(room, name)`.
+                let resolved_by_name = if let (Some(room), Some(name)) = (
+                    pd_storage::resolve_alias_member_room(obj),
+                    pd_storage::resolve_alias_member_name(obj),
                 ) {
-                    let room = Room::from_u8(rid as u8);
-                    if room != Room::Unknown {
-                        Some(pid_map.get(&(room as u8, name.to_ascii_lowercase())).copied())
-                    } else {
-                        Some(None)
-                    }
+                    Some(pid_map.get(&(room as u8, name.to_ascii_lowercase())).copied())
                 } else {
                     None
                 };

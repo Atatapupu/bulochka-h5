@@ -8,7 +8,10 @@ use pd_model::{
 use pd_storage::bulochka_cabinet::{
     compute_global_eval_key_for_room, BulochkaCabinetStore, BulochkaGlobalEvalRecord,
 };
-use pd_storage::{Database, MetaStore, PlayerSummaryDelta, PlayerSummaryRecord, StorageError};
+use pd_storage::{
+    seat_exposed_bit, CompactSegmentStep, CompactionBatch, CompactionProgress, Database,
+    IngestOptions, MetaStore, PlayerSummaryDelta, PlayerSummaryRecord, StorageError,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -1266,7 +1269,7 @@ fn r4_p1_01_concurrent_streaming_upload_ev_delta_routing() {
         // Chunk 1 of A flushes (SpacerA/SpacerB written to SQLite, Hero not in DB yet).
         db.append_upload_chunk(
             u_a,
-            vec![make_turn_allin_hand("770101", "SpacerA", "4c 4d", "SpacerB", "5c 5d", "s1\n".into())],
+            vec![make_turn_allin_hand("770101", "SpacerA", "5c 5d", "SpacerB", "4c 4d", "s1\n".into())],
             vec![],
         )
         .unwrap();
@@ -3066,10 +3069,73 @@ fn make_declared_net_4way_hand(
     ch
 }
 
+fn assert_summary_record_eq(
+    expected: &PlayerSummaryRecord,
+    actual: &PlayerSummaryRecord,
+    label: &str,
+) {
+    assert_eq!(actual.hands, expected.hands, "{label}: hands mismatch");
+    assert_eq!(actual.vpip_opps, expected.vpip_opps, "{label}: vpip_opps mismatch");
+    assert_eq!(actual.vpip_count, expected.vpip_count, "{label}: vpip_count mismatch");
+    assert_eq!(actual.pfr_count, expected.pfr_count, "{label}: pfr_count mismatch");
+    assert_eq!(actual.three_bet_opps, expected.three_bet_opps, "{label}: three_bet_opps mismatch");
+    assert_eq!(actual.three_bet_count, expected.three_bet_count, "{label}: three_bet_count mismatch");
+    assert_eq!(actual.saw_flop_count, expected.saw_flop_count, "{label}: saw_flop_count mismatch");
+    assert_eq!(actual.wtsd_count, expected.wtsd_count, "{label}: wtsd_count mismatch");
+    assert_eq!(actual.wwsf_count, expected.wwsf_count, "{label}: wwsf_count mismatch");
+    assert_eq!(actual.won_sd_count, expected.won_sd_count, "{label}: won_sd_count mismatch");
+    assert!(
+        (actual.net_bb_sum - expected.net_bb_sum).abs() < 1e-6,
+        "{label}: net_bb_sum mismatch (actual={}, expected={})",
+        actual.net_bb_sum,
+        expected.net_bb_sum
+    );
+    assert!(
+        (actual.ev_bb_sum - expected.ev_bb_sum).abs() < 1e-6,
+        "{label}: ev_bb_sum mismatch (actual={}, expected={})",
+        actual.ev_bb_sum,
+        expected.ev_bb_sum
+    );
+}
+
+fn restore_player_summary_row(
+    conn: &rusqlite::Connection,
+    player_id: u64,
+    rec: &PlayerSummaryRecord,
+) {
+    conn.execute(
+        "UPDATE player_summary SET
+            hands = ?2, vpip_opps = ?3, vpip_count = ?4, pfr_count = ?5,
+            three_bet_opps = ?6, three_bet_count = ?7, saw_flop_count = ?8,
+            wtsd_count = ?9, wwsf_count = ?10, won_sd_count = ?11,
+            net_bb_sum = ?12, ev_bb_sum = ?13
+         WHERE player_id = ?1",
+        rusqlite::params![
+            player_id as i64,
+            rec.hands as i64,
+            rec.vpip_opps as i64,
+            rec.vpip_count as i64,
+            rec.pfr_count as i64,
+            rec.three_bet_opps as i64,
+            rec.three_bet_count as i64,
+            rec.saw_flop_count as i64,
+            rec.wtsd_count as i64,
+            rec.wwsf_count as i64,
+            rec.won_sd_count as i64,
+            rec.net_bb_sum,
+            rec.ev_bb_sum,
+        ],
+    )
+    .unwrap();
+}
+
 fn make_coinpoker_outside_splash_hand(
     room_hand_id: &str,
     s1_cards: &str,
     s2_cards: &str,
+    s3_cards: &str,
+    splash_dropped_override: i64,
+    splash_fee_override: i64,
     raw_text: String,
 ) -> CanonicalHand {
     let u = UNIT_SCALE;
@@ -3080,7 +3146,9 @@ fn make_coinpoker_outside_splash_hand(
         .map(|s| Card::parse(s).unwrap())
         .collect();
     boards.set_board(0, &bc);
-    // Visible ActionKind::SplashDrop $20 event while pot starts at 0 and splash is paid outside collected (`splash_dropped_units == 0`).
+    // Two-layer $300 main / $200 side pot ($500 gross), $5.00 rake, $0.20 splash fee,
+    // plus visible $20.00 ActionKind::SplashDrop outside collected (`splash_dropped_units == 0`).
+    // Exact net layers: main $296.88 (2_968_800), side $197.92 (1_979_200), total $494.80 (`UNIT_SCALE = 10_000` per $1).
     let raw = RawParsedHand {
         room: Room::CoinPoker,
         room_hand_id: room_hand_id.to_string(),
@@ -3090,7 +3158,7 @@ fn make_coinpoker_outside_splash_hand(
         format: GameFormat::Cash,
         currency: Currency::Usdt,
         table_max: 6,
-        button_seat: 1,
+        button_seat: 3,
         timestamp_utc: 1_765_300_101,
         sb_units: u,
         bb_units: bb,
@@ -3102,11 +3170,11 @@ fn make_coinpoker_outside_splash_hand(
         buyin_known: false,
         tournament_level: 0,
         rake_units: 5 * u,
-        splash_fee_units: 0,
-        splash_dropped_units: 0,
+        splash_fee_units: splash_fee_override,
+        splash_dropped_units: splash_dropped_override,
         jackpot_units: 0,
         cashout_fee_units: 0,
-        total_pot_reported: Some(200 * u),
+        total_pot_reported: Some(500 * u),
         is_rit: false,
         is_two_boards: false,
         is_bomb_pot: false,
@@ -3114,7 +3182,7 @@ fn make_coinpoker_outside_splash_hand(
         seats: vec![
             RawSeat {
                 seat_no: 1,
-                player_name: "OutSpA".to_string(),
+                player_name: "OutSpShort".to_string(),
                 starting_stack: 100 * u,
                 bounty: 0,
                 hole_cards: HoleCards::parse_tokens(s1_cards),
@@ -3125,8 +3193,8 @@ fn make_coinpoker_outside_splash_hand(
             },
             RawSeat {
                 seat_no: 2,
-                player_name: "OutSpB".to_string(),
-                starting_stack: 100 * u,
+                player_name: "OutSpDeepA".to_string(),
+                starting_stack: 200 * u,
                 bounty: 0,
                 hole_cards: HoleCards::parse_tokens(s2_cards),
                 is_hero: false,
@@ -3134,14 +3202,29 @@ fn make_coinpoker_outside_splash_hand(
                 showed_hand: !s2_cards.is_empty(),
                 mucked_hand: false,
             },
+            RawSeat {
+                seat_no: 3,
+                player_name: "OutSpDeepB".to_string(),
+                starting_stack: 200 * u,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens(s3_cards),
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: !s3_cards.is_empty(),
+                mucked_hand: false,
+            },
         ],
         events: vec![
             RawEvent::simple(0, Street::Preflop, ActionKind::SplashDrop, 20 * u),
             RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, u),
             RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Raise, 100 * u),
             RawEvent::simple(1, Street::Preflop, ActionKind::AllIn, 99 * u),
             RawEvent::simple(2, Street::Preflop, ActionKind::Call, 98 * u),
-            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 195 * u),
+            RawEvent::simple(2, Street::Flop, ActionKind::AllIn, 100 * u),
+            RawEvent::simple(3, Street::Flop, ActionKind::Call, 100 * u),
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 2_968_800),
+            RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 1_979_200),
         ],
         boards,
         raw_text,
@@ -3184,8 +3267,8 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
         let _ = &mut h_prop;
 
         let db_p = tmp.0.join("decl.pddb");
-        let pre_rev_short;
-        let short_pid;
+        let decl_names = ["DeclDead", "DeclDeepA", "DeclShort", "DeclDeepB"];
+        let mut pre_rev_rows: Vec<(u64, PlayerSummaryRecord)> = Vec::new();
         {
             let mut db = Database::open_or_create(&db_p).unwrap();
             db.ingest_hands_with_options(
@@ -3195,8 +3278,11 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
                 opts,
             )
             .unwrap();
-            short_pid = db.resolve_player_id(Room::PokerStars, "DeclShort").unwrap().unwrap();
-            pre_rev_short = db.get_player_summary(short_pid).unwrap().unwrap();
+            for name in decl_names {
+                let pid = db.resolve_player_id(Room::PokerStars, name).unwrap().unwrap();
+                let rec = db.get_player_summary(pid).unwrap().unwrap();
+                pre_rev_rows.push((pid, rec));
+            }
             if !store_raw {
                 let seg1 = first_seg_dir(&db_p);
                 assert!(seg1.join("accounting_ext.bin").is_file(), "rawless declared_net_layers must write v2 accounting_ext.bin");
@@ -3213,7 +3299,7 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
             assert_eq!(db.get_hand_by_uid(1).unwrap().unwrap().players[2].ev_net_units, exp_short_ev);
 
             // Second upload + rollback + compaction
-            let mut extra = prep_hand("882042", "Ah Ad", "Kc Ks", "Qc Qd");
+            let mut extra = prep_hand("882042", "Kc Ks", "Ah Ad", "Qc Qd");
             extra.hand_rec.dedup_key = 882_042;
             let u3 = db.ingest_hands_with_options("u3.txt", vec![extra], vec![], opts).unwrap();
             assert!(db.rollback_upload(u3.upload_id).unwrap());
@@ -3221,7 +3307,7 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
             assert_eq!(db.get_hand_by_uid(1).unwrap().unwrap().players[2].ev_net_units, exp_short_ev);
         }
 
-        // Backfill after compaction preserves exact 392/298 EV & SQLite parity!
+        // Backfill after compaction preserves exact 392/298 EV & FULL 12-field SQLite parity across ALL 4 players!
         let _ = fs::remove_file(db_p.join("ev_overlay.log"));
         let mut mf: serde_json::Value =
             serde_json::from_slice(&fs::read(db_p.join("manifest.json")).unwrap()).unwrap();
@@ -3233,18 +3319,19 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
         {
             let conn = rusqlite::Connection::open(db_p.join("meta.sqlite")).unwrap();
             let _ = conn.execute("DELETE FROM db_settings WHERE key = 'ev_overlay_committed_for_gen'", []);
-            conn.execute(
-                "UPDATE player_summary SET net_bb_sum = ?2, ev_bb_sum = ?3 WHERE player_id = ?1",
-                rusqlite::params![short_pid as i64, pre_rev_short.net_bb_sum, pre_rev_short.ev_bb_sum],
-            )
-            .unwrap();
+            for (pid, rec) in &pre_rev_rows {
+                restore_player_summary_row(&conn, *pid, rec);
+            }
         }
         let db_bf = Database::open_or_create(&db_p).unwrap();
         assert_eq!(db_bf.get_hand_by_uid(1).unwrap().unwrap().players[2].ev_net_units, exp_short_ev);
-        let dir_short = db_dir.resolve_player_id(Room::PokerStars, "DeclShort").unwrap().unwrap();
-        let d_sum = db_dir.get_player_summary(dir_short).unwrap().unwrap();
-        let bf_sum = db_bf.get_player_summary(short_pid).unwrap().unwrap();
-        assert!((d_sum.ev_bb_sum - bf_sum.ev_bb_sum).abs() < 1e-4);
+        for name in decl_names {
+            let d_pid = db_dir.resolve_player_id(Room::PokerStars, name).unwrap().unwrap();
+            let bf_pid = db_bf.resolve_player_id(Room::PokerStars, name).unwrap().unwrap();
+            let d_sum = db_dir.get_player_summary(d_pid).unwrap().unwrap();
+            let bf_sum = db_bf.get_player_summary(bf_pid).unwrap().unwrap();
+            assert_summary_record_eq(&d_sum, &bf_sum, name);
+        }
         drop(db_bf);
 
         if !store_raw {
@@ -3343,25 +3430,77 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
         assert_eq!(db.get_db_setting("player_summary_dirty").unwrap().as_deref(), Some("1"));
     }
 
-    // 4. R7-P1-07: CoinPoker outside-collected SplashDrop preserves `splash_dropped_units == 0` rawless.
+    // 4. R8-P2-01 + R8-P2-02: Two-layer $300/$200 CoinPoker outside-collected SplashDrop preserves
+    //    `splash_dropped_units == 0` rawless across reveal & full-player summary restoration backfill.
     {
         let tmp = TempDir::new("r8_p107_coin_outside");
-        let noraw = pd_storage::IngestOptions { store_raw_text: false };
+        let noraw = IngestOptions { store_raw_text: false };
         let mut db_dir = Database::open_or_create(&tmp.0.join("dir.pddb")).unwrap();
-        let d_h = make_coinpoker_outside_splash_hand("882071", "Ah Ad", "Kh Kd", String::new());
+        let d_h = make_coinpoker_outside_splash_hand(
+            "882071",
+            "Ah Ad",
+            "Kh Kd",
+            "Qh Qd",
+            0,
+            2_000,
+            String::new(),
+        );
+        // Buggy accounted-splash reconstruction (treating visible $20 drop as pot-accounted)
+        // shifts EV between the $300 main and $200 side layers and must strictly differ!
+        let buggy_ctrl = make_coinpoker_outside_splash_hand(
+            "882072",
+            "Ah Ad",
+            "Kh Kd",
+            "Qh Qd",
+            20 * UNIT_SCALE,
+            20 * UNIT_SCALE + 2_000,
+            String::new(),
+        );
+        assert_ne!(
+            d_h.players[0].rec.ev_net_units, buggy_ctrl.players[0].rec.ev_net_units,
+            "two-layer $300/$200 fixture must distinguish outside vs accounted $20 splash on main pot"
+        );
+        assert_ne!(
+            d_h.players[2].rec.ev_net_units, buggy_ctrl.players[2].rec.ev_net_units,
+            "two-layer $300/$200 fixture must distinguish outside vs accounted $20 splash on side pot"
+        );
         db_dir.ingest_hands_with_options("d.txt", vec![d_h], vec![], noraw).unwrap();
         let exp = db_dir.get_hand_by_uid(1).unwrap().unwrap();
 
+        let sp_names = ["OutSpShort", "OutSpDeepA", "OutSpDeepB"];
+        let mut pre_rev_sp: Vec<(u64, PlayerSummaryRecord)> = Vec::new();
         let db_p = tmp.0.join("ov.pddb");
         {
             let mut db = Database::open_or_create(&db_p).unwrap();
-            let hid = make_coinpoker_outside_splash_hand("882071", "Ah Ad", "", String::new());
-            let rev = make_coinpoker_outside_splash_hand("882071", "Ah Ad", "Kh Kd", String::new());
+            let hid = make_coinpoker_outside_splash_hand(
+                "882071",
+                "Ah Ad",
+                "",
+                "",
+                0,
+                2_000,
+                String::new(),
+            );
+            let rev = make_coinpoker_outside_splash_hand(
+                "882071",
+                "Ah Ad",
+                "Kh Kd",
+                "Qh Qd",
+                0,
+                2_000,
+                String::new(),
+            );
             db.ingest_hands_with_options("u1.txt", vec![hid], vec![], noraw).unwrap();
+            for name in sp_names {
+                let pid = db.resolve_player_id(Room::CoinPoker, name).unwrap().unwrap();
+                let rec = db.get_player_summary(pid).unwrap().unwrap();
+                pre_rev_sp.push((pid, rec));
+            }
             db.ingest_hands_with_options("u2.txt", vec![rev], vec![], noraw).unwrap();
             let got = db.get_hand_by_uid(1).unwrap().unwrap();
-            assert_eq!(got.players[0].ev_net_units, exp.players[0].ev_net_units);
-            assert_eq!(got.players[1].ev_net_units, exp.players[1].ev_net_units);
+            for i in 0..3 {
+                assert_eq!(got.players[i].ev_net_units, exp.players[i].ev_net_units);
+            }
         }
         let _ = fs::remove_file(db_p.join("ev_overlay.log"));
         let mut mf: serde_json::Value =
@@ -3374,10 +3513,22 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
         {
             let conn = rusqlite::Connection::open(db_p.join("meta.sqlite")).unwrap();
             let _ = conn.execute("DELETE FROM db_settings WHERE key = 'ev_overlay_committed_for_gen'", []);
+            for (pid, rec) in &pre_rev_sp {
+                restore_player_summary_row(&conn, *pid, rec);
+            }
         }
         let db_bf = Database::open_or_create(&db_p).unwrap();
         let got_bf = db_bf.get_hand_by_uid(1).unwrap().unwrap();
-        assert_eq!(got_bf.players[0].ev_net_units, exp.players[0].ev_net_units);
+        for i in 0..3 {
+            assert_eq!(got_bf.players[i].ev_net_units, exp.players[i].ev_net_units);
+        }
+        for name in sp_names {
+            let d_pid = db_dir.resolve_player_id(Room::CoinPoker, name).unwrap().unwrap();
+            let bf_pid = db_bf.resolve_player_id(Room::CoinPoker, name).unwrap().unwrap();
+            let d_sum = db_dir.get_player_summary(d_pid).unwrap().unwrap();
+            let bf_sum = db_bf.get_player_summary(bf_pid).unwrap().unwrap();
+            assert_summary_record_eq(&d_sum, &bf_sum, name);
+        }
     }
 
     // 5. R7-P1-08: Duplicate card reveal with altered splash breakdown uses committed hand accounting, not incoming hand!
@@ -3571,7 +3722,7 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
             // `lookup_hand_uids_by_dedup_keys` and `get_hand_by_dedup_key` find surviving `882201`
             // and omit tombstoned `882202`!
             let keys: std::collections::HashSet<u64> = [882_201u64, 882_202u64].into_iter().collect();
-            let got_during = db.lookup_hand_uids_by_dedup_keys(&keys);
+            let got_during = db.lookup_hand_uids_by_dedup_keys(&keys).unwrap();
             assert!(got_during.contains_key(&882_201), "R7-P2-03 pending lookup must find live key 882201");
             assert!(!got_during.contains_key(&882_202), "R7-P2-03 pending lookup must omit tombstoned key 882202");
             assert!(db.get_hand_by_dedup_key(882_201).unwrap().is_some());
@@ -3612,7 +3763,7 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
                     Some(db_healed.manifest_generation().to_string()).as_deref()
                 );
             }
-            let got_after = db_healed.lookup_hand_uids_by_dedup_keys(&keys);
+            let got_after = db_healed.lookup_hand_uids_by_dedup_keys(&keys).unwrap();
             assert!(got_after.contains_key(&882_201));
             assert!(!got_after.contains_key(&882_202));
             assert!(db_healed.get_hand_by_dedup_key(882_201).unwrap().is_some());
@@ -3655,14 +3806,46 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
         let q_jsonl_path = db_p.join("quarantine").join(format!("upload_{uid2:06}.jsonl"));
         let full_q_jsonl = fs::read(&q_jsonl_path).unwrap();
 
-        // Both RO open AND lightweight summary MUST fail closed until RW recovery completes!
+        // RO open, lightweight summary, AND inactive extraction MUST all fail closed until RW recovery completes!
         assert!(matches!(Database::open_read_only(&db_p), Err(StorageError::Corrupt { .. })));
         assert!(matches!(Database::read_lightweight_summary(&db_p), Err(StorageError::Corrupt { .. })));
+        assert!(matches!(
+            Database::extract_hands_from_inactive_db(&db_p, &[1, 2]),
+            Err(StorageError::Corrupt { .. })
+        ));
 
         // Truncated quarantine JSONL must fail closed on RW open!
         assert!(full_q_jsonl.len() > 10);
         fs::write(&q_jsonl_path, &full_q_jsonl[..full_q_jsonl.len() - 10]).unwrap();
         assert!(matches!(Database::open_or_create(&db_p), Err(StorageError::Corrupt { .. })));
+
+        // R8-P2-06a: Same-length valid JSON replacement slice with altered content fails slice-hash verification.
+        let mut alt_slice = full_q_jsonl.clone();
+        let orig_txt = String::from_utf8(alt_slice.clone()).unwrap();
+        let swapped = orig_txt.replacen("broken A", "tamper X", 1);
+        assert_eq!(swapped.len(), full_q_jsonl.len());
+        fs::write(&q_jsonl_path, swapped.as_bytes()).unwrap();
+        assert!(matches!(Database::open_or_create(&db_p), Err(StorageError::Corrupt { .. })));
+        alt_slice.clear();
+        let _ = alt_slice;
+
+        // R8-P2-06b: Even without `quarantine_jsonl_slice_hash` (e.g. legacy snapshot), mismatched `upload_id`
+        // or `source_path` inside the JSONL slice must fail with Corrupt.
+        let wrong_uid_txt = orig_txt.replacen(&format!("\"upload_id\":{uid2}"), "\"upload_id\":9", 1);
+        let mut mf_no_qhash: serde_json::Value = serde_json::from_slice(&crashed_mf_bytes).unwrap();
+        if let Some(puc) = mf_no_qhash.get_mut("pending_upload_commit").and_then(|v| v.as_object_mut()) {
+            puc.remove("quarantine_jsonl_slice_hash");
+        }
+        fs::write(db_p.join("manifest.json"), serde_json::to_vec_pretty(&mf_no_qhash).unwrap()).unwrap();
+        fs::write(&q_jsonl_path, wrong_uid_txt.as_bytes()).unwrap();
+        assert!(matches!(Database::open_or_create(&db_p), Err(StorageError::Corrupt { .. })));
+
+        let wrong_src_txt = orig_txt.replacen("u2_crash.txt", "evil_src.txt", 1);
+        fs::write(&q_jsonl_path, wrong_src_txt.as_bytes()).unwrap();
+        assert!(matches!(Database::open_or_create(&db_p), Err(StorageError::Corrupt { .. })));
+
+        // Restore genuine manifest & quarantine JSONL before clean RW recovery!
+        fs::write(db_p.join("manifest.json"), &crashed_mf_bytes).unwrap();
         fs::write(&q_jsonl_path, &full_q_jsonl).unwrap();
 
         // RW open reconciles upload totals + quarantine_log idempotently & clears `pending_upload_commit`.
@@ -3675,8 +3858,10 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
         assert_eq!(db_rec.list_quarantine(Some(uid2), 10, 0).unwrap().len(), 2);
         drop(db_rec);
 
-        // Now RO open & lightweight summary both succeed cleanly with exact counts!
+        // Now RO open, lightweight summary, AND inactive extraction all succeed cleanly with exact counts!
         assert_eq!(Database::read_lightweight_summary(&db_p).unwrap().stats.quarantined_hands, 2);
+        let ext = Database::extract_hands_from_inactive_db(&db_p, &[1, 2]).unwrap();
+        assert_eq!(ext.len(), 2);
         let db_ro = Database::open_read_only(&db_p).unwrap();
         assert_eq!(db_ro.get_upload(uid2).unwrap().unwrap().hands_inserted, 1);
         drop(db_ro);
@@ -3686,4 +3871,1589 @@ fn r8_p1_04_to_12_and_p2_02_03_full_coverage() {
         let db_idem = Database::open_or_create(&db_p).unwrap();
         assert_eq!(db_idem.count_quarantine().unwrap(), 2, "R7-P1-12 idempotent replay must not duplicate quarantine_log");
     }
+}
+
+fn make_15max_seats_hand(
+    room_hand_id: &str,
+    s14_cards: &str,
+    s15_cards: &str,
+    raw_text: String,
+) -> CanonicalHand {
+    let bb = UNIT_SCALE;
+    let mut boards = BoardSet::EMPTY;
+    let bc: Vec<Card> = ["As", "7d", "2c", "Ks", "9h"]
+        .into_iter()
+        .map(|s| Card::parse(s).unwrap())
+        .collect();
+    boards.set_board(0, &bc);
+    let raw = RawParsedHand {
+        room: Room::PokerStars,
+        room_hand_id: room_hand_id.to_string(),
+        tournament_id: None,
+        table_name: "Table15Max".to_string(),
+        game_type: GameType::Nlh,
+        format: GameFormat::Cash,
+        currency: Currency::Usd,
+        table_max: 15,
+        button_seat: 14,
+        timestamp_utc: 1_765_400_100,
+        sb_units: bb / 2,
+        bb_units: bb,
+        ante_units: 0,
+        straddle_units: 0,
+        buyin_cents: 0,
+        bounty_pool_cents: 0,
+        buyin_currency: Currency::Usd,
+        buyin_known: false,
+        tournament_level: 0,
+        rake_units: 0,
+        splash_fee_units: 0,
+        splash_dropped_units: 0,
+        jackpot_units: 0,
+        cashout_fee_units: 0,
+        total_pot_reported: Some(40 * bb),
+        is_rit: false,
+        is_two_boards: false,
+        is_bomb_pot: false,
+        fixed_short_bb: false,
+        seats: vec![
+            RawSeat {
+                seat_no: 14,
+                player_name: "Seat14P".to_string(),
+                starting_stack: 20 * bb,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens(s14_cards),
+                is_hero: true,
+                is_sitting_out: false,
+                showed_hand: !s14_cards.is_empty(),
+                mucked_hand: false,
+            },
+            RawSeat {
+                seat_no: 15,
+                player_name: "Seat15P".to_string(),
+                starting_stack: 20 * bb,
+                bounty: 0,
+                hole_cards: HoleCards::parse_tokens(s15_cards),
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: !s15_cards.is_empty(),
+                mucked_hand: false,
+            },
+        ],
+        events: vec![
+            RawEvent::simple(14, Street::Preflop, ActionKind::PostSb, bb / 2),
+            RawEvent::simple(15, Street::Preflop, ActionKind::PostBb, bb),
+            RawEvent::simple(14, Street::Preflop, ActionKind::Call, bb / 2),
+            RawEvent::simple(15, Street::Preflop, ActionKind::Check, 0),
+            RawEvent::simple(15, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(14, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(15, Street::Turn, ActionKind::Bet, 19 * bb),
+            RawEvent::simple(14, Street::Turn, ActionKind::Call, 19 * bb),
+            RawEvent::simple(14, Street::Showdown, ActionKind::Collect, 40 * bb),
+        ],
+        boards,
+        raw_text,
+    };
+    let mut ch = canonicalize_and_verify(raw, 1, 1).unwrap();
+    enrich_hand(&mut ch);
+    let _ = pd_equity::compute_allin_ev_in_place(&mut ch);
+    ch
+}
+
+#[test]
+fn r8_domain2_storage_and_recovery_regressions() {
+    // 1. R8-P1-09: Collision-free seat exposure masks for seats >= 14 (`14` vs `15` must never alias).
+    {
+        assert_ne!(seat_exposed_bit(14), seat_exposed_bit(15));
+        let h_s14_only = make_15max_seats_hand("891001", "Ah Ad", "", "s14\n".into());
+        let h_s15_rev = make_15max_seats_hand("891001", "", "Kh Kd", "s15\n".into());
+        let dkey = h_s14_only.hand_rec.dedup_key;
+
+        // 1a. Active streaming upload keeps collision-free u64 masks loaded in RAM before finish unloads them:
+        //     seat 14 exposed skips repeat seat-14 input while STILL allowing seat-15 reveal merge.
+        let tmp_ram = TempDir::new("r8_p1_09_seats14_15_ram");
+        let db_ram_p = tmp_ram.0.join("seats15_ram.pddb");
+        let mut db_ram = Database::open_or_create(&db_ram_p).unwrap();
+        let uid_ram = db_ram
+            .begin_streaming_upload("s14_ram.txt", IngestOptions::default())
+            .unwrap();
+        let c1 = db_ram
+            .append_upload_chunk(uid_ram, vec![h_s14_only.clone()], vec![])
+            .unwrap();
+        assert_eq!(c1.hands_inserted, 1);
+
+        let pre1 = db_ram.prepare_dedup_prefilter().unwrap();
+        assert!(
+            pre1.can_fast_skip_duplicate(dkey, seat_exposed_bit(14)),
+            "R8-P1-09 active RAM u64 mask must recognize seat 14 as exposed"
+        );
+        assert!(
+            !pre1.can_fast_skip_duplicate(dkey, seat_exposed_bit(15)),
+            "R8-P1-09 seat 14 exposed must NOT cause seat 15 reveal to fast-skip"
+        );
+        drop(pre1);
+
+        let c2 = db_ram
+            .append_upload_chunk(uid_ram, vec![h_s15_rev.clone()], vec![])
+            .unwrap();
+        assert_eq!(c2.hands_deduped, 1);
+        assert_eq!(c2.cards_merged, 1, "R8-P1-09 seat 15 cards must merge via overlay");
+
+        let pre2 = db_ram.prepare_dedup_prefilter().unwrap();
+        assert!(pre2.can_fast_skip_duplicate(dkey, seat_exposed_bit(14) | seat_exposed_bit(15)));
+        drop(pre2);
+        db_ram.finish_streaming_upload(uid_ram).unwrap();
+        let stored_ram = db_ram.get_hand_by_uid(1).unwrap().unwrap();
+        assert_eq!(
+            stored_ram.players.iter().find(|p| p.seat_no == 15).unwrap().hole_len,
+            2
+        );
+        drop(db_ram);
+
+        // 1b. After `ingest_hands` unloads RAM dedup (persisting 0x8000 for seats >= 14 in 2-byte disk masks)
+        //     and after reopen, prefilter conservatively refuses fast-skip so per-seat check still merges seat 15 cleanly.
+        let tmp = TempDir::new("r8_p1_09_seats14_15_disk");
+        let db_p = tmp.0.join("seats15.pddb");
+        let mut db = Database::open_or_create(&db_p).unwrap();
+        let u1 = db.ingest_hands("s14.txt", vec![h_s14_only], vec![]).unwrap();
+        assert_eq!(u1.hands_inserted, 1);
+
+        let pre_disk = db.prepare_dedup_prefilter().unwrap();
+        assert!(!pre_disk.can_fast_skip_duplicate(dkey, seat_exposed_bit(15)));
+        drop(pre_disk);
+
+        let u2 = db
+            .ingest_hands("s15.txt", vec![h_s15_rev.clone()], vec![])
+            .unwrap();
+        assert_eq!(u2.hands_deduped, 1);
+        assert_eq!(u2.cards_merged, 1);
+        let stored = db.get_hand_by_uid(1).unwrap().unwrap();
+        assert_eq!(stored.players.iter().find(|p| p.seat_no == 15).unwrap().hole_len, 2);
+        drop(db);
+
+        let mut db_re = Database::open_or_create(&db_p).unwrap();
+        let pre3 = db_re.prepare_dedup_prefilter().unwrap();
+        assert!(!pre3.can_fast_skip_duplicate(dkey, seat_exposed_bit(15)));
+        drop(pre3);
+        let u3 = db_re.ingest_hands("s15_again.txt", vec![h_s15_rev], vec![]).unwrap();
+        assert_eq!(u3.cards_merged, 0);
+        assert_eq!(db_re.get_hand_by_uid(1).unwrap().unwrap().players[1].hole_len, 2);
+    }
+
+    // 2. R8-P1-10: Exact Astra counterexample — unrelated pending Upload A MUST NOT hide a missing
+    //    SQLite summary row for preexisting Hand X revealed by Upload B.
+    {
+        let tmp = TempDir::new("r8_p1_10_astra");
+        let db_p = tmp.0.join("p1_10.pddb");
+        let h_x = make_turn_allin_hand("891010", "Hero10", "Ah Ad", "Vil10", "", "x\n".into());
+        let h_x_rev = make_turn_allin_hand("891010", "Hero10", "Ah Ad", "Vil10", "Kh Kd", "xr\n".into());
+        let mut h_spacer = make_turn_allin_hand("891011", "Spacer10A", "5c 5d", "Spacer10B", "4c 4d", "sp\n".into());
+        h_spacer.hand_rec.dedup_key = 891_011;
+        let mut h_y = make_turn_allin_hand("891012", "Hero10", "Ah Ad", "Vil10", "", "y\n".into());
+        h_y.hand_rec.dedup_key = 891_012;
+
+        let hero_pid;
+        {
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            db.ingest_hands("u1_x.txt", vec![h_x], vec![]).unwrap();
+            hero_pid = db.resolve_player_id(Room::PokerStars, "Hero10").unwrap().unwrap();
+        }
+        // Delete Hero10's SQLite summary row while X remains committed on disk!
+        {
+            let conn = rusqlite::Connection::open(db_p.join("meta.sqlite")).unwrap();
+            conn.execute("DELETE FROM player_summary WHERE player_id = ?1", [hero_pid as i64])
+                .unwrap();
+        }
+        {
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            let u_a = db.begin_streaming_upload("ua.txt", IngestOptions::default()).unwrap();
+            // Chunk 1 of A flushes (Spacer only).
+            db.append_upload_chunk(u_a, vec![h_spacer], vec![]).unwrap();
+            // Chunk 2 of A stays buffered in RAM (`Hero10` has 1 unflushed hand Y: +20 bb).
+            db.append_upload_chunk(u_a, vec![h_y], vec![]).unwrap();
+
+            // Upload B reveals pre-existing Hand X in chunk 1 (flushes immediately)!
+            let u_b = db.begin_streaming_upload("ub.txt", IngestOptions::default()).unwrap();
+            db.append_upload_chunk(u_b, vec![h_x_rev], vec![]).unwrap();
+
+            assert!(
+                db.is_summary_dirty(),
+                "R8-P1-10 missing SQLite row for Hand X must NOT be masked by Upload A's Hand Y"
+            );
+            assert_eq!(
+                db.get_db_setting("player_summary_dirty").unwrap().as_deref(),
+                Some("1"),
+                "R8-P1-10 must persist player_summary_dirty=1 immediately even with Upload A active"
+            );
+
+            db.finish_streaming_upload(u_b).unwrap();
+            db.finish_streaming_upload(u_a).unwrap();
+            assert!(
+                db.is_summary_dirty(),
+                "finishing B then A must keep summary_dirty=true until full rebuild"
+            );
+        }
+        // Reopen RO still reports dirty; reopen RW rebuilds Hero10 to exact 2 hands / 40.0 net / 39.0909 EV!
+        assert!(Database::open_read_only(&db_p).unwrap().is_summary_dirty());
+        let db_healed = Database::open_or_create(&db_p).unwrap();
+        assert!(!db_healed.is_summary_dirty());
+        let rec = db_healed.get_player_summary(hero_pid).unwrap().unwrap();
+        assert_eq!(rec.hands, 2);
+        assert!((rec.net_bb_sum - 40.0).abs() < 1e-6, "got {}", rec.net_bb_sum);
+        assert!((rec.ev_bb_sum - 39.0909).abs() < 0.002, "got {}", rec.ev_bb_sum);
+    }
+
+    // 3. R8-P1-11: Deleting required staged `accounting_ext.bin` between writer finish and manifest
+    //    publication must fail with `Corrupt` in BOTH ingest (`commit_prepared_chunk`) and `commit_compaction`.
+    {
+        let tmp = TempDir::new("r8_p1_11_missing_staged_ext");
+        let noraw = IngestOptions { store_raw_text: false };
+
+        // 3a. Missing staged `accounting_ext.bin` during `commit_prepared_chunk` (rawless declared net):
+        let db_ing_p = tmp.0.join("ing.pddb");
+        let mut db_i = Database::open_or_create(&db_ing_p).unwrap();
+        let uid = db_i.begin_streaming_upload("decl_noraw.txt", noraw).unwrap();
+        let h_decl = make_declared_net_4way_hand(
+            "891020",
+            "Kh Kd",
+            "As Ac",
+            "Qh Qd",
+            "*** SUMMARY ***\nTotal pot $700.00 | Main pot $392.00 | Side pot $298.00 | Rake $10.00\n"
+                .into(),
+        );
+        let mut h_decl_nr = h_decl.clone();
+        h_decl_nr.raw_text.clear();
+        let prep = db_i.prepare_upload_chunk(uid, vec![h_decl_nr], vec![]).unwrap();
+        let built = prep.build_segment().unwrap();
+        let mf_before = fs::read(db_ing_p.join("manifest.json")).unwrap();
+        let staged_seg = first_seg_dir(&db_ing_p);
+        assert!(staged_seg.join("accounting_ext.bin").is_file());
+        fs::remove_file(staged_seg.join("accounting_ext.bin")).unwrap();
+        let err = db_i.commit_prepared_chunk(built);
+        assert!(
+            matches!(err, Err(StorageError::Corrupt { .. })),
+            "missing staged accounting_ext.bin must fail Corrupt, got {err:?}"
+        );
+        assert_eq!(mf_before, fs::read(db_ing_p.join("manifest.json")).unwrap());
+        let _ = db_i.cancel_streaming_upload(uid, false);
+
+        // 3b. Missing staged `accounting_ext.bin` during `commit_compaction`:
+        let db_cmp_p = tmp.0.join("cmp.pddb");
+        let mut db_c = Database::open_or_create(&db_cmp_p).unwrap();
+        let mut h_decl_nr2 = h_decl;
+        h_decl_nr2.raw_text.clear();
+        h_decl_nr2.hand_rec.dedup_key = 891_021;
+        db_c.ingest_hands_with_options("seed.txt", vec![h_decl_nr2], vec![], noraw).unwrap();
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut plan = db_c.begin_compaction_plan().unwrap();
+        let mut batch = CompactionBatch::new(&plan);
+        let mut noop = |_p: CompactionProgress| {};
+        for seg_id in plan.old_seg_ids.clone() {
+            let mut li = 0usize;
+            loop {
+                match db_c
+                    .compact_plan_segment(&mut plan, &mut batch, seg_id, &mut li, &cancel, &mut noop)
+                    .unwrap()
+                {
+                    CompactSegmentStep::SegmentDone => break,
+                    CompactSegmentStep::NeedFlush(ready) => batch.finish_ready_writer(ready).unwrap(),
+                }
+            }
+        }
+        if let Some(final_w) = batch.take_final_writer() {
+            batch.finish_ready_writer(final_w).unwrap();
+        }
+        let staged_cmp_seg = db_cmp_p
+            .join("segments")
+            .join(pd_storage::segment_dir_name(batch.new_seg_ids[0]));
+        assert!(staged_cmp_seg.join("accounting_ext.bin").is_file());
+        let mf_cmp_before = fs::read(db_cmp_p.join("manifest.json")).unwrap();
+        fs::remove_file(staged_cmp_seg.join("accounting_ext.bin")).unwrap();
+        let cmp_err = db_c.commit_compaction(&plan, batch);
+        assert!(
+            matches!(cmp_err, Err(StorageError::Corrupt { .. })),
+            "missing compacted staged accounting_ext.bin must fail Corrupt, got {cmp_err:?}"
+        );
+        assert_eq!(mf_cmp_before, fs::read(db_cmp_p.join("manifest.json")).unwrap());
+    }
+
+    // 4. R8-P1-12: Removing a compaction `.tmp` replacement while the obsolete live log still has
+    //    `>= new committed count` records must fail closed on BOTH `recover_pending_compaction()` and
+    //    `Database::open_or_create()`, without truncating the live log or clearing `compaction_dedup_pending`.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ_ONLY: u32 = 1;
+
+        for missing_name in ["card_overlay.log.tmp", "ev_overlay.log.tmp", "dedup.idx.tmp"] {
+            let tmp = TempDir::new(&format!("r8_p1_12_{}", missing_name.replace('.', "_")));
+            let db_p = tmp.0.join("p112_cmp.pddb");
+            let h1 = make_turn_allin_hand("891031", "Hero12", "Ah Ad", "Vil12", "", "h1\n".into());
+            let mut h2 = make_turn_allin_hand("891032", "Hero12", "Ah Ad", "Vil12", "", "h2\n".into());
+            h2.hand_rec.dedup_key = 891_032;
+            let mut h2_rev = make_turn_allin_hand("891032", "Hero12", "Ah Ad", "Vil12", "Kh Kd", "h2r\n".into());
+            h2_rev.hand_rec.dedup_key = 891_032;
+            let h1_rev = make_turn_allin_hand("891031", "Hero12", "Ah Ad", "Vil12", "Kh Kd", "h1r\n".into());
+
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            db.ingest_hands("u1.txt", vec![h1, h2], vec![]).unwrap();
+            // Upload 2 (A, tombstoned) adds 1 card + 1 EV overlay before upload 3 (B, live) adds 1 card + 1 EV overlay.
+            // Obsolete live logs therefore hold [A (tombstoned), B (live)] (2 records) while compacted `.tmp` holds [B] (1 record)!
+            let u2 = db.ingest_hands("u2_ovA.txt", vec![h2_rev], vec![]).unwrap();
+            db.ingest_hands("u3_ovB.txt", vec![h1_rev], vec![]).unwrap();
+            assert!(db.rollback_upload(u2.upload_id).unwrap());
+
+            let lock_f = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ_ONLY)
+                .open(db_p.join("dedup.idx"))
+                .unwrap();
+            assert!(db.compact_segments().is_err());
+            drop(lock_f);
+            assert!(db.has_compaction_dedup_pending());
+
+            let live_before = fs::read(db_p.join("card_overlay.log")).unwrap();
+            let ev_before = fs::read(db_p.join("ev_overlay.log")).unwrap();
+            let dedup_before = fs::read(db_p.join("dedup.idx")).unwrap();
+            fs::remove_file(db_p.join(missing_name)).unwrap();
+
+            assert!(
+                matches!(db.recover_pending_compaction(), Err(StorageError::Corrupt { .. })),
+                "missing {missing_name} must fail recover_pending_compaction() with Corrupt"
+            );
+            assert!(db.has_compaction_dedup_pending());
+            assert_eq!(fs::read(db_p.join("card_overlay.log")).unwrap(), live_before);
+            assert_eq!(fs::read(db_p.join("ev_overlay.log")).unwrap(), ev_before);
+            assert_eq!(fs::read(db_p.join("dedup.idx")).unwrap(), dedup_before);
+            drop(db);
+
+            assert!(
+                matches!(Database::open_or_create(&db_p), Err(StorageError::Corrupt { .. })),
+                "missing {missing_name} must fail reopen with Corrupt without promoting obsolete log"
+            );
+            assert_eq!(fs::read(db_p.join("card_overlay.log")).unwrap(), live_before);
+            assert_eq!(fs::read(db_p.join("ev_overlay.log")).unwrap(), ev_before);
+            assert_eq!(fs::read(db_p.join("dedup.idx")).unwrap(), dedup_before);
+        }
+    }
+
+    // 5. R8-P2-05: `read_lightweight_summary` must report `summary_dirty: true` on generation mismatch
+    //    matching `open_read_only` even when manifest/sqlite explicit dirty flags are false.
+    {
+        let tmp = TempDir::new("r8_p2_05_lw_gen");
+        let db_p = tmp.0.join("p2_05.pddb");
+        {
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            let h = make_simple_utf8_cash_hand("891050", "GenA", "GenB", "g1\n".into());
+            db.ingest_hands("u1.txt", vec![h], vec![]).unwrap();
+            assert!(!db.is_summary_dirty());
+        }
+        assert!(!Database::read_lightweight_summary(&db_p).unwrap().summary_dirty);
+
+        {
+            let mf: serde_json::Value =
+                serde_json::from_slice(&fs::read(db_p.join("manifest.json")).unwrap()).unwrap();
+            let mf_gen = mf["manifest_generation"].as_u64().unwrap();
+            assert!(mf_gen >= 1);
+            let conn = rusqlite::Connection::open(db_p.join("meta.sqlite")).unwrap();
+            conn.execute(
+                "UPDATE db_settings SET value = ?1 WHERE key = 'summary_manifest_generation'",
+                [mf_gen.saturating_sub(1).to_string()],
+            )
+            .unwrap();
+        }
+        assert!(
+            Database::read_lightweight_summary(&db_p).unwrap().summary_dirty,
+            "R8-P2-05 read_lightweight_summary must detect summary generation mismatch"
+        );
+        assert!(Database::open_read_only(&db_p).unwrap().is_summary_dirty());
+    }
+}
+
+#[test]
+fn r9_p1_11_two_upload_both_orders_and_too_many_players_overlay_roundtrip() {
+    let h_x = make_turn_allin_hand("991010", "Hero11", "Ah Ad", "Vil11", "", "x\n".into());
+    let h_x_rev = make_turn_allin_hand("991010", "Hero11", "Ah Ad", "Vil11", "Kh Kd", "xr\n".into());
+    let mut h_sp1 =
+        make_turn_allin_hand("991011", "Spacer11A", "5c 5d", "Spacer11B", "4c 4d", "sp1\n".into());
+    h_sp1.hand_rec.dedup_key = 991_011;
+    let mut h_sp2 =
+        make_turn_allin_hand("991012", "Spacer11C", "6c 6d", "Spacer11D", "3c 3d", "sp2\n".into());
+    h_sp2.hand_rec.dedup_key = 991_012;
+    let mut h_y = make_turn_allin_hand("991013", "Hero11", "Ah Ad", "Vil11", "", "y\n".into());
+    h_y.hand_rec.dedup_key = 991_013;
+
+    // 1) Missing SQLite row for Hero11 with deferred chunk 2 on BOTH uploads; test both finish orders.
+    for finish_a_first in [true, false] {
+        let tmp = TempDir::new(if finish_a_first {
+            "r9_p1_11_miss_afirst"
+        } else {
+            "r9_p1_11_miss_bfirst"
+        });
+        let db_p = tmp.0.join("p1_11.pddb");
+        let hero_pid;
+        {
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            db.ingest_hands("u1_x.txt", vec![h_x.clone()], vec![]).unwrap();
+            hero_pid = db.resolve_player_id(Room::PokerStars, "Hero11").unwrap().unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(db_p.join("meta.sqlite")).unwrap();
+            conn.execute("DELETE FROM player_summary WHERE player_id = ?1", [hero_pid as i64])
+                .unwrap();
+        }
+        {
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            let u_a = db.begin_streaming_upload("ua.txt", IngestOptions::default()).unwrap();
+            let u_b = db.begin_streaming_upload("ub.txt", IngestOptions::default()).unwrap();
+            db.append_upload_chunk(u_a, vec![h_sp1.clone()], vec![]).unwrap();
+            db.append_upload_chunk(u_b, vec![h_sp2.clone()], vec![]).unwrap();
+
+            // Chunk 2 of A stays deferred (`h_y`: +1 new hand for Hero11).
+            db.append_upload_chunk(u_a, vec![h_y.clone()], vec![]).unwrap();
+            // Chunk 2 of B stays deferred (`h_x_rev`: EV overlay targeting SQLite Hand X!).
+            db.append_upload_chunk(u_b, vec![h_x_rev.clone()], vec![]).unwrap();
+
+            assert!(
+                db.is_summary_dirty(),
+                "deferred EV overlay targeting missing SQLite row must latch dirty immediately"
+            );
+
+            if finish_a_first {
+                db.finish_streaming_upload(u_a).unwrap();
+                db.finish_streaming_upload(u_b).unwrap();
+            } else {
+                db.finish_streaming_upload(u_b).unwrap();
+                db.finish_streaming_upload(u_a).unwrap();
+            }
+            assert!(
+                db.is_summary_dirty(),
+                "summary_dirty must remain latched regardless of flush order (a_first={finish_a_first})"
+            );
+        }
+        let healed = Database::open_or_create(&db_p).unwrap();
+        assert!(!healed.is_summary_dirty());
+        let rec = healed.get_player_summary(hero_pid).unwrap().unwrap();
+        assert_eq!(rec.hands, 2);
+        assert!((rec.net_bb_sum - 40.0).abs() < 1e-6);
+        assert!((rec.ev_bb_sum - 39.0909).abs() < 0.002);
+    }
+
+    // 1b) Extra-flushed-hands race: SQLite row exists during deferred chunk 2, disappears BEFORE U_A
+    //     flushes +1 hand (`h_y`); U_B flushing afterward must see SQLite 1 < 2 required hands and latch dirty!
+    {
+        let tmp = TempDir::new("r9_p1_11_extra_flushed_race");
+        let db_p = tmp.0.join("p1_11_race.pddb");
+        let hero_pid;
+        {
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            db.ingest_hands("u1_x.txt", vec![h_x.clone()], vec![]).unwrap();
+            hero_pid = db.resolve_player_id(Room::PokerStars, "Hero11").unwrap().unwrap();
+        }
+        {
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            let u_a = db.begin_streaming_upload("ua.txt", IngestOptions::default()).unwrap();
+            let u_b = db.begin_streaming_upload("ub.txt", IngestOptions::default()).unwrap();
+            db.append_upload_chunk(u_a, vec![h_sp1.clone()], vec![]).unwrap();
+            db.append_upload_chunk(u_b, vec![h_sp2.clone()], vec![]).unwrap();
+            db.append_upload_chunk(u_a, vec![h_y.clone()], vec![]).unwrap();
+            db.append_upload_chunk(u_b, vec![h_x_rev.clone()], vec![]).unwrap();
+            assert!(
+                db.is_summary_dirty(),
+                "deferred streaming chunks keep manifest.summary_dirty until finish"
+            );
+            {
+                let conn = rusqlite::Connection::open(db_p.join("meta.sqlite")).unwrap();
+                match conn.query_row(
+                    "SELECT value FROM db_settings WHERE key = 'player_summary_dirty'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                ) {
+                    Ok(v) => assert_ne!(v, "1", "healthy SQLite row must not dirty before DELETE"),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                    Err(e) => panic!("unexpected db_settings error: {e}"),
+                }
+                conn.execute("DELETE FROM player_summary WHERE player_id = ?1", [hero_pid as i64])
+                    .unwrap();
+            }
+
+            db.finish_streaming_upload(u_a).unwrap();
+            db.finish_streaming_upload(u_b).unwrap();
+            assert!(
+                db.is_summary_dirty(),
+                "extra_flushed_hands_for_pid must detect missing Hand X despite U_A flushing +1 hand"
+            );
+        }
+        let healed = Database::open_or_create(&db_p).unwrap();
+        assert!(!healed.is_summary_dirty());
+        let rec = healed.get_player_summary(hero_pid).unwrap().unwrap();
+        assert_eq!(rec.hands, 2);
+        assert!((rec.net_bb_sum - 40.0).abs() < 1e-6);
+        assert!((rec.ev_bb_sum - 39.0909).abs() < 0.002);
+    }
+
+    // 1c) R10-P1-11: Reveal-after-finish ordering (A buffers Y and FINISHES before B even
+    //     receives the reveal for X while X's SQLite row is missing).
+    {
+        let tmp = TempDir::new("r10_p1_11_reveal_after_finish");
+        let db_p = tmp.0.join("p1_11_raf.pddb");
+        let hero_pid;
+        {
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            db.ingest_hands("u1_x.txt", vec![h_x.clone()], vec![]).unwrap();
+            hero_pid = db.resolve_player_id(Room::PokerStars, "Hero11").unwrap().unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(db_p.join("meta.sqlite")).unwrap();
+            conn.execute("DELETE FROM player_summary WHERE player_id = ?1", [hero_pid as i64])
+                .unwrap();
+        }
+        {
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            let u_a = db.begin_streaming_upload("ua.txt", IngestOptions::default()).unwrap();
+            let u_b = db.begin_streaming_upload("ub.txt", IngestOptions::default()).unwrap();
+            db.append_upload_chunk(u_a, vec![h_sp1.clone()], vec![]).unwrap();
+            db.append_upload_chunk(u_b, vec![h_sp2.clone()], vec![]).unwrap();
+
+            // A buffers Y and finishes BEFORE B receives X's reveal; SQLite now has only Y (1 row).
+            db.append_upload_chunk(u_a, vec![h_y.clone()], vec![]).unwrap();
+            db.finish_streaming_upload(u_a).unwrap();
+
+            // Now B receives X's reveal and finishes: must detect live count 2 > SQLite 1!
+            db.append_upload_chunk(u_b, vec![h_x_rev.clone()], vec![]).unwrap();
+            assert!(
+                db.is_summary_dirty(),
+                "R10-P1-11: B receiving reveal after A finished must immediately flag dirty"
+            );
+            db.finish_streaming_upload(u_b).unwrap();
+            assert!(
+                db.is_summary_dirty(),
+                "R10-P1-11: summary_dirty must remain latched after B finishes"
+            );
+        }
+        let healed = Database::open_or_create(&db_p).unwrap();
+        assert!(!healed.is_summary_dirty());
+        let rec = healed.get_player_summary(hero_pid).unwrap().unwrap();
+        assert_eq!(rec.hands, 2);
+        assert!((rec.net_bb_sum - 40.0).abs() < 1e-6);
+        assert!((rec.ev_bb_sum - 39.0909).abs() < 0.002);
+    }
+    for finish_a_first in [true, false] {
+        let tmp = TempDir::new(if finish_a_first {
+            "r9_p1_11_ok_afirst"
+        } else {
+            "r9_p1_11_ok_bfirst"
+        });
+        let db_p = tmp.0.join("p1_11_ok.pddb");
+        let mut db = Database::open_or_create(&db_p).unwrap();
+        db.ingest_hands("u1_x.txt", vec![h_x.clone()], vec![]).unwrap();
+        let hero_pid = db.resolve_player_id(Room::PokerStars, "Hero11").unwrap().unwrap();
+
+        let u_a = db.begin_streaming_upload("ua.txt", IngestOptions::default()).unwrap();
+        let u_b = db.begin_streaming_upload("ub.txt", IngestOptions::default()).unwrap();
+        db.append_upload_chunk(u_a, vec![h_sp1.clone()], vec![]).unwrap();
+        db.append_upload_chunk(u_b, vec![h_sp2.clone()], vec![]).unwrap();
+        db.append_upload_chunk(u_a, vec![h_y.clone()], vec![]).unwrap();
+        db.append_upload_chunk(u_b, vec![h_x_rev.clone()], vec![]).unwrap();
+
+        assert!(
+            db.is_summary_dirty(),
+            "deferred streaming chunks keep manifest.summary_dirty until finish"
+        );
+        {
+            let conn = rusqlite::Connection::open(db_p.join("meta.sqlite")).unwrap();
+            match conn.query_row(
+                "SELECT value FROM db_settings WHERE key = 'player_summary_dirty'",
+                [],
+                |r| r.get::<_, String>(0),
+            ) {
+                Ok(v) => assert_ne!(
+                    v, "1",
+                    "healthy SQLite row must NOT falsely dirty on deferred EV chunk"
+                ),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(e) => panic!("unexpected db_settings error: {e}"),
+            }
+        }
+        if finish_a_first {
+            db.finish_streaming_upload(u_a).unwrap();
+            db.finish_streaming_upload(u_b).unwrap();
+        } else {
+            db.finish_streaming_upload(u_b).unwrap();
+            db.finish_streaming_upload(u_a).unwrap();
+        }
+        assert!(
+            !db.is_summary_dirty(),
+            "healthy two-upload concurrent flush must clear dirty cleanly (a_first={finish_a_first})"
+        );
+        let rec = db.get_player_summary(hero_pid).unwrap().unwrap();
+        assert_eq!(rec.hands, 2);
+        assert!((rec.net_bb_sum - 40.0).abs() < 1e-6);
+        assert!((rec.ev_bb_sum - 39.0909).abs() < 0.002);
+    }
+
+    // 3) R9-P2-01: EV_OVERLAY_FLAG_TOO_MANY_PLAYERS survives EV overlay merge & reopen cleanly.
+    {
+        let tmp = TempDir::new("r9_p2_01_ev_overlay");
+        let db_p = tmp.0.join("ev_too_many.pddb");
+        let hole_strs = [
+            "Ah Ad", "Kh Kd", "Qh Qd", "Jh Jd", "Th Td", "9h 9d", "7h 7d", "6h 6d", "5h 5d",
+            "8c 8s", "As Ac",
+        ];
+        let u = UNIT_SCALE;
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(
+            0,
+            &["2c", "3c", "4c", "Kc", "Qc"]
+                .iter()
+                .map(|c| Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let mk_11 = |reveal_s11: bool| {
+            let mut seats = Vec::with_capacity(11);
+            let mut events = Vec::new();
+            for (i, hc) in hole_strs.iter().enumerate() {
+                let s = (i + 1) as u8;
+                let st_stack = if i == 10 { 5 * u } else { 100 * u };
+                let cards = if i == 10 && !reveal_s11 { "" } else { hc };
+                seats.push(RawSeat {
+                    seat_no: s,
+                    player_name: format!("P{s}"),
+                    starting_stack: st_stack,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens(cards),
+                    is_hero: i == 0,
+                    is_sitting_out: false,
+                    showed_hand: !cards.is_empty(),
+                    mucked_hand: false,
+                });
+            }
+            events.push(RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5 * u));
+            events.push(RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10 * u));
+            for i in 2..11 {
+                let s = (i + 1) as u8;
+                if i == 10 {
+                    events.push(RawEvent {
+                        actor_seat: s,
+                        street: Street::Preflop,
+                        action: ActionKind::AllIn,
+                        amount: 5 * u,
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                } else {
+                    events.push(RawEvent::simple(s, Street::Preflop, ActionKind::Call, 10 * u));
+                }
+            }
+            events.push(RawEvent::simple(1, Street::Preflop, ActionKind::Call, 5 * u));
+            events.push(RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0));
+            for st in [Street::Flop, Street::Turn, Street::River] {
+                for i in 0..10 {
+                    events.push(RawEvent::simple((i + 1) as u8, st, ActionKind::Check, 0));
+                }
+            }
+            events.push(RawEvent::simple(11, Street::Showdown, ActionKind::Collect, 55 * u));
+            events.push(RawEvent::simple(10, Street::Showdown, ActionKind::Collect, 50 * u));
+            let mut ch = canonicalize_and_verify(
+                RawParsedHand {
+                    room: Room::PokerStars,
+                    room_hand_id: "991099".into(),
+                    tournament_id: None,
+                    table_name: "11Max".into(),
+                    game_type: GameType::Nlh,
+                    format: GameFormat::Cash,
+                    currency: Currency::Usd,
+                    table_max: 11,
+                    button_seat: 11,
+                    timestamp_utc: 1_797_200_300,
+                    sb_units: 5 * u,
+                    bb_units: 10 * u,
+                    ante_units: 0,
+                    straddle_units: 0,
+                    buyin_cents: 0,
+                    bounty_pool_cents: 0,
+                    buyin_currency: Currency::Usd,
+                    buyin_known: false,
+                    tournament_level: 0,
+                    rake_units: 0,
+                    splash_fee_units: 0,
+                    splash_dropped_units: 0,
+                    jackpot_units: 0,
+                    cashout_fee_units: 0,
+                    total_pot_reported: Some(105 * u),
+                    is_rit: false,
+                    is_two_boards: false,
+                    is_bomb_pot: false,
+                    fixed_short_bb: false,
+                    seats,
+                    events,
+                    boards: bs.clone(),
+                    raw_text: String::new(),
+                },
+                if reveal_s11 { 991_099 } else { 991_098 },
+                1,
+            )
+            .unwrap();
+            let _ = pd_equity::compute_allin_ev_in_place(&mut ch);
+            ch
+        };
+
+        let mut h_hidden = mk_11(false);
+        // Simulate a pre-flag stored segment before EV overlay merge sets ALLIN_EV_TOO_MANY_PLAYERS.
+        h_hidden.hand_rec.flags &= !hand_flags::ALLIN_EV_TOO_MANY_PLAYERS;
+        assert_eq!(h_hidden.hand_rec.flags & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS, 0);
+        let h_full = mk_11(true);
+        assert_ne!(h_full.hand_rec.flags & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS, 0);
+        let dedup_key = h_hidden.hand_rec.dedup_key;
+
+        {
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            db.ingest_hands("u1.txt", vec![h_hidden], vec![]).unwrap();
+            db.ingest_hands("u2.txt", vec![h_full], vec![]).unwrap();
+            let stored = db.get_hand_by_dedup_key(dedup_key).unwrap().unwrap();
+            assert_ne!(
+                stored.hand.flags & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS,
+                0,
+                "EV overlay merge must set ALLIN_EV_TOO_MANY_PLAYERS on stored hand"
+            );
+        }
+        let reopened = Database::open_read_only(&db_p).unwrap();
+        let stored_ro = reopened.get_hand_by_dedup_key(dedup_key).unwrap().unwrap();
+        assert_ne!(
+            stored_ro.hand.flags & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS,
+            0,
+            "ALLIN_EV_TOO_MANY_PLAYERS must persist across reopen in ev_overlay.log"
+        );
+    }
+}
+
+#[test]
+fn r11_domain1_real_db_ingest_reopen_ev_roundtrip_parity() {
+    let dir = TempDir::new("r11_ev_roundtrip");
+    let db_p = dir.0.join("ev_roundtrip_db");
+        let u = UNIT_SCALE;
+
+        let parse_cards = |s: &str| -> Vec<Card> {
+            s.split_whitespace()
+                .map(|c| Card::parse(c).unwrap())
+                .collect()
+        };
+        let mk_seat = |seat_no: u8, name: &str, stack: i64, cards: &str| RawSeat {
+            seat_no,
+            player_name: name.into(),
+            starting_stack: stack,
+            bounty: 0,
+            hole_cards: HoleCards::parse_tokens(cards),
+            is_hero: seat_no == 1,
+            is_sitting_out: false,
+            showed_hand: true,
+            mucked_hand: false,
+        };
+
+        // (a) 3-layer tied partial-net hand (r10_p1_08 style): stacks 10k/20k/30k/30k, rake 600.
+        let mut h_a = {
+            let mut bs = BoardSet::EMPTY;
+            bs.set_board(0, &parse_cards("2c 7d 9h Js 4s"));
+            canonicalize_and_verify(
+                RawParsedHand {
+                    room: Room::PokerStars,
+                    room_hand_id: "992001".into(),
+                    tournament_id: None,
+                    table_name: "Ev3Layer".into(),
+                    game_type: GameType::Nlh,
+                    format: GameFormat::Cash,
+                    currency: Currency::Usd,
+                    table_max: 6,
+                    button_seat: 1,
+                    timestamp_utc: 1_797_310_001,
+                    sb_units: 500,
+                    bb_units: 1_000,
+                    ante_units: 0,
+                    straddle_units: 0,
+                    buyin_cents: 0,
+                    bounty_pool_cents: 0,
+                    buyin_currency: Currency::Usd,
+                    buyin_known: false,
+                    tournament_level: 0,
+                    rake_units: 600,
+                    splash_fee_units: 0,
+                    splash_dropped_units: 0,
+                    jackpot_units: 0,
+                    cashout_fee_units: 0,
+                    total_pot_reported: Some(90_000),
+                    is_rit: false,
+                    is_two_boards: false,
+                    is_bomb_pot: false,
+                    fixed_short_bb: false,
+                    seats: vec![
+                        mk_seat(1, "A1", 10_000, "5c 6d"),
+                        mk_seat(2, "A2", 20_000, "5d 6c"),
+                        mk_seat(3, "A3", 30_000, "As Ks"),
+                        mk_seat(4, "A4", 30_000, "Ad Kd"),
+                    ],
+                    events: vec![
+                        RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 500),
+                        RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 1_000),
+                        RawEvent {
+                            actor_seat: 3,
+                            street: Street::Preflop,
+                            action: ActionKind::Raise,
+                            amount: 30_000,
+                            is_raise_to: true,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent {
+                            actor_seat: 4,
+                            street: Street::Preflop,
+                            action: ActionKind::Call,
+                            amount: 30_000,
+                            is_raise_to: false,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent {
+                            actor_seat: 1,
+                            street: Street::Preflop,
+                            action: ActionKind::Call,
+                            amount: 9_500,
+                            is_raise_to: false,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent {
+                            actor_seat: 2,
+                            street: Street::Preflop,
+                            action: ActionKind::Call,
+                            amount: 19_000,
+                            is_raise_to: false,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 44_700),
+                        RawEvent::simple(4, Street::Showdown, ActionKind::Collect, 44_700),
+                    ],
+                    boards: bs,
+                    raw_text: "*** SUMMARY ***\nTotal pot $9.00 Main pot $3.98. Side pot $2.98 | Rake $0.06\n".into(),
+                },
+                992_001,
+                1,
+            )
+            .unwrap()
+        };
+        assert_eq!(h_a.accounting.declared_net_layers, vec![39_800, 29_800, 19_800]);
+        assert!(pd_equity::compute_allin_ev_in_place(&mut h_a));
+
+        // (b) 4-layer 5-player Main-only $4.90 hand (r11_p1_08): stacks 10k/20k/30k/40k/40k, rake 5k.
+        let mut h_b = {
+            let mut bs = BoardSet::EMPTY;
+            bs.set_board(0, &parse_cards("As Ks Qh 8d 6c"));
+            canonicalize_and_verify(
+                RawParsedHand {
+                    room: Room::PokerStars,
+                    room_hand_id: "992002".into(),
+                    tournament_id: None,
+                    table_name: "Ev4LayerMain".into(),
+                    game_type: GameType::Nlh,
+                    format: GameFormat::Cash,
+                    currency: Currency::Usd,
+                    table_max: 6,
+                    button_seat: 1,
+                    timestamp_utc: 1_797_310_002,
+                    sb_units: 5_000,
+                    bb_units: 10_000,
+                    ante_units: 0,
+                    straddle_units: 0,
+                    buyin_cents: 0,
+                    bounty_pool_cents: 0,
+                    buyin_currency: Currency::Usd,
+                    buyin_known: false,
+                    tournament_level: 0,
+                    rake_units: 5_000,
+                    splash_fee_units: 0,
+                    splash_dropped_units: 0,
+                    jackpot_units: 0,
+                    cashout_fee_units: 0,
+                    total_pot_reported: Some(140_000),
+                    is_rit: false,
+                    is_two_boards: false,
+                    is_bomb_pot: false,
+                    fixed_short_bb: false,
+                    seats: vec![
+                        mk_seat(1, "B1", 10_000, "2s 3s"),
+                        mk_seat(2, "B2", 20_000, "Ah Ad"),
+                        mk_seat(3, "B3", 30_000, "7d 4c"),
+                        mk_seat(4, "B4", 40_000, "Kc Qc"),
+                        mk_seat(5, "B5", 40_000, "4d 5d"),
+                    ],
+                    events: vec![
+                        RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                        RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                        RawEvent {
+                            actor_seat: 3,
+                            street: Street::Preflop,
+                            action: ActionKind::Raise,
+                            amount: 30_000,
+                            is_raise_to: true,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent {
+                            actor_seat: 4,
+                            street: Street::Preflop,
+                            action: ActionKind::Raise,
+                            amount: 40_000,
+                            is_raise_to: true,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent {
+                            actor_seat: 5,
+                            street: Street::Preflop,
+                            action: ActionKind::Call,
+                            amount: 40_000,
+                            is_raise_to: false,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent {
+                            actor_seat: 1,
+                            street: Street::Preflop,
+                            action: ActionKind::Call,
+                            amount: 5_000,
+                            is_raise_to: false,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent {
+                            actor_seat: 2,
+                            street: Street::Preflop,
+                            action: ActionKind::Call,
+                            amount: 10_000,
+                            is_raise_to: false,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 88_000),
+                        RawEvent::simple(4, Street::Showdown, ActionKind::Collect, 47_000),
+                    ],
+                    boards: bs,
+                    raw_text: "*** SUMMARY ***\nTotal pot $14.00 Main pot $4.90 | Rake $0.50\n".into(),
+                },
+                992_002,
+                1,
+            )
+            .unwrap()
+        };
+        assert_eq!(h_b.accounting.declared_net_layers[0], 49_000);
+        assert_eq!(h_b.accounting.declared_net_layers[1], 39_000);
+        assert!(pd_equity::compute_allin_ev_in_place(&mut h_b));
+
+        // (c) WPN 3-way mixed gross hand (r11_p1_02): stacks 1u/2u/2u, gross 3u/2u, rake 0.25u -> net 2.85u/1.90u.
+        let mut h_c = {
+            let mut bs = BoardSet::EMPTY;
+            bs.set_board(0, &parse_cards("2c 7d 9h Js 4s"));
+            canonicalize_and_verify(
+                RawParsedHand {
+                    room: Room::Wpn,
+                    room_hand_id: "992003".into(),
+                    tournament_id: None,
+                    table_name: "EvWpnMix".into(),
+                    game_type: GameType::Nlh,
+                    format: GameFormat::Cash,
+                    currency: Currency::Usd,
+                    table_max: 6,
+                    button_seat: 1,
+                    timestamp_utc: 1_797_310_003,
+                    sb_units: 500,
+                    bb_units: 1_000,
+                    ante_units: 0,
+                    straddle_units: 0,
+                    buyin_cents: 0,
+                    bounty_pool_cents: 0,
+                    buyin_currency: Currency::Usd,
+                    buyin_known: false,
+                    tournament_level: 0,
+                    rake_units: 2_500,
+                    splash_fee_units: 0,
+                    splash_dropped_units: 0,
+                    jackpot_units: 0,
+                    cashout_fee_units: 0,
+                    total_pot_reported: Some(5 * u),
+                    is_rit: false,
+                    is_two_boards: false,
+                    is_bomb_pot: false,
+                    fixed_short_bb: false,
+                    seats: vec![
+                        mk_seat(1, "W1", u, "Ad As"),
+                        mk_seat(2, "W2", 2 * u, "Kh Kd"),
+                        mk_seat(3, "W3", 2 * u, "Qc Qd"),
+                    ],
+                    events: vec![
+                        RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 500),
+                        RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 1_000),
+                        RawEvent {
+                            actor_seat: 1,
+                            street: Street::Preflop,
+                            action: ActionKind::Raise,
+                            amount: u,
+                            is_raise_to: true,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent {
+                            actor_seat: 2,
+                            street: Street::Preflop,
+                            action: ActionKind::Raise,
+                            amount: 2 * u,
+                            is_raise_to: true,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent {
+                            actor_seat: 3,
+                            street: Street::Preflop,
+                            action: ActionKind::Call,
+                            amount: 2 * u - 1_000,
+                            is_raise_to: false,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 28_500),
+                        RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 19_000),
+                    ],
+                    boards: bs,
+                    raw_text: "W1 collected   $3.00 from main pot\nW2\tcollected $2.00 from pot\n*** SUMMARY ***\nTotal pot $5.00 Main pot $2.85 | Rake $0.25\n".into(),
+                },
+                992_003,
+                1,
+            )
+            .unwrap()
+        };
+        assert_eq!(h_c.accounting.declared_net_layers, vec![28_500, 19_000]);
+        assert!(pd_equity::compute_allin_ev_in_place(&mut h_c));
+
+        let expected: Vec<_> = [&h_a, &h_b, &h_c]
+            .into_iter()
+            .map(|h| {
+                let evs: Vec<(u8, i64)> = h
+                    .players
+                    .iter()
+                    .map(|p| (p.rec.seat_no, p.rec.ev_net_units))
+                    .collect();
+                (h.hand_rec.dedup_key, evs)
+            })
+            .collect();
+
+        {
+            let mut db = Database::open_or_create(&db_p).unwrap();
+            let res = db.ingest_hands("roundtrip.txt", vec![h_a, h_b, h_c], vec![]).unwrap();
+            assert_eq!(res.hands_inserted, 3);
+            assert_eq!(res.hands_quarantined, 0);
+        }
+
+        let ro = Database::open_read_only(&db_p).unwrap();
+        for (dk, exp_evs) in expected {
+            let stored = ro.get_hand_by_dedup_key(dk).unwrap().unwrap();
+            assert_ne!(stored.hand.flags & hand_flags::HAS_ALLIN_EQUITY, 0);
+            let got_evs: Vec<(u8, i64)> = stored
+                .players
+                .iter()
+                .map(|p| (p.seat_no, p.ev_net_units))
+                .collect();
+            assert_eq!(got_evs, exp_evs, "DB roundtrip EV mismatch for dedup_key={dk:#x}");
+        }
+}
+
+#[test]
+fn r12_domain2_storage_raw_text_reopen_recomputed_ev_parity() {
+    let dir = std::env::temp_dir().join(format!(
+        "pd_r12_st_reopen_ev_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_p = dir.join("ev_raw_reopen.pddb");
+
+    // 7 non-trivial strict 4-layer Main-only PokerStars raw-text variants (`$1/$2/$3/$4/$4`,
+    // layers `$5.00/$4.00/$3.00/$2.00` net `$4.90/$3.85/$2.85/$1.90`, Turn all-in -> exact EV)
+    // plus the R12-P1-13 tied `$6.75/$6.72` variant.
+    let board_strict = "[9s 7d 6c] [2h]";
+    let mk_turn_4layer = |id: u64,
+                          board_flop: &str,
+                          board_turn: &str,
+                          board_river: &str,
+                          cards: [&str; 5],
+                          collects: [(u8, &str); 5],
+                          rake_s: &str| {
+        let mut s = format!(
+            "PokerStars Hand #{id}: Hold'em No Limit ($0.25/$0.50 USD) - 2026/12/15 10:00:{ts_sec:02} UTC\n\
+             Table 'R12ReopenEV' 6-max Seat #5 is the button\n\
+             Seat 1: P1 ($1.00 in chips)\n\
+             Seat 2: P2 ($2.00 in chips)\n\
+             Seat 3: P3 ($3.00 in chips)\n\
+             Seat 4: P4 ($4.00 in chips)\n\
+             Seat 5: P5 ($4.00 in chips)\n\
+             P1: posts small blind $0.25\n\
+             P2: posts big blind $0.50\n\
+             *** HOLE CARDS ***\n\
+             P3: calls $0.50\n\
+             P4: calls $0.50\n\
+             P5: calls $0.50\n\
+             P1: calls $0.25\n\
+             P2: checks\n\
+             *** FLOP *** {board_flop}\n\
+             P1: checks\n\
+             P2: checks\n\
+             P3: checks\n\
+             P4: checks\n\
+             P5: checks\n\
+             *** TURN *** {board_flop} {board_turn}\n\
+             P1: bets $0.50 and is all-in\n\
+             P2: raises $1.00 to $1.50 and is all-in\n\
+             P3: raises $1.00 to $2.50 and is all-in\n\
+             P4: raises $1.00 to $3.50 and is all-in\n\
+             P5: calls $3.50 and is all-in\n\
+             *** RIVER *** {board_river}\n\
+             *** SHOW DOWN ***\n\
+             P1: shows [{c0}]\n\
+             P2: shows [{c1}]\n\
+             P3: shows [{c2}]\n\
+             P4: shows [{c3}]\n\
+             P5: shows [{c4}]\n",
+            ts_sec = (id % 50) + 1,
+            c0 = cards[0],
+            c1 = cards[1],
+            c2 = cards[2],
+            c3 = cards[3],
+            c4 = cards[4],
+        );
+        for (seat_no, col_s) in collects {
+            if !col_s.is_empty() {
+                s.push_str(&format!("P{seat_no} collected {col_s} from pot\n"));
+            }
+        }
+        s.push_str(&format!(
+            "*** SUMMARY ***\nTotal pot $14.00 Main pot $4.90. | Rake {rake_s}\n"
+        ));
+        s
+    };
+
+    let _ = board_strict;
+    let r1 = "As Ah";
+    let r2 = "Ks Kh";
+    let r3 = "Qs Qh";
+    let r4 = "Js Jh";
+    let r5 = "3c 4s";
+
+    let raw_hands: Vec<String> = vec![
+        // 1: (P1, P2, P3, P4)
+        mk_turn_4layer(993_001, "[9s 7d 6c]", "[2h]", "[9s 7d 6c 2h] [2d]", [r1, r2, r3, r4, r5], [(1, "$4.90"), (2, "$3.85"), (3, "$2.85"), (4, "$1.90"), (5, "")], "$0.50"),
+        // 2: (P1, P2, P4, P4)
+        mk_turn_4layer(993_002, "[9s 7d 6c]", "[2h]", "[9s 7d 6c 2h] [2d]", [r1, r2, r4, r3, r5], [(1, "$4.90"), (2, "$3.85"), (4, "$4.75"), (3, ""), (5, "")], "$0.50"),
+        // 3: (P1, P3, P3, P4)
+        mk_turn_4layer(993_003, "[9s 7d 6c]", "[2h]", "[9s 7d 6c 2h] [2d]", [r1, r4, r2, r3, r5], [(1, "$4.90"), (3, "$6.70"), (4, "$1.90"), (2, ""), (5, "")], "$0.50"),
+        // 4: (P1, P4, P4, P4)
+        mk_turn_4layer(993_004, "[9s 7d 6c]", "[2h]", "[9s 7d 6c 2h] [2d]", [r1, r3, r4, r2, r5], [(1, "$4.90"), (4, "$8.60"), (2, ""), (3, ""), (5, "")], "$0.50"),
+        // 5: (P2, P2, P3, P4)
+        mk_turn_4layer(993_005, "[9s 7d 6c]", "[2h]", "[9s 7d 6c 2h] [2d]", [r4, r1, r2, r3, r5], [(2, "$8.75"), (3, "$2.85"), (4, "$1.90"), (1, ""), (5, "")], "$0.50"),
+        // 6: (P2, P2, P4, P4)
+        mk_turn_4layer(993_006, "[9s 7d 6c]", "[2h]", "[9s 7d 6c 2h] [2d]", [r3, r1, r4, r2, r5], [(2, "$8.75"), (4, "$4.75"), (1, ""), (3, ""), (5, "")], "$0.50"),
+        // 7: (P3, P3, P3, P4)
+        mk_turn_4layer(993_007, "[9s 7d 6c]", "[2h]", "[9s 7d 6c 2h] [2d]", [r3, r4, r1, r2, r5], [(3, "$11.60"), (4, "$1.90"), (1, ""), (2, ""), (5, "")], "$0.50"),
+        // 8: R12-P1-13 tied P4=$6.75 / P5=$6.72 across all 4 layers
+        mk_turn_4layer(993_008, "[As Kh Qh]", "[7d]", "[As Kh Qh 7d] [2s]", ["4s 6c", "Th 2d", "5c 6h", "Kc Qc", "Kd Qd"], [(4, "$6.75"), (5, "$6.72"), (1, ""), (2, ""), (3, "")], "$0.53"),
+    ];
+
+    let mut dks = Vec::with_capacity(raw_hands.len());
+    let mut canonicals = Vec::with_capacity(raw_hands.len());
+    for (idx, txt) in raw_hands.iter().enumerate() {
+        let parsed = pd_parsers::parse_hand_auto(txt).unwrap();
+        let mut ch = pd_model::canonicalize_and_verify(parsed, (idx as u64) + 1, 1).unwrap();
+        assert_eq!(ch.accounting.declared_net_layers.len(), 4);
+        assert!(pd_equity::compute_allin_ev_in_place(&mut ch));
+        dks.push(ch.hand_rec.dedup_key);
+        canonicals.push(ch);
+    }
+
+    {
+        let mut db = Database::open_or_create(&db_p).unwrap();
+        let res = db.ingest_hands("r12_reopen_ev.txt", canonicals, vec![]).unwrap();
+        assert_eq!(res.hands_inserted, 8);
+        assert_eq!(res.hands_quarantined, 0);
+    }
+
+    let ro = Database::open_read_only(&db_p).unwrap();
+    for dk in dks {
+        let stored = ro.get_hand_by_dedup_key(dk).unwrap().unwrap();
+        assert!(!stored.raw_text.is_empty());
+        assert_ne!(stored.hand.flags & hand_flags::HAS_ALLIN_EQUITY, 0);
+        let parsed_re = pd_parsers::parse_hand_auto(&stored.raw_text).unwrap();
+        let mut recomputed =
+            pd_model::canonicalize_and_verify(parsed_re, stored.hand.hand_uid, 1).unwrap();
+        assert!(pd_equity::compute_allin_ev_in_place(&mut recomputed));
+        let stored_evs: Vec<(u8, i64)> = stored
+            .players
+            .iter()
+            .map(|p| (p.seat_no, p.ev_net_units))
+            .collect();
+        let rec_evs: Vec<(u8, i64)> = recomputed
+            .players
+            .iter()
+            .map(|p| (p.rec.seat_no, p.rec.ev_net_units))
+            .collect();
+        assert_eq!(
+            stored_evs, rec_evs,
+            "reopened raw_text -> recomputed EV mismatch for dedup_key={dk:#x}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r14_storage_config_ro_manifest_and_checked_csr() {
+    use pd_storage::GlobalConfigStore;
+
+    // 1. R13-P2-02: Unsuccessful alias update / batch folder update must NOT persist orphan folders.
+    let tmp = TempDir::new("r14_storage");
+    let cfg_path = tmp.0.join("cfg.sqlite");
+    {
+        let mut cfg = GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+        assert!(!cfg
+            .update_alias_with_folder(999_999, "Ghost", "[1]", Some("GhostDir"))
+            .unwrap());
+        assert!(
+            cfg.list_alias_folders().unwrap().is_empty(),
+            "R13-P2-02 failed update_alias_with_folder must not persist GhostDir"
+        );
+        assert_eq!(
+            cfg.set_aliases_folder_batch(&[999_999], "BatchGhostDir")
+                .unwrap(),
+            0
+        );
+        assert!(
+            cfg.list_alias_folders().unwrap().is_empty(),
+            "R13-P2-02 empty set_aliases_folder_batch must not persist BatchGhostDir"
+        );
+
+        let rec = cfg.upsert_alias("RealAlias", "[1]").unwrap();
+        assert!(cfg
+            .update_alias_with_folder(rec.alias_id, "RealAlias", "[1]", Some("RealDir"))
+            .unwrap());
+        assert_eq!(cfg.list_alias_folders().unwrap(), vec!["RealDir".to_string()]);
+    }
+
+    // 2. R13-P2-03: Legacy manifest opened read-only must derive ev_overlay_backfill_pending in memory
+    //    without touching manifest.json on disk, while clean manifest reports false.
+    let ro_db_path = tmp.0.join("r14_ro_manifest.pddb");
+    let alpha_pid;
+    {
+        let mut db = Database::open_or_create(&ro_db_path).unwrap();
+        db.ingest_hands(
+            "hidden.txt",
+            vec![make_turn_allin_hand(
+                "994001",
+                "Hero",
+                "Ah Ad",
+                "Villain",
+                "",
+                "PokerStars Hand #994001 hidden\n".into(),
+            )],
+            vec![],
+        )
+        .unwrap();
+        db.ingest_hands(
+            "reveal.txt",
+            vec![make_turn_allin_hand(
+                "994001",
+                "Hero",
+                "Ah Ad",
+                "Villain",
+                "Kh Kd",
+                "PokerStars Hand #994001 reveal\n".into(),
+            )],
+            vec![],
+        )
+        .unwrap();
+        alpha_pid = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+    }
+    let manifest_p = ro_db_path.join("manifest.json");
+    let mut mf: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_p).unwrap()).unwrap();
+    if let Some(obj) = mf.as_object_mut() {
+        obj.remove("ev_overlay_committed_count");
+        obj.remove("ev_overlay_backfill_pending");
+    }
+    let legacy_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+    fs::write(&manifest_p, &legacy_bytes).unwrap();
+    {
+        let ro = Database::open_read_only(&ro_db_path).unwrap();
+        assert!(
+            ro.has_ev_overlay_backfill_pending(),
+            "R13-P2-03 legacy RO DB with live card overlay and missing ev_overlay_committed_count must report pending=true"
+        );
+        assert_eq!(
+            fs::read(&manifest_p).unwrap(),
+            legacy_bytes,
+            "R13-P2-03 read-only open must not mutate manifest.json on disk"
+        );
+    }
+    {
+        let mut rw = Database::open_or_create(&ro_db_path).unwrap();
+        rw.compact_segments().unwrap();
+    }
+    {
+        let ro_clean = Database::open_read_only(&ro_db_path).unwrap();
+        assert!(
+            !ro_clean.has_ev_overlay_backfill_pending(),
+            "R13-P2-03 clean compacted RO DB must report pending=false"
+        );
+    }
+
+    // 3. R13-P2-05: Unbounded time-window hand counts use checked CSR and fail on corrupt player_csr.idx.
+    {
+        let ro_ok = Database::open_read_only(&ro_db_path).unwrap();
+        assert_eq!(
+            ro_ok.count_player_hands_in_time_window(alpha_pid, None, None).unwrap(),
+            1
+        );
+        assert_eq!(
+            ro_ok
+                .count_player_hands_in_time_windows(alpha_pid, &[(None, None)])
+                .unwrap(),
+            1
+        );
+    }
+    let seg = first_seg_dir(&ro_db_path);
+    let idx_p = seg.join("player_csr.idx");
+    let mut idx_bytes = fs::read(&idx_p).unwrap();
+    let pid_le = alpha_pid.to_le_bytes();
+    for chunk in idx_bytes.chunks_exact_mut(24) {
+        if chunk[..8] == pid_le {
+            chunk[16..20].fill(0);
+        }
+    }
+    fs::write(&idx_p, &idx_bytes).unwrap();
+    let ro_bad = Database::open_read_only(&ro_db_path).unwrap();
+    assert!(
+        ro_bad
+            .count_player_hands_in_time_window(alpha_pid, None, None)
+            .is_err(),
+        "R13-P2-05 count_player_hands_in_time_window(None, None) must fail on corrupt CSR"
+    );
+    assert!(
+        ro_bad
+            .count_player_hands_in_time_windows(alpha_pid, &[(None, None)])
+            .is_err(),
+        "R13-P2-05 count_player_hands_in_time_windows(&[(None, None)]) must fail on corrupt CSR"
+    );
+}
+
+#[test]
+fn r15_storage_lightweight_pending_and_alias_helpers() {
+    use pd_storage::{parse_alias_members_array, parse_room_str, resolve_alias_member_room};
+
+    // 1. Shared strict alias validation & portable room resolution (R14-P2-01, R14-P2-02)
+    assert_eq!(parse_room_str("PokerStars"), Some(Room::PokerStars));
+    assert_eq!(parse_room_str("ps"), Some(Room::PokerStars));
+    assert_eq!(parse_room_str("GG"), Some(Room::GGPoker));
+    assert_eq!(parse_room_str("unknown_room_xyz"), None);
+
+    let ok_portable = parse_alias_members_array(
+        "Port",
+        r#"[{"room":"pokerstars","player_name":"CliHero"},{"player_id":7}]"#,
+    )
+    .unwrap();
+    assert_eq!(ok_portable.len(), 2);
+    assert_eq!(
+        resolve_alias_member_room(ok_portable[0].as_object().unwrap()),
+        Some(Room::PokerStars)
+    );
+
+    for bad in [
+        "{bad json",
+        "123",
+        "[\"raw_string\"]",
+        "[{\"player_id\":\"bad\"}]",
+        "[{}]",
+    ] {
+        assert!(
+            parse_alias_members_array("BadAlias", bad).is_err(),
+            "malformed members_json `{bad}` must fail closed"
+        );
+    }
+
+    // 2. Legacy manifest without ev_overlay_committed_count/pending consistently reports
+    //    ev_overlay_backfill_pending=true across open_read_only, read_lightweight_summary,
+    //    AND peek_manifest_meta (R14-P2-04), then returns false after compaction.
+    let tmp = TempDir::new("r15_lw_pending");
+    let db_path = tmp.0.join("r15_lw_ev.pddb");
+    {
+        let mut db = Database::open_or_create(&db_path).unwrap();
+        db.ingest_hands(
+            "h.txt",
+            vec![make_turn_allin_hand(
+                "995001",
+                "Hero",
+                "Ah Ad",
+                "Villain",
+                "",
+                "PokerStars Hand #995001 hidden\n".into(),
+            )],
+            vec![],
+        )
+        .unwrap();
+        db.ingest_hands(
+            "r.txt",
+            vec![make_turn_allin_hand(
+                "995001",
+                "Hero",
+                "Ah Ad",
+                "Villain",
+                "Kh Kd",
+                "PokerStars Hand #995001 reveal\n".into(),
+            )],
+            vec![],
+        )
+        .unwrap();
+    }
+    let manifest_p = db_path.join("manifest.json");
+    let mut mf: serde_json::Value = serde_json::from_slice(&fs::read(&manifest_p).unwrap()).unwrap();
+    if let Some(obj) = mf.as_object_mut() {
+        obj.remove("ev_overlay_committed_count");
+        obj.remove("ev_overlay_backfill_pending");
+    }
+    let legacy_bytes = serde_json::to_vec_pretty(&mf).unwrap();
+    fs::write(&manifest_p, &legacy_bytes).unwrap();
+
+    let quick = Database::peek_manifest_meta(&db_path).unwrap();
+    assert!(
+        quick.ev_overlay_backfill_pending,
+        "R14-P2-04 peek_manifest_meta must report pending=true on legacy overlay DB"
+    );
+    let lw = Database::read_lightweight_summary(&db_path).unwrap();
+    assert!(
+        lw.ev_overlay_backfill_pending,
+        "R14-P2-04 read_lightweight_summary must report pending=true on legacy overlay DB"
+    );
+    assert_eq!(lw.stats.card_overlays_live, 1);
+    let ro = Database::open_read_only(&db_path).unwrap();
+    assert!(ro.has_ev_overlay_backfill_pending());
+    assert_eq!(fs::read(&manifest_p).unwrap(), legacy_bytes);
+    drop(ro);
+
+    {
+        let mut rw = Database::open_or_create(&db_path).unwrap();
+        rw.compact_segments().unwrap();
+    }
+    assert!(!Database::peek_manifest_meta(&db_path).unwrap().ev_overlay_backfill_pending);
+    assert!(!Database::read_lightweight_summary(&db_path).unwrap().ev_overlay_backfill_pending);
+    assert!(!Database::open_read_only(&db_path).unwrap().has_ev_overlay_backfill_pending());
+
+    // 3. R15-P2-03: Divergent legacy manifest (no ev_overlay_committed_count) with matching SQLite
+    //    committed EV gen OR only tombstoned overlays must agree across peek_manifest_meta,
+    //    read_lightweight_summary, and open_read_only.
+    let tmp3 = TempDir::new("r15_p203_peek_parity");
+    let db3_path = tmp3.0.join("p203.pddb");
+    let overlay_upload_id = {
+        let mut db = Database::open_or_create(&db3_path).unwrap();
+        db.ingest_hands(
+            "h.txt",
+            vec![make_turn_allin_hand(
+                "995002",
+                "Hero",
+                "Ah Ad",
+                "Villain",
+                "",
+                "PokerStars Hand #995002 hidden\n".into(),
+            )],
+            vec![],
+        )
+        .unwrap();
+        let rc2 = db
+            .ingest_hands(
+                "r.txt",
+                vec![make_turn_allin_hand(
+                    "995002",
+                    "Hero",
+                    "Ah Ad",
+                    "Villain",
+                    "Kh Kd",
+                    "PokerStars Hand #995002 reveal\n".into(),
+                )],
+                vec![],
+            )
+            .unwrap();
+        rc2.upload_id
+    };
+    let mf3_p = db3_path.join("manifest.json");
+    // Simulate legacy backfill completing SQLite `ev_overlay_committed_for_gen` while retaining live `card_overlay.log`
+    fs::write(db3_path.join("ev_overlay.log"), b"").unwrap();
+    let mut mf3_pre: serde_json::Value = serde_json::from_slice(&fs::read(&mf3_p).unwrap()).unwrap();
+    if let Some(obj) = mf3_pre.as_object_mut() {
+        obj.remove("ev_overlay_committed_count");
+        obj.insert("ev_overlay_backfill_pending".into(), serde_json::json!(true));
+    }
+    fs::write(&mf3_p, serde_json::to_vec_pretty(&mf3_pre).unwrap()).unwrap();
+    {
+        let _bf_db = Database::open_or_create(&db3_path).unwrap();
+    }
+    let mut mf3: serde_json::Value = serde_json::from_slice(&fs::read(&mf3_p).unwrap()).unwrap();
+    if let Some(obj) = mf3.as_object_mut() {
+        obj.remove("ev_overlay_committed_count");
+        obj.insert("ev_overlay_backfill_pending".into(), serde_json::json!(false));
+    }
+    fs::write(&mf3_p, serde_json::to_vec_pretty(&mf3).unwrap()).unwrap();
+    assert_eq!(
+        Database::peek_manifest_meta(&db3_path).unwrap().ev_overlay_backfill_pending,
+        Database::read_lightweight_summary(&db3_path).unwrap().ev_overlay_backfill_pending,
+        "R15-P2-03 Case A: SQLite committed EV gen must match lightweight & peek"
+    );
+    assert!(
+        !Database::peek_manifest_meta(&db3_path).unwrap().ev_overlay_backfill_pending,
+        "R15-P2-03 Case A must report pending=false"
+    );
+
+    // Case B: Non-empty `card_overlay.log` whose overlays are exclusively tombstoned (via rollback)
+    // and manifest lacks `ev_overlay_committed_count`.
+    {
+        let mut db = Database::open_or_create(&db3_path).unwrap();
+        db.rollback_upload(overlay_upload_id).unwrap();
+    }
+    let mut mf3b: serde_json::Value = serde_json::from_slice(&fs::read(&mf3_p).unwrap()).unwrap();
+    if let Some(obj) = mf3b.as_object_mut() {
+        obj.remove("ev_overlay_committed_count");
+        obj.insert("ev_overlay_backfill_pending".into(), serde_json::json!(false));
+    }
+    fs::write(&mf3_p, serde_json::to_vec_pretty(&mf3b).unwrap()).unwrap();
+    assert!(!Database::read_lightweight_summary(&db3_path).unwrap().ev_overlay_backfill_pending);
+    assert!(!Database::peek_manifest_meta(&db3_path).unwrap().ev_overlay_backfill_pending);
+    assert!(!Database::open_read_only(&db3_path).unwrap().has_ev_overlay_backfill_pending());
 }

@@ -2,6 +2,7 @@ use crate::error::{atomic_write_file, Result, StorageError};
 use bytemuck::{Pod, Zeroable};
 use memmap2::Mmap;
 use pd_model::{hand_flags, pf_flags, GameType, HandRec, PlayerHandRec};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
@@ -9,6 +10,7 @@ use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use xxhash_rust::xxh3::Xxh3;
 
 /// Identity hasher for pre-hashed `u64` keys (`dedup_key` is already XXH3-64).
 /// Avoids SipHash overhead on 10M–100M dedup entries (~2.5x faster load & lookup).
@@ -65,13 +67,69 @@ pub struct DedupEntry {
 const _: () = assert!(std::mem::size_of::<DedupEntry>() == 24);
 
 /// Sentinel `exposed_mask` meaning "loaded from disk `dedup.idx` without yet inspecting segment hole cards".
-/// Real table seats use bits `0..=14` (`seat_no.min(14)`), so bit 15 (`0x8000`) never collides with any seat.
-pub const UNKNOWN_EXPOSED_MASK: u16 = 0x8000;
+pub const UNKNOWN_EXPOSED_MASK: u64 = 1u64 << 63;
 
-/// Compute the 15-bit seat exposure mask for a seat (`bit = seat_no.min(14)`).
+/// Overflow marker emitted when a seat number >= 62 cannot be represented collision-free in `u64` bits `0..=61`.
+/// Never stored into `HandLocation.exposed_mask`, forcing exact per-seat comparison in merge paths.
+pub const OVERFLOW_EXPOSED_BIT: u64 = 1u64 << 62;
+
+const DISK_UNKNOWN_EXPOSED_MASK_U16: u16 = 0x8000;
+const DISK_EXPOSED_DIRECT_MASK: u64 = 0x3FFF;
+
+/// Expected generation and content hashes for staged compaction replacement logs.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CompactionPendingHashes {
+    pub generation: u64,
+    pub dedup_idx_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_masks_hash: Option<String>,
+    pub card_overlay_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ev_overlay_hash: Option<String>,
+}
+
+/// Compute collision-free seat exposure bit for seats `0..=61`, or `OVERFLOW_EXPOSED_BIT` beyond.
 #[inline]
-pub fn seat_exposed_bit(seat_no: u8) -> u16 {
-    1u16 << (seat_no.min(14))
+pub fn seat_exposed_bit(seat_no: u8) -> u64 {
+    if seat_no < 62 {
+        1u64 << seat_no
+    } else {
+        OVERFLOW_EXPOSED_BIT
+    }
+}
+
+/// Strip or convert overflow/unknown sentinel bits before storing `exposed_mask` in RAM.
+#[inline]
+pub fn normalize_exposed_mask(mask: u64) -> u64 {
+    if (mask & (UNKNOWN_EXPOSED_MASK | OVERFLOW_EXPOSED_BIT)) != 0 {
+        UNKNOWN_EXPOSED_MASK
+    } else {
+        mask
+    }
+}
+
+/// Encode in-memory 64-bit `exposed_mask` into backward-compatible 2-byte disk `dedup_masks.bin`.
+/// Seats `0..=13` round-trip directly; hands with seat >= 14 or unknown masks persist `0x8000`
+/// so restarts always fall back to exact per-seat inspection rather than aliasing seats.
+#[inline]
+pub(crate) fn mask_to_disk_u16(mask: u64) -> u16 {
+    if (mask & !DISK_EXPOSED_DIRECT_MASK) != 0 {
+        DISK_UNKNOWN_EXPOSED_MASK_U16
+    } else {
+        mask as u16
+    }
+}
+
+/// Decode 2-byte disk `dedup_masks.bin` entry into in-memory 64-bit `exposed_mask`.
+/// Any entry with bit 14 (`0x4000`, previously aliased across seats >= 14) or bit 15 (`0x8000`)
+/// expands to `UNKNOWN_EXPOSED_MASK` so exact inspection populates collision-free RAM bits.
+#[inline]
+pub(crate) fn mask_from_disk_u16(raw: u16) -> u64 {
+    if (raw & 0xC000u16) != 0 {
+        UNKNOWN_EXPOSED_MASK
+    } else {
+        raw as u64
+    }
 }
 
 /// Minimum hole card count required to mark a seat as fully exposed in `exposed_mask`.
@@ -88,10 +146,12 @@ pub struct HandLocation {
     pub hand_uid: u64,
     pub segment_id: u32,
     pub local_idx: u32,
-    /// Bitmask of seats (`seat_no.min(14)`) known to already have FULL hole cards in base segment
-    /// or overlays, or `UNKNOWN_EXPOSED_MASK` (`0x8000`) when not yet populated.
-    pub exposed_mask: u16,
+    /// Bitmask of seats `0..=61` known to already have FULL hole cards in base segment
+    /// or overlays, or `UNKNOWN_EXPOSED_MASK` when not yet populated / out of mask range.
+    pub exposed_mask: u64,
 }
+
+const _: () = assert!(std::mem::size_of::<HandLocation>() == 24);
 
 /// Zero-copy read handle shared across parallel import workers to skip already-committed
 /// live duplicates BEFORE canonicalize / All-in EV / enrich / DB write lock.
@@ -114,7 +174,7 @@ impl DedupReadHandle {
     /// AND the target segment `HandRec` matches `(dedup_key, hand_uid)`
     /// AND `incoming_any_mask` exposes NO seat that isn't already fully stored in `.pddb`.
     #[inline]
-    pub fn can_fast_skip_duplicate(&self, dedup_key: u64, incoming_any_mask: u16) -> bool {
+    pub fn can_fast_skip_duplicate(&self, dedup_key: u64, incoming_any_mask: u64) -> bool {
         if self.entry_count.load(Ordering::Relaxed) == 0 {
             return false;
         }
@@ -152,7 +212,8 @@ impl DedupReadHandle {
             return false;
         }
         incoming_any_mask == 0
-            || (loc.exposed_mask != UNKNOWN_EXPOSED_MASK
+            || ((incoming_any_mask & (UNKNOWN_EXPOSED_MASK | OVERFLOW_EXPOSED_BIT)) == 0
+                && loc.exposed_mask != UNKNOWN_EXPOSED_MASK
                 && (incoming_any_mask & !loc.exposed_mask) == 0)
     }
 }
@@ -174,6 +235,17 @@ const _: () = assert!(std::mem::size_of::<CardOverlayRec>() == 24);
 pub const EV_OVERLAY_FLAG_HAS_ALLIN_EQUITY: u8 = 1 << 0;
 pub const EV_OVERLAY_FLAG_CONFLICTING_POT: u8 = 1 << 1;
 pub const EV_OVERLAY_FLAG_HAS_EXPOSED_CARDS: u8 = 1 << 2;
+pub const EV_OVERLAY_FLAG_TOO_MANY_PLAYERS: u8 = 1 << 3;
+
+#[inline]
+pub(crate) fn ev_overlay_flags_from_u32(hf: u32) -> u8 {
+    (u8::from((hf & hand_flags::HAS_ALLIN_EQUITY) != 0) * EV_OVERLAY_FLAG_HAS_ALLIN_EQUITY)
+        | (u8::from((hf & hand_flags::ALLIN_EV_CONFLICTING_POT) != 0)
+            * EV_OVERLAY_FLAG_CONFLICTING_POT)
+        | (u8::from((hf & hand_flags::HAS_EXPOSED_CARDS) != 0) * EV_OVERLAY_FLAG_HAS_EXPOSED_CARDS)
+        | (u8::from((hf & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS) != 0)
+            * EV_OVERLAY_FLAG_TOO_MANY_PLAYERS)
+}
 
 /// Non-destructive append-only record in `ev_overlay.log` storing recomputed All-in EV and
 /// postflop hand classes whenever duplicate uploads merge newly exposed hole cards onto a hand.
@@ -221,6 +293,18 @@ pub struct DedupStore {
     total_ev_overlay_count: u64,
     total_ev_overlay_hash_sum: u64,
     next_ev_seq: u32,
+}
+
+/// Error returned by [`DedupStore::commit_ev_overlays_append`], distinguishing a clean
+/// commit/storage failure (where `ev_overlay.log` was rewound) from a failed log rollback
+/// (requiring recovery latch + reopen).
+#[allow(dead_code)]
+pub(crate) enum EvOverlayCommitError {
+    Storage(StorageError),
+    RollbackFailed {
+        commit_err: Option<StorageError>,
+        rollback_err: StorageError,
+    },
 }
 
 impl DedupStore {
@@ -498,7 +582,7 @@ impl DedupStore {
     /// also updating the in-memory `by_dedup_key` masks if already loaded.
     pub fn backfill_masks_from_segments<F>(&mut self, mask_for_loc: F) -> Result<u64>
     where
-        F: Fn(u32, u32) -> u16,
+        F: Fn(u32, u32) -> u64,
     {
         self.backfill_masks_from_segments_cancellable(None, mask_for_loc)
     }
@@ -510,7 +594,7 @@ impl DedupStore {
         mask_for_loc: F,
     ) -> Result<u64>
     where
-        F: Fn(u32, u32) -> u16,
+        F: Fn(u32, u32) -> u64,
     {
         if !self.dedup_path.exists() {
             return Ok(0);
@@ -545,7 +629,7 @@ impl DedupStore {
         let mut buf = vec![0u8; BATCH_RECS * rec_size];
         let mut mask_batch = Vec::<u16>::with_capacity(BATCH_RECS);
         let mut remaining_bytes = complete_count * rec_size;
-        let mut shard_updates: [Vec<(u64, u32, u32, u16)>; DEDUP_SHARDS] =
+        let mut shard_updates: [Vec<(u64, u32, u32, u64)>; DEDUP_SHARDS] =
             std::array::from_fn(|_| Vec::new());
 
         while remaining_bytes > 0 {
@@ -564,8 +648,9 @@ impl DedupStore {
             }
             for chunk in buf[..to_read].chunks_exact(rec_size) {
                 let e: DedupEntry = bytemuck::pod_read_unaligned(chunk);
-                let m = mask_for_loc(e.segment_id, e.local_idx);
-                mask_batch.push(m);
+                let raw_m = mask_for_loc(e.segment_id, e.local_idx);
+                let m = normalize_exposed_mask(raw_m);
+                mask_batch.push(mask_to_disk_u16(m));
                 if self.dedup_loaded {
                     shard_updates[dedup_shard_idx(e.dedup_key)]
                         .push((e.dedup_key, e.segment_id, e.local_idx, m));
@@ -728,7 +813,7 @@ impl DedupStore {
             for (idx, chunk) in buf[..to_read].chunks_exact(rec_size).enumerate() {
                 let e: DedupEntry = bytemuck::pod_read_unaligned(chunk);
                 let exposed_mask = if has_masks {
-                    u16::from_le_bytes([mbuf[idx * 2], mbuf[idx * 2 + 1]])
+                    mask_from_disk_u16(u16::from_le_bytes([mbuf[idx * 2], mbuf[idx * 2 + 1]]))
                 } else {
                     UNKNOWN_EXPOSED_MASK
                 };
@@ -779,22 +864,23 @@ impl DedupStore {
     }
 
     #[inline]
-    pub fn set_exposed_mask(&mut self, dedup_key: u64, mask: u16) {
+    pub fn set_exposed_mask(&mut self, dedup_key: u64, mask: u64) {
+        let clean = normalize_exposed_mask(mask);
         if let Ok(mut map) = self.shards[dedup_shard_idx(dedup_key)].0.write() {
             if let Some(loc) = map.get_mut(&dedup_key) {
-                loc.exposed_mask = mask & !UNKNOWN_EXPOSED_MASK;
+                loc.exposed_mask = clean;
             }
         }
     }
 
     /// Batch-update `exposed_mask` values per shard so chunk dedup never stalls unrelated shards.
-    pub fn set_exposed_masks_batch(&mut self, updates: &[(u64, u16)]) {
+    pub fn set_exposed_masks_batch(&mut self, updates: &[(u64, u64)]) {
         if updates.is_empty() {
             return;
         }
-        let mut buckets: [Vec<(u64, u16)>; DEDUP_SHARDS] = std::array::from_fn(|_| Vec::new());
+        let mut buckets: [Vec<(u64, u64)>; DEDUP_SHARDS] = std::array::from_fn(|_| Vec::new());
         for &(dedup_key, mask) in updates {
-            buckets[dedup_shard_idx(dedup_key)].push((dedup_key, mask & !UNKNOWN_EXPOSED_MASK));
+            buckets[dedup_shard_idx(dedup_key)].push((dedup_key, normalize_exposed_mask(mask)));
         }
         for (si, bucket) in buckets.iter().enumerate() {
             if bucket.is_empty() {
@@ -975,38 +1061,66 @@ impl DedupStore {
     pub(crate) fn commit_ev_overlays_append(
         &mut self,
         ev_overlays: &[EvOverlayRec],
+        expected_prev_cnt: Option<u64>,
+        fail_rollback_for_test: bool,
         commit: impl FnOnce(u64) -> Result<bool>,
-    ) -> Result<bool> {
+    ) -> std::result::Result<Option<u64>, EvOverlayCommitError> {
         let prev_cnt = self.on_disk_ev_overlay_count();
+        if let Some(exp) = expected_prev_cnt {
+            if prev_cnt != exp {
+                return Err(EvOverlayCommitError::Storage(StorageError::Corrupt {
+                    path: self.ev_overlay_path.clone(),
+                    detail: format!(
+                        "ev_overlay.log count mismatch before append: on_disk={prev_cnt}, expected={exp}"
+                    ),
+                }));
+            }
+        }
         let (stamped, next_seq) = if ev_overlays.is_empty() {
             (Vec::new(), self.next_ev_seq)
         } else {
             self.stamp_ev_seq(ev_overlays)
         };
         let new_cnt = prev_cnt + stamped.len() as u64;
+        let has_appended = !stamped.is_empty();
         let mut logs = ChunkAppends::default();
         let res = (|| -> Result<bool> {
-            if !stamped.is_empty() {
+            if has_appended {
                 append_pod_records(&mut logs, &self.ev_overlay_path, &EV_OVERLAY_MAGIC, &stamped)?;
             }
             commit(new_cnt)
         })();
+        let do_rollback = |logs: ChunkAppends| -> Result<()> {
+            if has_appended && fail_rollback_for_test {
+                drop(logs);
+                return Err(StorageError::Io(std::io::Error::other(
+                    "injected ev_overlay log rollback failure",
+                )));
+            }
+            logs.rollback()
+        };
         match res {
             Ok(true) => {
-                if !stamped.is_empty() {
+                if has_appended {
                     self.next_ev_seq = next_seq;
                     self.index_ev_overlays(&stamped);
                 }
-                Ok(true)
+                Ok(Some(new_cnt))
             }
-            Ok(false) => {
-                logs.rollback()?;
-                Ok(false)
-            }
-            Err(e) => {
-                let _ = logs.rollback();
-                Err(e)
-            }
+            Ok(false) => match do_rollback(logs) {
+                Ok(()) => Ok(None),
+                Err(rb_err) => Err(EvOverlayCommitError::RollbackFailed {
+                    commit_err: None,
+                    rollback_err: rb_err,
+                }),
+            },
+            Err(e) => match do_rollback(logs) {
+                Ok(()) => Err(EvOverlayCommitError::Storage(e)),
+                Err(rb_err) => Err(EvOverlayCommitError::RollbackFailed {
+                    commit_err: Some(e),
+                    rollback_err: rb_err,
+                }),
+            },
         }
     }
 
@@ -1080,7 +1194,7 @@ impl DedupStore {
         let mut global_idx = 0u64;
         let mut updated_count = 0u64;
         let mut shard_updates: [Vec<u64>; DEDUP_SHARDS] = std::array::from_fn(|_| Vec::new());
-        let unknown_bytes = UNKNOWN_EXPOSED_MASK.to_le_bytes();
+        let unknown_bytes = DISK_UNKNOWN_EXPOSED_MASK_U16.to_le_bytes();
 
         while remaining > 0 {
             let to_read = remaining.min(buf.len());
@@ -1129,20 +1243,21 @@ impl DedupStore {
 
     /// Append newly committed hands to `dedup.idx` (and aligned `dedup_masks.bin` when present)
     /// and update in-memory index with known seat exposure masks.
-    pub fn append_dedup_entries_with_masks(&mut self, entries: &[DedupEntry], masks: &[u16]) -> Result<()> {
+    pub fn append_dedup_entries_with_masks(&mut self, entries: &[DedupEntry], masks: &[u64]) -> Result<()> {
         self.commit_chunk_logs(entries, masks, &[], &[], |_| Ok(()))
     }
 
-    /// Keep each original log length until SQLite accepts the chunk. In particular, parallel
-    /// import workers must not be told to skip a hand whose metadata commit can still fail.
-    pub(crate) fn commit_chunk_logs(
+    /// Append chunk logs without automatically rolling back on failure so callers that published
+    /// a manifest before an error can attempt manifest restoration first and preserve referenced
+    /// logs/segments if restoration fails.
+    pub(crate) fn try_commit_chunk_logs(
         &mut self,
         entries: &[DedupEntry],
-        masks: &[u16],
+        masks: &[u64],
         overlays: &[CardOverlayRec],
         ev_overlays: &[EvOverlayRec],
         commit: impl FnOnce(&mut ChunkAppends) -> Result<()>,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), (StorageError, ChunkAppends)> {
         let (stamped_ev, next_seq) = if ev_overlays.is_empty() {
             (Vec::new(), self.next_ev_seq)
         } else {
@@ -1160,8 +1275,7 @@ impl DedupStore {
             commit(&mut logs)
         })();
         if let Err(err) = result {
-            logs.rollback()?;
-            return Err(err);
+            return Err((err, logs));
         }
         self.index_dedup_records(entries, masks);
         self.index_overlays(overlays);
@@ -1172,11 +1286,30 @@ impl DedupStore {
         Ok(())
     }
 
+    /// Keep each original log length until SQLite accepts the chunk. In particular, parallel
+    /// import workers must not be told to skip a hand whose metadata commit can still fail.
+    pub(crate) fn commit_chunk_logs(
+        &mut self,
+        entries: &[DedupEntry],
+        masks: &[u64],
+        overlays: &[CardOverlayRec],
+        ev_overlays: &[EvOverlayRec],
+        commit: impl FnOnce(&mut ChunkAppends) -> Result<()>,
+    ) -> Result<()> {
+        match self.try_commit_chunk_logs(entries, masks, overlays, ev_overlays, commit) {
+            Ok(()) => Ok(()),
+            Err((err, logs)) => {
+                logs.rollback()?;
+                Err(err)
+            }
+        }
+    }
+
     fn write_dedup_records(
         &self,
         logs: &mut ChunkAppends,
         entries: &[DedupEntry],
-        masks: &[u16],
+        masks: &[u64],
     ) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
@@ -1194,19 +1327,29 @@ impl DedupStore {
         append_pod_records(logs, &self.dedup_path, &DEDUP_MAGIC, entries)?;
         if masks_aligned {
             let aligned_masks: Vec<u16> = (0..entries.len())
-                .map(|i| masks.get(i).copied().unwrap_or(UNKNOWN_EXPOSED_MASK))
+                .map(|i| {
+                    masks
+                        .get(i)
+                        .copied()
+                        .map(mask_to_disk_u16)
+                        .unwrap_or(DISK_UNKNOWN_EXPOSED_MASK_U16)
+                })
                 .collect();
             append_pod_records(logs, &self.masks_path, &DEDUP_MASK_MAGIC, &aligned_masks)?;
         }
         Ok(())
     }
 
-    fn index_dedup_records(&mut self, entries: &[DedupEntry], masks: &[u16]) {
+    fn index_dedup_records(&mut self, entries: &[DedupEntry], masks: &[u64]) {
         if self.dedup_loaded && !entries.is_empty() {
-            let mut buckets: [Vec<(DedupEntry, u16)>; DEDUP_SHARDS] =
+            let mut buckets: [Vec<(DedupEntry, u64)>; DEDUP_SHARDS] =
                 std::array::from_fn(|_| Vec::new());
             for (i, &e) in entries.iter().enumerate() {
-                let mask = masks.get(i).copied().unwrap_or(UNKNOWN_EXPOSED_MASK);
+                let mask = masks
+                    .get(i)
+                    .copied()
+                    .map(normalize_exposed_mask)
+                    .unwrap_or(UNKNOWN_EXPOSED_MASK);
                 buckets[dedup_shard_idx(e.dedup_key)].push((e, mask));
             }
             for (si, bucket) in buckets.iter().enumerate() {
@@ -1674,7 +1817,9 @@ impl DedupStore {
     fn build_compacted_stage(
         &self,
         dedup_tmp: PathBuf,
+        dedup_hash: u64,
         masks_tmp: Option<PathBuf>,
+        masks_hash: Option<u64>,
         remove_masks: bool,
         new_entries_empty: bool,
         live_hand_uids: Option<&HashSet<u64>>,
@@ -1691,7 +1836,8 @@ impl DedupStore {
             }
         }
         kept_overlays.sort_unstable_by_key(|r| (r.hand_uid, r.seat_no, r.upload_id));
-        let overlay_tmp = write_pod_log_tmp(&self.overlay_path, &OVERLAY_MAGIC, &kept_overlays)?;
+        let (overlay_tmp, overlay_hash) =
+            write_pod_log_tmp(&self.overlay_path, &OVERLAY_MAGIC, &kept_overlays)?;
 
         let mut kept_ev_overlays: Vec<EvOverlayRec> = Vec::new();
         for &ov in self.ev_overlays_base.iter().chain(self.ev_overlays_tail.iter()) {
@@ -1701,15 +1847,17 @@ impl DedupStore {
             }
         }
         kept_ev_overlays.sort_by_key(|r| (r.hand_uid, r.seat_no, r.ev_seq, r.upload_id));
-        let ev_overlay_tmp = if !kept_ev_overlays.is_empty() || self.ev_overlay_path.exists() {
-            Some(write_pod_log_tmp(
-                &self.ev_overlay_path,
-                &EV_OVERLAY_MAGIC,
-                &kept_ev_overlays,
-            )?)
-        } else {
-            None
-        };
+        let (ev_overlay_tmp, ev_overlay_hash) =
+            if !kept_ev_overlays.is_empty() || self.ev_overlay_path.exists() {
+                let (p, h) = write_pod_log_tmp(
+                    &self.ev_overlay_path,
+                    &EV_OVERLAY_MAGIC,
+                    &kept_ev_overlays,
+                )?;
+                (Some(p), Some(h))
+            } else {
+                (None, None)
+            };
 
         let (by_upload_stats, total_overlay_count, total_overlay_hash_sum, overlay_bloom) =
             build_overlay_indices(&kept_overlays);
@@ -1718,10 +1866,14 @@ impl DedupStore {
 
         Ok(StagedCompactedDedup {
             dedup_tmp,
+            dedup_hash,
             masks_tmp,
+            masks_hash,
             remove_masks,
             overlay_tmp,
+            overlay_hash,
             ev_overlay_tmp,
+            ev_overlay_hash,
             overlays_base: kept_overlays,
             by_upload_stats,
             total_overlay_count,
@@ -1742,22 +1894,24 @@ impl DedupStore {
     pub fn prepare_compacted_stage(
         &self,
         new_entries: &[DedupEntry],
-        new_masks: &[u16],
+        new_masks: &[u64],
         live_hand_uids: Option<&HashSet<u64>>,
         tombstoned: &HashSet<u32>,
     ) -> Result<StagedCompactedDedup> {
-        let dedup_tmp = write_pod_log_tmp(&self.dedup_path, &DEDUP_MAGIC, new_entries)?;
-        let (masks_tmp, remove_masks) = if new_masks.len() == new_entries.len() {
-            (
-                Some(write_pod_log_tmp(&self.masks_path, &DEDUP_MASK_MAGIC, new_masks)?),
-                false,
-            )
+        let (dedup_tmp, dedup_hash) =
+            write_pod_log_tmp(&self.dedup_path, &DEDUP_MAGIC, new_entries)?;
+        let (masks_tmp, masks_hash, remove_masks) = if new_masks.len() == new_entries.len() {
+            let disk_masks: Vec<u16> = new_masks.iter().copied().map(mask_to_disk_u16).collect();
+            let (p, h) = write_pod_log_tmp(&self.masks_path, &DEDUP_MASK_MAGIC, &disk_masks)?;
+            (Some(p), Some(h), false)
         } else {
-            (None, true)
+            (None, None, true)
         };
         self.build_compacted_stage(
             dedup_tmp,
+            dedup_hash,
             masks_tmp,
+            masks_hash,
             remove_masks,
             new_entries.is_empty(),
             live_hand_uids,
@@ -1767,17 +1921,22 @@ impl DedupStore {
 
     /// Build staged compaction state using already-streamed & fsynced `dedup.idx.tmp` and
     /// `dedup_masks.bin.tmp` files (zero multi-GB dedup Vec allocation in RAM).
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_compacted_stage_from_streamed(
         &self,
         dedup_tmp: PathBuf,
         masks_tmp: PathBuf,
         entries_count: u64,
+        dedup_hash: u64,
+        masks_hash: u64,
         live_overlay_hand_uids: Option<&HashSet<u64>>,
         tombstoned: &HashSet<u32>,
     ) -> Result<StagedCompactedDedup> {
         self.build_compacted_stage(
             dedup_tmp,
+            dedup_hash,
             Some(masks_tmp),
+            Some(masks_hash),
             false,
             entries_count == 0,
             live_overlay_hand_uids,
@@ -1786,8 +1945,19 @@ impl DedupStore {
     }
 
     /// Rename previously staged `.tmp` dedup/overlay files into place and swap in-memory state.
-    pub fn commit_compacted_stage(&mut self, stage: StagedCompactedDedup) -> Result<(u64, u64)> {
-        promote_compacted_tmp_files(&self.dedup_path, &self.overlay_path, stage.remove_masks)?;
+    pub fn commit_compacted_stage(
+        &mut self,
+        stage: StagedCompactedDedup,
+        manifest_generation: u64,
+    ) -> Result<(u64, u64)> {
+        let expected_hashes = stage.pending_hashes(manifest_generation);
+        promote_compacted_tmp_files(
+            &self.dedup_path,
+            &self.overlay_path,
+            stage.remove_masks,
+            Some(&expected_hashes),
+            manifest_generation,
+        )?;
 
         for shard in self.shards.iter() {
             if let Ok(mut map) = shard.0.write() {
@@ -1818,23 +1988,28 @@ impl DedupStore {
     pub fn rewrite_compacted(
         &mut self,
         new_entries: &[DedupEntry],
-        new_masks: &[u16],
+        new_masks: &[u64],
         live_hand_uids: Option<&HashSet<u64>>,
         tombstoned: &HashSet<u32>,
+        manifest_generation: u64,
     ) -> Result<(u64, u64)> {
         let stage =
             self.prepare_compacted_stage(new_entries, new_masks, live_hand_uids, tombstoned)?;
-        self.commit_compacted_stage(stage)
+        self.commit_compacted_stage(stage, manifest_generation)
     }
 }
 
 /// Staged temp files and prebuilt overlay indices produced by [`DedupStore::prepare_compacted_stage`].
 pub struct StagedCompactedDedup {
     dedup_tmp: PathBuf,
+    dedup_hash: u64,
     masks_tmp: Option<PathBuf>,
+    masks_hash: Option<u64>,
     remove_masks: bool,
     overlay_tmp: PathBuf,
+    overlay_hash: u64,
     ev_overlay_tmp: Option<PathBuf>,
+    ev_overlay_hash: Option<u64>,
     overlays_base: Vec<CardOverlayRec>,
     by_upload_stats: HashMap<u32, (u64, u64)>,
     total_overlay_count: u64,
@@ -1856,6 +2031,8 @@ pub struct StreamingDedupTmpWriter {
     masks_tmp: PathBuf,
     dedup_w: BufWriter<File>,
     masks_w: BufWriter<File>,
+    dedup_hasher: Xxh3,
+    masks_hasher: Xxh3,
     entries_written: u64,
 }
 
@@ -1869,6 +2046,8 @@ impl StreamingDedupTmpWriter {
         dedup_hdr[8..12].copy_from_slice(&FILE_VERSION.to_le_bytes());
         let mut dedup_w = BufWriter::with_capacity(512 * 1024, File::create(&dedup_tmp)?);
         dedup_w.write_all(&dedup_hdr)?;
+        let mut dedup_hasher = Xxh3::new();
+        dedup_hasher.update(&dedup_hdr);
 
         let mut masks_hdr = [0u8; HEADER_LEN];
         masks_hdr[0..8].copy_from_slice(&DEDUP_MASK_MAGIC);
@@ -1880,20 +2059,28 @@ impl StreamingDedupTmpWriter {
             let _ = fs::remove_file(&masks_tmp);
             return Err(e.into());
         }
+        let mut masks_hasher = Xxh3::new();
+        masks_hasher.update(&masks_hdr);
 
         Ok(Self {
             dedup_tmp,
             masks_tmp,
             dedup_w,
             masks_w,
+            dedup_hasher,
+            masks_hasher,
             entries_written: 0,
         })
     }
 
     #[inline]
-    pub fn push(&mut self, entry: &DedupEntry, mask: u16) -> Result<()> {
-        self.dedup_w.write_all(bytemuck::bytes_of(entry))?;
-        self.masks_w.write_all(&mask.to_le_bytes())?;
+    pub fn push(&mut self, entry: &DedupEntry, mask: u64) -> Result<()> {
+        let entry_bytes = bytemuck::bytes_of(entry);
+        let disk_mask_bytes = mask_to_disk_u16(mask).to_le_bytes();
+        self.dedup_w.write_all(entry_bytes)?;
+        self.masks_w.write_all(&disk_mask_bytes)?;
+        self.dedup_hasher.update(entry_bytes);
+        self.masks_hasher.update(&disk_mask_bytes);
         self.entries_written += 1;
         Ok(())
     }
@@ -1902,7 +2089,7 @@ impl StreamingDedupTmpWriter {
         self.entries_written
     }
 
-    pub fn finish(mut self) -> Result<(PathBuf, PathBuf, u64)> {
+    pub fn finish(mut self) -> Result<(PathBuf, PathBuf, u64, u64, u64)> {
         self.dedup_w.flush()?;
         self.dedup_w.get_ref().sync_all()?;
         self.masks_w.flush()?;
@@ -1910,9 +2097,11 @@ impl StreamingDedupTmpWriter {
         let entries_written = self.entries_written;
         let dedup_tmp = self.dedup_tmp;
         let masks_tmp = self.masks_tmp;
+        let dedup_hash = self.dedup_hasher.digest();
+        let masks_hash = self.masks_hasher.digest();
         drop(self.dedup_w);
         drop(self.masks_w);
-        Ok((dedup_tmp, masks_tmp, entries_written))
+        Ok((dedup_tmp, masks_tmp, entries_written, dedup_hash, masks_hash))
     }
 
     pub fn abort(self) {
@@ -1944,6 +2133,16 @@ impl StagedCompactedDedup {
         self.total_ev_overlay_count
     }
 
+    pub fn pending_hashes(&self, generation: u64) -> CompactionPendingHashes {
+        CompactionPendingHashes {
+            generation,
+            dedup_idx_hash: format!("{:016x}", self.dedup_hash),
+            dedup_masks_hash: self.masks_hash.map(|h| format!("{h:016x}")),
+            card_overlay_hash: format!("{:016x}", self.overlay_hash),
+            ev_overlay_hash: self.ev_overlay_hash.map(|h| format!("{h:016x}")),
+        }
+    }
+
     /// Remove staged temporary files if compaction fails before commit.
     pub fn cleanup_tmp(self) {
         let _ = fs::remove_file(&self.dedup_tmp);
@@ -1957,30 +2156,145 @@ impl StagedCompactedDedup {
     }
 }
 
-/// Idempotently promote staged compaction `.tmp` dedup/overlay files into place.
+fn hash_file_xxh3(path: &Path) -> Result<u64> {
+    let mut reader = BufReader::with_capacity(256 * 1024, File::open(path)?);
+    let mut hasher = Xxh3::new();
+    let mut buf = [0u8; 256 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.digest())
+}
+
+fn verify_compacted_file_slot(
+    tmp: &Path,
+    live: &Path,
+    expected_hex: &str,
+    label: &str,
+) -> Result<bool> {
+    if tmp.exists() {
+        let actual = format!("{:016x}", hash_file_xxh3(tmp)?);
+        if actual != expected_hex {
+            return Err(StorageError::Corrupt {
+                path: tmp.to_path_buf(),
+                detail: format!(
+                    "compacted {label}.tmp hash mismatch ({actual} != expected {expected_hex})"
+                ),
+            });
+        }
+        return Ok(true);
+    }
+    if !live.exists() {
+        return Err(StorageError::Corrupt {
+            path: live.to_path_buf(),
+            detail: format!("missing compacted {label} and {label}.tmp"),
+        });
+    }
+    let actual = format!("{:016x}", hash_file_xxh3(live)?);
+    if actual != expected_hex {
+        return Err(StorageError::Corrupt {
+            path: live.to_path_buf(),
+            detail: format!(
+                "missing {label}.tmp and live {label} hash {actual} != expected compacted {expected_hex}"
+            ),
+        });
+    }
+    Ok(false)
+}
+
+/// Verify replacement file identity against `compaction_pending_hashes` BEFORE promoting staged `.tmp`
+/// dedup/overlay files into place idempotently.
 pub fn promote_compacted_tmp_files(
     dedup_path: &Path,
     overlay_path: &Path,
     remove_masks: bool,
+    expected_hashes: Option<&CompactionPendingHashes>,
+    manifest_generation: u64,
 ) -> Result<()> {
+    let manifest_path = dedup_path.with_file_name("manifest.json");
+    let hashes = expected_hashes.ok_or_else(|| StorageError::Corrupt {
+        path: manifest_path.clone(),
+        detail: "compaction_dedup_pending missing compaction_pending_hashes; cannot verify replacement logs".into(),
+    })?;
+    if hashes.generation != manifest_generation {
+        return Err(StorageError::Corrupt {
+            path: manifest_path,
+            detail: format!(
+                "compaction_pending_hashes generation {} != manifest_generation {manifest_generation}",
+                hashes.generation
+            ),
+        });
+    }
+
     let masks_path = dedup_path.with_file_name("dedup_masks.bin");
     let ev_overlay_path = overlay_path.with_file_name("ev_overlay.log");
     let dedup_tmp = dedup_path.with_file_name("dedup.idx.tmp");
     let masks_tmp = dedup_path.with_file_name("dedup_masks.bin.tmp");
     let overlay_tmp = overlay_path.with_file_name("card_overlay.log.tmp");
     let ev_overlay_tmp = overlay_path.with_file_name("ev_overlay.log.tmp");
-    if dedup_tmp.exists() {
+
+    // Phase 1: Verify every replacement file before renaming or deleting any live artifact.
+    let promote_dedup =
+        verify_compacted_file_slot(&dedup_tmp, dedup_path, &hashes.dedup_idx_hash, "dedup.idx")?;
+    let promote_masks = if remove_masks {
+        if hashes.dedup_masks_hash.is_some() {
+            return Err(StorageError::Corrupt {
+                path: masks_path.clone(),
+                detail: "compaction_remove_masks set alongside non-empty dedup_masks_hash".into(),
+            });
+        }
+        false
+    } else {
+        let mh = hashes.dedup_masks_hash.as_deref().ok_or_else(|| StorageError::Corrupt {
+            path: masks_path.clone(),
+            detail: "compaction_pending_hashes missing dedup_masks_hash".into(),
+        })?;
+        verify_compacted_file_slot(&masks_tmp, &masks_path, mh, "dedup_masks.bin")?
+    };
+    let promote_overlay = verify_compacted_file_slot(
+        &overlay_tmp,
+        overlay_path,
+        &hashes.card_overlay_hash,
+        "card_overlay.log",
+    )?;
+    let promote_ev_overlay = if let Some(ref eh) = hashes.ev_overlay_hash {
+        verify_compacted_file_slot(&ev_overlay_tmp, &ev_overlay_path, eh, "ev_overlay.log")?
+    } else {
+        if ev_overlay_tmp.exists() || ev_overlay_path.exists() {
+            return Err(StorageError::Corrupt {
+                path: if ev_overlay_tmp.exists() {
+                    ev_overlay_tmp
+                } else {
+                    ev_overlay_path
+                },
+                detail: "unexpected ev_overlay.log present when compaction recorded none".into(),
+            });
+        }
+        false
+    };
+
+    // Phase 2: All identities verified — promote staged replacements atomically.
+    if promote_dedup {
         fs::rename(&dedup_tmp, dedup_path)?;
     }
-    if masks_tmp.exists() {
+    if promote_masks {
         fs::rename(&masks_tmp, &masks_path)?;
-    } else if remove_masks && masks_path.exists() {
-        let _ = fs::remove_file(&masks_path);
+    } else if remove_masks {
+        if masks_tmp.exists() {
+            let _ = fs::remove_file(&masks_tmp);
+        }
+        if masks_path.exists() {
+            let _ = fs::remove_file(&masks_path);
+        }
     }
-    if overlay_tmp.exists() {
+    if promote_overlay {
         fs::rename(&overlay_tmp, overlay_path)?;
     }
-    if ev_overlay_tmp.exists() {
+    if promote_ev_overlay {
         fs::rename(&ev_overlay_tmp, &ev_overlay_path)?;
     }
     Ok(())
@@ -2023,6 +2337,11 @@ pub(crate) fn apply_ev_rec_flags_to_u32(ev: &EvOverlayRec, hf: &mut u32) {
         *hf |= hand_flags::HAS_EXPOSED_CARDS;
     } else if ev.ev_seq > 0 {
         *hf &= !hand_flags::HAS_EXPOSED_CARDS;
+    }
+    if (ev.flags & EV_OVERLAY_FLAG_TOO_MANY_PLAYERS) != 0 {
+        *hf |= hand_flags::ALLIN_EV_TOO_MANY_PLAYERS;
+    } else if ev.ev_seq > 0 {
+        *hf &= !hand_flags::ALLIN_EV_TOO_MANY_PLAYERS;
     }
 }
 
@@ -2296,12 +2615,13 @@ fn build_overlay_indices(
     (by_upload_stats, total_count, total_hash_sum, bloom)
 }
 
-fn write_pod_log_tmp<T: Pod>(path: &Path, magic: &[u8; 8], records: &[T]) -> Result<PathBuf> {
+fn write_pod_log_tmp<T: Pod>(path: &Path, magic: &[u8; 8], records: &[T]) -> Result<(PathBuf, u64)> {
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("log");
     let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
+    let mut hasher = Xxh3::new();
     {
         let f = File::create(&tmp_path)?;
         let mut w = BufWriter::with_capacity(512 * 1024, f);
@@ -2309,13 +2629,16 @@ fn write_pod_log_tmp<T: Pod>(path: &Path, magic: &[u8; 8], records: &[T]) -> Res
         hdr[0..8].copy_from_slice(magic);
         hdr[8..12].copy_from_slice(&FILE_VERSION.to_le_bytes());
         w.write_all(&hdr)?;
+        hasher.update(&hdr);
         if !records.is_empty() {
-            w.write_all(bytemuck::cast_slice(records))?;
+            let payload = bytemuck::cast_slice(records);
+            w.write_all(payload)?;
+            hasher.update(payload);
         }
         w.flush()?;
         w.get_ref().sync_all()?;
     }
-    Ok(tmp_path)
+    Ok((tmp_path, hasher.digest()))
 }
 
 fn validate_log_header(path: &Path, expected_magic: &[u8; 8]) -> Result<()> {
@@ -2374,7 +2697,7 @@ impl ChunkAppends {
         Ok((&mut self.0.last_mut().unwrap().0, len))
     }
 
-    fn rollback(self) -> Result<()> {
+    pub(crate) fn rollback(self) -> Result<()> {
         let mut result = Ok(());
         for (file, len) in self.0.into_iter().rev() {
             if let Err(err) = file.set_len(len).and_then(|_| file.sync_data()) {

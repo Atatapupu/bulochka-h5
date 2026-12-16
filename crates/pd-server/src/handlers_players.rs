@@ -114,10 +114,6 @@ impl From<PlayerSummaryRecord> for PlayerQuickStats {
     }
 }
 
-pub fn aggregate_all_player_quick_stats(db: &Database) -> HashMap<u64, PlayerQuickStats> {
-    aggregate_all_player_quick_stats_cancellable(db, &AtomicBool::new(false)).unwrap_or_default()
-}
-
 pub fn aggregate_all_player_quick_stats_cancellable(
     db: &Database,
     cancel: &AtomicBool,
@@ -126,19 +122,19 @@ pub fn aggregate_all_player_quick_stats_cancellable(
         return Err(ApiError::cancelled("player quick stats scan cancelled"));
     }
     // Fast O(P) indexed read from incremental `meta.sqlite::player_summary` (< 5 ms even on 90M hands!)
-    if !db.is_summary_dirty() && db.count_player_summaries().unwrap_or(0) > 0 {
-        if let Ok(rows) = db.list_all_player_summaries_raw() {
-            if !rows.is_empty() {
-                let mut map = HashMap::with_capacity(rows.len());
-                for row in rows {
-                    map.insert(row.player_id, PlayerQuickStats::from(row));
-                }
-                return Ok(map);
+    if !db.is_summary_dirty() && db.count_player_summaries()? > 0 {
+        let rows = db.list_all_player_summaries_raw()?;
+        if !rows.is_empty() {
+            let mut map = HashMap::with_capacity(rows.len());
+            for row in rows {
+                map.insert(row.player_id, PlayerQuickStats::from(row));
             }
+            return Ok(map);
         }
     }
 
     // Legacy fallback only when opening an old read-only v1 DB without `player_summary`
+    // or when summaries are marked dirty. Propagates corruption errors loudly instead of zeroing.
     let has_ev_overlays = db.has_live_ev_overlays();
     let overlays = db.card_overlay_view();
     let mut map: HashMap<u64, PlayerQuickStats> = HashMap::new();
@@ -153,21 +149,34 @@ pub fn aggregate_all_player_quick_stats_cancellable(
         if let Err(err) = seg.ensure_events_binding_valid() {
             return Err(err.into());
         }
+        let mut scan_err: Option<pd_storage::StorageError> = None;
         let hands = seg.hands();
         if let Err(err) = seg.for_each_player_block_serial_cancellable(Some(cancel), |blk| {
+            if scan_err.is_some() {
+                return;
+            }
             for rec in blk {
                 if db.is_upload_tombstoned(rec.upload_id) {
                     continue;
                 }
                 let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
-                    continue;
+                    scan_err = Some(pd_storage::StorageError::Corrupt {
+                        path: seg.dir().join("hands.bin"),
+                        detail: format!(
+                            "player_id {} hand_local_idx {} out of bounds (len={})",
+                            rec.player_id,
+                            rec.hand_local_idx,
+                            hands.len()
+                        ),
+                    });
+                    break;
                 };
                 let mut hand_buf = *hand;
                 let mut rec_buf = *rec;
                 if has_ev_overlays {
                     overlays.apply_hand(&mut hand_buf, &mut rec_buf);
                 }
-                seg.with_hand_events(hand, |events| {
+                if let Err(err) = seg.try_with_hand_events(hand, |events| {
                     let (acted, vpip, pfr) = preflop_acted_vpip_pfr(events, rec_buf.seat_idx);
                     let bb = hand_buf.bb_units.max(1) as f64;
                     let entry = map.entry(rec_buf.player_id).or_default();
@@ -183,9 +192,15 @@ pub fn aggregate_all_player_quick_stats_cancellable(
                     }
                     entry.net_bb += (rec_buf.net_units as f64) / bb;
                     entry.ev_bb += (rec_buf.ev_net_units as f64) / bb;
-                });
+                }) {
+                    scan_err = Some(err);
+                    break;
+                }
             }
         }) {
+            return Err(err.into());
+        }
+        if let Some(err) = scan_err {
             return Err(err.into());
         }
     }
@@ -218,26 +233,29 @@ fn accumulate_quick_stats_raw(
     st.ev_bb += (player.ev_net_units as f64) / bb;
 }
 
-#[inline]
-fn accumulate_quick_stats_item(st: &mut PlayerQuickStats, item: pd_storage::PlayerHandItem<'_>) {
-    accumulate_quick_stats_raw(st, item.hand, &item.player, item.events);
+pub fn quick_stats_for_player_live_checked(
+    db: &Database,
+    player_id: u64,
+) -> ApiResult<PlayerQuickStats> {
+    let mut st = PlayerQuickStats::default();
+    db.try_for_each_player_hand_checked(player_id, |hand, rec, events| {
+        accumulate_quick_stats_raw(&mut st, hand, rec, events);
+        Ok(())
+    })?;
+    Ok(st)
 }
 
-pub fn quick_stats_for_player(db: &Database, player_id: u64) -> PlayerQuickStats {
-    // O(1) lookup from incremental `meta.sqlite::player_summary` (< 0.1 ms even on 90M hands!)
-    // Bypass stale summaries whenever `is_summary_dirty()` is flagged (e.g. crashed import).
-    if !db.is_summary_dirty() {
-        if let Ok(Some(summary)) = db.get_player_summary(player_id) {
-            return PlayerQuickStats::from(summary);
-        }
-        if db.count_player_summaries().unwrap_or(0) > 0 {
-            return PlayerQuickStats::default();
-        }
+pub fn quick_stats_for_player_checked(
+    db: &Database,
+    player_id: u64,
+) -> ApiResult<PlayerQuickStats> {
+    if !db.is_summary_dirty() && db.count_player_summaries()? > 0 {
+        return Ok(db
+            .get_player_summary(player_id)?
+            .map(PlayerQuickStats::from)
+            .unwrap_or_default());
     }
-
-    let mut st = PlayerQuickStats::default();
-    db.for_each_player_hand(player_id, |item| accumulate_quick_stats_item(&mut st, item));
-    st
+    quick_stats_for_player_live_checked(db, player_id)
 }
 
 fn collect_csr_hit_segments(
@@ -245,25 +263,25 @@ fn collect_csr_hit_segments(
     candidate_indices: &[usize],
     player_id: u64,
     is_cancelled: &dyn Fn() -> bool,
-) -> Option<(Vec<usize>, usize)> {
+) -> ApiResult<Option<(Vec<usize>, usize)>> {
     let segments = db.segments();
     let mut hits = Vec::new();
     let mut hands_cap = 0usize;
     for (idx, &seg_idx) in candidate_indices.iter().enumerate() {
         if (idx & 63) == 0 && is_cancelled() {
-            return None;
+            return Ok(None);
         }
         let Some(seg) = segments.get(seg_idx) else {
             continue;
         };
-        if let Some(entry) = seg.player_csr_entry(player_id) {
+        if let Some(entry) = seg.checked_player_csr_entry(player_id)? {
             if entry.count > 0 {
                 hits.push(seg_idx);
                 hands_cap = hands_cap.saturating_add(entry.count as usize);
             }
         }
     }
-    Some((hits, hands_cap))
+    Ok(Some((hits, hands_cap)))
 }
 
 /// Cooperatively cancellable, bounded-work discipline-scoped quick stats for `player_id`.
@@ -273,14 +291,22 @@ fn collect_csr_hit_segments(
 /// / scans only target segments directly when faster, bounded by `QUICK_STATS_MAX_FAST_SEGS` &
 /// `QUICK_STATS_MAX_FAST_HANDS` so multi-hundred-million-hand DBs never stall Replayer opens.
 /// Returns `None` if cancelled via `is_cancelled()`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReplayerQuickStats {
+    pub stats: PlayerQuickStats,
+    pub stats_unavailable: bool,
+    pub stats_status: Option<&'static str>,
+    pub game_scoped: bool,
+}
+
 pub fn quick_stats_for_player_game_cancellable(
     db: &Database,
     player_id: u64,
     game_type: GameType,
     is_cancelled: &dyn Fn() -> bool,
-) -> Option<PlayerQuickStats> {
+) -> ApiResult<ReplayerQuickStats> {
     if is_cancelled() {
-        return None;
+        return Err(ApiError::cancelled("hand detail cancelled by client"));
     }
     let gt_bit = 1u32 << (game_type as u8);
     let segments = db.segments();
@@ -301,24 +327,40 @@ pub fn quick_stats_for_player_game_cancellable(
     }
 
     if !db.is_summary_dirty() && other_segs.is_empty() {
-        return Some(quick_stats_for_player(db, player_id));
+        return Ok(ReplayerQuickStats {
+            stats: quick_stats_for_player_checked(db, player_id)?,
+            stats_unavailable: false,
+            stats_status: None,
+            game_scoped: true,
+        });
     }
 
     let summary_opt = if db.is_summary_dirty() {
         None
     } else {
-        db.get_player_summary(player_id).ok().flatten()
+        db.get_player_summary(player_id)?
     };
-    if summary_opt.is_none() && !db.is_summary_dirty() && db.count_player_summaries().unwrap_or(0) > 0 {
-        return Some(PlayerQuickStats::default());
+    if summary_opt.is_none() && !db.is_summary_dirty() && db.count_player_summaries()? > 0 {
+        return Ok(ReplayerQuickStats {
+            stats: PlayerQuickStats::default(),
+            stats_unavailable: false,
+            stats_status: None,
+            game_scoped: true,
+        });
     }
 
     // Strategy A (`summary - non_target_hands`): check CSR only on `other_segs` (e.g. mixed segments)
     let mut other_plan: Option<(Vec<usize>, usize)> = None;
     if summary_opt.is_some() {
-        let (hits, cap) = collect_csr_hit_segments(db, &other_segs, player_id, is_cancelled)?;
+        let (hits, cap) = collect_csr_hit_segments(db, &other_segs, player_id, is_cancelled)?
+            .ok_or_else(|| ApiError::cancelled("hand detail cancelled by client"))?;
         if hits.is_empty() {
-            return Some(PlayerQuickStats::from(summary_opt.unwrap()));
+            return Ok(ReplayerQuickStats {
+                stats: PlayerQuickStats::from(summary_opt.unwrap()),
+                stats_unavailable: false,
+                stats_status: None,
+                game_scoped: true,
+            });
         }
         other_plan = Some((hits, cap));
     }
@@ -331,9 +373,15 @@ pub fn quick_stats_for_player_game_cancellable(
     // or if Strategy A exceeded the fast budget.
     let mut target_plan: Option<(Vec<usize>, usize)> = None;
     if summary_opt.is_none() || target_segs.len() < other_segs.len() || !other_fits {
-        let (hits, cap) = collect_csr_hit_segments(db, &target_segs, player_id, is_cancelled)?;
+        let (hits, cap) = collect_csr_hit_segments(db, &target_segs, player_id, is_cancelled)?
+            .ok_or_else(|| ApiError::cancelled("hand detail cancelled by client"))?;
         if hits.is_empty() {
-            return Some(PlayerQuickStats::default());
+            return Ok(ReplayerQuickStats {
+                stats: PlayerQuickStats::default(),
+                stats_unavailable: false,
+                stats_status: None,
+                game_scoped: true,
+            });
         }
         target_plan = Some((hits, cap));
     }
@@ -351,57 +399,79 @@ pub fn quick_stats_for_player_game_cancellable(
         }
         (true, false) => true,
         (false, true) => false,
-        (false, false) => return Some(PlayerQuickStats::default()),
+        (false, false) => {
+            let hands = db.try_player_hand_count(player_id)?;
+            return Ok(ReplayerQuickStats {
+                stats: PlayerQuickStats {
+                    hands,
+                    ..PlayerQuickStats::default()
+                },
+                stats_unavailable: true,
+                stats_status: Some("budget_exceeded"),
+                game_scoped: other_segs.is_empty(),
+            });
+        }
     };
 
     if use_strategy_a {
         let summary = summary_opt.unwrap();
         let (other_hits, _) = other_plan.unwrap();
         let mut other_st = PlayerQuickStats::default();
-        let ok = db
-            .scan_player_game_segments_cancellable(
-                player_id,
-                &other_hits,
-                game_type,
-                false,
-                is_cancelled,
-                |hand, rec, events| accumulate_quick_stats_raw(&mut other_st, hand, rec, events),
-            )
-            .ok()?;
+        let ok = db.scan_player_game_segments_cancellable(
+            player_id,
+            &other_hits,
+            game_type,
+            false,
+            is_cancelled,
+            |hand, rec, events| accumulate_quick_stats_raw(&mut other_st, hand, rec, events),
+        )?;
         if !ok {
-            return None;
+            return Err(ApiError::cancelled("hand detail cancelled by client"));
         }
         let base = PlayerQuickStats::from(summary);
         let rem_hands = base.hands.saturating_sub(other_st.hands);
         if rem_hands == 0 {
-            return Some(PlayerQuickStats::default());
+            return Ok(ReplayerQuickStats {
+                stats: PlayerQuickStats::default(),
+                stats_unavailable: false,
+                stats_status: None,
+                game_scoped: true,
+            });
         }
         let clean = |v: f64| if v.abs() < 1e-9 { 0.0 } else { v };
-        Some(PlayerQuickStats {
-            hands: rem_hands,
-            vpip_opps: base.vpip_opps.saturating_sub(other_st.vpip_opps),
-            vpip_acts: base.vpip_acts.saturating_sub(other_st.vpip_acts),
-            pfr_acts: base.pfr_acts.saturating_sub(other_st.pfr_acts),
-            net_bb: clean(base.net_bb - other_st.net_bb),
-            ev_bb: clean(base.ev_bb - other_st.ev_bb),
+        Ok(ReplayerQuickStats {
+            stats: PlayerQuickStats {
+                hands: rem_hands,
+                vpip_opps: base.vpip_opps.saturating_sub(other_st.vpip_opps),
+                vpip_acts: base.vpip_acts.saturating_sub(other_st.vpip_acts),
+                pfr_acts: base.pfr_acts.saturating_sub(other_st.pfr_acts),
+                net_bb: clean(base.net_bb - other_st.net_bb),
+                ev_bb: clean(base.ev_bb - other_st.ev_bb),
+            },
+            stats_unavailable: false,
+            stats_status: None,
+            game_scoped: true,
         })
     } else {
         let (target_hits, _) = target_plan.unwrap();
         let mut st = PlayerQuickStats::default();
-        let ok = db
-            .scan_player_game_segments_cancellable(
-                player_id,
-                &target_hits,
-                game_type,
-                true,
-                is_cancelled,
-                |hand, rec, events| accumulate_quick_stats_raw(&mut st, hand, rec, events),
-            )
-            .ok()?;
+        let ok = db.scan_player_game_segments_cancellable(
+            player_id,
+            &target_hits,
+            game_type,
+            true,
+            is_cancelled,
+            |hand, rec, events| accumulate_quick_stats_raw(&mut st, hand, rec, events),
+        )?;
         if !ok {
-            return None;
+            return Err(ApiError::cancelled("hand detail cancelled by client"));
         }
-        Some(st)
+        Ok(ReplayerQuickStats {
+            stats: st,
+            stats_unavailable: false,
+            stats_status: None,
+            game_scoped: true,
+        })
     }
 }
 
@@ -412,7 +482,9 @@ pub fn quick_stats_for_player_game(
     player_id: u64,
     game_type: GameType,
 ) -> PlayerQuickStats {
-    quick_stats_for_player_game_cancellable(db, player_id, game_type, &|| false).unwrap_or_default()
+    quick_stats_for_player_game_cancellable(db, player_id, game_type, &|| false)
+        .map(|r| r.stats)
+        .unwrap_or_default()
 }
 
 // ============================================================================
@@ -438,12 +510,18 @@ pub struct PlayerListItemDto {
     pub hands: u64,
     pub vpip_pct: Option<f64>,
     pub pfr_pct: Option<f64>,
-    pub net_bb: f64,
-    pub ev_bb: f64,
+    pub net_bb: Option<f64>,
+    pub ev_bb: Option<f64>,
     pub bb_per_100: Option<f64>,
     pub ev_bb_per_100: Option<f64>,
     pub mark: Option<String>,
     pub note: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stats_unavailable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats_status: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_backfill_pending: bool,
 }
 
 #[derive(Serialize)]
@@ -480,6 +558,7 @@ pub async fn list_players(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
 
         // Direct O(1) lookup by `player_id` (avoids 25-row search blind spots on large DBs)
         if let Some(pid) = params.player_id {
@@ -504,25 +583,14 @@ pub async fn list_players(
                 .get_player_mark(room, &p.name)?
                 .map(|m| (Some(m.mark), m.note))
                 .unwrap_or((None, String::new()));
-            let st = if !db.is_summary_dirty() && db.count_player_summaries()? > 0 {
-                db.get_player_summary(pid)?
+            let summary_clean = !db.is_summary_dirty()
+                && (db.count_player_summaries()? > 0 || db.fast_live_hand_count() == 0);
+            let item = if summary_clean {
+                let st = db
+                    .get_player_summary(pid)?
                     .map(PlayerQuickStats::from)
-                    .unwrap_or_default()
-            } else if db.player_hand_count(pid) <= QUICK_STATS_MAX_FAST_HANDS as u64 {
-                quick_stats_for_player(&db, pid)
-            } else {
-                db.get_player_summary(pid)?
-                    .map(PlayerQuickStats::from)
-                    .unwrap_or(PlayerQuickStats {
-                        hands: db.player_hand_count(pid),
-                        ..PlayerQuickStats::default()
-                    })
-            };
-            return Ok(ListPlayersResponse {
-                total: 1,
-                limit,
-                offset,
-                players: vec![PlayerListItemDto {
+                    .unwrap_or_default();
+                PlayerListItemDto {
                     player_id: p.player_id,
                     room: room.as_str().to_string(),
                     room_id: p.room_id,
@@ -530,24 +598,85 @@ pub async fn list_players(
                     hands: st.hands,
                     vpip_pct: st.vpip_pct(),
                     pfr_pct: st.pfr_pct(),
-                    net_bb: st.net_bb,
-                    ev_bb: st.ev_bb,
+                    net_bb: Some(st.net_bb),
+                    ev_bb: (!ev_backfill_pending).then_some(st.ev_bb),
                     bb_per_100: st.bb_per_100(),
-                    ev_bb_per_100: st.ev_bb_per_100(),
+                    ev_bb_per_100: (!ev_backfill_pending)
+                        .then(|| st.ev_bb_per_100())
+                        .flatten(),
                     mark,
                     note,
-                }],
+                    stats_unavailable: false,
+                    stats_status: None,
+                    ev_backfill_pending,
+                }
+            } else {
+                let exact_hands = db.try_player_hand_count(pid)?;
+                if exact_hands <= QUICK_STATS_MAX_FAST_HANDS as u64 {
+                    let st = quick_stats_for_player_live_checked(&db, pid)?;
+                    PlayerListItemDto {
+                        player_id: p.player_id,
+                        room: room.as_str().to_string(),
+                        room_id: p.room_id,
+                        name: p.name,
+                        hands: st.hands,
+                        vpip_pct: st.vpip_pct(),
+                        pfr_pct: st.pfr_pct(),
+                        net_bb: Some(st.net_bb),
+                        ev_bb: (!ev_backfill_pending).then_some(st.ev_bb),
+                        bb_per_100: st.bb_per_100(),
+                        ev_bb_per_100: (!ev_backfill_pending)
+                            .then(|| st.ev_bb_per_100())
+                            .flatten(),
+                        mark,
+                        note,
+                        stats_unavailable: false,
+                        stats_status: None,
+                        ev_backfill_pending,
+                    }
+                } else {
+                    // Never fall back to stale SQLite summaries or fabricated 0.0 totals when dirty.
+                    PlayerListItemDto {
+                        player_id: p.player_id,
+                        room: room.as_str().to_string(),
+                        room_id: p.room_id,
+                        name: p.name,
+                        hands: exact_hands,
+                        vpip_pct: None,
+                        pfr_pct: None,
+                        net_bb: None,
+                        ev_bb: None,
+                        bb_per_100: None,
+                        ev_bb_per_100: None,
+                        mark,
+                        note,
+                        stats_unavailable: true,
+                        stats_status: Some("rebuilding"),
+                        ev_backfill_pending,
+                    }
+                }
+            };
+            return Ok(ListPlayersResponse {
+                total: 1,
+                limit,
+                offset,
+                players: vec![item],
             });
         }
 
         // Primary O(log P) path: read directly from incremental `meta.sqlite::player_summary` (< 5 ms on 90M hands!)
         let summary_count = db.count_player_summaries()?;
         if !db.is_summary_dirty() && (summary_count > 0 || db.fast_live_hand_count() == 0) {
+            let page_sort = if sort_by == "ev_bb" && ev_backfill_pending {
+                "hands"
+            } else {
+                sort_by.as_str()
+            };
             let page = db.query_player_summaries(&PlayerSummaryQuery {
                 room_id: room_filter.map(|r| r as u8),
                 name_contains: query_needle.as_deref(),
                 min_hands: None,
-                sort_by: &sort_by,
+                sort_by: page_sort,
                 limit,
                 offset,
             })?;
@@ -579,12 +708,17 @@ pub async fn list_players(
                         hands: s.hands,
                         vpip_pct: s.vpip_pct(),
                         pfr_pct: s.pfr_pct(),
-                        net_bb: s.net_bb_sum,
-                        ev_bb: s.ev_bb_sum,
+                        net_bb: Some(s.net_bb_sum),
+                        ev_bb: (!ev_backfill_pending).then_some(s.ev_bb_sum),
                         bb_per_100: s.bb_per_100(),
-                        ev_bb_per_100: s.ev_bb_per_100(),
+                        ev_bb_per_100: (!ev_backfill_pending)
+                            .then(|| s.ev_bb_per_100())
+                            .flatten(),
                         mark,
                         note,
+                        stats_unavailable: false,
+                        stats_status: None,
+                        ev_backfill_pending,
                     }
                 })
                 .collect();
@@ -596,17 +730,11 @@ pub async fn list_players(
             });
         }
 
-        // Legacy fallback for read-only v1 DBs without populated `player_summary`
-        let quick = aggregate_all_player_quick_stats(&db);
-        let query_lower = query_needle.as_deref().map(|s| s.to_ascii_lowercase());
-        let raw_players = db.list_players(room_filter, None, 250_000, 0)?;
+        // Legacy or dirty-summary fallback: unbounded filtered SQLite enumeration + propagated errors
+        let quick = aggregate_all_player_quick_stats_cancellable(&db, &AtomicBool::new(false))?;
+        let raw_players = db.list_all_players_filtered(room_filter, query_needle.as_deref())?;
         let mut items: Vec<PlayerListItemDto> = Vec::with_capacity(raw_players.len());
         for p in raw_players {
-            if let Some(ref needle) = query_lower {
-                if !p.name.to_ascii_lowercase().contains(needle) {
-                    continue;
-                }
-            }
             let st = quick.get(&p.player_id).copied().unwrap_or_default();
             let room = Room::from_u8(p.room_id);
             items.push(PlayerListItemDto {
@@ -617,12 +745,17 @@ pub async fn list_players(
                 hands: st.hands,
                 vpip_pct: st.vpip_pct(),
                 pfr_pct: st.pfr_pct(),
-                net_bb: st.net_bb,
-                ev_bb: st.ev_bb,
+                net_bb: Some(st.net_bb),
+                ev_bb: (!ev_backfill_pending).then_some(st.ev_bb),
                 bb_per_100: st.bb_per_100(),
-                ev_bb_per_100: st.ev_bb_per_100(),
+                ev_bb_per_100: (!ev_backfill_pending)
+                    .then(|| st.ev_bb_per_100())
+                    .flatten(),
                 mark: None,
                 note: String::new(),
+                stats_unavailable: false,
+                stats_status: None,
+                ev_backfill_pending,
             });
         }
 
@@ -631,18 +764,33 @@ pub async fn list_players(
                 a.name
                     .to_ascii_lowercase()
                     .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| b.hands.cmp(&a.hands))
             }),
             "net_bb" => items.sort_by(|a, b| {
                 b.net_bb
-                    .total_cmp(&a.net_bb)
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&a.net_bb.unwrap_or(f64::NEG_INFINITY))
                     .then_with(|| b.hands.cmp(&a.hands))
             }),
-            "ev_bb" => items.sort_by(|a, b| {
+            "ev_bb" if !ev_backfill_pending => items.sort_by(|a, b| {
                 b.ev_bb
-                    .total_cmp(&a.ev_bb)
+                    .unwrap_or(f64::NEG_INFINITY)
+                    .total_cmp(&a.ev_bb.unwrap_or(f64::NEG_INFINITY))
                     .then_with(|| b.hands.cmp(&a.hands))
             }),
-            _ => items.sort_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.name.cmp(&b.name))),
+            "vpip" => items.sort_by(|a, b| {
+                b.vpip_pct
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.vpip_pct.unwrap_or(-1.0))
+                    .then_with(|| b.hands.cmp(&a.hands))
+            }),
+            "pfr" => items.sort_by(|a, b| {
+                b.pfr_pct
+                    .unwrap_or(-1.0)
+                    .total_cmp(&a.pfr_pct.unwrap_or(-1.0))
+                    .then_with(|| b.hands.cmp(&a.hands))
+            }),
+            _ => items.sort_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id))),
         }
 
         let total = items.len();
@@ -710,16 +858,34 @@ pub struct AliasDto {
     pub created_at: i64,
 }
 
-fn member_hands_in_db(db: &Database, pid: u64, has_summary_rows: bool, allow_scan_fallback: bool) -> u64 {
-    if let Ok(Some(sum)) = db.get_player_summary(pid) {
-        return sum.hands;
+fn alias_summary_flags(db_opt: Option<&Database>) -> ApiResult<(bool, bool)> {
+    match db_opt {
+        Some(db) => {
+            let is_dirty = db.is_summary_dirty();
+            let cnt = if is_dirty {
+                0
+            } else {
+                db.count_player_summaries()?
+            };
+            Ok((
+                !is_dirty && cnt > 0,
+                (is_dirty || cnt == 0) && db.fast_live_hand_count() <= 50_000,
+            ))
+        }
+        None => Ok((false, false)),
     }
-    if !has_summary_rows && allow_scan_fallback {
-        let mut count = 0u64;
-        db.for_each_player_hand(pid, |_| count += 1);
-        return count;
+}
+
+fn member_hands_in_db(
+    db: &Database,
+    pid: u64,
+    has_summary_rows: bool,
+    _allow_scan_fallback: bool,
+) -> ApiResult<u64> {
+    if has_summary_rows && !db.is_summary_dirty() {
+        return Ok(db.get_player_summary(pid)?.map_or(0, |sum| sum.hands));
     }
-    0
+    Ok(db.try_player_hand_count(pid)?)
 }
 
 fn prewarm_alias_member_caches(
@@ -749,7 +915,7 @@ fn prewarm_alias_member_caches(
             pid_cache.insert(key, pid_opt);
         }
     }
-    if has_summary_rows {
+    if has_summary_rows && !db.is_summary_dirty() {
         let mut need_pids: Vec<u64> = Vec::new();
         for pid_opt in pid_cache.values() {
             if let Some(pid) = *pid_opt {
@@ -792,13 +958,8 @@ fn collect_alias_record_pairs(
                     extra_pids.push(pid);
                 }
             } else if let Some(obj) = item.as_object() {
-                let rid_opt = obj.get("room_id").and_then(|v| v.as_u64()).map(|v| v as u8);
-                let pname = obj
-                    .get("player_name")
-                    .or_else(|| obj.get("name"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let rid_opt = pd_storage::resolve_alias_member_room(obj).map(|r| r as u8);
+                let pname = pd_storage::resolve_alias_member_name(obj);
                 if let (Some(rid), Some(n)) = (rid_opt, pname) {
                     if Room::from_u8(rid) != Room::Unknown {
                         pairs.push((rid, n.to_string()));
@@ -820,13 +981,13 @@ fn member_hands_in_db_cached(
     has_summary_rows: bool,
     allow_scan_fallback: bool,
     hands_cache: &mut HashMap<u64, u64>,
-) -> u64 {
+) -> ApiResult<u64> {
     if let Some(&h) = hands_cache.get(&pid) {
-        return h;
+        return Ok(h);
     }
-    let h = member_hands_in_db(db, pid, has_summary_rows, allow_scan_fallback);
+    let h = member_hands_in_db(db, pid, has_summary_rows, allow_scan_fallback)?;
     hands_cache.insert(pid, h);
-    h
+    Ok(h)
 }
 
 fn alias_record_to_dto_cached(
@@ -836,9 +997,8 @@ fn alias_record_to_dto_cached(
     allow_scan_fallback: bool,
     pid_cache: &mut HashMap<(u8, String), Option<u64>>,
     hands_cache: &mut HashMap<u64, u64>,
-) -> AliasDto {
-    let val: serde_json::Value =
-        serde_json::from_str(&rec.members_json).unwrap_or(serde_json::json!([]));
+) -> ApiResult<AliasDto> {
+    let arr = crate::state::parse_alias_members_array(&rec.name, &rec.members_json)?;
     let mut members = Vec::new();
     let mut matched_members = 0usize;
     let mut total_hands = 0u64;
@@ -846,147 +1006,148 @@ fn alias_record_to_dto_cached(
     let mut member_ranges_by_pid: std::collections::BTreeMap<u64, Vec<(i64, i64)>> =
         std::collections::BTreeMap::new();
 
-    if let Some(arr) = val.as_array() {
-        for item in arr {
-            if let Some(pid) = item.as_u64() {
-                let (room_s, pname, rid, resolved_pid, hands) = match db_opt {
-                    Some(db) => match db.player_name_owned(pid) {
-                        Some((r, n)) => {
-                            let h = member_hands_in_db_cached(
-                                db,
-                                pid,
-                                has_summary_rows,
-                                allow_scan_fallback,
-                                hands_cache,
-                            );
-                            if seen_pids.insert(pid) {
-                                matched_members += 1;
-                            }
-                            member_ranges_by_pid
-                                .entry(pid)
-                                .or_default()
-                                .push((i64::MIN, i64::MAX));
-                            (
-                                Some(r.as_str().to_string()),
-                                Some(n),
-                                Some(r as u8),
-                                Some(pid),
-                                Some(h),
-                            )
+    for item in &arr {
+        if let Some(pid) = item.as_u64() {
+            let (room_s, pname, rid, resolved_pid, hands) = match db_opt {
+                Some(db) => match db.try_player_name_owned(pid)? {
+                    Some((r, n)) => {
+                        let h = member_hands_in_db_cached(
+                            db,
+                            pid,
+                            has_summary_rows,
+                            allow_scan_fallback,
+                            hands_cache,
+                        )?;
+                        if seen_pids.insert(pid) {
+                            matched_members += 1;
                         }
-                        None => (None, None, None, None, None),
-                    },
-                    None => (None, None, None, Some(pid), None),
-                };
-                members.push(AliasMemberDto {
-                    player_id: resolved_pid,
-                    room: room_s,
-                    room_id: rid,
-                    player_name: pname,
-                    min_timestamp_utc: None,
-                    max_timestamp_utc: None,
-                    hands,
-                });
-            } else if let Some(obj) = item.as_object() {
-                let stored_pid = obj.get("player_id").and_then(|v| v.as_u64());
-                let mut rid_opt = obj.get("room_id").and_then(|v| v.as_u64()).map(|v| v as u8);
-                let mut room_s = obj.get("room").and_then(|v| v.as_str()).map(String::from);
-                if rid_opt.is_none() {
-                    if let Some(ref rs) = room_s {
-                        if let Ok(r) = parse_room(rs) {
-                            rid_opt = Some(r as u8);
-                        }
+                        member_ranges_by_pid
+                            .entry(pid)
+                            .or_default()
+                            .push((i64::MIN, i64::MAX));
+                        (
+                            Some(r.as_str().to_string()),
+                            Some(n),
+                            Some(r as u8),
+                            Some(pid),
+                            Some(h),
+                        )
                     }
+                    None => (None, None, None, None, None),
+                },
+                None => (None, None, None, Some(pid), None),
+            };
+            members.push(AliasMemberDto {
+                player_id: resolved_pid,
+                room: room_s,
+                room_id: rid,
+                player_name: pname,
+                min_timestamp_utc: None,
+                max_timestamp_utc: None,
+                hands,
+            });
+        } else if let Some(obj) = item.as_object() {
+            let stored_pid = obj.get("player_id").and_then(|v| v.as_u64());
+            let mut rid_opt = pd_storage::resolve_alias_member_room(obj).map(|r| r as u8);
+            let mut room_s = if let Some(rid) = rid_opt {
+                let r = Room::from_u8(rid);
+                if r != Room::Unknown {
+                    Some(r.as_str().to_string())
+                } else {
+                    obj.get("room").and_then(|v| v.as_str()).map(String::from)
                 }
-                let mut pname = obj
-                    .get("player_name")
-                    .or_else(|| obj.get("name"))
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                let min_ts = obj.get("min_timestamp_utc").and_then(|v| v.as_i64());
-                let max_ts = obj.get("max_timestamp_utc").and_then(|v| v.as_i64());
+            } else {
+                obj.get("room").and_then(|v| v.as_str()).map(String::from)
+            };
+            let mut pname = pd_storage::resolve_alias_member_name(obj).map(String::from);
+            let min_ts = obj
+                .get("min_timestamp_utc")
+                .or_else(|| obj.get("from_ts"))
+                .and_then(|v| v.as_i64());
+            let max_ts = obj
+                .get("max_timestamp_utc")
+                .or_else(|| obj.get("to_ts"))
+                .and_then(|v| v.as_i64());
 
-                let (resolved_pid, hands) = match db_opt {
-                    Some(db) => {
-                        // Cross-DB safe resolution: ALWAYS resolve by `(room_id, name)` FIRST so
-                        // global aliases match the exact right player in any `.pddb`!
-                        let pid = if let (Some(rid), Some(n)) = (rid_opt, pname.as_deref()) {
-                            let room = Room::from_u8(rid);
-                            if room != Room::Unknown {
-                                let cache_key = (rid, n.trim().to_ascii_lowercase());
-                                if let Some(&cached_pid) = pid_cache.get(&cache_key) {
-                                    cached_pid
-                                } else {
-                                    let resolved = db.resolve_player_id(room, n).ok().flatten();
-                                    pid_cache.insert(cache_key, resolved);
-                                    resolved
-                                }
+            let (resolved_pid, hands) = match db_opt {
+                Some(db) => {
+                    // Cross-DB safe resolution: ALWAYS resolve by `(room_id, name)` FIRST so
+                    // global aliases match the exact right player in any `.pddb`!
+                    let pid = if let (Some(rid), Some(n)) = (rid_opt, pname.as_deref()) {
+                        let room = Room::from_u8(rid);
+                        if room != Room::Unknown {
+                            let cache_key = (rid, n.trim().to_ascii_lowercase());
+                            if let Some(&cached_pid) = pid_cache.get(&cache_key) {
+                                cached_pid
                             } else {
-                                None
-                            }
-                        } else if let Some(p) = stored_pid {
-                            if let Some((r, n)) = db.player_name_owned(p) {
-                                rid_opt.get_or_insert(r as u8);
-                                room_s.get_or_insert_with(|| r.as_str().to_string());
-                                pname.get_or_insert(n);
-                                Some(p)
-                            } else {
-                                None
+                                let resolved = db.resolve_player_id(room, n)?;
+                                pid_cache.insert(cache_key, resolved);
+                                resolved
                             }
                         } else {
                             None
-                        };
-                        if let Some(p) = pid {
-                            if rid_opt.is_none() || pname.is_none() || room_s.is_none() {
-                                if let Some((r, n)) = db.player_name_owned(p) {
-                                    rid_opt.get_or_insert(r as u8);
-                                    room_s.get_or_insert_with(|| r.as_str().to_string());
-                                    pname.get_or_insert(n);
-                                }
-                            }
-                            let h = if min_ts.is_some() || max_ts.is_some() {
-                                db.count_player_hands_in_time_window(p, min_ts, max_ts)
-                                    .unwrap_or(0)
-                            } else {
-                                member_hands_in_db_cached(
-                                    db,
-                                    p,
-                                    has_summary_rows,
-                                    allow_scan_fallback,
-                                    hands_cache,
-                                )
-                            };
-                            if seen_pids.insert(p) {
-                                matched_members += 1;
-                            }
-                            let lo = min_ts.unwrap_or(i64::MIN);
-                            let hi = max_ts.unwrap_or(i64::MAX);
-                            if lo <= hi {
-                                member_ranges_by_pid.entry(p).or_default().push((lo, hi));
-                            }
-                            (Some(p), Some(h))
-                        } else {
-                            (None, Some(0))
                         }
-                    }
-                    None => (stored_pid, None),
-                };
-
-                if room_s.is_none() {
-                    if let Some(rid) = rid_opt {
-                        room_s = Some(Room::from_u8(rid).as_str().to_string());
+                    } else if let Some(p) = stored_pid {
+                        if let Some((r, n)) = db.try_player_name_owned(p)? {
+                            rid_opt.get_or_insert(r as u8);
+                            room_s.get_or_insert_with(|| r.as_str().to_string());
+                            pname.get_or_insert(n);
+                            Some(p)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(p) = pid {
+                        if rid_opt.is_none() || pname.is_none() || room_s.is_none() {
+                            if let Some((r, n)) = db.try_player_name_owned(p)? {
+                                rid_opt.get_or_insert(r as u8);
+                                room_s.get_or_insert_with(|| r.as_str().to_string());
+                                pname.get_or_insert(n);
+                            }
+                        }
+                        let h = if min_ts.is_some() || max_ts.is_some() {
+                            db.count_player_hands_in_time_window(p, min_ts, max_ts)?
+                        } else {
+                            member_hands_in_db_cached(
+                                db,
+                                p,
+                                has_summary_rows,
+                                allow_scan_fallback,
+                                hands_cache,
+                            )?
+                        };
+                        if seen_pids.insert(p) {
+                            matched_members += 1;
+                        }
+                        let lo = min_ts.unwrap_or(i64::MIN);
+                        let hi = max_ts.unwrap_or(i64::MAX);
+                        if lo <= hi {
+                            member_ranges_by_pid.entry(p).or_default().push((lo, hi));
+                        }
+                        (Some(p), Some(h))
+                    } else {
+                        (None, Some(0))
                     }
                 }
-                members.push(AliasMemberDto {
-                    player_id: resolved_pid,
-                    room: room_s,
-                    room_id: rid_opt,
-                    player_name: pname,
-                    min_timestamp_utc: min_ts,
-                    max_timestamp_utc: max_ts,
-                    hands,
-                });
+                None => (stored_pid, None),
+            };
+
+            if room_s.is_none() {
+                if let Some(rid) = rid_opt {
+                    room_s = Some(Room::from_u8(rid).as_str().to_string());
+                }
             }
+            members.push(AliasMemberDto {
+                player_id: resolved_pid,
+                room: room_s,
+                room_id: rid_opt,
+                player_name: pname,
+                min_timestamp_utc: min_ts,
+                max_timestamp_utc: max_ts,
+                hands,
+            });
         }
     }
     if let Some(db) = db_opt {
@@ -1009,7 +1170,7 @@ fn alias_record_to_dto_cached(
                     has_summary_rows,
                     allow_scan_fallback,
                     hands_cache,
-                )
+                )?
             } else {
                 let win_opts: Vec<(Option<i64>, Option<i64>)> = merged
                     .into_iter()
@@ -1020,8 +1181,7 @@ fn alias_record_to_dto_cached(
                         )
                     })
                     .collect();
-                db.count_player_hands_in_time_windows(pid, &win_opts)
-                    .unwrap_or(0)
+                db.count_player_hands_in_time_windows(pid, &win_opts)?
             };
             total_hands = total_hands.saturating_add(pid_unique);
         }
@@ -1041,7 +1201,7 @@ fn alias_record_to_dto_cached(
             })
     });
 
-    AliasDto {
+    Ok(AliasDto {
         alias_id: rec.alias_id,
         name: rec.name,
         members,
@@ -1049,7 +1209,7 @@ fn alias_record_to_dto_cached(
         total_hands,
         folder: rec.folder,
         created_at: rec.created_at,
-    }
+    })
 }
 
 #[derive(Serialize)]
@@ -1070,7 +1230,7 @@ pub async fn list_aliases(
                 let db = db_arc
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
-                let _ = state_cl.migrate_legacy_db_aliases_if_needed(&db, p);
+                state_cl.migrate_legacy_db_aliases_if_needed(&db, p)?;
                 Some(db)
             }
             None => None,
@@ -1083,13 +1243,7 @@ pub async fn list_aliases(
             (cfg.list_aliases()?, cfg.list_alias_folders()?)
         };
         let db_opt = db_guard.as_deref();
-        let (has_summary_rows, allow_scan_fallback) = match db_opt {
-            Some(db) => {
-                let cnt = db.count_player_summaries().unwrap_or(0);
-                (cnt > 0, cnt == 0 && db.fast_live_hand_count() <= 50_000)
-            }
-            None => (false, false),
-        };
+        let (has_summary_rows, allow_scan_fallback) = alias_summary_flags(db_opt)?;
         let mut pid_cache: HashMap<(u8, String), Option<u64>> = HashMap::new();
         let mut hands_cache: HashMap<u64, u64> = HashMap::new();
         if let Some(db) = db_opt {
@@ -1115,7 +1269,7 @@ pub async fn list_aliases(
                     &mut hands_cache,
                 )
             })
-            .collect();
+            .collect::<ApiResult<Vec<_>>>()?;
         // Sort aliases by total hands descending (same order as Players list!)
         out.sort_by(|a, b| {
             b.total_hands
@@ -1166,13 +1320,7 @@ pub async fn upsert_alias(
             None => None,
         };
         let db_opt = db_guard.as_deref();
-        let (has_summary_rows, allow_scan_fallback) = match db_opt {
-            Some(db) => {
-                let cnt = db.count_player_summaries().unwrap_or(0);
-                (cnt > 0, cnt == 0 && db.fast_live_hand_count() <= 50_000)
-            }
-            None => (false, false),
-        };
+        let (has_summary_rows, allow_scan_fallback) = alias_summary_flags(db_opt)?;
         let mut pid_cache: HashMap<(u8, String), Option<u64>> = HashMap::new();
         let mut hands_cache: HashMap<u64, u64> = HashMap::new();
 
@@ -1220,7 +1368,7 @@ pub async fn upsert_alias(
                         pid = pid_cache.get(&key).copied().flatten();
                     }
                 } else if let Some(p) = pid {
-                    if let Some((r, n)) = db.player_name_owned(p) {
+                    if let Some((r, n)) = db.try_player_name_owned(p)? {
                         room_id.get_or_insert(r as u8);
                         pname.get_or_insert(n);
                     }
@@ -1237,6 +1385,25 @@ pub async fn upsert_alias(
             }));
         }
         let members_json = serde_json::to_string(&serialized_members)?;
+
+        // Pre-evaluate full member resolution & hand counts BEFORE mutating `global_config`
+        // so failed CSR/SQLite lookups return 5xx without leaving persisted alias mutations.
+        let preview_rec = AliasRecord {
+            alias_id: req.alias_id.unwrap_or(0),
+            name: name.clone(),
+            members_json: members_json.clone(),
+            folder: req.folder.clone().unwrap_or_default(),
+            created_at: 0,
+        };
+        let mut dto = alias_record_to_dto_cached(
+            db_opt,
+            preview_rec,
+            has_summary_rows,
+            allow_scan_fallback,
+            &mut pid_cache,
+            &mut hands_cache,
+        )?;
+        drop(db_guard);
 
         let rec = {
             let mut cfg = state_cl
@@ -1259,14 +1426,11 @@ pub async fn upsert_alias(
             }
         };
         state_cl.invalidate_eval_caches_only();
-        Ok(alias_record_to_dto_cached(
-            db_opt,
-            rec,
-            has_summary_rows,
-            allow_scan_fallback,
-            &mut pid_cache,
-            &mut hands_cache,
-        ))
+        dto.alias_id = rec.alias_id;
+        dto.name = rec.name;
+        dto.folder = rec.folder;
+        dto.created_at = rec.created_at;
+        Ok(dto)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1549,13 +1713,7 @@ pub async fn scan_h2n_aliases(
             None => None,
         };
         let db_opt = db_guard.as_deref();
-        let (has_summary_rows, allow_scan_fallback) = match db_opt {
-            Some(db) => {
-                let cnt = db.count_player_summaries().unwrap_or(0);
-                (cnt > 0, cnt == 0 && db.fast_live_hand_count() <= 50_000)
-            }
-            None => (false, false),
-        };
+        let (has_summary_rows, allow_scan_fallback) = alias_summary_flags(db_opt)?;
         let mut pid_cache: HashMap<(u8, String), Option<u64>> = HashMap::new();
         let mut hands_cache: HashMap<u64, u64> = HashMap::new();
 
@@ -1588,7 +1746,7 @@ pub async fn scan_h2n_aliases(
                         has_summary_rows,
                         allow_scan_fallback,
                         &mut hands_cache,
-                    );
+                    )?;
                     if seen_pids.insert(p_id) {
                         matched_players += 1;
                         total_hands = total_hands.saturating_add(h);
@@ -1689,7 +1847,7 @@ pub async fn import_h2n_aliases(
         let mut pid_cache: HashMap<(u8, String), Option<u64>> = HashMap::new();
         let mut hands_cache: HashMap<u64, u64> = HashMap::new();
 
-        let (has_summary_rows, allow_scan_fallback, batch_items, skipped, total_member_links) = {
+        let (batch_items, mut preview_dtos, skipped, total_member_links) = {
             let db_guard = match active_opt {
                 Some((_, ref db_arc)) => Some(
                     db_arc
@@ -1699,13 +1857,7 @@ pub async fn import_h2n_aliases(
                 None => None,
             };
             let db_opt = db_guard.as_deref();
-            let (has_summary_rows, allow_scan_fallback) = match db_opt {
-                Some(db) => {
-                    let cnt = db.count_player_summaries().unwrap_or(0);
-                    (cnt > 0, cnt == 0 && db.fast_live_hand_count() <= 50_000)
-                }
-                None => (false, false),
-            };
+            let (has_summary_rows, allow_scan_fallback) = alias_summary_flags(db_opt)?;
             if let Some(db) = db_opt {
                 let mut pairs: Vec<(u8, String)> = Vec::new();
                 for al in &consolidated {
@@ -1736,6 +1888,7 @@ pub async fn import_h2n_aliases(
             let mut skipped = 0usize;
             let mut total_member_links = 0usize;
             let mut batch_items: Vec<(String, String, Option<String>)> = Vec::new();
+            let mut preview_dtos: Vec<AliasDto> = Vec::new();
             for al in &consolidated {
                 let name = al.name.trim();
                 if name.is_empty() {
@@ -1773,9 +1926,24 @@ pub async fn import_h2n_aliases(
                     }));
                 }
                 let members_json = serde_json::to_string(&members)?;
+                let preview = AliasRecord {
+                    alias_id: 0,
+                    name: name.to_string(),
+                    members_json: members_json.clone(),
+                    folder: String::new(),
+                    created_at: 0,
+                };
+                preview_dtos.push(alias_record_to_dto_cached(
+                    db_opt,
+                    preview,
+                    has_summary_rows,
+                    allow_scan_fallback,
+                    &mut pid_cache,
+                    &mut hands_cache,
+                )?);
                 batch_items.push((name.to_string(), members_json, None));
             }
-            (has_summary_rows, allow_scan_fallback, batch_items, skipped, total_member_links)
+            (batch_items, preview_dtos, skipped, total_member_links)
         };
 
         let saved_recs = if batch_items.is_empty() {
@@ -1792,34 +1960,18 @@ pub async fn import_h2n_aliases(
         if imported > 0 {
             state_cl.invalidate_eval_caches_only();
         }
-        let db_guard = match active_opt {
-            Some((_, ref db_arc)) => Some(
-                db_arc
-                    .read()
-                    .map_err(|_| ApiError::internal("db lock poisoned"))?,
-            ),
-            None => None,
-        };
-        let db_opt = db_guard.as_deref();
-        let out_aliases: Vec<AliasDto> = saved_recs
-            .into_iter()
-            .map(|r| {
-                alias_record_to_dto_cached(
-                    db_opt,
-                    r,
-                    has_summary_rows,
-                    allow_scan_fallback,
-                    &mut pid_cache,
-                    &mut hands_cache,
-                )
-            })
-            .collect();
+        for (dto, rec) in preview_dtos.iter_mut().zip(saved_recs.into_iter()) {
+            dto.alias_id = rec.alias_id;
+            dto.name = rec.name;
+            dto.folder = rec.folder;
+            dto.created_at = rec.created_at;
+        }
 
         Ok(ImportH2nAliasesResponse {
             imported,
             skipped,
             total_member_links,
-            aliases: out_aliases,
+            aliases: preview_dtos,
         })
     })
     .await
@@ -2290,15 +2442,15 @@ pub struct PlayerGraphPointDto {
     pub hand_index: u64,
     pub timestamp_utc: i64,
     pub net_bb: f64,
-    pub ev_bb: f64,
+    pub ev_bb: Option<f64>,
     pub sd_bb: f64,
     pub nsd_bb: f64,
     pub net_cash: f64,
-    pub ev_cash: f64,
+    pub ev_cash: Option<f64>,
     pub sd_cash: f64,
     pub nsd_cash: f64,
     pub net_chips: f64,
-    pub ev_chips: f64,
+    pub ev_chips: Option<f64>,
     pub sd_chips: f64,
     pub nsd_chips: f64,
 }
@@ -2314,21 +2466,21 @@ pub struct PlayerGraphResponse {
     pub currency_symbol: String,
     pub eval_ms: f64,
     pub net_bb: f64,
-    pub ev_bb: f64,
+    pub ev_bb: Option<f64>,
     pub sd_bb: f64,
     pub nsd_bb: f64,
     pub rake_bb: f64,
     pub splash_bb: f64,
     pub fees_bb: f64,
     pub net_cash: f64,
-    pub ev_cash: f64,
+    pub ev_cash: Option<f64>,
     pub sd_cash: f64,
     pub nsd_cash: f64,
     pub rake_cash: f64,
     pub splash_cash: f64,
     pub fees_cash: f64,
     pub net_chips: f64,
-    pub ev_chips: f64,
+    pub ev_chips: Option<f64>,
     pub sd_chips: f64,
     pub nsd_chips: f64,
     pub bb_per_100: Option<f64>,
@@ -2341,6 +2493,8 @@ pub struct PlayerGraphResponse {
     pub nsd_chips_per_100: Option<f64>,
     pub cev_per_game: Option<f64>,
     pub net_chips_per_game: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_backfill_pending: bool,
     pub points: Vec<PlayerGraphPointDto>,
 }
 
@@ -2486,6 +2640,7 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
         let need_dec_stacks = !compiled_qf.decision_stack_filters.is_empty();
         let is_pool_mode = matches!(&subject, Subject::AllPlayers | Subject::RoomFilter(_));
         let has_ev_overlays = db.has_live_ev_overlays();
+        let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
         let touches_mutable_flags = ((compiled_qf.hand_flags_all | compiled_qf.hand_flags_none)
             & pd_stats::CompiledFilter::EV_OVERLAY_MUTABLE_HAND_FLAGS)
             != 0;
@@ -2794,15 +2949,15 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                         hand_index: 0,
                         timestamp_utc: d.ts,
                         net_bb: 0.0,
-                        ev_bb: 0.0,
+                        ev_bb: (!ev_backfill_pending).then_some(0.0),
                         sd_bb: 0.0,
                         nsd_bb: 0.0,
                         net_cash: 0.0,
-                        ev_cash: 0.0,
+                        ev_cash: (!ev_backfill_pending).then_some(0.0),
                         sd_cash: 0.0,
                         nsd_cash: 0.0,
                         net_chips: 0.0,
-                        ev_chips: 0.0,
+                        ev_chips: (!ev_backfill_pending).then_some(0.0),
                         sd_chips: 0.0,
                         nsd_chips: 0.0,
                     });
@@ -2838,15 +2993,15 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                     hand_index: total_hands,
                     timestamp_utc: d.ts,
                     net_bb: cum_net_bb,
-                    ev_bb: cum_ev_bb,
+                    ev_bb: (!ev_backfill_pending).then_some(cum_ev_bb),
                     sd_bb: cum_sd_bb,
                     nsd_bb: cum_nsd_bb,
                     net_cash: cum_net_cash,
-                    ev_cash: cum_ev_cash,
+                    ev_cash: (!ev_backfill_pending).then_some(cum_ev_cash),
                     sd_cash: cum_sd_cash,
                     nsd_cash: cum_nsd_cash,
                     net_chips: cum_net_chips,
-                    ev_chips: cum_ev_chips,
+                    ev_chips: (!ev_backfill_pending).then_some(cum_ev_chips),
                     sd_chips: cum_sd_chips,
                     nsd_chips: cum_nsd_chips,
                 };
@@ -3394,15 +3549,15 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                     hand_index: total_hands,
                     timestamp_utc: last_ts,
                     net_bb: cum_net_bb,
-                    ev_bb: cum_ev_bb,
+                    ev_bb: (!ev_backfill_pending).then_some(cum_ev_bb),
                     sd_bb: cum_sd_bb,
                     nsd_bb: cum_nsd_bb,
                     net_cash: cum_net_cash,
-                    ev_cash: cum_ev_cash,
+                    ev_cash: (!ev_backfill_pending).then_some(cum_ev_cash),
                     sd_cash: cum_sd_cash,
                     nsd_cash: cum_nsd_cash,
                     net_chips: cum_net_chips,
-                    ev_chips: cum_ev_chips,
+                    ev_chips: (!ev_backfill_pending).then_some(cum_ev_chips),
                     sd_chips: cum_sd_chips,
                     nsd_chips: cum_nsd_chips,
                 };
@@ -3430,15 +3585,15 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                     hand_index: 0,
                     timestamp_utc: 0,
                     net_bb: 0.0,
-                    ev_bb: 0.0,
+                    ev_bb: (!ev_backfill_pending).then_some(0.0),
                     sd_bb: 0.0,
                     nsd_bb: 0.0,
                     net_cash: 0.0,
-                    ev_cash: 0.0,
+                    ev_cash: (!ev_backfill_pending).then_some(0.0),
                     sd_cash: 0.0,
                     nsd_cash: 0.0,
                     net_chips: 0.0,
-                    ev_chips: 0.0,
+                    ev_chips: (!ev_backfill_pending).then_some(0.0),
                     sd_chips: 0.0,
                     nsd_chips: 0.0,
                 });
@@ -3469,8 +3624,12 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
             };
 
             let tournaments_count = distinct_tournaments.len() as u64;
-            let cev_per_game =
-                (!is_pool_mode && tournaments_count > 0).then(|| cum_ev_chips / (tournaments_count as f64));
+            let cev_per_game = if ev_backfill_pending {
+                None
+            } else {
+                (!is_pool_mode && tournaments_count > 0)
+                    .then(|| cum_ev_chips / (tournaments_count as f64))
+            };
             let net_chips_per_game =
                 (!is_pool_mode && tournaments_count > 0).then(|| cum_net_chips / (tournaments_count as f64));
 
@@ -3483,33 +3642,34 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                 currency_symbol,
                 eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 net_bb: cum_net_bb,
-                ev_bb: cum_ev_bb,
+                ev_bb: (!ev_backfill_pending).then_some(cum_ev_bb),
                 sd_bb: cum_sd_bb,
                 nsd_bb: cum_nsd_bb,
                 rake_bb: cum_rake_bb,
                 splash_bb: cum_splash_bb,
                 fees_bb,
                 net_cash: cum_net_cash,
-                ev_cash: cum_ev_cash,
+                ev_cash: (!ev_backfill_pending).then_some(cum_ev_cash),
                 sd_cash: cum_sd_cash,
                 nsd_cash: cum_nsd_cash,
                 rake_cash: cum_rake_cash,
                 splash_cash: cum_splash_cash,
                 fees_cash,
                 net_chips: cum_net_chips,
-                ev_chips: cum_ev_chips,
+                ev_chips: (!ev_backfill_pending).then_some(cum_ev_chips),
                 sd_chips: cum_sd_chips,
                 nsd_chips: cum_nsd_chips,
                 bb_per_100: rate(cum_net_bb),
-                ev_bb_per_100: rate(cum_ev_bb),
+                ev_bb_per_100: if ev_backfill_pending { None } else { rate(cum_ev_bb) },
                 sd_bb_per_100: rate(cum_sd_bb),
                 nsd_bb_per_100: rate(cum_nsd_bb),
                 chips_per_100: chips_rate(cum_net_chips),
-                ev_chips_per_100: chips_rate(cum_ev_chips),
+                ev_chips_per_100: if ev_backfill_pending { None } else { chips_rate(cum_ev_chips) },
                 sd_chips_per_100: chips_rate(cum_sd_chips),
                 nsd_chips_per_100: chips_rate(cum_nsd_chips),
                 cev_per_game,
                 net_chips_per_game,
+                ev_backfill_pending,
                 points,
             });
         }
@@ -3793,15 +3953,15 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
             hand_index: 0,
             timestamp_utc: first_ts,
             net_bb: 0.0,
-            ev_bb: 0.0,
+            ev_bb: (!ev_backfill_pending).then_some(0.0),
             sd_bb: 0.0,
             nsd_bb: 0.0,
             net_cash: 0.0,
-            ev_cash: 0.0,
+            ev_cash: (!ev_backfill_pending).then_some(0.0),
             sd_cash: 0.0,
             nsd_cash: 0.0,
             net_chips: 0.0,
-            ev_chips: 0.0,
+            ev_chips: (!ev_backfill_pending).then_some(0.0),
             sd_chips: 0.0,
             nsd_chips: 0.0,
         });
@@ -3840,15 +4000,15 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                 hand_index: (i + 1) as u64,
                 timestamp_utc: r.ts,
                 net_bb: cum_net_bb,
-                ev_bb: cum_ev_bb,
+                ev_bb: (!ev_backfill_pending).then_some(cum_ev_bb),
                 sd_bb: cum_sd_bb,
                 nsd_bb: cum_nsd_bb,
                 net_cash: cum_net_cash,
-                ev_cash: cum_ev_cash,
+                ev_cash: (!ev_backfill_pending).then_some(cum_ev_cash),
                 sd_cash: cum_sd_cash,
                 nsd_cash: cum_nsd_cash,
                 net_chips: cum_net_chips,
-                ev_chips: cum_ev_chips,
+                ev_chips: (!ev_backfill_pending).then_some(cum_ev_chips),
                 sd_chips: cum_sd_chips,
                 nsd_chips: cum_nsd_chips,
             };
@@ -3895,15 +4055,15 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                 hand_index: total_hands,
                 timestamp_utc: last_ts,
                 net_bb: cum_net_bb,
-                ev_bb: cum_ev_bb,
+                ev_bb: (!ev_backfill_pending).then_some(cum_ev_bb),
                 sd_bb: cum_sd_bb,
                 nsd_bb: cum_nsd_bb,
                 net_cash: cum_net_cash,
-                ev_cash: cum_ev_cash,
+                ev_cash: (!ev_backfill_pending).then_some(cum_ev_cash),
                 sd_cash: cum_sd_cash,
                 nsd_cash: cum_nsd_cash,
                 net_chips: cum_net_chips,
-                ev_chips: cum_ev_chips,
+                ev_chips: (!ev_backfill_pending).then_some(cum_ev_chips),
                 sd_chips: cum_sd_chips,
                 nsd_chips: cum_nsd_chips,
             };
@@ -3929,8 +4089,11 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
             }
         };
         let tournaments_count = distinct_tournaments.len() as u64;
-        let cev_per_game =
-            (tournaments_count > 0).then(|| cum_ev_chips / (tournaments_count as f64));
+        let cev_per_game = if ev_backfill_pending {
+            None
+        } else {
+            (tournaments_count > 0).then(|| cum_ev_chips / (tournaments_count as f64))
+        };
         let net_chips_per_game =
             (tournaments_count > 0).then(|| cum_net_chips / (tournaments_count as f64));
 
@@ -3943,33 +4106,34 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
             currency_symbol,
             eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
             net_bb: cum_net_bb,
-            ev_bb: cum_ev_bb,
+            ev_bb: (!ev_backfill_pending).then_some(cum_ev_bb),
             sd_bb: cum_sd_bb,
             nsd_bb: cum_nsd_bb,
             rake_bb: cum_rake_bb,
             splash_bb: cum_splash_bb,
             fees_bb,
             net_cash: cum_net_cash,
-            ev_cash: cum_ev_cash,
+            ev_cash: (!ev_backfill_pending).then_some(cum_ev_cash),
             sd_cash: cum_sd_cash,
             nsd_cash: cum_nsd_cash,
             rake_cash: cum_rake_cash,
             splash_cash: cum_splash_cash,
             fees_cash,
             net_chips: cum_net_chips,
-            ev_chips: cum_ev_chips,
+            ev_chips: (!ev_backfill_pending).then_some(cum_ev_chips),
             sd_chips: cum_sd_chips,
             nsd_chips: cum_nsd_chips,
             bb_per_100: rate(cum_net_bb),
-            ev_bb_per_100: rate(cum_ev_bb),
+            ev_bb_per_100: if ev_backfill_pending { None } else { rate(cum_ev_bb) },
             sd_bb_per_100: rate(cum_sd_bb),
             nsd_bb_per_100: rate(cum_nsd_bb),
             chips_per_100: chips_rate(cum_net_chips),
-            ev_chips_per_100: chips_rate(cum_ev_chips),
+            ev_chips_per_100: if ev_backfill_pending { None } else { chips_rate(cum_ev_chips) },
             sd_chips_per_100: chips_rate(cum_sd_chips),
             nsd_chips_per_100: chips_rate(cum_nsd_chips),
             cev_per_game,
             net_chips_per_game,
+            ev_backfill_pending,
             points,
         })
 }

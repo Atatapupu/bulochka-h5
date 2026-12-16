@@ -858,7 +858,7 @@ Seat 2: CpAllinPlayer2 (₮205.08 in chips)
 Seat 3: CpAllinPlayer3 (₮318.94 in chips)
 Seat 4: CpAllinPlayer4 (₮275.74 in chips)
 Seat 5: CpAllinPlayer5 (₮227.44 in chips)
-Seat 6: CpAllinPlayer6 (₮58.21 in chips)
+Seat 6: CpAllinPlayer6 (₮62.21 in chips)
 CpAllinPlayer1: posts the ante ₮0.32
 CpAllinPlayer2: posts the ante ₮0.32
 CpAllinPlayer3: posts the ante ₮0.32
@@ -873,7 +873,7 @@ CpAllinPlayer2: folds
 CpAllinPlayer3: folds
 CpAllinPlayer4: raises ₮16.70 to ₮18.70
 CpAllinPlayer5: folds
-CpAllinPlayer6: calls ₮14.70
+CpAllinPlayer6: calls ₮18.70
 *** FLOP *** [Jc 7s 8h]
 CpAllinPlayer4: bets ₮41.32
 CpAllinPlayer6: calls ₮39.19 and is all-in
@@ -883,7 +883,7 @@ Uncalled bet (₮2.13) returned to CpAllinPlayer4
 *** SHOW DOWN ***
 CpAllinPlayer4: shows [Ad Kd] (High Card)
 CpAllinPlayer6: shows [Js 4h] (One Pair)
-CpAllinPlayer6 collected ₮109.52 from pot
+CpAllinPlayer6 collected ₮113.52 from pot
 *** SUMMARY ***
 Total pot ₮119.70 | Rake ₮6.18
 Board [Jc 7s 8h 5c 3s]
@@ -893,6 +893,21 @@ Board [Jc 7s 8h 5c 3s]
         .expect("valid CoinPoker call all-in must NOT be quarantined");
     let cp6 = ch_cp.players.iter().find(|p| p.player_name == "CpAllinPlayer6").unwrap();
     assert!(cp6.is_allin, "CpAllinPlayer6 `calls ... and is all-in` must set is_allin=true");
+
+    // 3b. Companion check: CoinPoker hand with missing straddle (`Total pot ₮119.70` vs actual ₮115.70) must quarantine!
+    let missing_straddle_cp = valid_cp_call_allin
+        .replace("Seat 6: CpAllinPlayer6 (₮62.21 in chips)", "Seat 6: CpAllinPlayer6 (₮58.21 in chips)")
+        .replace("CpAllinPlayer6: calls ₮18.70", "CpAllinPlayer6: calls ₮14.70")
+        .replace("CpAllinPlayer6 collected ₮113.52 from pot", "CpAllinPlayer6 collected ₮109.52 from pot");
+    let cp_bad = parse_hand_auto(&missing_straddle_cp);
+    let err_cp_bad = match cp_bad {
+        Err(e) => e,
+        Ok(p) => canonicalize_and_verify(p, 103, 1).expect_err("Total pot vs net pot mismatch must quarantine"),
+    };
+    assert!(
+        matches!(err_cp_bad, QuarantineReason::ChipImbalance { .. }),
+        "expected ChipImbalance for missing straddle Total pot mismatch, got {err_cp_bad:?}"
+    );
 }
 
 #[test]

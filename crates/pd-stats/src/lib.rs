@@ -18,11 +18,12 @@ pub use custom_spec::{
     ExpressionBuilderSpec, PlainBuilderSpec, SizeRangeSpec,
 };
 pub use distributions::{
-    buckets_from_bb_edges, buckets_from_multiple_edges, buckets_from_pct_edges, combo_169_label,
-    compute_cell_distribution, compute_cell_distribution_cancellable,
-    compute_cell_distribution_with_hands, compute_cell_distribution_with_hands_and_cache,
-    compute_cell_distribution_with_hands_cancellable,
-    compute_plain_cell_distribution, compute_plain_cell_distribution_with_hands,
+    buckets_from_bb_edges, buckets_from_multiple_edges, buckets_from_pct_edges,
+    cell_distribution_to_api_json, combo_169_label, compute_cell_distribution,
+    compute_cell_distribution_cancellable, compute_cell_distribution_with_hands,
+    compute_cell_distribution_with_hands_and_cache,
+    compute_cell_distribution_with_hands_cancellable, compute_plain_cell_distribution,
+    compute_plain_cell_distribution_with_hands,
     compute_plain_cell_distribution_with_hands_cancellable, compute_stats_and_distribution,
     compute_stats_and_distribution_cancellable, default_buckets_for_basis,
     default_postflop_pot_buckets, default_preflop_bb_buckets, default_raise_multiple_buckets,
@@ -35,7 +36,8 @@ pub use distributions::{
 };
 pub use drilldown::{
     audit_branch_closure_hands, collect_stat_sample_uids_batch,
-    collect_stat_sample_uids_batch_cancellable, query_stat_hands, query_stat_hands_cancellable,
+    collect_stat_sample_uids_batch_cancellable, drilldown_entry_to_api_json,
+    hand_drilldown_result_to_api_json, query_stat_hands, query_stat_hands_cancellable,
     query_stat_hands_with_minus_set, query_stat_hands_with_minus_set_and_cache,
     query_stat_hands_with_minus_set_cancellable,
     validate_branch_closure, BranchClosureAudit, BranchClosureReport, BranchSummary,
@@ -60,6 +62,7 @@ pub use query::{
 };
 pub use vm::{
     evaluate_expression_formula, hand_matches_decision_stacks, parse_expression, pos_bit,
+    redact_stat_map_for_pending_ev, redact_stat_result_for_pending_ev, stat_result_to_api_json,
     ActionMask, ArithExpr, CmpOp, EvScopeArg, ExprAst, ExprBinOp, ExpressionStatDef,
     HeroPrevMatch, LineAction, LineActor, LineAnchor, LinePattern, LineStep, NumericField,
     PlainStatDef, PotType, Pred, StatAccumulator, StatDef, StatEngine, StatRegistry, StatResult,
@@ -1916,7 +1919,7 @@ mod tests {
             GameFormat::Mtt,
             bb,
             vec![
-                seat(1, "BtnShover", 45 * bb, "Kh Qd"),
+                seat(1, "BtnShover", 45 * bb, "Qh Jd"),
                 seat(2, "Hero", 50 * bb, "Ad Ac"),
                 seat(3, "BbShort", 30 * bb, "7c 2d"),
             ],
@@ -6576,7 +6579,7 @@ mod tests {
                 seat(4, "UtgV", 10 * bb, "Jh Jd"),
             ],
             h3_evs,
-            "2c 8s 4d 9h Ts",
+            "Ah 8s 4d 9h Ts",
             0,
         );
 
@@ -6606,7 +6609,7 @@ mod tests {
             vec![
                 seat(1, "Hero", 100 * bb, "6c 5c"),
                 seat(2, "SbV", 100 * bb, ""),
-                seat(3, "BbV", 100 * bb, "Kd Th"),
+                seat(3, "BbV", 100 * bb, "Qd Th"),
                 seat(4, "UtgV", 100 * bb, "As Js"),
             ],
             h4_evs,
@@ -8173,7 +8176,7 @@ mod tests {
             vec![
                 seat(1, "DistHero", 100 * bb, "8c 8d"),
                 seat(2, "VillSbD", 100 * bb, ""),
-                seat(3, "VillBbD", 100 * bb, "Js Td"),
+                seat(3, "VillBbD", 100 * bb, "9s 6d"),
             ],
             vec![
                 RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),

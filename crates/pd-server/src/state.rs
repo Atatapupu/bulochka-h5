@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_H2N_CONFIG_DIR: &str = r"C:\Program Files\Hand2Note\Config";
 pub const SETTING_ANTIFRAUD_PROFILES_DIR: &str = "antifraud_profiles_dir";
-const SETTING_LEGACY_ALIASES_MIGRATED_DBS: &str = "legacy_aliases_migrated_dbs_json";
+pub const SETTING_LEGACY_ALIASES_MIGRATED_DBS: &str = "legacy_aliases_migrated_dbs_json";
 
 /// User-editable sizing distribution bucket boundaries persisted in `GlobalConfigStore`
 /// and included in portable `.pdpack.json` exports.
@@ -602,7 +602,7 @@ pub struct AppState {
     pub pots_report_index_cache: Mutex<LruDbCache<Arc<CachedPotHandIndex>>>,
     pub mtt_entries_cache: Mutex<LruDbCache<Option<MttEntriesSummary>>>,
     pub quick_stats_game_cache:
-        Mutex<HashMap<(String, u64, u8), crate::handlers_players::PlayerQuickStats>>,
+        Mutex<HashMap<(String, u64, u8), crate::handlers_players::ReplayerQuickStats>>,
     /// Monotonic epoch bumped by `invalidate_popup_caches()` so stale background evaluations cannot repopulate caches.
     pub cache_epoch: AtomicU64,
     /// Monotonic epoch bumped atomically under `db_mgr.write()` whenever active DB switches.
@@ -660,6 +660,17 @@ pub struct AppState {
     pub api_token: RwLock<Option<String>>,
     /// Bound local HTTP port used for strict `Host` validation (`0` = any port).
     pub bound_port: AtomicU16,
+}
+
+/// Strictly parse and validate a persisted alias `members_json` array.
+/// Rejects malformed JSON, non-arrays, unsupported member item types, invalid field types,
+/// and member objects missing both `player_id` and a non-empty `name`/`player_name`.
+pub(crate) fn parse_alias_members_array(
+    alias_name: &str,
+    members_json: &str,
+) -> ApiResult<Vec<serde_json::Value>> {
+    pd_storage::parse_alias_members_array(alias_name, members_json)
+        .map_err(|e| ApiError::internal(e.to_string()))
 }
 
 impl AppState {
@@ -1147,7 +1158,7 @@ impl AppState {
             return Err(ApiError::cancelled("database open cancelled"));
         }
         let _ = self.migrate_legacy_db_popups_if_needed(&db);
-        let _ = self.migrate_legacy_db_aliases_if_needed(&db, &norm);
+        self.migrate_legacy_db_aliases_if_needed(&db, &norm)?;
         let _ = crate::handlers_bulochka::migrate_live_db_study_data_if_needed(self, &db, &norm);
         let canonical_norm = Self::normalize_db_path(&norm);
         crate::importer::cleanup_db_import_tmp(&canonical_norm);
@@ -2136,7 +2147,7 @@ impl AppState {
         }
 
         let legacy_aliases = db.list_aliases()?;
-        // Resolve all `db.player_name_owned(...)` member enrichments BEFORE acquiring `global_config.lock()`,
+        // Resolve all `db.try_player_name_owned(...)` member enrichments BEFORE acquiring `global_config.lock()`,
         // avoiding any full-table `players` load on large DBs.
         let mut prepared_aliases: Vec<(String, String)> = Vec::with_capacity(legacy_aliases.len());
         for rec in legacy_aliases {
@@ -2144,59 +2155,56 @@ impl AppState {
             if clean_name.is_empty() {
                 continue;
             }
-            let val: serde_json::Value =
-                serde_json::from_str(&rec.members_json).unwrap_or_else(|_| serde_json::json!([]));
-            let mut normalized = Vec::new();
-            if let Some(arr) = val.as_array() {
-                for item in arr {
-                    if let Some(pid) = item.as_u64() {
-                        if let Some((r, n)) = db.player_name_owned(pid) {
-                            normalized.push(serde_json::json!({
-                                "player_id": pid,
-                                "room_id": r as u8,
-                                "room": r.as_str(),
-                                "name": n,
-                                "player_name": n,
-                                "min_timestamp_utc": null,
-                                "max_timestamp_utc": null,
-                            }));
-                        } else {
-                            normalized.push(serde_json::json!({ "player_id": pid }));
-                        }
-                    } else if let Some(obj) = item.as_object() {
-                        let pid = obj.get("player_id").and_then(|v| v.as_u64());
-                        let mut rid = obj.get("room_id").and_then(|v| v.as_u64()).map(|v| v as u8);
-                        let mut room_s = obj.get("room").and_then(|v| v.as_str()).map(String::from);
-                        let mut pname = obj
-                            .get("player_name")
-                            .or_else(|| obj.get("name"))
-                            .and_then(|v| v.as_str())
-                            .map(String::from);
-                        if let Some(p) = pid {
-                            if let Some((r, n)) = db.player_name_owned(p) {
-                                rid.get_or_insert(r as u8);
-                                room_s.get_or_insert_with(|| r.as_str().to_string());
-                                pname.get_or_insert(n);
-                            }
-                        }
-                        if room_s.is_none() {
-                            if let Some(id) = rid {
-                                room_s = Some(pd_model::Room::from_u8(id).as_str().to_string());
-                            }
-                        }
+            let arr = parse_alias_members_array(&rec.name, &rec.members_json)?;
+            let mut normalized = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(pid) = item.as_u64() {
+                    if let Some((r, n)) = db.try_player_name_owned(pid)? {
                         normalized.push(serde_json::json!({
                             "player_id": pid,
-                            "room_id": rid,
-                            "room": room_s,
-                            "name": pname,
-                            "player_name": pname,
-                            "min_timestamp_utc": obj.get("min_timestamp_utc").and_then(|v| v.as_i64()),
-                            "max_timestamp_utc": obj.get("max_timestamp_utc").and_then(|v| v.as_i64()),
+                            "room_id": r as u8,
+                            "room": r.as_str(),
+                            "name": n,
+                            "player_name": n,
+                            "min_timestamp_utc": null,
+                            "max_timestamp_utc": null,
                         }));
+                    } else {
+                        normalized.push(serde_json::json!({ "player_id": pid }));
                     }
+                } else if let Some(obj) = item.as_object() {
+                    let pid = obj.get("player_id").and_then(|v| v.as_u64());
+                    let mut rid = pd_storage::resolve_alias_member_room(obj).map(|r| r as u8);
+                    let mut room_s = rid
+                        .map(pd_model::Room::from_u8)
+                        .filter(|r| *r != pd_model::Room::Unknown)
+                        .map(|r| r.as_str().to_string())
+                        .or_else(|| obj.get("room").and_then(|v| v.as_str()).map(String::from));
+                    let mut pname = pd_storage::resolve_alias_member_name(obj).map(String::from);
+                    if let Some(p) = pid {
+                        if let Some((r, n)) = db.try_player_name_owned(p)? {
+                            rid.get_or_insert(r as u8);
+                            room_s.get_or_insert_with(|| r.as_str().to_string());
+                            pname.get_or_insert(n);
+                        }
+                    }
+                    if room_s.is_none() {
+                        if let Some(id) = rid {
+                            room_s = Some(pd_model::Room::from_u8(id).as_str().to_string());
+                        }
+                    }
+                    normalized.push(serde_json::json!({
+                        "player_id": pid,
+                        "room_id": rid,
+                        "room": room_s,
+                        "name": pname,
+                        "player_name": pname,
+                        "min_timestamp_utc": obj.get("min_timestamp_utc").or_else(|| obj.get("from_ts")).and_then(|v| v.as_i64()),
+                        "max_timestamp_utc": obj.get("max_timestamp_utc").or_else(|| obj.get("to_ts")).and_then(|v| v.as_i64()),
+                    }));
                 }
             }
-            let norm_json = serde_json::to_string(&normalized).unwrap_or(rec.members_json);
+            let norm_json = serde_json::to_string(&normalized)?;
             prepared_aliases.push((clean_name, norm_json));
         }
 
@@ -2217,9 +2225,8 @@ impl AppState {
             let drain = migrated_dbs.len() - 256;
             migrated_dbs.drain(0..drain);
         }
-        if let Ok(raw) = serde_json::to_string(&migrated_dbs) {
-            let _ = cfg.set_setting(SETTING_LEGACY_ALIASES_MIGRATED_DBS, &raw);
-        }
+        let raw = serde_json::to_string(&migrated_dbs)?;
+        cfg.set_setting(SETTING_LEGACY_ALIASES_MIGRATED_DBS, &raw)?;
         Ok(migrated)
     }
 

@@ -191,6 +191,7 @@ pub struct SidePotLayer {
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum EvMethod {
     NotAllin,
+    TooManyPlayers,
     MissingCards,
     UnsupportedGame,
     ConflictingMainPot,
@@ -336,17 +337,40 @@ fn split_dead_and_live_bets(hand: &CanonicalHand) -> PotPostSplit {
     }
 }
 
-fn parse_declared_pots_checked(raw_text: &str) -> std::result::Result<Option<(Units, Vec<Units>)>, EvMethod> {
+fn parse_declared_pots_checked_for_hand(
+    hand: &CanonicalHand,
+) -> std::result::Result<Option<(Option<Units>, Vec<Units>)>, EvMethod> {
+    let Some(sp) = pd_model::pot_layers::parse_declared_pots_from_raw_text(&hand.raw_text) else {
+        return Ok(None);
+    };
+    if sp.first_error().is_some()
+        && !pd_model::pot_layers::is_recovered_coinpoker_negative_rake(
+            pd_model::Room::from_u8(hand.hand_rec.room_id),
+            hand.accounting.splash_dropped_units,
+            hand.accounting.rake_units,
+            &sp,
+        )
+    {
+        return Err(EvMethod::ConflictingMainPot);
+    }
+    if sp.main_pot.is_some() || !sp.side_pots.is_empty() {
+        Ok(Some((sp.main_pot, sp.side_pots)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn parse_declared_pots_checked(
+    raw_text: &str,
+) -> std::result::Result<Option<(Option<Units>, Vec<Units>)>, EvMethod> {
     let Some(sp) = pd_model::pot_layers::parse_declared_pots_from_raw_text(raw_text) else {
         return Ok(None);
     };
     if sp.first_error().is_some() {
         return Err(EvMethod::ConflictingMainPot);
     }
-    if let Some(mp) = sp.main_pot {
-        Ok(Some((mp, sp.side_pots)))
-    } else if !sp.side_pots.is_empty() {
-        Err(EvMethod::ConflictingMainPot)
+    if sp.main_pot.is_some() || !sp.side_pots.is_empty() {
+        Ok(Some((sp.main_pot, sp.side_pots)))
     } else {
         Ok(None)
     }
@@ -354,7 +378,10 @@ fn parse_declared_pots_checked(raw_text: &str) -> std::result::Result<Option<(Un
 
 #[allow(dead_code)]
 fn parse_declared_pots_units(raw_text: &str) -> Option<(Units, Vec<Units>)> {
-    parse_declared_pots_checked(raw_text).ok().flatten()
+    parse_declared_pots_checked(raw_text)
+        .ok()
+        .flatten()
+        .and_then(|(m, s)| m.map(|mp| (mp, s)))
 }
 
 #[allow(dead_code)]
@@ -492,25 +519,15 @@ fn select_side_pot_layers(
 
     let tol = pd_model::GameFormat::from_u8(hand.hand_rec.format)
         .chip_tolerance(hand.hand_rec.bb_units);
-    let acct_fees = hand.accounting.rake_units.max(0)
-        + hand.accounting.splash_fee_units.max(0)
-        + hand.accounting.jackpot_units.max(0);
+    let acct_fees_i: i128 = (hand.accounting.rake_units.max(0) as i128)
+        + (hand.accounting.splash_fee_units.max(0) as i128)
+        + (hand.accounting.jackpot_units.max(0) as i128);
     let splash_drop = hand.accounting.splash_dropped_units.max(0);
     let eff_g: Vec<i128> = selected
         .iter()
         .enumerate()
         .map(|(r, l)| l.gross_units as i128 + if r == 0 { splash_drop as i128 } else { 0 })
         .collect();
-    let fees = compute_pot_fees(hand, split.net_pot, cfg);
-    let layer_tol = if fees > 0 || splash_drop > 0 { tol } else { 0 };
-    let layer_matches = |layer_idx: usize, l: &SidePotLayer, declared: Units| -> bool {
-        let net_u = l.net_units.round() as Units;
-        (l.gross_units - declared).abs() <= layer_tol
-            || (net_u - declared).abs() <= layer_tol
-            || (layer_idx == 0
-                && splash_drop > 0
-                && (l.gross_units + splash_drop - declared).abs() <= layer_tol)
-    };
 
     let mut applied_declared_net: Option<Vec<Units>> = None;
     if !hand.accounting.declared_net_layers.is_empty() {
@@ -524,7 +541,7 @@ fn select_side_pot_layers(
         };
         match pd_model::pot_layers::classify_declared_pot_layers(
             &eff_g,
-            acct_fees as i128,
+            acct_fees_i,
             splash_drop as i128,
             tol,
             Some(breakdown),
@@ -536,23 +553,21 @@ fn select_side_pot_layers(
         }
     }
 
-    let declared_pots_opt = parse_declared_pots_checked(&hand.raw_text)?;
+    let declared_pots_opt = parse_declared_pots_checked_for_hand(hand)?;
     if let Some((declared_mp, ref declared_sides)) = declared_pots_opt {
-        if !declared_sides.is_empty() && selected.len() != 1 + declared_sides.len() {
-            return Err(EvMethod::ConflictingMainPot);
-        }
         let breakdown = pd_model::pot_layers::DeclaredPotBreakdown {
-            main_pot: Some(declared_mp),
+            main_pot: declared_mp,
             side_pots: declared_sides,
         };
         match pd_model::pot_layers::classify_declared_pot_layers(
             &eff_g,
-            acct_fees as i128,
+            acct_fees_i,
             splash_drop as i128,
             tol,
             Some(breakdown),
         ) {
-            pd_model::pot_layers::ClassifiedDeclaredPots::Invalid(_) => {
+            pd_model::pot_layers::ClassifiedDeclaredPots::Invalid(_)
+            | pd_model::pot_layers::ClassifiedDeclaredPots::None => {
                 return Err(EvMethod::ConflictingMainPot);
             }
             pd_model::pot_layers::ClassifiedDeclaredPots::Net(v) => {
@@ -564,21 +579,114 @@ fn select_side_pot_layers(
                     applied_declared_net = Some(v);
                 }
             }
+            pd_model::pot_layers::ClassifiedDeclaredPots::PartialNet(p) => {
+                if let Some(ref prev) = applied_declared_net {
+                    if prev.len() != p.len()
+                        || p.iter()
+                            .enumerate()
+                            .any(|(r, opt)| opt.is_some_and(|expected| prev[r] != expected))
+                    {
+                        return Err(EvMethod::ConflictingMainPot);
+                    }
+                } else {
+                    let seats_raw: Vec<pd_model::RawSeat> = hand
+                        .players
+                        .iter()
+                        .map(|cp| {
+                            let len = (cp.rec.hole_len as usize).min(6);
+                            let hc_cards: Vec<pd_model::Card> = cp.rec.hole_cards[..len]
+                                .iter()
+                                .copied()
+                                .map(pd_model::Card)
+                                .collect();
+                            pd_model::RawSeat {
+                                seat_no: cp.rec.seat_no,
+                                player_name: cp.player_name.clone(),
+                                starting_stack: cp.rec.starting_stack,
+                                bounty: cp.rec.bounty_units,
+                                hole_cards: pd_model::HoleCards::from_slice(&hc_cards),
+                                is_hero: (cp.rec.preflop_flags & pd_model::pf_flags::IS_HERO) != 0,
+                                is_sitting_out: false,
+                                showed_hand: false,
+                                mucked_hand: false,
+                            }
+                        })
+                        .collect();
+                    let collected: Vec<Units> = hand
+                        .players
+                        .iter()
+                        .map(|cp| cp.total_collected.max(0))
+                        .collect();
+                    let gross_sum_i: i128 = eff_g.iter().sum();
+                    let expl =
+                        pd_model::pot_layers::extract_explicit_seat_layers_from_raw_text_normalized(
+                            &seats_raw,
+                            &hand.raw_text,
+                            pd_model::Room::from_u8(hand.hand_rec.room_id),
+                            acct_fees_i.clamp(0, i64::MAX as i128) as Units,
+                            gross_sum_i,
+                            tol,
+                            &collected,
+                        );
+                    let exact_layers: Vec<pd_model::pot_layers::ExactPotLayer> = selected
+                        .iter()
+                        .map(|l| {
+                            let mut mask = 0u32;
+                            for &s in &l.eligible_seats {
+                                if s < 32 {
+                                    mask |= 1u32 << s;
+                                }
+                            }
+                            pd_model::pot_layers::ExactPotLayer {
+                                gross_units: l.gross_units,
+                                eligible_mask: mask,
+                            }
+                        })
+                        .collect();
+                    let mut boards = pd_model::BoardSet::EMPTY;
+                    for bidx in 0..3 {
+                        let bl = (hand.hand_rec.board_lens[bidx] as usize).min(5);
+                        if bl > 0 {
+                            let cards: Vec<pd_model::Card> = hand.hand_rec.boards
+                                [bidx * 5..bidx * 5 + bl]
+                                .iter()
+                                .copied()
+                                .map(pd_model::Card)
+                                .collect();
+                            boards.set_board(bidx, &cards);
+                        }
+                    }
+                    let is_multi_board = (hand.hand_rec.flags
+                        & (hand_flags::HAS_RIT | hand_flags::HAS_TWO_BOARDS))
+                        != 0
+                        || hand.hand_rec.num_boards > 1
+                        || boards.lens[1] > 0;
+                    let nlh_ctx = pd_model::pot_layers::compute_nlh_showdown_context(
+                        GameType::from_u8(hand.hand_rec.game_type),
+                        &seats_raw,
+                        &boards,
+                        is_multi_board,
+                    );
+                    let (_, resolved) =
+                        pd_model::pot_layers::check_joint_payout_feasibility_and_resolve_net(
+                            &exact_layers,
+                            &collected,
+                            &expl,
+                            acct_fees_i.clamp(0, i64::MAX as i128) as Units,
+                            splash_drop,
+                            tol,
+                            hand.hand_rec.currency == pd_model::Currency::Chips as u8,
+                            Some(breakdown),
+                            nlh_ctx.as_ref().map(|c| c.ranks.as_slice()),
+                            nlh_ctx.as_ref(),
+                        )
+                        .map_err(|_| EvMethod::ConflictingMainPot)?;
+                    applied_declared_net = Some(resolved.ok_or(EvMethod::ConflictingMainPot)?);
+                }
+            }
             pd_model::pot_layers::ClassifiedDeclaredPots::Gross => {
                 if applied_declared_net.is_some() {
                     return Err(EvMethod::ConflictingMainPot);
-                }
-            }
-            pd_model::pot_layers::ClassifiedDeclaredPots::None => {
-                if selected.is_empty() || !layer_matches(0, &selected[0], declared_mp) {
-                    let lo0 = (eff_g.first().copied().unwrap_or(0) - acct_fees as i128).max(0)
-                        - if splash_drop > 0 { tol as i128 } else { 0 };
-                    let hi0 = eff_g.first().copied().unwrap_or(0)
-                        + if splash_drop > 0 { tol as i128 } else { 0 };
-                    let mp_i = declared_mp as i128;
-                    if !(acct_fees > 0 && declared_sides.is_empty() && mp_i >= lo0 && mp_i <= hi0) {
-                        return Err(EvMethod::ConflictingMainPot);
-                    }
                 }
             }
         }
@@ -1313,11 +1421,11 @@ fn eval_layer_group_ev(
 }
 
 #[inline]
-fn collect_alive_seats(hand: &CanonicalHand, buf: &mut [usize; 10]) -> usize {
+fn collect_alive_seats(hand: &CanonicalHand, buf: &mut [usize; 32]) -> usize {
     let mut n = 0usize;
     for (i, p) in hand.players.iter().enumerate() {
         if p.folded_street.is_none() && (p.total_put_in - p.total_returned) > 0 {
-            if n < 10 {
+            if n < 32 {
                 buf[n] = i;
             }
             n += 1;
@@ -1331,11 +1439,11 @@ fn collect_alive_seats(hand: &CanonicalHand, buf: &mut [usize; 10]) -> usize {
 #[inline]
 fn has_any_alive_allin_before_river(hand: &CanonicalHand, alive: &[usize]) -> bool {
     let n_seats = hand.players.len();
-    if n_seats > 16 {
+    if n_seats > 32 {
         return true;
     }
-    let mut had_river_dec = [false; 16];
-    let mut strict_allin_pre_river = [false; 16];
+    let mut had_river_dec = [false; 32];
+    let mut strict_allin_pre_river = [false; 32];
     for ev in &hand.events {
         let s = ev.actor_seat as usize;
         if s >= n_seats {
@@ -1374,16 +1482,18 @@ pub fn compute_allin_ev_in_place(hand: &mut CanonicalHand) -> bool {
     for p in &mut hand.players {
         p.rec.ev_net_units = p.rec.net_units;
     }
-    hand.hand_rec.flags &= !(hand_flags::HAS_ALLIN_EQUITY | hand_flags::ALLIN_EV_CONFLICTING_POT);
+    hand.hand_rec.flags &= !(hand_flags::HAS_ALLIN_EQUITY
+        | hand_flags::ALLIN_EV_CONFLICTING_POT
+        | hand_flags::ALLIN_EV_TOO_MANY_PLAYERS);
 
     let game_type = GameType::from_u8(hand.hand_rec.game_type);
     if game_type == GameType::ShortDeck {
         return false;
     }
 
-    let mut alive_buf = [0usize; 10];
+    let mut alive_buf = [0usize; 32];
     let n_alive = collect_alive_seats(hand, &mut alive_buf);
-    if !(2..=10).contains(&n_alive) || board_slice(hand, 0).len() != 5 {
+    if n_alive < 2 || board_slice(hand, 0).len() != 5 {
         return false;
     }
 
@@ -1404,25 +1514,31 @@ pub fn compute_allin_ev_with_config(
     for p in &mut hand.players {
         p.rec.ev_net_units = p.rec.net_units;
     }
-    hand.hand_rec.flags &= !(hand_flags::HAS_ALLIN_EQUITY | hand_flags::ALLIN_EV_CONFLICTING_POT);
+    hand.hand_rec.flags &= !(hand_flags::HAS_ALLIN_EQUITY
+        | hand_flags::ALLIN_EV_CONFLICTING_POT
+        | hand_flags::ALLIN_EV_TOO_MANY_PLAYERS);
 
     let game_type = GameType::from_u8(hand.hand_rec.game_type);
     if game_type == GameType::ShortDeck {
         return AllinEvOutcome::skipped(hand, EvMethod::UnsupportedGame, 0, 0);
     }
 
-    let mut alive_buf = [0usize; 10];
+    let mut alive_buf = [0usize; 32];
     let n_alive = collect_alive_seats(hand, &mut alive_buf);
 
     let global_k = last_decision_board_len(hand);
     let b0 = board_slice(hand, 0);
-    if !(2..=10).contains(&n_alive) || b0.len() != 5 {
+    if n_alive < 2 || b0.len() != 5 {
         return AllinEvOutcome::skipped(hand, EvMethod::NotAllin, global_k, n_alive);
     }
-    let alive = &alive_buf[..n_alive];
+    let alive = &alive_buf[..n_alive.min(32)];
 
     if global_k >= 5 && !has_any_alive_allin_before_river(hand, alive) {
         return AllinEvOutcome::skipped(hand, EvMethod::NotAllin, global_k, n_alive);
+    }
+    if n_alive > 10 {
+        hand.hand_rec.flags |= hand_flags::ALLIN_EV_TOO_MANY_PLAYERS;
+        return AllinEvOutcome::skipped(hand, EvMethod::TooManyPlayers, global_k, n_alive);
     }
 
     let split = split_dead_and_live_bets(hand);

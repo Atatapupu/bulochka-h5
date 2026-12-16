@@ -1161,7 +1161,7 @@ Seat 8: 40874063 (button) folded before Flop
   <round no="1">
     <cards type="Pocket" player="Hero">Ah Kh</cards>
     <action no="3" player="Hero" type="23" sum="€10"/>
-    <action no="4" player="Villain" type="3" sum="€10"/>
+    <action no="4" player="Villain" type="3" sum="€9"/>
   </round>
   <round no="2"><cards type="Flop">2c 7d 9h</cards></round>
   <round no="3"><cards type="Turn">Jc</cards></round>
@@ -1199,10 +1199,14 @@ Seat 2: Villain (big blind) folded on the pre-flop
         // 3) iPoker XML with <currency>Chips</currency> + <tournamentcurrency>EUR</tournamentcurrency> resolves EUR buy-in
         let ipoker_tcur = ipoker_no_win
             .replace("<gametype>Holdem NL €0.50/€1</gametype>", "<tournamentcode>7788</tournamentcode>\n  <tournamentname>Daily Deepstack</tournamentname>\n  <buyin>10+1</buyin>\n  <currency>Chips</currency>\n  <tournamentcurrency>EUR</tournamentcurrency>\n  <gametype>Holdem NL</gametype>")
-            .replace("win=\"€0\" bet=\"€10\"", "win=\"0\" bet=\"10\"")
+            .replace("<smallblind>€0.50</smallblind>", "<smallblind>50</smallblind>")
+            .replace("<bigblind>€1</bigblind>", "<bigblind>100</bigblind>")
+            .replace("chips=\"€100\"", "chips=\"10000\"")
+            .replace("win=\"€0\" bet=\"€10\"", "win=\"0\" bet=\"1000\"")
             .replace("sum=\"€0.50\"", "sum=\"50\"")
             .replace("sum=\"€1\"", "sum=\"100\"")
-            .replace("sum=\"€10\"", "sum=\"1000\"");
+            .replace("sum=\"€10\"", "sum=\"1000\"")
+            .replace("sum=\"€9\"", "sum=\"900\"");
         let parsed_tcur = ipoker::parse_xml_session(&ipoker_tcur);
         assert_eq!(parsed_tcur.len(), 1);
         let raw_tcur = parsed_tcur.into_iter().next().unwrap().expect("parse ipoker tournamentcurrency");

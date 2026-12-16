@@ -398,7 +398,7 @@ fn summarize_lightweight_db(
     }
 }
 
-pub(crate) const DB_SUMMARY_CACHE_SCHEMA_V: u32 = 5;
+pub(crate) const DB_SUMMARY_CACHE_SCHEMA_V: u32 = 7;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PersistedDbSummaryEntry {

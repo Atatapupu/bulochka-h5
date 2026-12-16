@@ -227,6 +227,8 @@ pub struct HandDrilldownResult {
     pub limit: usize,
     pub offset: usize,
     pub hands: Vec<DrilldownEntry>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_pending: bool,
 }
 
 /// Instant hand list extraction for `Action / Miss / Opportunity`, optional `A minus B`,
@@ -371,6 +373,7 @@ where
         return Err(StatsError::Cancelled);
     }
     let target_plain_ids = registry.resolve_plain_dependencies(stat_id)?;
+    let ev_pending = db.has_ev_overlay_backfill_pending();
     // Composite or transformed expression (e.g. `100 - Value(Fold)`, cluster argmin CL_apx, Barr Index):
     // do not dump an unrelated or inverted union of hands!
     if matches!(registry.get(stat_id), Some(crate::StatDef::Expression(_)))
@@ -386,6 +389,7 @@ where
             limit,
             offset,
             hands: Vec::new(),
+            ev_pending,
         });
     }
     let minus_plain_ids = match minus_stat {
@@ -457,6 +461,21 @@ where
     } else {
         None
     };
+
+    if ev_pending && all_defs.iter().any(PlainStatDef::membership_depends_on_ev) {
+        return Ok(HandDrilldownResult {
+            stat_id: stat_id.to_string(),
+            set,
+            minus_stat_id: minus_stat.map(|(id, _)| id.to_string()),
+            resolved_dependency_stats: target_plain_ids,
+            total_count: 0,
+            total_is_lower_bound: false,
+            limit,
+            offset,
+            hands: Vec::new(),
+            ev_pending: true,
+        });
+    }
 
     let batch = CompiledBatch::compile(&all_defs);
     let replay_cache = match subject {
@@ -1546,13 +1565,19 @@ where
     entries.dedup_by_key(|e| (e.hand_uid, e.player_id, e.seat_idx));
 
     let total_count = entries.len() as u64;
-    let page: Vec<DrilldownEntry> = if offset >= entries.len() {
+    let mut page: Vec<DrilldownEntry> = if offset >= entries.len() {
         Vec::new()
     } else if limit == 0 {
         entries.into_iter().skip(offset).collect()
     } else {
         entries.into_iter().skip(offset).take(limit).collect()
     };
+    if ev_pending {
+        for hand in &mut page {
+            hand.ev_net_bb = 0.0;
+            hand.ev_from_node_bb = 0.0;
+        }
+    }
 
     Ok(HandDrilldownResult {
         stat_id: stat_id.to_string(),
@@ -1564,6 +1589,7 @@ where
         limit,
         offset,
         hands: page,
+        ev_pending,
     })
 }
 
@@ -2409,6 +2435,39 @@ where
         window = (window * 2).min(max_window);
     }
     Ok(Some(samples))
+}
+
+/// Serialize a single [`DrilldownEntry`] to JSON, nullifying EV fields when backfill is pending.
+pub fn drilldown_entry_to_api_json(entry: &DrilldownEntry, ev_pending: bool) -> serde_json::Value {
+    let mut val = serde_json::to_value(entry).unwrap_or_else(|_| serde_json::json!({}));
+    if ev_pending {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ev_net_bb".to_string(), serde_json::Value::Null);
+            obj.insert("ev_from_node_bb".to_string(), serde_json::Value::Null);
+        }
+    }
+    val
+}
+
+/// Serialize a [`HandDrilldownResult`] to JSON, nullifying pending EV fields across returned hands.
+pub fn hand_drilldown_result_to_api_json(dd: &HandDrilldownResult) -> serde_json::Value {
+    let hands: Vec<serde_json::Value> = dd
+        .hands
+        .iter()
+        .map(|h| drilldown_entry_to_api_json(h, dd.ev_pending))
+        .collect();
+    serde_json::json!({
+        "stat_id": dd.stat_id,
+        "set": dd.set,
+        "minus_stat_id": dd.minus_stat_id,
+        "resolved_dependency_stats": dd.resolved_dependency_stats,
+        "total_count": dd.total_count,
+        "total_is_lower_bound": dd.total_is_lower_bound,
+        "limit": dd.limit,
+        "offset": dd.offset,
+        "hands": hands,
+        "ev_pending": dd.ev_pending,
+    })
 }
 
 #[cfg(test)]

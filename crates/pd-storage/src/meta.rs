@@ -1,5 +1,5 @@
 use crate::error::{now_unix_secs, Result, StorageError};
-use pd_model::QuarantineReason;
+use pd_model::{QuarantineReason, Room};
 use rusqlite::types::Type;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -241,6 +241,152 @@ pub struct AliasRecord {
     #[serde(default)]
     pub folder: String,
     pub created_at: i64,
+}
+
+/// Canonical room string parser shared across storage, stats, server DTOs, and FFI.
+pub fn parse_room_str(s: &str) -> Option<Room> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "888" | "888poker" | "pacific" | "poker888" => Some(Room::Poker888),
+        "coinpoker" | "coin" => Some(Room::CoinPoker),
+        "pokerstars" | "ps" | "stars" => Some(Room::PokerStars),
+        "ggpoker" | "gg" | "ggnet" => Some(Room::GGPoker),
+        "wpn" | "winningpokernetwork" | "acr" => Some(Room::Wpn),
+        "winamax" | "wmx" => Some(Room::Winamax),
+        "ipoker" => Some(Room::IPoker),
+        "wpt" | "wptglobal" | "wpt_global" => Some(Room::WptGlobal),
+        "chico" | "chiconetwork" | "betonline" | "tigergaming" | "sportsbetting" => {
+            Some(Room::Chico)
+        }
+        "clubgg" => Some(Room::ClubGG),
+        "suprema" | "supremapoker" => Some(Room::Suprema),
+        "clawpoker" | "claw" => Some(Room::ClawPoker),
+        "party" | "partypoker" | "partypoker.com" | "bwin" => Some(Room::PartyPoker),
+        "pppoker" | "ppp" => Some(Room::PPPoker),
+        "pokerdom" | "pdom" => Some(Room::Pokerdom),
+        "xpoker" | "x-poker" | "xpk" => Some(Room::XPoker),
+        "vbet" => Some(Room::VBet),
+        "unknown" => Some(Room::Unknown),
+        _ => None,
+    }
+}
+
+/// Strictly parse and validate persisted alias `members_json` arrays, failing closed on corruption.
+pub fn parse_alias_members_array(
+    alias_name: &str,
+    members_json: &str,
+) -> Result<Vec<serde_json::Value>> {
+    let val: serde_json::Value = serde_json::from_str(members_json).map_err(|e| {
+        StorageError::Corrupt {
+            path: std::path::PathBuf::from("aliases"),
+            detail: format!("alias '{alias_name}' has invalid members_json: {e}"),
+        }
+    })?;
+    let arr = val.as_array().ok_or_else(|| StorageError::Corrupt {
+        path: std::path::PathBuf::from("aliases"),
+        detail: format!("alias '{alias_name}' members_json must be a JSON array"),
+    })?;
+    for (idx, item) in arr.iter().enumerate() {
+        if item.is_u64() {
+            continue;
+        }
+        let Some(obj) = item.as_object() else {
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("aliases"),
+                detail: format!(
+                    "alias '{alias_name}' member #{idx} must be an unsigned integer ID or member object"
+                ),
+            });
+        };
+        if let Some(v) = obj.get("player_id").filter(|v| !v.is_null()) {
+            if v.as_u64().is_none() {
+                return Err(StorageError::Corrupt {
+                    path: std::path::PathBuf::from("aliases"),
+                    detail: format!(
+                        "alias '{alias_name}' member #{idx} field 'player_id' must be an unsigned integer"
+                    ),
+                });
+            }
+        }
+        if let Some(v) = obj.get("room_id").filter(|v| !v.is_null()) {
+            if v.as_u64().is_none_or(|n| n > u8::MAX as u64) {
+                return Err(StorageError::Corrupt {
+                    path: std::path::PathBuf::from("aliases"),
+                    detail: format!(
+                        "alias '{alias_name}' member #{idx} field 'room_id' must be a 0..=255 integer"
+                    ),
+                });
+            }
+        }
+        for str_field in ["room", "name", "player_name"] {
+            if let Some(v) = obj.get(str_field).filter(|v| !v.is_null()) {
+                if v.as_str().is_none() {
+                    return Err(StorageError::Corrupt {
+                        path: std::path::PathBuf::from("aliases"),
+                        detail: format!(
+                            "alias '{alias_name}' member #{idx} field '{str_field}' must be a string"
+                        ),
+                    });
+                }
+            }
+        }
+        for ts_field in ["min_timestamp_utc", "max_timestamp_utc", "from_ts", "to_ts"] {
+            if let Some(v) = obj.get(ts_field).filter(|v| !v.is_null()) {
+                if v.as_i64().is_none() {
+                    return Err(StorageError::Corrupt {
+                        path: std::path::PathBuf::from("aliases"),
+                        detail: format!(
+                            "alias '{alias_name}' member #{idx} field '{ts_field}' must be an integer timestamp"
+                        ),
+                    });
+                }
+            }
+        }
+        let has_pid = obj.get("player_id").and_then(|v| v.as_u64()).is_some();
+        let has_name = resolve_alias_member_name(obj).is_some();
+        if !has_pid && !has_name {
+            return Err(StorageError::Corrupt {
+                path: std::path::PathBuf::from("aliases"),
+                detail: format!(
+                    "alias '{alias_name}' member #{idx} must specify 'player_id' or a non-empty 'name'/'player_name'"
+                ),
+            });
+        }
+    }
+    Ok(arr.clone())
+}
+
+/// Resolve an alias member object's non-empty trimmed player name, preferring `player_name` over `name`.
+pub fn resolve_alias_member_name(obj: &serde_json::Map<String, serde_json::Value>) -> Option<&str> {
+    obj.get("player_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Resolve an alias member object's non-`Unknown` room from numeric `room_id` or fallback `room` string.
+pub fn resolve_alias_member_room(obj: &serde_json::Map<String, serde_json::Value>) -> Option<Room> {
+    if let Some(rid) = obj.get("room_id").and_then(|v| v.as_u64()) {
+        if let Ok(rid_u8) = u8::try_from(rid) {
+            let room = Room::from_u8(rid_u8);
+            if room != Room::Unknown {
+                return Some(room);
+            }
+        }
+    }
+    if let Some(rs) = obj.get("room").and_then(|v| v.as_str()) {
+        if let Some(room) = parse_room_str(rs) {
+            if room != Room::Unknown {
+                return Some(room);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -624,6 +770,8 @@ pub struct MetaStore {
     has_hand_accounting_ext_table: bool,
     has_name_nocase_idx: bool,
     cached_player_summary_count: Mutex<Option<u64>>,
+    #[cfg(test)]
+    pub(crate) fail_after_manifest_publish_once: AtomicBool,
 }
 
 impl MetaStore {
@@ -854,6 +1002,8 @@ impl MetaStore {
             has_hand_accounting_ext_table,
             has_name_nocase_idx,
             cached_player_summary_count: Mutex::new(None),
+            #[cfg(test)]
+            fail_after_manifest_publish_once: AtomicBool::new(false),
         })
     }
 
@@ -1076,8 +1226,22 @@ impl MetaStore {
             }
         }
         publish_manifest()?;
+        #[cfg(test)]
+        if self.fail_after_manifest_publish_once.swap(false, Ordering::AcqRel) {
+            return Err(StorageError::Sqlite(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_IOERR),
+                Some("injected tx.commit failure after manifest publication".into()),
+            )));
+        }
         tx.commit()?;
         Ok(())
+    }
+
+    pub(crate) fn parse_upload_commit_seq_setting(raw: &str, path: &Path) -> Result<u64> {
+        raw.trim().parse::<u64>().map_err(|_| StorageError::Corrupt {
+            path: path.to_path_buf(),
+            detail: format!("malformed {} setting: {:?}", SETTING_UPLOAD_COMMIT_SEQ, raw),
+        })
     }
 
     pub(crate) fn get_last_applied_upload_commit_seq(&self) -> Result<u64> {
@@ -1085,10 +1249,7 @@ impl MetaStore {
             return Ok(0);
         }
         match self.get_db_setting(SETTING_UPLOAD_COMMIT_SEQ)? {
-            Some(raw) => raw.trim().parse::<u64>().map_err(|_| StorageError::Corrupt {
-                path: std::path::PathBuf::from("meta.sqlite"),
-                detail: format!("malformed {} setting: {:?}", SETTING_UPLOAD_COMMIT_SEQ, raw),
-            }),
+            Some(raw) => Self::parse_upload_commit_seq_setting(&raw, Path::new("meta.sqlite")),
             None => Ok(0),
         }
     }
@@ -1106,10 +1267,7 @@ impl MetaStore {
         let tx = conn.transaction()?;
         if self.has_db_settings_table {
             if let Some(raw) = self.read_db_setting_conn(&tx, SETTING_UPLOAD_COMMIT_SEQ)? {
-                let cur = raw.trim().parse::<u64>().map_err(|_| StorageError::Corrupt {
-                    path: std::path::PathBuf::from("meta.sqlite"),
-                    detail: format!("malformed {} setting: {:?}", SETTING_UPLOAD_COMMIT_SEQ, raw),
-                })?;
+                let cur = Self::parse_upload_commit_seq_setting(&raw, Path::new("meta.sqlite"))?;
                 if cur >= seq {
                     return Ok(false);
                 }
@@ -1610,6 +1768,56 @@ impl MetaStore {
                     out.push(r?);
                 }
             }
+        }
+        Ok(out)
+    }
+
+    /// Unbounded counterpart to [`Self::list_players`] for dirty-summary full-DB fallbacks:
+    /// preserves 100% search membership and exact totals across >250k-player databases.
+    pub fn list_all_players_filtered(
+        &self,
+        room_id: Option<u8>,
+        query: Option<&str>,
+    ) -> Result<Vec<PlayerInfo>> {
+        let conn = self.conn();
+        Self::validate_players_id_bounds_conn(&conn, self.has_player_summary_table)?;
+        let query_trimmed = query.map(str::trim).filter(|q| !q.is_empty());
+        let mut where_parts: Vec<String> = Vec::new();
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(rid) = room_id {
+            bind_vals.push(rusqlite::types::Value::Integer(rid as i64));
+            where_parts.push(format!("room_id = ?{}", bind_vals.len()));
+        }
+        if let Some(q) = query_trimmed {
+            let escaped = q
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            bind_vals.push(rusqlite::types::Value::Text(format!("%{escaped}%")));
+            where_parts.push(format!(
+                "name LIKE ?{} ESCAPE '\\' COLLATE NOCASE",
+                bind_vals.len()
+            ));
+        }
+        let where_sql = if where_parts.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", where_parts.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT player_id, room_id, name FROM players {where_sql} ORDER BY player_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bind_vals.iter()), |r| {
+            Ok(PlayerInfo {
+                player_id: checked_sqlite_player_id(0, r.get::<_, i64>(0)?)?,
+                room_id: checked_sqlite_room_id(1, r.get::<_, i64>(1)?)?,
+                name: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
         }
         Ok(out)
     }
@@ -3434,6 +3642,24 @@ impl MetaStore {
         Self::parse_ev_overlay_committed_setting(&raw, Path::new("meta.sqlite")).map(Some)
     }
 
+    pub(crate) fn debug_drop_player_summary_for_test(&self) -> Result<()> {
+        let conn = self.conn();
+        conn.execute("DROP TABLE IF EXISTS player_summary", [])?;
+        drop(conn);
+        self.invalidate_player_summary_count();
+        Ok(())
+    }
+
+    pub(crate) fn debug_drop_players_for_test(&self) -> Result<()> {
+        let conn = self.conn();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+        let drop_res = conn.execute("DROP TABLE IF EXISTS players", []);
+        let fk_res = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        drop_res?;
+        fk_res?;
+        Ok(())
+    }
+
     pub(crate) fn get_summary_dirty_flag(&self) -> Result<bool> {
         if !self.has_db_settings_table {
             return Ok(false);
@@ -3938,7 +4164,7 @@ impl MetaStore {
                 unapplied = apply_summary_deltas_tx(&tx, deltas)?;
             }
             if !unapplied.is_empty() {
-                if manifest_gen.is_some() && self.has_db_settings_table {
+                if self.has_db_settings_table {
                     self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
                 }
             } else if let Some(g) = manifest_gen {
@@ -3979,7 +4205,7 @@ impl MetaStore {
                 }
             }
             if !unapplied.is_empty() {
-                if manifest_gen.is_some() && self.has_db_settings_table {
+                if self.has_db_settings_table {
                     self.write_db_setting_conn(&tx, SETTING_SUMMARY_DIRTY, "1")?;
                 }
             } else if let Some(g) = manifest_gen {

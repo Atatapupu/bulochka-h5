@@ -217,8 +217,10 @@ Board [ 3c 9c As 9h 3d ]
 Seat 3: Elephas (small blind) collected (2000)
 Seat 4: Steviem2025 (big blind) collected (2000)
 ";
-    let raw_bad = parse_hand_auto(doubled_split).expect("parse doubled split");
-    let err = canonicalize_and_verify(raw_bad, 1, 2).unwrap_err();
+    let err = match parse_hand_auto(doubled_split) {
+        Err(e) => e,
+        Ok(raw_bad) => canonicalize_and_verify(raw_bad, 1, 2).unwrap_err(),
+    };
     assert!(
         matches!(err, QuarantineReason::ChipImbalance { .. }),
         "doubled split must still quarantine, got: {err:?}"

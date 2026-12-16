@@ -34,6 +34,8 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequ
 # =============================================================================
 
 UNIT_SCALE = 10_000
+EV_NET_UNITS_PENDING = -(1 << 63)
+PF_FLAG_EV_PENDING = 1 << 36
 
 
 class HandRec(ctypes.Structure):
@@ -125,6 +127,16 @@ class PlayerHandRec(ctypes.Structure):
         ("river_hand_class", ctypes.c_uint8),
         ("_pad", ctypes.c_uint8 * 3),
     ]
+
+    @property
+    def ev_pending(self) -> bool:
+        return (int(self.preflop_flags) & PF_FLAG_EV_PENDING) != 0 or int(self.ev_net_units) == EV_NET_UNITS_PENDING
+
+    @property
+    def ev_net_units_opt(self) -> Optional[int]:
+        if self.ev_pending:
+            return None
+        return int(self.ev_net_units)
 
 
 class PdPlayerHandBatchItem(ctypes.Structure):
@@ -2475,6 +2487,8 @@ __all__ = [
     "POSITION_NAMES",
     "canonical_position",
     "canonical_position_name",
+    "EV_NET_UNITS_PENDING",
+    "PF_FLAG_EV_PENDING",
     "HandRec",
     "PdHandBatchItem",
     "PdHandBatchItemV2",

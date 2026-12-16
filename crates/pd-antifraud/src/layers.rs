@@ -1362,7 +1362,7 @@ where
             }
         }
         players_scanned += 1;
-        let db_hands = db.player_hand_count(p.player_id);
+        let db_hands = db.try_player_hand_count(p.player_id)?;
         if db_hands >= min_hands {
             candidates.push((p, db_hands));
         }
@@ -1655,7 +1655,7 @@ pub fn evaluate_player_portrait_with_pack_cancellable<F: Fn() -> bool + Sync>(
                 actions: r.actions,
                 opps: r.opps,
                 pct: r.pct,
-                ev_from_node_bb: if r.actions > 0 {
+                ev_from_node_bb: if !r.ev_pending && r.actions > 0 {
                     Some(r.ev_from_node_bb_total / (r.actions as f64))
                 } else {
                     None

@@ -408,6 +408,9 @@ export interface PlayerDto {
   ev_bb_per_100: number | null;
   mark: string | null;
   note: string | null;
+  stats_unavailable?: boolean;
+  stats_status?: string | null;
+  ev_backfill_pending?: boolean;
 }
 
 export interface PlayersResponse {
@@ -421,15 +424,15 @@ export interface PlayerGraphPointDto {
   hand_index: number;
   timestamp_utc: number;
   net_bb: number;
-  ev_bb: number;
+  ev_bb: number | null;
   sd_bb: number;
   nsd_bb: number;
   net_cash: number;
-  ev_cash: number;
+  ev_cash: number | null;
   sd_cash: number;
   nsd_cash: number;
   net_chips?: number;
-  ev_chips?: number;
+  ev_chips?: number | null;
   sd_chips?: number;
   nsd_chips?: number;
 }
@@ -443,21 +446,21 @@ export interface PlayerGraphResponse {
   currency_symbol: string;
   eval_ms: number;
   net_bb: number;
-  ev_bb: number;
+  ev_bb: number | null;
   sd_bb: number;
   nsd_bb: number;
   rake_bb: number;
   splash_bb?: number;
   fees_bb?: number;
   net_cash: number;
-  ev_cash: number;
+  ev_cash: number | null;
   sd_cash: number;
   nsd_cash: number;
   rake_cash: number;
   splash_cash?: number;
   fees_cash?: number;
   net_chips?: number;
-  ev_chips?: number;
+  ev_chips?: number | null;
   sd_chips?: number;
   nsd_chips?: number;
   bb_per_100: number | null;
@@ -470,6 +473,7 @@ export interface PlayerGraphResponse {
   nsd_chips_per_100?: number | null;
   cev_per_game?: number | null;
   net_chips_per_game?: number | null;
+  ev_backfill_pending?: boolean;
   points: PlayerGraphPointDto[];
 }
 
@@ -860,8 +864,8 @@ export interface EvaluatedCellDto {
   below_min_sample: boolean;
   color: string | null;
   net_bb_total: number;
-  ev_net_bb_total: number;
-  ev_from_node_bb_total: number;
+  ev_net_bb_total: number | null;
+  ev_from_node_bb_total: number | null;
   ev_from_node_bb_per_action: number | null;
   net_from_node_bb_total?: number;
   net_from_node_bb_per_action?: number | null;
@@ -877,6 +881,7 @@ export interface PopupEvaluateResponse {
   total_hands: number;
   unique_hands?: number | null;
   player_hands?: number | null;
+  ev_backfill_pending?: boolean;
   cells: Record<string, EvaluatedCellDto>;
 }
 
@@ -904,8 +909,8 @@ export interface StatSummaryDto {
   display: string;
   no_data: boolean;
   net_bb_total: number;
-  ev_net_bb_total: number;
-  ev_from_node_bb_total: number;
+  ev_net_bb_total: number | null;
+  ev_from_node_bb_total: number | null;
   ev_from_node_bb_per_action: number | null;
   net_from_node_bb_total?: number;
   net_from_node_bb_per_action?: number | null;
@@ -914,6 +919,7 @@ export interface StatSummaryDto {
   won_any_pot: number;
   went_to_sd: number;
   won_at_sd: number;
+  ev_pending?: boolean;
 }
 
 export interface FcrDto {
@@ -954,7 +960,7 @@ export interface SizingBucketDto {
   action_pct?: number | null;
   share_of_street: number | null;
   share_of_opps: number | null;
-  ev_from_node_bb_sum: number;
+  ev_from_node_bb_sum: number | null;
   ev_from_node_bb_mean: number | null;
   net_bb_sum: number;
   mean_size_bp: number | null;
@@ -991,7 +997,7 @@ export interface MatrixCellDto {
   bet_raise: number;
   allin: number;
   action_pct: number | null;
-  ev_bb_sum: number;
+  ev_bb_sum: number | null;
   ev_bb_mean: number | null;
   action_ev_bb_mean?: number | null;
   miss_ev_bb_mean?: number | null;
@@ -1015,7 +1021,7 @@ export interface PostflopCategoryRowDto {
   bet_raise: number;
   allin: number;
   action_pct: number | null;
-  ev_bb_sum: number;
+  ev_bb_sum: number | null;
   ev_bb_mean: number | null;
   action_ev_bb_mean?: number | null;
   miss_ev_bb_mean?: number | null;
@@ -1058,7 +1064,7 @@ export interface DrilldownHandDto {
   action: string;
   sizing_bp: number | null;
   net_bb: number;
-  ev_net_bb: number;
+  ev_net_bb: number | null;
   ev_from_node_bb: number | null;
   is_action: boolean;
   timeline?: HandStripStreetDto[];
@@ -1072,7 +1078,7 @@ export interface PostflopDiagramClassDto {
   is_weak: boolean;
   count: number;
   share_pct: number | null;
-  ev_from_node_bb_sum: number;
+  ev_from_node_bb_sum: number | null;
   ev_from_node_bb_mean: number | null;
   net_bb_sum: number;
   net_bb_mean: number | null;
@@ -1154,9 +1160,11 @@ export interface StatsInspectResponse {
     limit: number;
     offset: number;
     items: DrilldownHandDto[];
+    ev_pending?: boolean;
   };
   expression_formula?: string | null;
   expression_components?: ExpressionComponentDto[];
+  ev_pending?: boolean;
 }
 
 export interface HandPreviewItemDto {
@@ -1398,6 +1406,7 @@ export interface StatsPreviewResponse {
   miss_hands: DrilldownHandDto[];
   action_total: number;
   miss_total: number;
+  ev_pending?: boolean;
 }
 
 /* 7. Hand Viewer (H2N Plain + Visual Table Replayer + Raw HH) */
@@ -1413,9 +1422,9 @@ export interface HandSeatDto {
   hole_cards: string[];
   net: number;
   net_bb: number;
-  ev_net: number;
-  ev_net_bb: number;
-  ev_diff_bb: number;
+  ev_net: number | null;
+  ev_net_bb: number | null;
+  ev_diff_bb: number | null;
   went_to_sd: boolean;
   won_at_sd: boolean;
   won_any_pot: boolean;
@@ -1426,6 +1435,8 @@ export interface HandSeatDto {
     vpip_pct: number | null;
     pfr_pct: number | null;
     game_type?: string | null;
+    stats_unavailable?: boolean;
+    stats_status?: string | null;
   } | null;
 }
 
@@ -1518,8 +1529,8 @@ export interface PlainAllinEvDto {
   player_name: string;
   position?: string;
   net_bb: number;
-  ev_net_bb: number;
-  ev_diff_bb: number;
+  ev_net_bb: number | null;
+  ev_diff_bb: number | null;
 }
 
 export interface HandDetailResponse {
@@ -1562,6 +1573,7 @@ export interface HandDetailResponse {
     has_allin_equity: boolean;
     has_timings: boolean;
   };
+  allin_ev_unavailable_reason?: string | null;
   boards: string[][];
   board_texture_labels: string[];
   seats: HandSeatDto[];
@@ -1583,6 +1595,7 @@ export interface HandDetailResponse {
   has_raw_text?: boolean;
   raw_text: string | null;
   export_hh?: string;
+  ev_pending?: boolean;
 }
 
 export interface PopupStatPageDto {
@@ -1653,7 +1666,7 @@ export interface ResearchCompareCellDto {
   opps: number;
   value: number | null;
   display: string;
-  ev_from_node_bb_total: number;
+  ev_from_node_bb_total: number | null;
   ev_from_node_bb_mean: number | null;
   net_bb_total: number;
   net_bb_mean: number | null;

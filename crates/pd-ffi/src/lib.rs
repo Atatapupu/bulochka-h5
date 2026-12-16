@@ -307,6 +307,15 @@ fn cancel_flag_from_ptr(tok: *const PdCancelToken) -> Option<Arc<AtomicBool>> {
     unsafe { tok.as_ref() }.map(|t| Arc::clone(&t.flag))
 }
 
+#[inline]
+fn apply_overlay_and_redact_pending_ev(db: &Database, rec: &mut PlayerHandRec, ev_pending: bool) {
+    db.apply_card_overlay(rec);
+    if ev_pending {
+        rec.ev_net_units = pd_model::EV_NET_UNITS_PENDING;
+        rec.preflop_flags |= pd_model::pf_flags::EV_PENDING;
+    }
+}
+
 /// Zero-copy `#[repr(C)]` item delivered in batches to [`pd_iter_player_hands`] callbacks.
 /// `hand` and `events` pointers reference ephemeral segment/block buffers valid STRICTLY
 /// during the callback invocation — copy needed values before returning.
@@ -1093,6 +1102,8 @@ pub extern "C" fn pd_struct_sizes_json() -> *mut c_char {
             "batch_item": std::mem::size_of::<PdPlayerHandBatchItem>(),
             "hand_batch_item": std::mem::size_of::<PdHandBatchItem>(),
             "hand_batch_item_v2": std::mem::size_of::<PdHandBatchItemV2>(),
+            "ev_net_units_pending": pd_model::EV_NET_UNITS_PENDING,
+            "pf_flag_ev_pending": pd_model::pf_flags::EV_PENDING,
         }))
     })
 }
@@ -1109,12 +1120,18 @@ pub extern "C" fn pd_db_summary_json(db: *mut PdDbHandle) -> *mut c_char {
             Err(e) => return err_json(e),
         };
         match db_guard.stats_summary() {
-            Ok(summary) => ok_value(serde_json::json!({
-                "ok": true,
-                "summary": summary,
-                "db_snapshot_sig": db_guard.db_snapshot_sig(),
-                "read_only": db_guard.is_read_only(),
-            })),
+            Ok(summary) => {
+                let ev_pending = db_guard.has_ev_overlay_backfill_pending();
+                ok_value(serde_json::json!({
+                    "ok": true,
+                    "summary": summary,
+                    "db_snapshot_sig": db_guard.db_snapshot_sig(),
+                    "read_only": db_guard.is_read_only(),
+                    "ev_overlay_backfill_pending": ev_pending,
+                    "ev_pending": ev_pending,
+                    "summary_dirty": db_guard.is_summary_dirty(),
+                }))
+            }
             Err(e) => err_json(format!("stats_summary failed: {e}")),
         }
     })
@@ -1161,19 +1178,20 @@ pub extern "C" fn pd_list_players_json(
         let lim = if limit == 0 { 100 } else { limit as usize };
         match db_guard.list_players(room_filter, q, lim, offset as usize) {
             Ok(list) => {
-                let players: Vec<Value> = list
-                    .into_iter()
-                    .map(|p| {
-                        let hands = db_guard.player_hand_count(p.player_id);
-                        serde_json::json!({
-                            "player_id": p.player_id,
-                            "room_id": p.room_id,
-                            "room": Room::from_u8(p.room_id).as_str(),
-                            "name": p.name,
-                            "hands": hands,
-                        })
-                    })
-                    .collect();
+                let mut players: Vec<Value> = Vec::with_capacity(list.len());
+                for p in list {
+                    let hands = match db_guard.try_player_hand_count(p.player_id) {
+                        Ok(h) => h,
+                        Err(e) => return err_json(format!("player_hand_count failed: {e}")),
+                    };
+                    players.push(serde_json::json!({
+                        "player_id": p.player_id,
+                        "room_id": p.room_id,
+                        "room": Room::from_u8(p.room_id).as_str(),
+                        "name": p.name,
+                        "hands": hands,
+                    }));
+                }
                 ok_value(serde_json::json!({
                     "ok": true,
                     "count": players.len(),
@@ -1378,6 +1396,7 @@ pub extern "C" fn pd_iter_player_hands(
         } else {
             (batch_size as usize).clamp(1, 65_536)
         };
+        let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
         let mut batch: Vec<PdPlayerHandBatchItem> = Vec::with_capacity(cap);
         let mut total: i64 = 0;
         let mut stopped = false;
@@ -1484,7 +1503,7 @@ pub extern "C" fn pd_iter_player_hands(
                         continue;
                     }
                     let mut rec = raw_rec;
-                    db_guard.apply_card_overlay(&mut rec);
+                    apply_overlay_and_redact_pending_ev(&db_guard, &mut rec, ev_backfill_pending);
                     let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
                     if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
                         // Flush pending batch BEFORE replacing `cur_blk` so event pointers stay valid!
@@ -1682,7 +1701,7 @@ pub extern "C" fn pd_iter_player_hands(
                                 continue;
                             }
                             let mut rec = raw_rec;
-                            db_guard.apply_card_overlay(&mut rec);
+                            apply_overlay_and_redact_pending_ev(&db_guard, &mut rec, ev_backfill_pending);
                             hand_recs.push(rec);
                         }
                         for &rec in &hand_recs {
@@ -1790,6 +1809,7 @@ pub extern "C" fn pd_iter_hands(
             }
         };
 
+        let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
         let mut room_cache: HashMap<u64, u8> = HashMap::new();
         for seg in db_guard.segments() {
             let hdr = seg.header();
@@ -1982,7 +2002,7 @@ pub extern "C" fn pd_iter_hands(
                             continue;
                         }
                         let mut rec = raw_rec;
-                        db_guard.apply_card_overlay(&mut rec);
+                        apply_overlay_and_redact_pending_ev(&db_guard, &mut rec, ev_backfill_pending);
                         block_players.push(rec);
                     }
                     let bp_len = block_players.len() - bp_start;
@@ -2223,6 +2243,7 @@ fn iter_hands_filtered_impl(
             flush(batch, total, stopped);
         };
 
+        let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
         let expected_room = if player_id != 0 {
             match db_guard.player_room_id(player_id) {
                 Ok(r) => r,
@@ -2484,7 +2505,7 @@ fn iter_hands_filtered_impl(
                             if db_guard.is_upload_tombstoned(rec.upload_id) {
                                 continue;
                             }
-                            db_guard.apply_card_overlay(&mut rec);
+                            apply_overlay_and_redact_pending_ev(&db_guard, &mut rec, ev_backfill_pending);
                             block_players.push(rec);
                         }
                         let bp_len = block_players.len() - bp_start;
@@ -2671,7 +2692,7 @@ fn iter_hands_filtered_impl(
                                 continue;
                             }
                             let mut rec = raw_rec;
-                            db_guard.apply_card_overlay(&mut rec);
+                            apply_overlay_and_redact_pending_ev(&db_guard, &mut rec, ev_backfill_pending);
                             block_players.push(rec);
                         }
                         let bp_len = block_players.len() - bp_start;
@@ -2982,6 +3003,7 @@ fn impl_eval_stats_json(
             .as_ref()
             .is_some_and(|c| c.load(Ordering::Relaxed))
     };
+    let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
     match StatEngine::compute_cancellable(&db_guard, &reg, &subject, &query, &id_refs, &is_cancelled)
     {
         Ok(mut stats) => {
@@ -2992,9 +3014,14 @@ fn impl_eval_stats_json(
                     }
                 }
             }
+            let stats_json: std::collections::BTreeMap<String, serde_json::Value> = stats
+                .iter()
+                .map(|(k, r)| (k.clone(), pd_stats::stat_result_to_api_json(r)))
+                .collect();
             ok_value(serde_json::json!({
                 "ok": true,
-                "stats": stats,
+                "ev_backfill_pending": ev_backfill_pending,
+                "stats": stats_json,
             }))
         }
         Err(e) => err_json(format!("StatEngine::compute failed: {e}")),
@@ -3174,10 +3201,12 @@ fn impl_inspect_cell_json(
         (dist, hands)
     };
 
+    let ev_pending = db_guard.has_ev_overlay_backfill_pending();
     ok_value(serde_json::json!({
         "ok": true,
-        "distribution": dist,
-        "drilldown": hands,
+        "ev_pending": ev_pending,
+        "distribution": pd_stats::cell_distribution_to_api_json(&dist),
+        "drilldown": hands.as_ref().map(pd_stats::hand_drilldown_result_to_api_json),
     }))
 }
 
@@ -3232,6 +3261,7 @@ pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c
             boards.push(cards);
         }
 
+        let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
         let seats: Vec<Value> = stored
             .players
             .iter()
@@ -3255,8 +3285,10 @@ pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c
                     "hole_cards": hole,
                     "net_units": p.net_units,
                     "net_bb": p.net_units as f64 / bb,
-                    "ev_net_units": p.ev_net_units,
-                    "ev_net_bb": p.ev_net_units as f64 / bb,
+                    "ev_net_units": (!ev_backfill_pending).then_some(p.ev_net_units),
+                    "ev_net_bb": (!ev_backfill_pending).then_some(p.ev_net_units as f64 / bb),
+                    "ev_diff_bb": (!ev_backfill_pending).then_some((p.ev_net_units - p.net_units) as f64 / bb),
+                    "ev_pending": ev_backfill_pending,
                     "rake_units": p.rake_units,
                     "splash_units": p.splash_units,
                     "preflop_flags": p.preflop_flags,
@@ -3327,6 +3359,8 @@ pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c
                 "allin_ev_available": (h.flags & hand_flags::HAS_ALLIN_EQUITY) != 0,
                 "allin_ev_unavailable_reason": if (h.flags & hand_flags::ALLIN_EV_CONFLICTING_POT) != 0 {
                     serde_json::Value::String("conflicting_main_pot".to_string())
+                } else if (h.flags & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS) != 0 {
+                    serde_json::Value::String("too_many_players".to_string())
                 } else {
                     serde_json::Value::Null
                 },
@@ -3334,6 +3368,7 @@ pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c
                 "boards": boards,
                 "seats": seats,
                 "events": events,
+                "ev_pending": ev_backfill_pending,
                 "raw_text": stored.raw_text,
             }
         }))
@@ -4337,14 +4372,25 @@ fn impl_preview_stat_json(
             }
         };
 
+    let ev_backfill_pending = db_guard.has_ev_overlay_backfill_pending();
+    let action_hands_json: Vec<Value> = action_hands
+        .iter()
+        .map(|h| pd_stats::drilldown_entry_to_api_json(h, ev_backfill_pending))
+        .collect();
+    let miss_hands_json: Vec<Value> = miss_hands
+        .iter()
+        .map(|h| pd_stats::drilldown_entry_to_api_json(h, ev_backfill_pending))
+        .collect();
     ok_value(serde_json::json!({
         "ok": true,
         "eval_ms": t0.elapsed().as_secs_f64() * 1000.0,
+        "ev_backfill_pending": ev_backfill_pending,
+        "ev_pending": ev_backfill_pending,
         "stat_id": stat_id,
         "metric": metric,
-        "stat": res,
-        "action_hands": action_hands,
-        "miss_hands": miss_hands,
+        "stat": pd_stats::stat_result_to_api_json(res),
+        "action_hands": action_hands_json,
+        "miss_hands": miss_hands_json,
         "action_total": action_total,
         "miss_total": miss_total,
     }))
@@ -5026,19 +5072,20 @@ pub extern "C" fn pd_list_aliases_json(req_json: *const c_char) -> *mut c_char {
             Ok(r) => r,
             Err(e) => return err_json(format!("list_aliases failed: {e}")),
         };
-        let aliases: Vec<Value> = recs
-            .into_iter()
-            .map(|rec| {
-                let members: Value = serde_json::from_str(&rec.members_json)
-                    .unwrap_or_else(|_| Value::Array(Vec::new()));
-                serde_json::json!({
-                    "alias_id": rec.alias_id,
-                    "name": strip_nul(&rec.name),
-                    "members": members,
-                    "created_at": rec.created_at,
-                })
-            })
-            .collect();
+        let mut aliases = Vec::with_capacity(recs.len());
+        for rec in recs {
+            let clean_name = strip_nul(&rec.name);
+            let members = match pd_storage::parse_alias_members_array(&clean_name, &rec.members_json) {
+                Ok(m) => Value::Array(m),
+                Err(e) => return err_json(format!("invalid alias '{clean_name}': {e}")),
+            };
+            aliases.push(serde_json::json!({
+                "alias_id": rec.alias_id,
+                "name": clean_name,
+                "members": members,
+                "created_at": rec.created_at,
+            }));
+        }
         ok_value(serde_json::json!({
             "ok": true,
             "count": aliases.len(),
@@ -5088,16 +5135,21 @@ pub extern "C" fn pd_resolve_alias_json(
             Ok(s) => s,
             Err(e) => return err_json(format!("resolve alias members failed: {e}")),
         };
-        let raw_members: Value =
-            serde_json::from_str(&rec.members_json).unwrap_or_else(|_| Value::Array(Vec::new()));
+        let raw_members = Value::Array(
+            match pd_storage::parse_alias_members_array(&rec.name, &rec.members_json) {
+                Ok(m) => m,
+                Err(e) => return err_json(format!("invalid alias '{}' members: {e}", rec.name)),
+            },
+        );
         let mut resolved_members = Vec::new();
         let mut player_ids_set = std::collections::BTreeSet::new();
         if let Subject::Alias { members, .. } = subject {
             for m in members {
                 player_ids_set.insert(m.player_id);
-                let (room_id, room_str, pname) = match db_guard.player_name(m.player_id) {
-                    Some((r, n)) => (Some(r as u8), Some(r.as_str()), Some(n)),
-                    None => (None, None, None),
+                let (room_id, room_str, pname) = match db_guard.try_player_name_owned(m.player_id) {
+                    Ok(Some((r, n))) => (Some(r as u8), Some(r.as_str()), Some(n)),
+                    Ok(None) => (None, None, None),
+                    Err(e) => return err_json(format!("player metadata lookup failed: {e}")),
                 };
                 resolved_members.push(serde_json::json!({
                     "player_id": m.player_id,
@@ -7513,6 +7565,87 @@ Total pot $1.00 | Rake $0
                 std::fs::remove_file(s2.join("hand_players.idx")).unwrap();
             }
             assert_all_e0(&db_path, alpha_pid, &format!("mix2049peer-l0_{drop_l0}"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r11_p2_02_pd_list_players_json_propagates_csr_error_instead_of_zero_hands() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_ffi_r11_p2_02_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("csr_list_err.pddb");
+
+        let raw_hh = "PokerStars Hand #888101: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC\n\
+                      Table 'FfiCsr' 6-max Seat #1 is the button\n\
+                      Seat 1: CsrFfiHero ($50.00 in chips)\n\
+                      Seat 2: CsrFfiVil ($50.00 in chips)\n\
+                      CsrFfiHero: posts small blind $0.50\n\
+                      CsrFfiVil: posts big blind $1.00\n\
+                      *** HOLE CARDS ***\n\
+                      Dealt to CsrFfiHero [As Kh]\n\
+                      CsrFfiHero: folds\n\
+                      Uncalled bet ($0.50) returned to CsrFfiVil\n\
+                      CsrFfiVil collected $1.00 from pot\n\
+                      *** SUMMARY ***\n\
+                      Total pot $1.00 | Rake $0\n";
+
+        let hero_pid = {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            let ch = pd_model::canonicalize_and_verify(
+                pd_parsers::parse_hand_auto(raw_hh).unwrap(),
+                888_101,
+                1,
+            )
+            .unwrap();
+            db.ingest_hands("ffi_csr.txt", vec![ch], vec![]).unwrap();
+            db.resolve_player_id(Room::PokerStars, "CsrFfiHero")
+                .unwrap()
+                .unwrap()
+        };
+
+        // Inject zero-count CSR corruption in the active segment (same signature as R10-P2-01).
+        let mut seg_dirs: Vec<_> = std::fs::read_dir(db_path.join("segments"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("hands.bin").is_file())
+            .collect();
+        seg_dirs.sort();
+        let idx_path = seg_dirs[0].join("player_csr.idx");
+        let mut bytes = std::fs::read(&idx_path).unwrap();
+        let sz = std::mem::size_of::<pd_model::PlayerCsrEntry>();
+        assert_eq!(sz, 24);
+        let pid_le = hero_pid.to_le_bytes();
+        let mut patched = false;
+        for chunk in bytes.chunks_exact_mut(sz) {
+            if chunk[..8] == pid_le {
+                chunk[16..20].fill(0);
+                patched = true;
+                break;
+            }
+        }
+        assert!(patched);
+        std::fs::write(&idx_path, bytes).unwrap();
+
+        let path_c = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+        let db_ptr = pd_open_db(path_c.as_ptr(), 1);
+        assert!(!db_ptr.is_null());
+
+        unsafe {
+            let res = take_json(pd_list_players_json(db_ptr, -1, ptr::null(), 50, 0));
+            assert_eq!(res["ok"], false, "corrupt CSR must fail pd_list_players_json: {res}");
+            let err_msg = res["error"].as_str().unwrap_or("");
+            assert!(
+                !err_msg.is_empty() && err_msg.contains("player_hand_count failed"),
+                "expected descriptive CSR failure error, got: {res}"
+            );
+            pd_close_db(db_ptr);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

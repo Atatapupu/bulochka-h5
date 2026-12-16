@@ -3815,8 +3815,8 @@ You finished in 1st place.
         let xml = r#"<session sessioncode="777">
 <general><nickname>Hero</nickname><tournamentcode>T7</tournamentcode><tournamentname>Twister 5</tournamentname><gametype>Holdem NL</gametype><buyin>5</buyin><currency>EUR</currency><tablesize>3</tablesize></general>
 <game gamecode="1001"><general><startdate>2026-01-01 12:00:00</startdate><players>
-<player seat="1" name="Hero" chips="1490" dealer="1" win="90" bet="40"/>
-<player seat="2" name="V1" chips="10" dealer="0" win="0" bet="50"/>
+<player seat="1" name="Hero" chips="1490" dealer="1" win="90" bet="35"/>
+<player seat="2" name="V1" chips="60" dealer="0" win="0" bet="60"/>
 </players></general>
 <round no="0"><action no="1" player="Hero" type="15" sum="10"/><action no="2" player="V1" type="15" sum="10"/><action no="3" player="Hero" type="1" sum="25"/><action no="4" player="V1" type="2" sum="50"/></round>
 <round no="1"><cards type="Pocket" player="Hero">SA HK</cards><cards type="Pocket" player="V1">C2 D7</cards></round>

@@ -100,27 +100,8 @@ pub struct FilterSpec {
 // ============================================================================
 
 pub fn parse_room(s: &str) -> ApiResult<Room> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "888" | "888poker" | "pacific" | "poker888" => Ok(Room::Poker888),
-        "coinpoker" | "coin" => Ok(Room::CoinPoker),
-        "pokerstars" | "ps" | "stars" => Ok(Room::PokerStars),
-        "ggpoker" | "gg" | "ggnet" => Ok(Room::GGPoker),
-        "wpn" | "winningpokernetwork" | "acr" => Ok(Room::Wpn),
-        "winamax" | "wmx" => Ok(Room::Winamax),
-        "ipoker" => Ok(Room::IPoker),
-        "wpt" | "wptglobal" | "wpt_global" => Ok(Room::WptGlobal),
-        "chico" | "chiconetwork" | "betonline" | "tigergaming" | "sportsbetting" => Ok(Room::Chico),
-        "clubgg" => Ok(Room::ClubGG),
-        "suprema" | "supremapoker" => Ok(Room::Suprema),
-        "clawpoker" | "claw" => Ok(Room::ClawPoker),
-        "party" | "partypoker" | "partypoker.com" | "bwin" => Ok(Room::PartyPoker),
-        "pppoker" | "ppp" => Ok(Room::PPPoker),
-        "pokerdom" | "pdom" => Ok(Room::Pokerdom),
-        "xpoker" | "x-poker" | "xpk" => Ok(Room::XPoker),
-        "vbet" => Ok(Room::VBet),
-        "unknown" => Ok(Room::Unknown),
-        other => Err(ApiError::bad_request(format!("unknown room '{other}'"))),
-    }
+    pd_storage::parse_room_str(s)
+        .ok_or_else(|| ApiError::bad_request(format!("unknown room '{}'", s.trim().to_ascii_lowercase())))
 }
 
 pub fn h2n_room_id_to_room(h2n_room_id: i32) -> Room {
@@ -574,8 +555,8 @@ pub struct StatSummaryDto {
     pub display: String,
     pub no_data: bool,
     pub net_bb_total: f64,
-    pub ev_net_bb_total: f64,
-    pub ev_from_node_bb_total: f64,
+    pub ev_net_bb_total: Option<f64>,
+    pub ev_from_node_bb_total: Option<f64>,
     pub ev_from_node_bb_per_action: Option<f64>,
     pub net_from_node_bb_total: f64,
     pub net_from_node_bb_per_action: Option<f64>,
@@ -584,6 +565,8 @@ pub struct StatSummaryDto {
     pub won_any_pot: u64,
     pub went_to_sd: u64,
     pub won_at_sd: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_pending: bool,
 }
 
 impl StatSummaryDto {
@@ -609,7 +592,7 @@ impl StatSummaryDto {
             "--".to_string()
         };
 
-        let ev_from_node_bb_per_action = if r.actions > 0 {
+        let ev_from_node_bb_per_action = if !r.ev_pending && r.actions > 0 {
             Some(r.ev_from_node_bb_total / (r.actions as f64))
         } else {
             None
@@ -624,7 +607,7 @@ impl StatSummaryDto {
         } else {
             None
         };
-        let ev_bb_per_100 = if r.actions > 0 {
+        let ev_bb_per_100 = if !r.ev_pending && r.actions > 0 {
             Some((r.ev_net_bb_total / (r.actions as f64)) * 100.0)
         } else {
             None
@@ -639,8 +622,8 @@ impl StatSummaryDto {
             display,
             no_data,
             net_bb_total: r.net_bb_total,
-            ev_net_bb_total: r.ev_net_bb_total,
-            ev_from_node_bb_total: r.ev_from_node_bb_total,
+            ev_net_bb_total: (!r.ev_pending).then_some(r.ev_net_bb_total),
+            ev_from_node_bb_total: (!r.ev_pending).then_some(r.ev_from_node_bb_total),
             ev_from_node_bb_per_action,
             net_from_node_bb_total: r.net_from_node_bb_total,
             net_from_node_bb_per_action,
@@ -649,6 +632,7 @@ impl StatSummaryDto {
             won_any_pot: r.won_any_pot_cases,
             went_to_sd: r.went_to_sd_cases,
             won_at_sd: r.won_at_sd_cases,
+            ev_pending: r.ev_pending,
         }
     }
 }

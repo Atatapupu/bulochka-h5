@@ -911,11 +911,12 @@ pub fn detect_account_changes(
     cfg: &AccountChangeConfig,
 ) -> Result<AccountChangeReport> {
     let players = crate::list_all_players_paginated(db, cfg.room_filter)?;
-    let eligible_ids: Vec<u64> = players
-        .into_iter()
-        .filter(|p| db.player_hand_count(p.player_id) >= cfg.min_hands)
-        .map(|p| p.player_id)
-        .collect();
+    let mut eligible_ids: Vec<u64> = Vec::with_capacity(players.len());
+    for p in players {
+        if db.try_player_hand_count(p.player_id)? >= cfg.min_hands {
+            eligible_ids.push(p.player_id);
+        }
+    }
 
     let fps: Vec<PlayerFingerprint> = extract_fingerprints_batch(db, &eligible_ids, &cfg.query)?
         .into_iter()

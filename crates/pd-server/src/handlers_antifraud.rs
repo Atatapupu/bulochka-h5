@@ -905,10 +905,11 @@ pub async fn run_antifraud(
             None
         };
 
+        let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
         let use_point_lookup = filtered_qs_map.is_none()
             && !db.is_summary_dirty()
             && report.rows.len() <= 2_000
-            && db.count_player_summaries().unwrap_or(0) > 0;
+            && db.count_player_summaries()? > 0;
         let quick_map = if filtered_qs_map.is_some() || use_point_lookup {
             None
         } else {
@@ -928,15 +929,15 @@ pub async fn run_antifraud(
                         s.and_then(|m| m.get("VPIP")).and_then(|r| r.pct),
                         s.and_then(|m| m.get("PFR")).and_then(|r| r.pct),
                         s.and_then(|m| m.get("BB_PER_100")).and_then(|r| r.value),
-                        s.and_then(|m| m.get("EV_BB_PER_100")).and_then(|r| r.value),
+                        (!ev_backfill_pending)
+                            .then(|| s.and_then(|m| m.get("EV_BB_PER_100")).and_then(|r| r.value))
+                            .flatten(),
                     )
                 } else {
                     let qs = if let Some(ref quick) = quick_map {
                         quick.get(&row.player_id).copied().unwrap_or_default()
                     } else {
-                        db.get_player_summary(row.player_id)
-                            .ok()
-                            .flatten()
+                        db.get_player_summary(row.player_id)?
                             .map(PlayerQuickStats::from)
                             .unwrap_or_default()
                     };
@@ -944,7 +945,9 @@ pub async fn run_antifraud(
                         qs.vpip_pct(),
                         qs.pfr_pct(),
                         qs.bb_per_100(),
-                        qs.ev_bb_per_100(),
+                        (!ev_backfill_pending)
+                            .then(|| qs.ev_bb_per_100())
+                            .flatten(),
                     )
                 };
             let veto_triggered = !row.veto.is_empty();
@@ -1387,27 +1390,30 @@ pub async fn compute_similarity(
             ids.dedup();
             ids
         } else {
-            let mut indexed_ids: Vec<u64> = db
-                .query_player_summaries(&PlayerSummaryQuery {
-                    room_id: None,
-                    name_contains: None,
-                    min_hands: Some(min_hands),
-                    sort_by: "hands",
-                    limit: 40,
-                    offset: 0,
-                })
-                .map(|p| p.rows.into_iter().map(|r| r.player_id).collect())
-                .unwrap_or_default();
-            if indexed_ids.is_empty() && db.count_player_summaries().unwrap_or(0) == 0 {
-                let quick = aggregate_all_player_quick_stats_cancellable(&db, &client_cancelled)?;
-                let mut eligible: Vec<(u64, u64)> = quick
+            let mut indexed_ids: Vec<u64> =
+                if !db.is_summary_dirty() && db.count_player_summaries()? > 0 {
+                    db.query_player_summaries(&PlayerSummaryQuery {
+                        room_id: None,
+                        name_contains: None,
+                        min_hands: Some(min_hands),
+                        sort_by: "hands",
+                        limit: 40,
+                        offset: 0,
+                    })?
+                    .rows
                     .into_iter()
-                    .filter(|(_, st)| st.hands >= min_hands)
-                    .map(|(pid, st)| (pid, st.hands))
-                    .collect();
-                eligible.sort_by(|a, b| b.1.cmp(&a.1));
-                indexed_ids = eligible.into_iter().take(40).map(|(pid, _)| pid).collect();
-            }
+                    .map(|r| r.player_id)
+                    .collect()
+                } else {
+                    let quick = aggregate_all_player_quick_stats_cancellable(&db, &client_cancelled)?;
+                    let mut eligible: Vec<(u64, u64)> = quick
+                        .into_iter()
+                        .filter(|(_, st)| st.hands >= min_hands)
+                        .map(|(pid, st)| (pid, st.hands))
+                        .collect();
+                    eligible.sort_by(|a, b| b.1.cmp(&a.1));
+                    eligible.into_iter().take(40).map(|(pid, _)| pid).collect()
+                };
             if let Some(fid) = focus_id {
                 indexed_ids.push(fid);
                 indexed_ids.sort_unstable();

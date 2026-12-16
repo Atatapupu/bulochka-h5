@@ -64,8 +64,10 @@ Btn folds
 Sb folds
 Bb folds
 Poster folds
+Uncalled bet ($1.50) returned to Raiser
+Raiser collected $3.50 from pot
 *** SUMMARY ***
-Total pot $4.00 | Rake $0.00
+Total pot $3.50 | Rake $0.00
 ";
     let parsed = parse_hand_auto(hh).expect("parse WPN hand with out-of-turn bare post");
     let fold_utg_pos = parsed
@@ -257,7 +259,7 @@ Seat 2: Villain (5000)
 fn v5078_k13_k29_k35_ipoker_date_gg_thousands_and_ps_fallback() {
     // K13: ISO startdate parses; unreadable date quarantines (never epoch 0)
     let iso_xml = r#"<session sessioncode="1"><general><nickname>Hero</nickname><tournamentcode>0</tournamentcode><gametype>Holdem NL</gametype><currency>USD</currency><tablesize>2</tablesize></general>
-<game gamecode="501"><general><startdate>2026-05-01T14:30:00Z</startdate><players><player seat="1" name="Hero" chips="100" dealer="1" win="1" bet="1"/><player seat="2" name="V1" chips="100" dealer="0" win="0" bet="1"/></players><smallblind>0.5</smallblind><bigblind>1</bigblind></general>
+<game gamecode="501"><general><startdate>2026-05-01T14:30:00Z</startdate><players><player seat="1" name="Hero" chips="100" dealer="1" win="0" bet="0.5"/><player seat="2" name="V1" chips="100" dealer="0" win="1.5" bet="1"/></players><smallblind>0.5</smallblind><bigblind>1</bigblind></general>
 <round no="0"><action no="1" player="Hero" type="1" sum="0.5"/><action no="2" player="V1" type="2" sum="1"/></round>
 <round no="1"><action no="3" player="Hero" type="0" sum="0"/></round>
 </game></session>"#;

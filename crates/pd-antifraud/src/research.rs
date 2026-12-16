@@ -27,7 +27,7 @@ pub struct ResearchCell {
     pub value: Option<f64>,
     /// Display string: formatted number or `"--"` when `value.is_none()`.
     pub display: String,
-    pub ev_from_node_bb_total: f64,
+    pub ev_from_node_bb_total: Option<f64>,
     pub ev_from_node_bb_mean: Option<f64>,
     pub net_bb_total: f64,
     pub net_bb_mean: Option<f64>,
@@ -50,7 +50,7 @@ impl ResearchCell {
                 opps: 0,
                 value: None,
                 display: "--".to_string(),
-                ev_from_node_bb_total: 0.0,
+                ev_from_node_bb_total: None,
                 ev_from_node_bb_mean: None,
                 net_bb_total: 0.0,
                 net_bb_mean: None,
@@ -64,7 +64,7 @@ impl ResearchCell {
             None => "--".to_string(),
         };
         let below = min_sample.is_some_and(|ms| r.opps < ms);
-        let ev_mean = if r.actions > 0 {
+        let ev_mean = if !r.ev_pending && r.actions > 0 {
             Some(r.ev_from_node_bb_total / (r.actions as f64))
         } else {
             None
@@ -80,7 +80,7 @@ impl ResearchCell {
             opps: r.opps,
             value: val,
             display,
-            ev_from_node_bb_total: r.ev_from_node_bb_total,
+            ev_from_node_bb_total: (!r.ev_pending).then_some(r.ev_from_node_bb_total),
             ev_from_node_bb_mean: ev_mean,
             net_bb_total: r.net_bb_total,
             net_bb_mean: net_mean,

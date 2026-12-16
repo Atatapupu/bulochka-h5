@@ -752,6 +752,7 @@ mod tests {
                 won_at_sd_cases: 10,
                 lost_at_sd_cases: 5,
                 missing_dep: false,
+                ev_pending: false,
             },
         );
         // 40.0 - (100 - 40.0)*0.5 + 20.0 / 100.0 = 40.0 - 30.0 + 0.2 = 10.2
@@ -3032,6 +3033,7 @@ mod tests {
                 won_at_sd_cases: 0,
                 lost_at_sd_cases: 0,
                 missing_dep: true,
+                ev_pending: false,
             },
         )]);
         let val = pd_stats::evaluate_expression_formula(&expr_def.formula, &bundle.registry, &results)

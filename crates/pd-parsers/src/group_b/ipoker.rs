@@ -1,4 +1,8 @@
-use crate::group_a::ps_common::StreetProgression;
+use crate::group_a::ps_common::{
+    build_exact_layers_and_collected, is_summary_monetary_line, parse_required_leading_units,
+    parse_summary_pot_line_strict, strip_action_keyword_ws,
+    validate_reported_pot_and_buckets_with_options, StreetProgression, SummaryPotLine,
+};
 use crate::group_b::common::{
     detect_currency, detect_game_type, parse_ps_like_hand, parse_timestamp_utc, table_has_prefix,
     PsLikeOptions,
@@ -110,8 +114,9 @@ struct XmlPlayer {
     seat_no: u8,
     name: String,
     chips: Units,
-    bet: Units,
+    bet: Option<Units>,
     win: Units,
+    rakeamount: Option<Units>,
     dealer: bool,
 }
 
@@ -144,13 +149,22 @@ struct XmlGame {
     sb: Units,
     bb: Units,
     ante: Units,
-    rake: Units,
+    has_sb: bool,
+    has_bb: bool,
+    has_ante: bool,
+    rake: Option<Units>,
+    rake_error: Option<String>,
+    attr_error: Option<String>,
     has_tourney_player_attrs: bool,
     has_currency_or_cash_marker: bool,
     detected_currency: Option<Currency>,
     players: Vec<XmlPlayer>,
     rounds: Vec<XmlRound>,
     raw_snippet: String,
+}
+
+fn is_singleton_monetary_tag(tag: &str) -> bool {
+    matches!(tag, "rake" | "smallblind" | "bigblind" | "ante")
 }
 
 /// Parse an entire iPoker XML document (which may contain one or more `<root>`/`<session>` blocks,
@@ -168,7 +182,7 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
     let mut in_game_general = false;
     let mut cur_game = XmlGame::default();
     let mut cur_round: Option<XmlRound> = None;
-    let mut cur_tag = String::new();
+    let mut tag_stack: Vec<String> = Vec::with_capacity(8);
     let mut tag_text = String::new();
     let mut pending_cards: Option<XmlCards> = None;
     let mut session_gen_start: usize = 0;
@@ -186,6 +200,19 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
         match event {
             Ok(Event::Start(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if in_game_general {
+                    if let Some(parent) = tag_stack.last().filter(|p| is_singleton_monetary_tag(p))
+                    {
+                        let msg = format!(
+                            "unexpected nested element <{name}> inside <{parent}>"
+                        );
+                        if parent == "rake" {
+                            cur_game.rake_error.get_or_insert(msg);
+                        } else {
+                            cur_game.attr_error.get_or_insert(msg);
+                        }
+                    }
+                }
                 match name.as_str() {
                     "root" | "session" => {
                         session = SessionMeta::default();
@@ -214,32 +241,62 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                         in_game_general = false;
                         cur_game = XmlGame::default();
                         game_start_byte = pos_before;
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"gamecode" {
-                                if let Ok(v) = attr.unescape_value() {
-                                    cur_game.gamecode = v.into_owned();
+                        for attr_res in e.attributes() {
+                            match attr_res {
+                                Ok(attr) if attr.key.as_ref() == b"gamecode" => {
+                                    match attr.unescape_value() {
+                                        Ok(v) => cur_game.gamecode = v.into_owned(),
+                                        Err(err) => {
+                                            cur_game.attr_error.get_or_insert_with(|| {
+                                                format!("malformed <game> gamecode attribute: {err}")
+                                            });
+                                        }
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    cur_game.attr_error.get_or_insert_with(|| {
+                                        format!("malformed <game> XML attribute: {err}")
+                                    });
                                 }
                             }
                         }
                     }
                     "player" if in_game_general => {
-                        if let Some((p, is_tour_attrs, is_cash_marker, p_cur)) =
-                            parse_xml_player_attrs(e)
-                        {
-                            cur_game.has_tourney_player_attrs |= is_tour_attrs;
-                            cur_game.has_currency_or_cash_marker |= is_cash_marker;
-                            if let Some(c) = p_cur {
-                                cur_game.detected_currency.get_or_insert(c);
-                            }
+                        let (p_opt, is_tour_attrs, is_cash_marker, p_cur, p_err) =
+                            parse_xml_player_attrs(e);
+                        if let Some(err) = p_err {
+                            cur_game.attr_error.get_or_insert(err);
+                        }
+                        cur_game.has_tourney_player_attrs |= is_tour_attrs;
+                        cur_game.has_currency_or_cash_marker |= is_cash_marker;
+                        if let Some(c) = p_cur {
+                            cur_game.detected_currency.get_or_insert(c);
+                        }
+                        if let Some(p) = p_opt {
                             cur_game.players.push(p);
                         }
                     }
                     "round" if in_game => {
                         let mut rno = 0u32;
-                        for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"no" {
-                                if let Ok(v) = attr.unescape_value() {
-                                    rno = v.trim().parse::<u32>().unwrap_or(0);
+                        for attr_res in e.attributes() {
+                            match attr_res {
+                                Ok(attr) => match attr.unescape_value() {
+                                    Ok(v) => {
+                                        if attr.key.as_ref() == b"no" {
+                                            rno = v.trim().parse::<u32>().unwrap_or(0);
+                                        }
+                                    }
+                                    Err(err) => {
+                                        cur_game.attr_error.get_or_insert_with(|| {
+                                            format!("malformed <round> XML attribute escape: {err}")
+                                        });
+                                    }
+                                },
+                                Err(err) => {
+                                    cur_game.attr_error.get_or_insert_with(|| {
+                                        format!("malformed <round> XML attribute: {err}")
+                                    });
                                 }
                             }
                         }
@@ -252,19 +309,25 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                     "cards" if cur_round.is_some() => {
                         let mut ctype = String::new();
                         let mut player = String::new();
-                        for attr in e.attributes().flatten() {
-                            match attr.key.as_ref() {
-                                b"type" => {
-                                    if let Ok(v) = attr.unescape_value() {
-                                        ctype = v.into_owned();
+                        for attr_res in e.attributes() {
+                            match attr_res {
+                                Ok(attr) => match attr.unescape_value() {
+                                    Ok(v) => match attr.key.as_ref() {
+                                        b"type" => ctype = v.into_owned(),
+                                        b"player" => player = v.into_owned(),
+                                        _ => {}
+                                    },
+                                    Err(err) => {
+                                        cur_game.attr_error.get_or_insert_with(|| {
+                                            format!("malformed <cards> XML escape: {err}")
+                                        });
                                     }
+                                },
+                                Err(err) => {
+                                    cur_game.attr_error.get_or_insert_with(|| {
+                                        format!("malformed <cards> XML attribute: {err}")
+                                    });
                                 }
-                                b"player" => {
-                                    if let Ok(v) = attr.unescape_value() {
-                                        player = v.into_owned();
-                                    }
-                                }
-                                _ => {}
                             }
                         }
                         pending_cards = Some(XmlCards {
@@ -273,57 +336,111 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                             text: String::new(),
                         });
                     }
-                    "action" if cur_round.is_some() => {
-                        if let Some((act, act_cur)) = parse_xml_action_attrs(e) {
+                    "action" if in_game => {
+                        if let Some(r) = cur_round.as_mut() {
+                            let (act_opt, act_cur, a_err) = parse_xml_action_attrs(e);
+                            if let Some(err) = a_err {
+                                cur_game.attr_error.get_or_insert(err);
+                            }
                             if let Some(c) = act_cur {
                                 cur_game.has_currency_or_cash_marker = true;
                                 cur_game.detected_currency.get_or_insert(c);
                             }
-                            if let Some(ref mut r) = cur_round {
+                            if let Some(act) = act_opt {
                                 r.actions.push(act);
                             }
+                        } else {
+                            cur_game
+                                .attr_error
+                                .get_or_insert_with(|| "iPoker XML <action> outside <round>".to_string());
                         }
                     }
-                    _ => {
-                        cur_tag = name;
-                        tag_text.clear();
-                    }
+                    _ => {}
                 }
+                tag_stack.push(name);
+                tag_text.clear();
             }
             Ok(Event::Empty(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                if name == "player" && in_game_general {
-                    if let Some((p, is_tour_attrs, is_cash_marker, p_cur)) =
-                        parse_xml_player_attrs(e)
+                if in_game_general {
+                    if let Some(parent) = tag_stack.last().filter(|p| is_singleton_monetary_tag(p))
                     {
-                        cur_game.has_tourney_player_attrs |= is_tour_attrs;
-                        cur_game.has_currency_or_cash_marker |= is_cash_marker;
-                        if let Some(c) = p_cur {
-                            cur_game.detected_currency.get_or_insert(c);
-                        }
-                        cur_game.players.push(p);
-                    }
-                } else if name == "action" {
-                    if let Some(ref mut r) = cur_round {
-                        if let Some((act, act_cur)) = parse_xml_action_attrs(e) {
-                            if let Some(c) = act_cur {
-                                cur_game.has_currency_or_cash_marker = true;
-                                cur_game.detected_currency.get_or_insert(c);
-                            }
-                            r.actions.push(act);
+                        let msg = format!(
+                            "unexpected nested element <{name}/> inside <{parent}>"
+                        );
+                        if parent == "rake" {
+                            cur_game.rake_error.get_or_insert(msg);
+                        } else {
+                            cur_game.attr_error.get_or_insert(msg);
                         }
                     }
                 }
+                if name == "player" && in_game_general {
+                    let (p_opt, is_tour_attrs, is_cash_marker, p_cur, p_err) =
+                        parse_xml_player_attrs(e);
+                    if let Some(err) = p_err {
+                        cur_game.attr_error.get_or_insert(err);
+                    }
+                    cur_game.has_tourney_player_attrs |= is_tour_attrs;
+                    cur_game.has_currency_or_cash_marker |= is_cash_marker;
+                    if let Some(c) = p_cur {
+                        cur_game.detected_currency.get_or_insert(c);
+                    }
+                    if let Some(p) = p_opt {
+                        cur_game.players.push(p);
+                    }
+                } else if name == "action" && in_game {
+                    if let Some(r) = cur_round.as_mut() {
+                        let (act_opt, act_cur, a_err) = parse_xml_action_attrs(e);
+                        if let Some(err) = a_err {
+                            cur_game.attr_error.get_or_insert(err);
+                        }
+                        if let Some(c) = act_cur {
+                            cur_game.has_currency_or_cash_marker = true;
+                            cur_game.detected_currency.get_or_insert(c);
+                        }
+                        if let Some(act) = act_opt {
+                            r.actions.push(act);
+                        }
+                    } else {
+                        cur_game
+                            .attr_error
+                            .get_or_insert_with(|| "iPoker XML <action> outside <round>".to_string());
+                    }
+                } else if name == "rake" && in_game_general {
+                    cur_game
+                        .rake_error
+                        .get_or_insert_with(|| "empty <rake> declaration".to_string());
+                } else if in_game_general && matches!(name.as_str(), "smallblind" | "bigblind" | "ante") {
+                    cur_game
+                        .attr_error
+                        .get_or_insert_with(|| format!("empty <{name}> declaration"));
+                }
             }
-            Ok(Event::Text(ref e)) if pending_cards.is_some() || !cur_tag.is_empty() => {
-                let txt = e.unescape().unwrap_or_default();
-                if let Some(ref mut pc) = pending_cards {
-                    pc.text.push_str(&txt);
-                } else {
-                    tag_text.push_str(&txt);
+            Ok(Event::Text(ref e)) if pending_cards.is_some() || !tag_stack.is_empty() => {
+                match e.unescape() {
+                    Ok(txt) => {
+                        if let Some(ref mut pc) = pending_cards {
+                            pc.text.push_str(&txt);
+                        } else {
+                            tag_text.push_str(&txt);
+                        }
+                    }
+                    Err(err) => {
+                        cur_game.attr_error.get_or_insert_with(|| {
+                            format!("malformed XML text escape: {err}")
+                        });
+                    }
                 }
             }
             Ok(Event::End(ref e)) => {
+                let end_name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let cur_tag = if let Some(pos) = tag_stack.iter().rposition(|t| t == &end_name) {
+                    tag_stack.truncate(pos);
+                    end_name.clone()
+                } else {
+                    tag_stack.pop().unwrap_or_default()
+                };
                 let txt = tag_text.trim().to_owned();
                 tag_text.clear();
                 if in_session_general && !txt.is_empty() {
@@ -335,46 +452,69 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                         "tablesize" => session.table_size = txt.trim().parse::<u8>().unwrap_or(0),
                         "buyin" => session.buyin = txt,
                         "currency" => session.currency = txt,
+                        "tablecurrency" => {
+                            if session.currency.is_empty() {
+                                session.currency = txt;
+                            }
+                        }
                         "tournamentcurrency" => session.tournament_currency = txt,
                         "gametype" => session.game_type = txt,
                         _ => {}
                     }
-                } else if in_game_general && !txt.is_empty() {
-                    match cur_tag.as_str() {
-                        "startdate" => cur_game.startdate = txt,
-                        "smallblind" => {
-                            if let Some(c) = explicit_currency_marker(&txt) {
-                                cur_game.has_currency_or_cash_marker = true;
-                                cur_game.detected_currency.get_or_insert(c);
-                            }
-                            cur_game.sb = parse_units(&txt).unwrap_or(0);
-                        }
-                        "bigblind" => {
-                            if let Some(c) = explicit_currency_marker(&txt) {
-                                cur_game.has_currency_or_cash_marker = true;
-                                cur_game.detected_currency.get_or_insert(c);
-                            }
-                            cur_game.bb = parse_units(&txt).unwrap_or(0);
-                        }
-                        "ante" => {
-                            if let Some(c) = explicit_currency_marker(&txt) {
-                                cur_game.has_currency_or_cash_marker = true;
-                                cur_game.detected_currency.get_or_insert(c);
-                            }
-                            cur_game.ante = parse_units(&txt).unwrap_or(0);
-                        }
-                        "rake" => {
-                            if let Some(c) = explicit_currency_marker(&txt) {
-                                cur_game.has_currency_or_cash_marker = true;
-                                cur_game.detected_currency.get_or_insert(c);
-                            }
-                            cur_game.rake = parse_units(&txt).unwrap_or(0);
-                        }
-                        _ => {}
+                } else if in_game_general && cur_tag == "rake" {
+                    if let Some(c) = explicit_currency_marker(&txt) {
+                        cur_game.has_currency_or_cash_marker = true;
+                        cur_game.detected_currency.get_or_insert(c);
                     }
+                    if cur_game.rake.is_some() {
+                        cur_game
+                            .rake_error
+                            .get_or_insert_with(|| "duplicate <rake> declaration".to_string());
+                    } else if txt.is_empty() {
+                        cur_game
+                            .rake_error
+                            .get_or_insert_with(|| "empty <rake> declaration".to_string());
+                    } else if let Some(r) = parse_units(&txt).filter(|&r| r >= 0) {
+                        cur_game.rake = Some(r);
+                    } else {
+                        cur_game
+                            .rake_error
+                            .get_or_insert_with(|| format!("invalid <rake> value `{txt}`"));
+                    }
+                } else if in_game_general
+                    && matches!(cur_tag.as_str(), "smallblind" | "bigblind" | "ante")
+                {
+                    if let Some(c) = explicit_currency_marker(&txt) {
+                        cur_game.has_currency_or_cash_marker = true;
+                        cur_game.detected_currency.get_or_insert(c);
+                    }
+                    let (seen, target) = match cur_tag.as_str() {
+                        "smallblind" => (&mut cur_game.has_sb, &mut cur_game.sb),
+                        "bigblind" => (&mut cur_game.has_bb, &mut cur_game.bb),
+                        _ => (&mut cur_game.has_ante, &mut cur_game.ante),
+                    };
+                    if *seen {
+                        cur_game
+                            .attr_error
+                            .get_or_insert_with(|| format!("duplicate <{cur_tag}> declaration"));
+                    } else {
+                        *seen = true;
+                        if txt.is_empty() {
+                            cur_game
+                                .attr_error
+                                .get_or_insert_with(|| format!("empty <{cur_tag}> declaration"));
+                        } else if let Some(u) = parse_units(&txt).filter(|&u| u >= 0) {
+                            *target = u;
+                        } else {
+                            cur_game.attr_error.get_or_insert_with(|| {
+                                format!("invalid <{cur_tag}> value `{txt}`")
+                            });
+                        }
+                    }
+                } else if in_game_general && cur_tag == "startdate" && !txt.is_empty() {
+                    cur_game.startdate = txt;
                 }
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
-                match name.as_str() {
+                match end_name.as_str() {
                     "general" => {
                         if in_game_general {
                             in_game_general = false;
@@ -443,7 +583,6 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                     }
                     _ => {}
                 }
-                cur_tag.clear();
             }
             Ok(Event::Eof) => break,
             Err(err) => {
@@ -485,103 +624,204 @@ fn explicit_currency_marker(s: &str) -> Option<Currency> {
 
 fn parse_xml_player_attrs(
     e: &quick_xml::events::BytesStart<'_>,
-) -> Option<(XmlPlayer, bool, bool, Option<Currency>)> {
+) -> (Option<XmlPlayer>, bool, bool, Option<Currency>, Option<String>) {
     let mut p = XmlPlayer::default();
+    let mut seat_attr_seen = false;
     let mut has_tourney_attrs = false;
     let mut has_cash_marker = false;
     let mut detected_currency: Option<Currency> = None;
-    for attr in e.attributes().flatten() {
-        let val = attr.unescape_value().ok()?;
-        match attr.key.as_ref() {
-            b"seat" => p.seat_no = val.trim().parse::<u8>().unwrap_or(0),
+    let mut attr_error: Option<String> = None;
+    let mut seen_keys: HashSet<Vec<u8>> = HashSet::new();
+    for attr_res in e.attributes() {
+        let attr = match attr_res {
+            Ok(a) => a,
+            Err(err) => {
+                attr_error.get_or_insert_with(|| format!("malformed XML player attribute: {err}"));
+                continue;
+            }
+        };
+        let key_lower: Vec<u8> = attr.key.as_ref().iter().map(|b| b.to_ascii_lowercase()).collect();
+        if !seen_keys.insert(key_lower.clone()) {
+            attr_error.get_or_insert_with(|| {
+                format!("duplicate XML player attribute `{}`", String::from_utf8_lossy(&key_lower))
+            });
+            continue;
+        }
+        let val = match attr.unescape_value() {
+            Ok(v) => v,
+            Err(err) => {
+                attr_error.get_or_insert_with(|| {
+                    format!(
+                        "malformed value for XML player attribute `{}`: {err}",
+                        String::from_utf8_lossy(&key_lower)
+                    )
+                });
+                continue;
+            }
+        };
+        match key_lower.as_slice() {
+            b"seat" => {
+                seat_attr_seen = true;
+                match val.trim().parse::<u8>() {
+                    Ok(n) if n >= 1 => p.seat_no = n,
+                    _ => {
+                        attr_error.get_or_insert_with(|| {
+                            format!("invalid XML player seat `{}`", val.trim())
+                        });
+                    }
+                }
+            }
             b"name" => p.name = val.trim().to_string(),
-            b"chips" => {
+            b"chips" | b"bet" | b"win" | b"rakeamount" => {
+                let is_rake = key_lower.as_slice() == b"rakeamount";
+                let label = match key_lower.as_slice() {
+                    b"chips" => "chips",
+                    b"bet" => "bet",
+                    b"win" => "win",
+                    _ => "rakeamount",
+                };
+                if is_rake {
+                    has_cash_marker = true;
+                }
                 if let Some(c) = explicit_currency_marker(&val) {
                     has_cash_marker = true;
                     detected_currency.get_or_insert(c);
                 }
-                p.chips = parse_units(&val).unwrap_or(0);
-            }
-            b"bet" => {
-                if let Some(c) = explicit_currency_marker(&val) {
-                    has_cash_marker = true;
-                    detected_currency.get_or_insert(c);
+                if val.trim().is_empty() {
+                    attr_error.get_or_insert_with(|| format!("empty player {label}"));
+                } else if let Some(u) = parse_units(&val).filter(|&u| u >= 0) {
+                    match key_lower.as_slice() {
+                        b"chips" => p.chips = u,
+                        b"bet" => p.bet = Some(u),
+                        b"win" => p.win = u,
+                        b"rakeamount" => p.rakeamount = Some(u),
+                        _ => {}
+                    }
+                } else {
+                    attr_error.get_or_insert_with(|| format!("invalid player {label} `{val}`"));
                 }
-                p.bet = parse_units(&val).unwrap_or(0);
-            }
-            b"win" => {
-                if let Some(c) = explicit_currency_marker(&val) {
-                    has_cash_marker = true;
-                    detected_currency.get_or_insert(c);
-                }
-                p.win = parse_units(&val).unwrap_or(0);
             }
             b"dealer" => p.dealer = val.trim() == "1",
             b"addon" | b"rebuy" | b"reg_code" => has_tourney_attrs = true,
-            b"rakeamount" => has_cash_marker = true,
             _ => {}
         }
     }
-    if p.seat_no == 0 {
-        return None;
+    if !seat_attr_seen {
+        attr_error.get_or_insert_with(|| "XML player element missing `seat` attribute".to_string());
     }
-    if p.name.is_empty() {
-        p.name = format!("__EMPTY_SEAT_{}", p.seat_no);
-    }
-    Some((p, has_tourney_attrs, has_cash_marker, detected_currency))
+    let player_opt = if p.seat_no == 0 {
+        None
+    } else {
+        if p.name.is_empty() {
+            p.name = format!("__EMPTY_SEAT_{}", p.seat_no);
+        }
+        Some(p)
+    };
+    (player_opt, has_tourney_attrs, has_cash_marker, detected_currency, attr_error)
 }
 
 fn parse_xml_action_attrs(
     e: &quick_xml::events::BytesStart<'_>,
-) -> Option<(XmlAction, Option<Currency>)> {
+) -> (Option<XmlAction>, Option<Currency>, Option<String>) {
     let mut no = 0u32;
     let mut player = String::new();
     let mut action_type = -1i32;
     let mut sum: Units = 0;
     let mut detected_currency: Option<Currency> = None;
-    for attr in e.attributes().flatten() {
-        let val = attr.unescape_value().ok()?;
-        match attr.key.as_ref() {
+    let mut attr_error: Option<String> = None;
+    let mut saw_type = false;
+    let mut seen_keys: HashSet<Vec<u8>> = HashSet::new();
+    for attr_res in e.attributes() {
+        let attr = match attr_res {
+            Ok(a) => a,
+            Err(err) => {
+                attr_error.get_or_insert_with(|| format!("malformed XML action attribute: {err}"));
+                continue;
+            }
+        };
+        let key_lower: Vec<u8> = attr.key.as_ref().iter().map(|b| b.to_ascii_lowercase()).collect();
+        if !seen_keys.insert(key_lower.clone()) {
+            attr_error.get_or_insert_with(|| {
+                format!("duplicate XML action attribute `{}`", String::from_utf8_lossy(&key_lower))
+            });
+            continue;
+        }
+        let val = match attr.unescape_value() {
+            Ok(v) => v,
+            Err(err) => {
+                attr_error.get_or_insert_with(|| {
+                    format!(
+                        "malformed value for XML action attribute `{}`: {err}",
+                        String::from_utf8_lossy(&key_lower)
+                    )
+                });
+                continue;
+            }
+        };
+        match key_lower.as_slice() {
             b"no" => no = val.trim().parse::<u32>().unwrap_or(0),
             b"player" => player = val.trim().to_string(),
-            b"type" => action_type = val.trim().parse::<i32>().unwrap_or(-1),
+            b"type" => {
+                saw_type = true;
+                match val.trim().parse::<i32>() {
+                    Ok(t) if t >= 0 => action_type = t,
+                    _ => {
+                        attr_error.get_or_insert_with(|| format!("invalid action type `{val}`"));
+                    }
+                }
+            }
             b"sum" => {
                 if let Some(c) = explicit_currency_marker(&val) {
                     detected_currency.get_or_insert(c);
                 }
-                sum = parse_units(&val).unwrap_or(0);
+                if val.trim().is_empty() {
+                    attr_error.get_or_insert_with(|| "empty action sum".to_string());
+                } else if let Some(u) = parse_units(&val).filter(|&u| u >= 0) {
+                    sum = u;
+                } else {
+                    attr_error.get_or_insert_with(|| format!("invalid action sum `{val}`"));
+                }
             }
             _ => {}
         }
     }
-    if action_type < 0 {
-        return None;
+    if !saw_type {
+        attr_error.get_or_insert_with(|| "missing action type".to_string());
     }
-    Some((
-        XmlAction {
+    let act_opt = if action_type < 0 {
+        None
+    } else {
+        Some(XmlAction {
             no,
             player,
             action_type,
             sum,
-        },
-        detected_currency,
-    ))
+        })
+    };
+    (act_opt, detected_currency, attr_error)
 }
 
 fn build_ipoker_hand(
     session: &SessionMeta,
     mut game: XmlGame,
 ) -> Result<RawParsedHand, QuarantineReason> {
-    if game.bb <= 0 {
+    if let Some(err) = game.rake_error.take().or_else(|| game.attr_error.take()) {
+        return Err(QuarantineReason::ParseError(err));
+    }
+    if game.has_bb && game.bb <= 0 {
+        return Err(QuarantineReason::InvalidBigBlind);
+    }
+    if !game.has_bb && game.bb <= 0 {
         // Sometimes cash/Twister XML omits <bigblind> and only has blinds inside actions:
         // recover from type=2 (BB), type=1 (SB -> BB = 2*SB), or type=15 (ante -> HU short-stack fallback).
+        // Never overwrite explicit <smallblind> when game.has_sb is true (R14-P1-05).
         let mut max_ante: i64 = 0;
         for r in &game.rounds {
             for a in &r.actions {
                 if a.action_type == 2 && a.sum > game.bb {
                     game.bb = a.sum;
                 }
-                if a.action_type == 1 && a.sum > game.sb {
+                if !game.has_sb && a.action_type == 1 && a.sum > game.sb {
                     game.sb = a.sum;
                 }
                 if a.action_type == 15 && a.sum > max_ante {
@@ -593,8 +833,22 @@ fn build_ipoker_hand(
             game.bb = game.sb.saturating_mul(2);
         }
         if game.bb <= 0 && max_ante > 0 {
-            game.sb = max_ante.saturating_mul(2);
+            if !game.has_sb {
+                game.sb = max_ante.saturating_mul(2);
+            }
             game.bb = max_ante.saturating_mul(4);
+        }
+    }
+    if !game.has_sb && game.sb <= 0 {
+        for r in &game.rounds {
+            for a in &r.actions {
+                if a.action_type == 1 && a.sum > game.sb {
+                    game.sb = a.sum;
+                }
+            }
+        }
+        if game.sb <= 0 && game.bb > 0 {
+            game.sb = (game.bb / 2).max(1);
         }
     }
     if game.bb <= 0 {
@@ -615,7 +869,7 @@ fn build_ipoker_hand(
         // `<session>\n<game>...\n</session>` emitted by `split_ipoker_xml_stream`): classify as
         // MTT when free of rake/currency and carrying tournament player attributes
         // (`addon`/`rebuy`/`reg_code`) or integer chip-scale `BB >= 200` + integer ante.
-        game.rake == 0
+        game.rake.unwrap_or(0) == 0
             && !game.has_currency_or_cash_marker
             && (game.has_tourney_player_attrs
                 || (game.ante > 0
@@ -698,6 +952,9 @@ fn build_ipoker_hand(
     let mut max_bet: Units = 0;
     let mut current_street = Street::Preflop;
     let mut ante_units = game.ante;
+    let mut sb_posts: Vec<(Units, bool)> = Vec::new();
+    let mut bb_posts: Vec<(Units, bool)> = Vec::new();
+    let mut ante_posts: Vec<(Units, bool)> = Vec::new();
     let mut boards = BoardSet::EMPTY;
     let mut street_prog = StreetProgression::default();
     let mut events: Vec<RawEvent> = Vec::new();
@@ -823,20 +1080,33 @@ fn build_ipoker_hand(
         round.actions.sort_by_key(|a| a.no);
         for a in round.actions {
             let Some(&idx) = name_to_idx.get(a.player.as_str()) else {
-                continue;
+                if matches!(a.action_type, 8..=14 | 17..=22) && a.sum == 0 {
+                    continue;
+                }
+                return Err(QuarantineReason::ParseError(format!(
+                    "iPoker XML action references unknown player `{}` (type={}, sum={})",
+                    a.player, a.action_type, a.sum
+                )));
             };
             let sno = seats[idx].seat_no;
             match a.action_type {
                 15 => {
                     // Ante
                     seat_active[idx] = true;
+                    if a.sum > stacks[idx] {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML ante sum ({}) exceeds player `{}` stack ({})",
+                            a.sum, seats[idx].player_name, stacks[idx]
+                        )));
+                    }
                     if a.sum > ante_units {
                         ante_units = a.sum;
                     }
-                    let add = a.sum.max(0).min(stacks[idx]);
+                    let add = a.sum.max(0);
                     stacks[idx] -= add;
                     put[idx] += add;
                     ante_by_seat[idx] += add;
+                    ante_posts.push((add, stacks[idx] == 0));
                     events.push(RawEvent {
                         actor_seat: sno,
                         street: Street::Preflop,
@@ -852,10 +1122,17 @@ fn build_ipoker_hand(
                 1 => {
                     // Small blind
                     seat_active[idx] = true;
-                    let add = a.sum.max(0).min(stacks[idx]);
+                    if a.sum > stacks[idx] {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML small blind sum ({}) exceeds player `{}` stack ({})",
+                            a.sum, seats[idx].player_name, stacks[idx]
+                        )));
+                    }
+                    let add = a.sum.max(0);
                     stacks[idx] -= add;
                     put[idx] += add;
                     street_put[idx] += add;
+                    sb_posts.push((add, stacks[idx] == 0));
                     if street_put[idx] > max_bet {
                         max_bet = street_put[idx];
                     }
@@ -874,10 +1151,17 @@ fn build_ipoker_hand(
                 2 => {
                     // Big blind
                     seat_active[idx] = true;
-                    let add = a.sum.max(0).min(stacks[idx]);
+                    if a.sum > stacks[idx] {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML big blind sum ({}) exceeds player `{}` stack ({})",
+                            a.sum, seats[idx].player_name, stacks[idx]
+                        )));
+                    }
+                    let add = a.sum.max(0);
                     stacks[idx] -= add;
                     put[idx] += add;
                     street_put[idx] += add;
+                    bb_posts.push((add, stacks[idx] == 0));
                     if street_put[idx] > max_bet {
                         max_bet = street_put[idx];
                     }
@@ -896,7 +1180,13 @@ fn build_ipoker_hand(
                 6 | 16 => {
                     // Dead blind / live post out of turn
                     seat_active[idx] = true;
-                    let add = a.sum.max(0).min(stacks[idx]);
+                    if a.sum > stacks[idx] {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML dead blind sum ({}) exceeds player `{}` stack ({})",
+                            a.sum, seats[idx].player_name, stacks[idx]
+                        )));
+                    }
+                    let add = a.sum.max(0);
                     stacks[idx] -= add;
                     put[idx] += add;
                     events.push(RawEvent::simple(
@@ -908,19 +1198,64 @@ fn build_ipoker_hand(
                 }
                 0 => {
                     // Fold
+                    if a.sum != 0 {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML fold action has non-zero sum ({})",
+                            a.sum
+                        )));
+                    }
                     seat_active[idx] = true;
                     folded[idx] = true;
                     events.push(RawEvent::simple(sno, current_street, ActionKind::Fold, 0));
                 }
                 4 => {
-                    // Check
+                    // Check (R14-P1-07: must have zero sum AND zero owed chips to call)
+                    let to_call = (max_bet - street_put[idx]).max(0);
+                    if a.sum != 0 {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML check action has non-zero sum ({})",
+                            a.sum
+                        )));
+                    }
+                    if to_call > 0 {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML check action invalid for player `{}` while facing bet ({to_call} to call)",
+                            seats[idx].player_name
+                        )));
+                    }
                     seat_active[idx] = true;
                     events.push(RawEvent::simple(sno, current_street, ActionKind::Check, 0));
                 }
                 3 => {
-                    // Call
+                    // Call (R14-P1-07: reject zero-cost call, call with nothing owed, under-call, and over-call)
+                    let to_call = (max_bet - street_put[idx]).max(0);
+                    if to_call <= 0 {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML call action invalid for player `{}` with zero to call",
+                            seats[idx].player_name
+                        )));
+                    }
+                    if a.sum <= 0 {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML call action has non-positive sum ({})",
+                            a.sum
+                        )));
+                    }
+                    if a.sum > stacks[idx] {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML call sum ({}) exceeds player `{}` stack ({})",
+                            a.sum, seats[idx].player_name, stacks[idx]
+                        )));
+                    }
+                    let expected_call = to_call.min(stacks[idx]);
+                    if a.sum != expected_call {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML call sum ({}) does not match expected call ({expected_call}) for player `{}`",
+                            a.sum, seats[idx].player_name
+                        )));
+                    }
                     seat_active[idx] = true;
-                    let add = a.sum.max(0).min(stacks[idx]);
+                    let add = a.sum;
                     stacks[idx] -= add;
                     put[idx] += add;
                     street_put[idx] += add;
@@ -943,15 +1278,40 @@ fn build_ipoker_hand(
                     // 7 = All-in (prefer explicit `sum` when > 0 because HisHands/iPoker XML
                     //     can report `chips` inflated by BB while `sum` & `win` use exact chips added)
                     let add = match a.action_type {
-                        23 => (a.sum - street_put[idx]).max(0).min(stacks[idx]),
-                        7 => {
-                            if a.sum > 0 {
-                                a.sum.min(stacks[idx])
-                            } else {
-                                stacks[idx]
+                        23 => {
+                            if a.sum <= street_put[idx] || (a.sum - street_put[idx]) > stacks[idx] {
+                                return Err(QuarantineReason::ParseError(format!(
+                                    "iPoker XML raise-to sum ({}) invalid for player `{}` (street_put={}, stack={})",
+                                    a.sum, seats[idx].player_name, street_put[idx], stacks[idx]
+                                )));
                             }
+                            a.sum - street_put[idx]
                         }
-                        _ => a.sum.max(0).min(stacks[idx]),
+                        7 => {
+                            if a.sum < 0 || a.sum > stacks[idx] {
+                                return Err(QuarantineReason::ParseError(format!(
+                                    "iPoker XML all-in sum ({}) invalid for player `{}` stack ({})",
+                                    a.sum, seats[idx].player_name, stacks[idx]
+                                )));
+                            }
+                            let eff_add = if a.sum > 0 { a.sum } else { stacks[idx] };
+                            if eff_add <= 0 {
+                                return Err(QuarantineReason::ParseError(format!(
+                                    "iPoker XML zero all-in sum for player `{}`",
+                                    seats[idx].player_name
+                                )));
+                            }
+                            eff_add
+                        }
+                        _ => {
+                            if a.sum <= 0 || a.sum > stacks[idx] {
+                                return Err(QuarantineReason::ParseError(format!(
+                                    "iPoker XML bet sum ({}) invalid for player `{}` stack ({})",
+                                    a.sum, seats[idx].player_name, stacks[idx]
+                                )));
+                            }
+                            a.sum
+                        }
                     };
                     let new_bet = street_put[idx] + add;
                     stacks[idx] -= add;
@@ -959,6 +1319,12 @@ fn build_ipoker_hand(
                     street_put[idx] = new_bet;
                     let is_ai = stacks[idx] == 0 || a.action_type == 7;
 
+                    if new_bet < max_bet && stacks[idx] > 0 {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML action type={} undercalls max_bet={} with new_bet={} while not all-in for player `{}`",
+                            a.action_type, max_bet, new_bet, seats[idx].player_name
+                        )));
+                    }
                     if new_bet <= max_bet {
                         events.push(RawEvent {
                             actor_seat: sno,
@@ -999,8 +1365,15 @@ fn build_ipoker_hand(
                         });
                     }
                 }
-                // Sit out / sit in / disconnect / timeout / chat codes -> safe ignore
-                8 | 9 | 10 | 11 | 12 | 13 | 14 | 17 | 18 | 19 | 20 | 21 | 22 => {}
+                // Sit out / sit in / disconnect / timeout / chat codes -> safe ignore (zero sum only)
+                8 | 9 | 10 | 11 | 12 | 13 | 14 | 17 | 18 | 19 | 20 | 21 | 22 => {
+                    if a.sum != 0 {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "iPoker XML status action type={} has nonzero sum ({}) for player `{}`",
+                            a.action_type, a.sum, seats[idx].player_name
+                        )));
+                    }
+                }
                 other => {
                     return Err(QuarantineReason::InvalidAction(format!(
                         "unknown iPoker XML action type={other} in game {}",
@@ -1008,6 +1381,101 @@ fn build_ipoker_hand(
                     )));
                 }
             }
+        }
+    }
+
+    // Reconcile explicit blind/ante XML metadata against actual posted actions (R13-P1-06)
+    if game.has_sb && game.has_bb && game.sb > game.bb {
+        return Err(QuarantineReason::ParseError(format!(
+            "iPoker XML <smallblind> ({}) exceeds <bigblind> ({})",
+            game.sb, game.bb
+        )));
+    }
+    if game.has_bb {
+        if game.bb <= 0 {
+            return Err(QuarantineReason::InvalidBigBlind);
+        }
+        for &(posted, is_ai) in &bb_posts {
+            if posted > game.bb || (!is_ai && posted != game.bb) {
+                return Err(QuarantineReason::ParseError(format!(
+                    "iPoker XML <bigblind> ({}) contradicts BB post ({posted})",
+                    game.bb
+                )));
+            }
+        }
+        if sb_posts.iter().any(|&(posted, _)| posted > game.bb) {
+            return Err(QuarantineReason::ParseError(format!(
+                "iPoker XML <bigblind> ({}) is smaller than SB post",
+                game.bb
+            )));
+        }
+    }
+    if game.has_sb {
+        for &(posted, is_ai) in &sb_posts {
+            if posted > game.sb || (!is_ai && posted != game.sb) {
+                return Err(QuarantineReason::ParseError(format!(
+                    "iPoker XML <smallblind> ({}) contradicts SB post ({posted})",
+                    game.sb
+                )));
+            }
+        }
+    }
+    if game.has_ante {
+        if game.ante > 0 && ante_posts.is_empty() {
+            return Err(QuarantineReason::ParseError(format!(
+                "iPoker XML positive <ante> ({}) has no ante post actions",
+                game.ante
+            )));
+        }
+        if game.ante == 0 && !ante_posts.is_empty() {
+            return Err(QuarantineReason::ParseError(
+                "iPoker XML zero <ante> contradicts posted ante actions".to_string(),
+            ));
+        }
+        for &(posted, is_ai) in &ante_posts {
+            if posted > game.ante || (!is_ai && posted != game.ante) {
+                return Err(QuarantineReason::ParseError(format!(
+                    "iPoker XML <ante> ({}) contradicts ante post ({posted})",
+                    game.ante
+                )));
+            }
+        }
+    }
+
+    // Reconcile per-player `rakeamount` against game `<rake>` (R13-P1-07 / R14-P1-06)
+    let players_with_rake = game.players.iter().filter(|p| p.rakeamount.is_some()).count();
+    let _positive_rake_players = game
+        .players
+        .iter()
+        .filter(|p| p.rakeamount.is_some_and(|r| r > 0))
+        .count();
+    let sum_player_rake_i: i128 = game
+        .players
+        .iter()
+        .filter_map(|p| p.rakeamount)
+        .map(i128::from)
+        .sum();
+    if sum_player_rake_i < 0 || sum_player_rake_i > i64::MAX as i128 {
+        return Err(QuarantineReason::ParseError(
+            "iPoker XML player rakeamount overflow".to_string(),
+        ));
+    }
+    if players_with_rake > 0 {
+        if let Some(explicit_rake) = game.rake {
+            if sum_player_rake_i != explicit_rake as i128 {
+                return Err(QuarantineReason::ParseError(format!(
+                    "iPoker XML player rakeamount sum ({sum_player_rake_i}) contradicts <rake> ({explicit_rake})"
+                )));
+            }
+        } else if sum_player_rake_i > 0
+            || (game.players.iter().any(|p| p.win > 0)
+                && game
+                    .players
+                    .iter()
+                    .filter(|p| p.win > 0)
+                    .all(|p| p.rakeamount == Some(0)))
+        {
+            game.rake = Some(sum_player_rake_i as Units);
         }
     }
 
@@ -1042,7 +1510,7 @@ fn build_ipoker_hand(
             }
         }
         let excess = max1 - max2;
-        let expected_pot = total_put - uncalled_amt - game.rake.max(0);
+        let expected_pot = total_put - uncalled_amt - game.rake.unwrap_or(0).max(0);
         if excess > 0 && expected_pot > total_win && (expected_pot - total_win) == excess {
             if let Some(i) = leader {
                 if !folded[i] && ante_by_seat[i] >= excess {
@@ -1065,9 +1533,21 @@ fn build_ipoker_hand(
             }
         }
     }
+    // Reconcile declared player `bet` attributes against action-derived contributions (R13-P1-07)
+    for (i, p) in game.players.iter().enumerate() {
+        if let Some(declared_bet) = p.bet {
+            let net_put = put[i].saturating_sub(uncalled_by_seat[i]);
+            if declared_bet != put[i] && declared_bet != net_put {
+                return Err(QuarantineReason::ParseError(format!(
+                    "iPoker XML player `{}` bet ({declared_bet}) does not match action contributions (put={}, net={net_put})",
+                    p.name, put[i]
+                )));
+            }
+        }
+    }
     if uncalled_amt > 0 {
         // Explicit rake is already deducted from `win`, so it lowers the expected total.
-        let pot_after_uncalled = total_put - uncalled_amt - game.rake.max(0);
+        let pot_after_uncalled = total_put - uncalled_amt - game.rake.unwrap_or(0).max(0);
         if total_win > pot_after_uncalled {
             let mut over = total_win - pot_after_uncalled;
             for i in 0..n {
@@ -1086,9 +1566,9 @@ fn build_ipoker_hand(
 
     // Reconcile cash rake if XML omitted explicit <rake> (and downgrade bare `<game>` cash hands
     // without `<session><general>` or tourney player attributes when implicit cash rake is present).
-    let mut rake_units = game.rake;
+    let mut rake_units = game.rake.unwrap_or(0);
     let net_pot = total_put - uncalled_amt;
-    if rake_units == 0 && net_pot > total_win && total_win > 0 {
+    if game.rake.is_none() && net_pot > total_win && total_win > 0 {
         let diff = net_pot - total_win;
         if (diff as i128) * 10 <= net_pot as i128 || diff <= 200 {
             if !has_session_general && is_tournament && !game.has_tourney_player_attrs {
@@ -1418,7 +1898,8 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     let mut bb_units: Units = 0;
     let mut ante_units: Units = 0;
     let mut rake_units: Units = 0;
-    let mut total_pot_reported: Option<Units> = None;
+    let mut summary_pot = SummaryPotLine::default();
+    let mut summary_monetary_buf = String::new();
     let mut boards = BoardSet::EMPTY;
     let mut street_prog = StreetProgression::default();
     let mut events: Vec<RawEvent> = Vec::new();
@@ -1505,34 +1986,28 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         }
 
         if in_summary {
-            if let Some(rest) = l.strip_prefix("Total pot ") {
-                let mut toks = rest.split_whitespace();
-                if let Some(pt) = toks.next() {
-                    total_pot_reported = parse_units(pt);
+            if is_summary_monetary_line(l) {
+                if !summary_monetary_buf.is_empty() {
+                    summary_monetary_buf.push('\n');
                 }
-                if let Some(rpos) = rest.find("Rake ") {
-                    if let Some(rt) = rest[rpos + 5..].split_whitespace().next() {
-                        rake_units = parse_units(rt).unwrap_or(0);
-                    }
-                }
+                summary_monetary_buf.push_str(l);
                 continue;
             }
             if let Some((sidx, act)) = split_hm3_actor(l, &names_desc) {
-                if let Some(rest) = act.strip_prefix("wins ") {
-                    if let Some(tok) = rest.split_whitespace().next() {
-                        if let Some(amt) = parse_units(tok) {
-                            if amt > 0 {
-                                seat_active[sidx] = true;
-                            }
-                            total_collected += amt;
-                            events.push(RawEvent::simple(
-                                seats[sidx].seat_no,
-                                Street::Showdown,
-                                ActionKind::Collect,
-                                amt,
-                            ));
-                        }
+                if let Some(rest) = strip_action_keyword_ws(act, "wins") {
+                    let amt = parse_required_leading_units(rest, "ipoker hm3 wins")?;
+                    if amt > 0 {
+                        seat_active[sidx] = true;
                     }
+                    total_collected = total_collected
+                        .checked_add(amt)
+                        .ok_or_else(|| QuarantineReason::ParseError("monetary sum overflow".to_string()))?;
+                    events.push(RawEvent::simple(
+                        seats[sidx].seat_no,
+                        Street::Showdown,
+                        ActionKind::Collect,
+                        amt,
+                    ));
                 }
             }
             continue;
@@ -1759,12 +2234,67 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
             }
         }
     }
-    if !is_tournament && rake_units == 0 && net_pot > total_collected && total_collected > 0 {
+    if !summary_monetary_buf.is_empty() {
+        let strict = parse_summary_pot_line_strict(&summary_monetary_buf);
+        rake_units = strict.rake;
+        summary_pot = strict;
+    }
+    if let Some(err_msg) = summary_pot.first_error() {
+        return Err(QuarantineReason::ParseError(err_msg));
+    }
+    let total_pot_reported = summary_pot.total_pot.as_ref().and_then(|r| r.as_ref().ok().copied());
+    if !is_tournament
+        && !summary_pot.has_explicit_rake
+        && rake_units == 0
+        && net_pot > total_collected
+        && total_collected > 0
+    {
         let diff = net_pot - total_collected;
         if (diff as i128) * 10 <= net_pot as i128 || diff <= 200 {
             rake_units = diff;
         }
     }
+
+    let (exact_layers, collected_by_seat) =
+        build_exact_layers_and_collected(&seats, &events, &total_put)?;
+    let nlh_ctx = pd_model::pot_layers::compute_nlh_showdown_context(
+        game_type,
+        &seats,
+        &boards,
+        boards.lens[1] > 0,
+    );
+    let format = if is_tournament {
+        detect_tournament_format_canonical(
+            Room::IPoker,
+            &title_for_format,
+            "",
+            seats.iter().any(|s| s.bounty > 0),
+            bounty_pool_cents,
+        )
+    } else {
+        GameFormat::Cash
+    };
+    validate_reported_pot_and_buckets_with_options(
+        &summary_pot,
+        &exact_layers,
+        &collected_by_seat,
+        net_pot,
+        rake_units,
+        summary_pot.splash_fee,
+        summary_pot.jackpot,
+        0,
+        false,
+        boards.lens[1] > 0,
+        format.chip_tolerance(bb_units),
+        currency == Currency::Chips,
+        bb_units,
+        &[],
+        &[],
+        nlh_ctx.as_ref().map(|c| c.ranks.as_slice()),
+        nlh_ctx.as_ref(),
+        false,
+        true,
+    )?;
 
     let seats: Vec<RawSeat> = seats
         .into_iter()
@@ -1778,18 +2308,6 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     if seats.len() < 2 {
         return Err(QuarantineReason::TooFewSeats);
     }
-
-    let format = if is_tournament {
-        detect_tournament_format_canonical(
-            Room::IPoker,
-            &title_for_format,
-            "",
-            seats.iter().any(|s| s.bounty > 0),
-            bounty_pool_cents,
-        )
-    } else {
-        GameFormat::Cash
-    };
 
     Ok(RawParsedHand {
         room: Room::IPoker,
@@ -1961,7 +2479,7 @@ mod tests {
     <bigblind>600</bigblind>
     <ante>90</ante>
     <players>
-      <player seat="1" name="HeroNick" chips="95,470" dealer="1" rebuy="0" addon="0" win="990" bet="90" reg_code="881"/>
+      <player seat="1" name="HeroNick" chips="95,470" dealer="1" rebuy="0" addon="0" win="990" bet="1,290" reg_code="881"/>
       <player seat="3" name="OppSB" chips="103,180" dealer="0" rebuy="0" addon="0" win="0" bet="390" reg_code=""/>
       <player seat="5" name="OppBB" chips="88,000" dealer="0" rebuy="0" addon="0" win="0" bet="690" reg_code=""/>
     </players>
@@ -2000,8 +2518,8 @@ mod tests {
         // Cash XML wrapped in <session> with empty <tournamentcode> stays Cash
         let cash_xml = r#"<session sessioncode="55"><general><nickname>Hero</nickname><gametype>Holdem NL</gametype><currency>EUR</currency><tablename>CashTbl</tablename><tablesize>6</tablesize></general>
 <game gamecode="5501"><general><startdate>2026-05-01 12:00:00</startdate><smallblind>1</smallblind><bigblind>2</bigblind><rake>0</rake><players>
-<player seat="1" name="Hero" chips="200" dealer="1" win="3" bet="2"/>
-<player seat="2" name="V1" chips="200" dealer="0" win="0" bet="1"/>
+<player seat="1" name="Hero" chips="200" dealer="1" win="0" bet="1"/>
+<player seat="2" name="V1" chips="200" dealer="0" win="3" bet="2"/>
 </players></general>
 <round no="0"><action no="1" player="Hero" type="1" sum="1"/><action no="2" player="V1" type="2" sum="2"/></round>
 <round no="1"><cards type="Pocket" player="Hero">SA HK</cards><action no="3" player="Hero" type="0" sum="0"/></round>
@@ -2051,7 +2569,7 @@ mod tests {
    </players>
   </general>
   <round no="0"><action no="1" player="P2" sum="€0.05" type="1"/><action no="2" player="P1" sum="€0.10" type="2"/></round>
-  <round no="1"><action no="3" player="P2" sum="€0.15" type="23"/><action no="4" player="P1" sum="€0.10" type="3"/></round>
+  <round no="1"><action no="3" player="P2" sum="€0.20" type="23"/><action no="4" player="P1" sum="€0.10" type="3"/></round>
   <round no="2"><cards type="Flop">C2 D7 H9</cards><action no="5" player="P1" sum="0" type="4"/><action no="6" player="P2" sum="0" type="4"/></round>
   <round no="3"><cards type="Turn">CJ</cards><action no="7" player="P1" sum="0" type="4"/><action no="8" player="P2" sum="0" type="4"/></round>
   <round no="4"><cards type="River">S4</cards><action no="9" player="P1" sum="0" type="4"/><action no="10" player="P2" sum="0" type="4"/></round>
@@ -2082,7 +2600,7 @@ mod tests {
     </players>
   </general>
   <round no="0"><action no="1" player="Hero" type="15" sum="1"/><action no="2" player="Opp" type="15" sum="1"/><action no="3" player="Hero" type="1" sum="5"/><action no="4" player="Opp" type="2" sum="10"/></round>
-  <round no="1"><cards type="Pocket" player="Hero">SA SK</cards><cards type="Pocket" player="Opp">HK DQ</cards><action no="5" player="Hero" type="3" sum="15"/><action no="6" player="Opp" type="3" sum="10"/></round>
+  <round no="1"><cards type="Pocket" player="Hero">SA SK</cards><cards type="Pocket" player="Opp">HK DQ</cards><action no="5" player="Hero" type="23" sum="20"/><action no="6" player="Opp" type="3" sum="10"/></round>
   <round no="2"><cards type="Flop">C2 D7 H9</cards><action no="7" player="Opp" type="4" sum="0"/><action no="8" player="Hero" type="4" sum="0"/></round>
   <round no="3"><cards type="Turn">CJ</cards><action no="9" player="Opp" type="4" sum="0"/><action no="10" player="Hero" type="4" sum="0"/></round>
   <round no="4"><cards type="River">S4</cards><action no="11" player="Opp" type="4" sum="0"/><action no="12" player="Hero" type="4" sum="0"/></round>

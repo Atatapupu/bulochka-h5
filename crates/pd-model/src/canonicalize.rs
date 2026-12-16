@@ -1021,24 +1021,52 @@ pub fn canonicalize_and_verify(
             }
             ActionKind::UncalledReturn => {
                 let ret = ev.amount.max(0);
-                if returned_total[idx] + ret > invested_total[idx] + chip_tolerance {
+                let next_ret = returned_total[idx]
+                    .checked_add(ret)
+                    .ok_or_else(|| QuarantineReason::ParseError("monetary sum overflow".to_string()))?;
+                if next_ret > invested_total[idx].saturating_add(chip_tolerance) {
                     return Err(QuarantineReason::InvalidAction(format!(
                         "uncalled return {ret} exceeds seat {} total invested {}",
                         raw.seats[idx].seat_no, invested_total[idx]
                     )));
                 }
-                returned_total[idx] += ret;
+                returned_total[idx] = next_ret;
                 invested_street[idx] = (invested_street[idx] - ret).max(0);
-                stacks[idx] += ret;
+                stacks[idx] = stacks[idx]
+                    .checked_add(ret)
+                    .ok_or_else(|| QuarantineReason::ParseError("monetary sum overflow".to_string()))?;
                 pot = (pot - ret).max(0);
                 chips_added = ret;
                 effective_amount = ret;
             }
             ActionKind::Collect | ActionKind::CashOut => {
+                if ev.action == ActionKind::Collect && ev.board_idx > 0 {
+                    let has_board_cards = raw
+                        .boards
+                        .lens
+                        .get(ev.board_idx as usize)
+                        .copied()
+                        .unwrap_or(0)
+                        > 0;
+                    let valid_board = ev.board_idx < 3
+                        && (has_board_cards
+                            || (ev.board_idx == 1 && (raw.is_rit || raw.is_two_boards))
+                            || (ev.board_idx == 2 && raw.is_rit && raw.boards.num_boards >= 3));
+                    if !valid_board {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "collect event references nonexistent board {}",
+                            ev.board_idx + 1
+                        )));
+                    }
+                }
                 sitting_out[idx] = false;
                 let col = ev.amount.max(0);
-                stacks[idx] += col;
-                collected_total[idx] += col;
+                stacks[idx] = stacks[idx]
+                    .checked_add(col)
+                    .ok_or_else(|| QuarantineReason::ParseError("monetary sum overflow".to_string()))?;
+                collected_total[idx] = collected_total[idx]
+                    .checked_add(col)
+                    .ok_or_else(|| QuarantineReason::ParseError("monetary sum overflow".to_string()))?;
                 if col > 0 {
                     pf_bits[idx] |= pf_flags::WON_ANY_POT;
                     if (pf_bits[idx] & pf_flags::SAW_FLOP) != 0 {
@@ -1187,18 +1215,35 @@ pub fn canonicalize_and_verify(
     }
 
     // Strict chip conservation & payout-layer entitlement verification
-    let total_put_in: Units = invested_total.iter().sum();
-    let total_returned: Units = returned_total.iter().sum();
-    let total_collected: Units = collected_total.iter().sum();
-    let imbalance_units = total_put_in + raw.splash_dropped_units
-        - total_returned
-        - total_collected
-        - raw.rake_units
-        - raw.splash_fee_units
-        - raw.jackpot_units
-        - raw.cashout_fee_units;
+    let total_put_in_i: i128 = invested_total.iter().map(|&v| v as i128).sum();
+    let total_returned_i: i128 = returned_total.iter().map(|&v| v as i128).sum();
+    let total_collected_i: i128 = collected_total.iter().map(|&v| v as i128).sum();
+    let fees_total_i: i128 = (raw.rake_units as i128)
+        + (raw.splash_fee_units as i128)
+        + (raw.jackpot_units as i128);
+    if total_put_in_i < 0
+        || total_returned_i < 0
+        || total_collected_i < 0
+        || fees_total_i < 0
+        || fees_total_i > i64::MAX as i128
+        || total_put_in_i > i64::MAX as i128
+        || total_returned_i > i64::MAX as i128
+        || total_collected_i > i64::MAX as i128
+        || (total_put_in_i + (raw.splash_dropped_units.max(0) as i128)) > i64::MAX as i128
+    {
+        return Err(QuarantineReason::ParseError("monetary sum overflow".to_string()));
+    }
+    let total_put_in: Units = total_put_in_i as Units;
+    let total_returned: Units = total_returned_i as Units;
+    let total_collected: Units = total_collected_i as Units;
+    let fees_total: Units = fees_total_i as Units;
+    let imbalance_i: i128 = total_put_in_i + (raw.splash_dropped_units as i128)
+        - total_returned_i
+        - total_collected_i
+        - fees_total_i
+        - (raw.cashout_fee_units as i128);
+    let imbalance_units: Units = imbalance_i.clamp(i64::MIN as i128, i64::MAX as i128) as Units;
 
-    let fees_total = raw.rake_units + raw.splash_fee_units + raw.jackpot_units;
     let is_non_cashout = raw.cashout_fee_units == 0
         && !raw.events.iter().any(|e| e.action == ActionKind::CashOut);
     let is_single_board_non_cashout =
@@ -1264,12 +1309,118 @@ pub fn canonicalize_and_verify(
         || raw.cashout_fee_units > 0
         || raw.splash_dropped_units > 0;
     let effective_chip_tol = if allow_rounding { chip_tolerance } else { 0 };
-    if imbalance_units.abs() > effective_chip_tol {
+    if (is_single_board_non_cashout && raw.splash_dropped_units == 0 && imbalance_i < 0)
+        || imbalance_i.abs() > effective_chip_tol as i128
+    {
         return Err(QuarantineReason::ChipImbalance {
             imbalance_units,
             bb_units: raw.bb_units,
         });
     }
+
+    let summary_opt = if is_single_board_non_cashout
+        && !exact_layers.is_empty()
+        && !raw.raw_text.is_empty()
+    {
+        let parsed_sp = crate::pot_layers::parse_declared_pots_from_raw_text(&raw.raw_text);
+        if let Some(ref sp) = parsed_sp {
+            if let Some(err_msg) = sp.first_error() {
+                if !crate::pot_layers::is_recovered_coinpoker_negative_rake(
+                    raw.room,
+                    raw.splash_dropped_units,
+                    raw.rake_units,
+                    sp,
+                ) {
+                    return Err(QuarantineReason::ParseError(err_msg));
+                }
+            }
+        }
+        parsed_sp
+    } else {
+        None
+    };
+
+    if raw.room == crate::Room::Winamax && is_non_cashout {
+        if let Some(reported) = raw.total_pot_reported {
+            let gross_in_i = total_put_in_i + (raw.splash_dropped_units as i128);
+            let net_in_i = gross_in_i - total_returned_i;
+            let rep_i = reported as i128;
+            let mut min_diff = [
+                gross_in_i,
+                net_in_i,
+                gross_in_i - fees_total_i,
+                net_in_i - fees_total_i,
+            ]
+            .into_iter()
+            .map(|t| (rep_i - t).abs())
+            .min()
+            .unwrap_or(0);
+            if raw.splash_dropped_units > 0 {
+                let no_splash = [
+                    total_put_in_i,
+                    total_put_in_i - total_returned_i,
+                    total_put_in_i - fees_total_i,
+                ]
+                .into_iter()
+                .map(|t| (rep_i - t).abs())
+                .min()
+                .unwrap_or(i128::MAX);
+                min_diff = min_diff.min(no_splash);
+            }
+            if min_diff > (effective_chip_tol as i128) {
+                return Err(QuarantineReason::ChipImbalance {
+                    imbalance_units: min_diff.clamp(1, i64::MAX as i128) as Units,
+                    bb_units: raw.bb_units,
+                });
+            }
+        }
+    }
+
+    let declared_bd_opt = summary_opt.as_ref().and_then(|sp| {
+        if sp.main_pot.is_some() || !sp.side_pots.is_empty() {
+            Some(crate::pot_layers::DeclaredPotBreakdown {
+                main_pot: sp.main_pot,
+                side_pots: &sp.side_pots,
+            })
+        } else {
+            None
+        }
+    });
+
+    let mut explicit_seat_layer = if is_single_board_non_cashout && !exact_layers.is_empty() {
+        crate::pot_layers::try_extract_all_single_board_collects_from_raw_text(
+            &raw.seats,
+            &raw.raw_text,
+        )
+        .map_err(QuarantineReason::ParseError)?;
+        crate::pot_layers::extract_explicit_seat_layers_from_raw_text_normalized(
+            &raw.seats,
+            &raw.raw_text,
+            raw.room,
+            fees_total,
+            (total_put_in as i128) - (total_returned as i128),
+            chip_tolerance,
+            &collected_total,
+        )
+    } else {
+        Vec::new()
+    };
+    if raw.room == crate::Room::GGPoker
+        && raw.format.is_tournament()
+        && exact_layers.len() == 1
+        && declared_bd_opt.is_none()
+        && explicit_seat_layer.iter().any(|&(_, r, _)| r == 0)
+        && explicit_seat_layer.iter().any(|&(_, r, _)| r == 1)
+        && !explicit_seat_layer.iter().any(|&(_, r, _)| r >= 2)
+    {
+        for item in &mut explicit_seat_layer {
+            if item.1 == 1 {
+                item.1 = 0;
+            }
+        }
+    }
+    let mut resolved_partial_net: Option<Vec<Units>> = None;
+
     if is_single_board_non_cashout && !exact_layers.is_empty() {
         let has_raked_uncontested_excess = winners_count == 1
             && fees_total > 0
@@ -1277,21 +1428,30 @@ pub fn canonicalize_and_verify(
                 .iter()
                 .any(|l| l.eligible_mask.count_ones() == 1 && l.gross_units <= fees_total);
         if !has_raked_uncontested_excess {
-            crate::pot_layers::check_joint_payout_feasibility_with_currency(
-                &exact_layers,
-                &collected_total,
-                &[],
-                fees_total,
-                raw.splash_dropped_units,
-                chip_tolerance,
-                raw.currency == crate::Currency::Chips,
-                None,
-                None,
-            )
-            .map_err(|excess| QuarantineReason::ChipImbalance {
-                imbalance_units: excess,
-                bb_units: raw.bb_units,
-            })?;
+            let nlh_ctx = crate::pot_layers::compute_nlh_showdown_context(
+                raw.game_type,
+                &raw.seats,
+                &raw.boards,
+                false,
+            );
+            let (_, partial_resolved) =
+                crate::pot_layers::check_joint_payout_feasibility_and_resolve_net(
+                    &exact_layers,
+                    &collected_total,
+                    &explicit_seat_layer,
+                    fees_total,
+                    raw.splash_dropped_units,
+                    chip_tolerance,
+                    raw.currency == crate::Currency::Chips,
+                    declared_bd_opt,
+                    nlh_ctx.as_ref().map(|c| c.ranks.as_slice()),
+                    nlh_ctx.as_ref(),
+                )
+                .map_err(|excess| QuarantineReason::ChipImbalance {
+                    imbalance_units: excess,
+                    bb_units: raw.bb_units,
+                })?;
+            resolved_partial_net = partial_resolved;
         } else {
             let layer_tol = if allow_rounding { effective_chip_tol } else { 0 };
             if let Err(excess) = crate::pot_layers::check_payout_allocation_feasible(
@@ -1325,48 +1485,64 @@ pub fn canonicalize_and_verify(
         }
     }
 
-    let declared_net_layers =
-        if is_single_board_non_cashout && !exact_layers.is_empty() && !raw.raw_text.is_empty() {
-            if let Some(sp) = crate::pot_layers::parse_declared_pots_from_raw_text(&raw.raw_text)
-                .filter(|sp| {
-                    sp.first_error().is_none() && sp.main_pot.is_some() && !sp.side_pots.is_empty()
+    let declared_net_layers = if is_single_board_non_cashout && !exact_layers.is_empty() {
+        if let Some(bd) = declared_bd_opt {
+            let eff_g: Vec<i128> = exact_layers
+                .iter()
+                .enumerate()
+                .map(|(r, l)| {
+                    l.gross_units as i128
+                        + if r == 0 {
+                            raw.splash_dropped_units.max(0) as i128
+                        } else {
+                            0
+                        }
                 })
-            {
-                if sp.side_pots.len() + 1 == exact_layers.len() {
-                    let eff_g: Vec<i128> = exact_layers
-                        .iter()
-                        .enumerate()
-                        .map(|(r, l)| {
-                            l.gross_units as i128
-                                + if r == 0 {
-                                    raw.splash_dropped_units.max(0) as i128
-                                } else {
-                                    0
-                                }
-                        })
-                        .collect();
-                    match crate::pot_layers::classify_declared_pot_layers(
-                        &eff_g,
-                        fees_total.max(0) as i128,
-                        raw.splash_dropped_units.max(0) as i128,
-                        chip_tolerance,
-                        Some(crate::pot_layers::DeclaredPotBreakdown {
-                            main_pot: sp.main_pot,
-                            side_pots: &sp.side_pots,
-                        }),
-                    ) {
-                        crate::pot_layers::ClassifiedDeclaredPots::Net(v) => v,
-                        _ => Vec::new(),
+                .collect();
+            match crate::pot_layers::classify_declared_pot_layers(
+                &eff_g,
+                fees_total_i.max(0),
+                raw.splash_dropped_units.max(0) as i128,
+                chip_tolerance,
+                Some(bd),
+            ) {
+                crate::pot_layers::ClassifiedDeclaredPots::Net(v) => {
+                    if v.len() >= 2 {
+                        v
+                    } else if v.len() == 1 {
+                        let expected_single_net = (eff_g[0] - fees_total_i.max(0))
+                            .max(0)
+                            .clamp(0, i64::MAX as i128)
+                            as Units;
+                        if v[0] != expected_single_net {
+                            v
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
                     }
-                } else {
-                    Vec::new()
                 }
-            } else {
-                Vec::new()
+                crate::pot_layers::ClassifiedDeclaredPots::PartialNet(p) => {
+                    resolved_partial_net.unwrap_or_else(|| {
+                        crate::pot_layers::resolve_partial_declared_net_layers_with_explicit(
+                            &eff_g,
+                            fees_total_i.max(0),
+                            raw.splash_dropped_units.max(0) as i128,
+                            &p,
+                            &explicit_seat_layer,
+                        )
+                        .unwrap_or_default()
+                    })
+                }
+                _ => Vec::new(),
             }
         } else {
             Vec::new()
-        };
+        }
+    } else {
+        Vec::new()
+    };
 
     let accounting = HandAccounting {
         total_put_in,
@@ -1622,21 +1798,19 @@ fn raw_text_collect_has_same_pot_split(raw_text: &str) -> Option<(bool, bool)> {
             continue;
         };
         saw_collect = true;
-        let low = tail[from_pos + " from ".len()..].to_ascii_lowercase();
-        let is_side = low.contains("side pot");
-        let bidx: u8 = if low.contains("board 3") || (!is_side && low.contains("pot-3")) {
-            2
-        } else if low.contains("board 2") || (!is_side && low.contains("pot-2")) {
-            1
-        } else {
-            0
-        };
-        if is_side || low.contains("main pot") {
-            let pot_key: u16 = if is_side {
-                let after = low.find("side pot").map(|i| &low[i + "side pot".len()..]).unwrap_or("");
-                let trimmed = after.trim_start_matches(|c: char| matches!(c, '-' | '(' | ' '));
-                let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
-                100 + digits.parse::<u16>().ok().filter(|&n| n > 0).unwrap_or(1)
+        let rest_norm = tail[from_pos + " from ".len()..].trim();
+        let is_side = crate::pot_layers::contains_side_pot_kw(rest_norm);
+        let bidx: u8 = crate::pot_layers::parse_collect_board_idx_strict(
+            rest_norm,
+            0,
+            false,
+            is_side,
+            true,
+        )
+        .unwrap_or(0);
+        if let Ok(Some(bucket_idx)) = crate::pot_layers::parse_collect_pot_bucket_strict(rest_norm) {
+            let pot_key: u16 = if bucket_idx > 0 {
+                100 + (bucket_idx as u16)
             } else {
                 1
             };

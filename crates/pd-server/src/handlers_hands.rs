@@ -3,7 +3,7 @@ use crate::dto::{
     game_type_str, street_str,
 };
 use crate::error::{ApiError, ApiResult};
-use crate::handlers_players::{quick_stats_for_player_game_cancellable, PlayerQuickStats};
+use crate::handlers_players::{quick_stats_for_player_game_cancellable, ReplayerQuickStats};
 use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
@@ -48,6 +48,10 @@ pub struct SeatLiveStatsDto {
     pub pfr_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub game_type: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stats_unavailable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stats_status: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -63,9 +67,9 @@ pub struct HandSeatDto {
     pub hole_cards: Vec<String>,
     pub net: f64,
     pub net_bb: f64,
-    pub ev_net: f64,
-    pub ev_net_bb: f64,
-    pub ev_diff_bb: f64,
+    pub ev_net: Option<f64>,
+    pub ev_net_bb: Option<f64>,
+    pub ev_diff_bb: Option<f64>,
     pub went_to_sd: bool,
     pub won_at_sd: bool,
     pub won_any_pot: bool,
@@ -176,8 +180,8 @@ pub struct PlainAllinEvDto {
     pub position: String,
     pub player_name: String,
     pub net_bb: f64,
-    pub ev_net_bb: f64,
-    pub ev_diff_bb: f64,
+    pub ev_net_bb: Option<f64>,
+    pub ev_diff_bb: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -237,6 +241,8 @@ pub struct HandDetailResponse {
     pub total_pot: f64,
     pub total_pot_bb: f64,
     pub flags: HandFlagsDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allin_ev_unavailable_reason: Option<&'static str>,
     pub boards: Vec<Vec<String>>,
     pub board_texture_labels: Vec<&'static str>,
     pub seats: Vec<HandSeatDto>,
@@ -245,6 +251,8 @@ pub struct HandDetailResponse {
     pub has_raw_text: bool,
     pub raw_text: Option<String>,
     pub export_hh: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_pending: bool,
 }
 
 fn action_slug_and_color(action: ActionKind, is_allin: bool) -> (&'static str, &'static str) {
@@ -401,7 +409,7 @@ fn resolve_seat_quick_stats(
     state: Option<&AppState>,
     db_sig: &str,
     is_cancelled: &dyn Fn() -> bool,
-) -> ApiResult<PlayerQuickStats> {
+) -> ApiResult<ReplayerQuickStats> {
     if is_cancelled() {
         return Err(ApiError::cancelled("hand detail cancelled by client"));
     }
@@ -412,8 +420,7 @@ fn resolve_seat_quick_stats(
                 return Ok(cached);
             }
         }
-        let computed = quick_stats_for_player_game_cancellable(db, player_id, game_type, is_cancelled)
-            .ok_or_else(|| ApiError::cancelled("hand detail cancelled by client"))?;
+        let computed = quick_stats_for_player_game_cancellable(db, player_id, game_type, is_cancelled)?;
         if let Ok(mut cache) = st.quick_stats_game_cache.lock() {
             if cache.len() >= 8_192 {
                 cache.clear();
@@ -423,7 +430,6 @@ fn resolve_seat_quick_stats(
         Ok(computed)
     } else {
         quick_stats_for_player_game_cancellable(db, player_id, game_type, is_cancelled)
-            .ok_or_else(|| ApiError::cancelled("hand detail cancelled by client"))
     }
 }
 
@@ -469,10 +475,16 @@ fn build_hand_detail_from_stored_with_cancel(
             .map(|(_, n)| n.clone())
             .unwrap_or_else(|| format!("Seat {}", p.seat_no));
         let stats = SeatLiveStatsDto {
-            hands: live.hands,
-            vpip_pct: live.vpip_pct(),
-            pfr_pct: live.pfr_pct(),
-            game_type: Some(gt_label.clone()),
+            hands: live.stats.hands,
+            vpip_pct: live.stats.vpip_pct(),
+            pfr_pct: live.stats.pfr_pct(),
+            game_type: if live.game_scoped {
+                Some(gt_label.clone())
+            } else {
+                None
+            },
+            stats_unavailable: live.stats_unavailable,
+            stats_status: live.stats_status,
         };
         resolved_players.push((p, name, stats));
     }
@@ -487,6 +499,7 @@ fn build_hand_detail_from_stored_with_cancel(
         target_pid,
         None,
         Some(db.db_uuid().to_string()),
+        db.has_ev_overlay_backfill_pending(),
     )
 }
 
@@ -507,6 +520,8 @@ pub(crate) fn build_hand_detail_from_canonical(
                 vpip_pct: None,
                 pfr_pct: None,
                 game_type: None,
+                stats_unavailable: false,
+                stats_status: None,
             };
             (p.rec, p.player_name, stats)
         })
@@ -521,6 +536,7 @@ pub(crate) fn build_hand_detail_from_canonical(
         None,
         target_nick,
         None,
+        false,
     )
 }
 
@@ -533,6 +549,7 @@ fn build_hand_detail_core(
     target_pid: Option<u64>,
     target_nick: Option<&str>,
     db_uuid: Option<String>,
+    ev_pending: bool,
 ) -> ApiResult<HandDetailResponse> {
     let room = Room::from_u8(h.room_id);
     let game_type = GameType::from_u8(h.game_type);
@@ -602,9 +619,9 @@ fn build_hand_detail_core(
             hole_cards,
             net: units_to_f64(p.net_units),
             net_bb,
-            ev_net: units_to_f64(p.ev_net_units),
-            ev_net_bb,
-            ev_diff_bb: ev_net_bb - net_bb,
+            ev_net: (!ev_pending).then_some(units_to_f64(p.ev_net_units)),
+            ev_net_bb: (!ev_pending).then_some(ev_net_bb),
+            ev_diff_bb: (!ev_pending).then_some(ev_net_bb - net_bb),
             went_to_sd: (p.preflop_flags & pf_flags::WENT_TO_SD) != 0,
             won_at_sd: (p.preflop_flags & pf_flags::WON_AT_SD) != 0,
             won_any_pot: (p.preflop_flags & pf_flags::WON_ANY_POT) != 0,
@@ -1084,10 +1101,10 @@ fn build_hand_detail_core(
         .collect();
 
     let has_allin_ev = (h.flags & hand_flags::HAS_ALLIN_EQUITY) != 0;
-    let allin_ev: Vec<PlainAllinEvDto> = if has_allin_ev {
+    let allin_ev: Vec<PlainAllinEvDto> = if has_allin_ev && !ev_pending {
         seats
             .iter()
-            .filter(|s| (s.ev_diff_bb).abs() > 1e-4 || s.went_to_sd)
+            .filter(|s| s.ev_diff_bb.is_some_and(|d| d.abs() > 1e-4) || s.went_to_sd)
             .map(|s| PlainAllinEvDto {
                 seat_no: s.seat_no,
                 position: s.position.clone(),
@@ -1276,6 +1293,13 @@ fn build_hand_detail_core(
             has_allin_equity: has_allin_ev,
             has_timings: (h.flags & hand_flags::HAS_TIMINGS) != 0,
         },
+        allin_ev_unavailable_reason: if (h.flags & hand_flags::ALLIN_EV_CONFLICTING_POT) != 0 {
+            Some("conflicting_main_pot")
+        } else if (h.flags & hand_flags::ALLIN_EV_TOO_MANY_PLAYERS) != 0 {
+            Some("too_many_players")
+        } else {
+            None
+        },
         boards,
         board_texture_labels: board_texture_labels(h.board_texture_bits),
         seats,
@@ -1297,6 +1321,7 @@ fn build_hand_detail_core(
         has_raw_text,
         raw_text: raw_text_opt,
         export_hh,
+        ev_pending,
     })
 }
 

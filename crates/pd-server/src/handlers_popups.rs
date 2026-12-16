@@ -3367,8 +3367,8 @@ pub struct EvaluatedCellDto {
     pub below_min_sample: bool,
     pub color: Option<String>,
     pub net_bb_total: f64,
-    pub ev_net_bb_total: f64,
-    pub ev_from_node_bb_total: f64,
+    pub ev_net_bb_total: Option<f64>,
+    pub ev_from_node_bb_total: Option<f64>,
     pub ev_from_node_bb_per_action: Option<f64>,
     pub net_from_node_bb_total: f64,
     pub net_from_node_bb_per_action: Option<f64>,
@@ -3387,6 +3387,8 @@ pub struct EvaluatePopupResponse {
     pub unique_hands: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub player_hands: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_backfill_pending: bool,
     pub cells: BTreeMap<String, EvaluatedCellDto>,
 }
 
@@ -3538,6 +3540,7 @@ fn evaluate_popup_cells(
     cached: &CachedPopup,
     results: &HashMap<String, StatResult>,
     page_filter: Option<&HashSet<String>>,
+    ev_backfill_pending: bool,
 ) -> BTreeMap<String, EvaluatedCellDto> {
     let mut results_ci: HashMap<String, &StatResult> = HashMap::with_capacity(results.len());
     for (k, v) in results {
@@ -3576,6 +3579,7 @@ fn evaluate_popup_cells(
                         &cell.style.color_ranges,
                         None,
                         true,
+                        ev_backfill_pending,
                     );
                     if let Some(ms) = min_sample {
                         if matches!(cached.registry.get(stat_key), Some(StatDef::Expression(_))) {
@@ -3623,6 +3627,7 @@ fn evaluate_popup_cells(
                             &cell.style.color_ranges,
                             dep_val,
                             is_inspectable,
+                            ev_backfill_pending,
                         ),
                     );
                 }
@@ -3659,6 +3664,7 @@ fn evaluate_popup_cells(
                             &cell.style.color_ranges,
                             dep_val,
                             is_inspectable,
+                            ev_backfill_pending,
                         ),
                     );
                 }
@@ -3691,8 +3697,16 @@ fn evaluate_popup_cells(
                             below_min_sample: min_sample.is_some_and(|ms| opps < ms),
                             color: None,
                             net_bb_total: res.map_or(0.0, |r| r.net_bb_total),
-                            ev_net_bb_total: res.map_or(0.0, |r| r.ev_net_bb_total),
-                            ev_from_node_bb_total: res.map_or(0.0, |r| r.ev_from_node_bb_total),
+                            ev_net_bb_total: if ev_backfill_pending {
+                                None
+                            } else {
+                                Some(res.map_or(0.0, |r| r.ev_net_bb_total))
+                            },
+                            ev_from_node_bb_total: if ev_backfill_pending {
+                                None
+                            } else {
+                                Some(res.map_or(0.0, |r| r.ev_from_node_bb_total))
+                            },
                             ev_from_node_bb_per_action: None,
                             net_from_node_bb_total: res.map_or(0.0, |r| r.net_from_node_bb_total),
                             net_from_node_bb_per_action: None,
@@ -3719,6 +3733,7 @@ fn evaluate_popup_cells(
                             &cell.style.color_ranges,
                             None,
                             true,
+                            ev_backfill_pending,
                         ),
                     );
                 }
@@ -3744,8 +3759,8 @@ fn evaluate_popup_cells(
                             below_min_sample: no_data,
                             color,
                             net_bb_total: 0.0,
-                            ev_net_bb_total: 0.0,
-                            ev_from_node_bb_total: 0.0,
+                            ev_net_bb_total: (!ev_backfill_pending).then_some(0.0),
+                            ev_from_node_bb_total: (!ev_backfill_pending).then_some(0.0),
                             ev_from_node_bb_per_action: None,
                             net_from_node_bb_total: 0.0,
                             net_from_node_bb_per_action: None,
@@ -3773,6 +3788,7 @@ fn build_eval_cell_from_result(
     color_ranges: &[ResolvedColorBand],
     color_dep_val: Option<f64>,
     inspectable: bool,
+    ev_backfill_pending: bool,
 ) -> EvaluatedCellDto {
     let Some(r) = res else {
         return EvaluatedCellDto {
@@ -3787,8 +3803,8 @@ fn build_eval_cell_from_result(
             below_min_sample: true,
             color: None,
             net_bb_total: 0.0,
-            ev_net_bb_total: 0.0,
-            ev_from_node_bb_total: 0.0,
+            ev_net_bb_total: (!ev_backfill_pending).then_some(0.0),
+            ev_from_node_bb_total: (!ev_backfill_pending).then_some(0.0),
             ev_from_node_bb_per_action: None,
             net_from_node_bb_total: 0.0,
             net_from_node_bb_per_action: None,
@@ -3798,7 +3814,8 @@ fn build_eval_cell_from_result(
         };
     };
 
-    let ev_from_node_bb_per_action = if r.actions > 0 {
+    let ev_pending = ev_backfill_pending || r.ev_pending;
+    let ev_from_node_bb_per_action = if !ev_pending && r.actions > 0 {
         Some(r.ev_from_node_bb_total / (r.actions as f64))
     } else {
         None
@@ -3813,7 +3830,7 @@ fn build_eval_cell_from_result(
     } else {
         None
     };
-    let ev_bb_per_100 = if r.actions > 0 {
+    let ev_bb_per_100 = if !ev_pending && r.actions > 0 {
         Some((r.ev_net_bb_total / (r.actions as f64)) * 100.0)
     } else {
         None
@@ -3825,7 +3842,7 @@ fn build_eval_cell_from_result(
             .then_some(r.actions as f64)
             .or_else(expr_fallback),
         "bb_per_100" => bb_per_100.or_else(expr_fallback),
-        "ev_bb_per_100" => ev_bb_per_100.or_else(expr_fallback),
+        "ev_bb_per_100" => ev_bb_per_100.or_else(|| (!ev_pending).then(expr_fallback).flatten()),
         "ev_bb_per_case" => ev_from_node_bb_per_action,
         _ => r.value,
     };
@@ -3853,8 +3870,8 @@ fn build_eval_cell_from_result(
         below_min_sample,
         color,
         net_bb_total: r.net_bb_total,
-        ev_net_bb_total: r.ev_net_bb_total,
-        ev_from_node_bb_total: r.ev_from_node_bb_total,
+        ev_net_bb_total: (!ev_pending).then_some(r.ev_net_bb_total),
+        ev_from_node_bb_total: (!ev_pending).then_some(r.ev_from_node_bb_total),
         ev_from_node_bb_per_action,
         net_from_node_bb_total: r.net_from_node_bb_total,
         net_from_node_bb_per_action,
@@ -3947,71 +3964,74 @@ fn compact_subject_cache_key(subject: &pd_stats::Subject) -> CompactSubjectCache
     }
 }
 
-fn sum_player_hands_o1_batch(db: &pd_storage::Database, unique_pids: &[u64]) -> Option<u64> {
+fn sum_player_hands_o1_batch(
+    db: &pd_storage::Database,
+    unique_pids: &[u64],
+) -> ApiResult<Option<u64>> {
     if unique_pids.is_empty() {
-        return Some(0);
+        return Ok(Some(0));
     }
     if unique_pids.len() > MAX_O1_SUBJECT_PIDS {
-        return None;
+        return Ok(None);
     }
-    if !db.is_summary_dirty() && db.count_player_summaries().unwrap_or(0) > 0 {
-        let map = db.get_player_summaries_batch(unique_pids).ok()?;
+    if !db.is_summary_dirty() && db.count_player_summaries()? > 0 {
+        let map = db.get_player_summaries_batch(unique_pids)?;
         let sum = unique_pids
             .iter()
             .map(|pid| map.get(pid).map_or(0, |s| s.hands))
             .fold(0u64, |acc, h| acc.saturating_add(h));
-        Some(sum)
+        Ok(Some(sum))
     } else if db.tombstoned_uploads().is_empty() {
-        let sum = unique_pids
-            .iter()
-            .map(|&pid| db.player_hand_count(pid))
-            .fold(0u64, |acc, h| acc.saturating_add(h));
-        Some(sum)
+        let mut sum = 0u64;
+        for &pid in unique_pids {
+            sum = sum.saturating_add(db.try_player_hand_count(pid)?);
+        }
+        Ok(Some(sum))
     } else {
-        None
+        Ok(None)
     }
 }
 
-fn exact_player_hands_o1(db: &pd_storage::Database, pid: u64) -> Option<u64> {
-    if !db.is_summary_dirty() && db.count_player_summaries().unwrap_or(0) > 0 {
-        Some(db.get_player_summary(pid).ok().flatten().map_or(0, |s| s.hands))
+fn exact_player_hands_o1(db: &pd_storage::Database, pid: u64) -> ApiResult<Option<u64>> {
+    if !db.is_summary_dirty() && db.count_player_summaries()? > 0 {
+        Ok(Some(db.get_player_summary(pid)?.map_or(0, |s| s.hands)))
     } else if db.tombstoned_uploads().is_empty() {
-        Some(db.player_hand_count(pid))
+        Ok(Some(db.try_player_hand_count(pid)?))
     } else {
-        None
+        Ok(None)
     }
 }
 
 fn exact_subject_hand_counts_o1(
     db: &pd_storage::Database,
     subject: &pd_stats::Subject,
-) -> (Option<u64>, Option<u64>) {
+) -> ApiResult<(Option<u64>, Option<u64>)> {
     match subject {
         pd_stats::Subject::SinglePlayer(pid) => {
-            let ph = exact_player_hands_o1(db, *pid);
-            (ph, ph)
+            let ph = exact_player_hands_o1(db, *pid)?;
+            Ok((ph, ph))
         }
         pd_stats::Subject::Alias { members, .. } => {
             if members.is_empty() {
-                return (Some(0), Some(0));
+                return Ok((Some(0), Some(0)));
             }
             if !members
                 .iter()
                 .all(|m| m.min_timestamp_utc.is_none() && m.max_timestamp_utc.is_none())
             {
-                return (None, None);
+                return Ok((None, None));
             }
             let mut seen = HashSet::with_capacity(members.len().min(MAX_O1_SUBJECT_PIDS));
             let mut unique_pids = Vec::with_capacity(members.len().min(MAX_O1_SUBJECT_PIDS));
             for m in members {
                 if seen.insert(m.player_id) {
                     if unique_pids.len() >= MAX_O1_SUBJECT_PIDS {
-                        return (None, None);
+                        return Ok((None, None));
                     }
                     unique_pids.push(m.player_id);
                 }
             }
-            (sum_player_hands_o1_batch(db, &unique_pids), None)
+            Ok((sum_player_hands_o1_batch(db, &unique_pids)?, None))
         }
         pd_stats::Subject::Cohort { player_ids, .. } => {
             let mut seen = HashSet::with_capacity(player_ids.len().min(MAX_O1_SUBJECT_PIDS));
@@ -4019,18 +4039,18 @@ fn exact_subject_hand_counts_o1(
             for &pid in player_ids {
                 if seen.insert(pid) {
                     if unique_pids.len() >= MAX_O1_SUBJECT_PIDS {
-                        return (None, None);
+                        return Ok((None, None));
                     }
                     unique_pids.push(pid);
                 }
             }
-            (sum_player_hands_o1_batch(db, &unique_pids), None)
+            Ok((sum_player_hands_o1_batch(db, &unique_pids)?, None))
         }
-        pd_stats::Subject::AllPlayers => (
+        pd_stats::Subject::AllPlayers => Ok((
             Some(db.fast_live_player_hand_count()),
             Some(db.fast_live_hand_count()),
-        ),
-        pd_stats::Subject::RoomFilter(_) => (None, None),
+        )),
+        pd_stats::Subject::RoomFilter(_) => Ok((None, None)),
     }
 }
 
@@ -4254,7 +4274,7 @@ async fn evaluate_popup_impl(
             };
 
             let (o1_player_hands, o1_unique_hands) = if qf.is_unfiltered_for_summary() {
-                exact_subject_hand_counts_o1(&db, &subject)
+                exact_subject_hand_counts_o1(&db, &subject)?
             } else {
                 (None, None)
             };
@@ -4291,7 +4311,8 @@ async fn evaluate_popup_impl(
                 matches!(subject, pd_stats::Subject::SinglePlayer(_)).then_some(player_hands)
             });
             let total_hands = player_hands;
-            let cells = evaluate_popup_cells(&cached, &results, page_filter.as_ref());
+            let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
+            let cells = evaluate_popup_cells(&cached, &results, page_filter.as_ref(), ev_backfill_pending);
 
             let resp = EvaluatePopupResponse {
                 popup_id,
@@ -4300,6 +4321,7 @@ async fn evaluate_popup_impl(
                 total_hands,
                 unique_hands,
                 player_hands: Some(player_hands),
+                ev_backfill_pending,
                 cells,
             };
             if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch
@@ -4607,7 +4629,7 @@ mod tests_v5092 {
             name: None,
             player_ids: vec![pid1, pid2],
         };
-        assert_eq!(exact_subject_hand_counts_o1(&db, &small), (Some(2), None));
+        assert_eq!(exact_subject_hand_counts_o1(&db, &small).unwrap(), (Some(2), None));
 
         let big_ids: Vec<u64> = (1..=300).map(|x| x + 10_000).chain([pid1, pid2]).collect();
         let big = Subject::Cohort {
@@ -4615,7 +4637,7 @@ mod tests_v5092 {
             player_ids: big_ids,
         };
         assert_eq!(
-            exact_subject_hand_counts_o1(&db, &big),
+            exact_subject_hand_counts_o1(&db, &big).unwrap(),
             (None, None),
             ">256 PIDs must skip O(1) SQLite batch and return (None, None)"
         );

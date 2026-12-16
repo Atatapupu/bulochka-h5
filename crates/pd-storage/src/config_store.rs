@@ -1311,6 +1311,61 @@ impl GlobalConfigStore {
         Ok(out)
     }
 
+    fn ensure_saved_folder_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        setting_key: &str,
+        table: &str,
+        extra_where: &str,
+        norm_folder: &str,
+    ) -> Result<()> {
+        let mut set = std::collections::BTreeSet::new();
+        let saved_raw: Option<String> = tx
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![setting_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(raw) = saved_raw.filter(|r| !r.trim().is_empty()) {
+            let parsed = serde_json::from_str::<Vec<String>>(&raw).map_err(|e| {
+                StorageError::Corrupt {
+                    path: std::path::PathBuf::from("config.sqlite"),
+                    detail: format!("corrupt folder list `{setting_key}`: {e}"),
+                }
+            })?;
+            for f in parsed {
+                let norm = normalize_folder_path(&f);
+                for anc in folder_ancestors(&norm) {
+                    set.insert(anc);
+                }
+            }
+        }
+        let sql = format!("SELECT DISTINCT folder FROM {table} WHERE {extra_where}");
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            let norm = normalize_folder_path(&r?);
+            for anc in folder_ancestors(&norm) {
+                set.insert(anc);
+            }
+        }
+        for anc in folder_ancestors(norm_folder) {
+            set.insert(anc);
+        }
+        let out: Vec<String> = set.into_iter().collect();
+        let json = serde_json::to_string(&out)?;
+        let now = now_unix_secs();
+        tx.execute(
+            "INSERT INTO settings (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                 value = excluded.value,
+                 updated_at = excluded.updated_at",
+            params![setting_key, json, now],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_alias_with_folder(
         &mut self,
         name: &str,
@@ -1319,11 +1374,9 @@ impl GlobalConfigStore {
     ) -> Result<AliasRecord> {
         let now = now_unix_secs();
         let norm_folder = folder.map(normalize_folder_path);
+        let tx = self.conn.transaction()?;
         if let Some(ref nf) = norm_folder {
-            if !nf.is_empty() {
-                let _ = self.create_alias_folder(nf);
-            }
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO aliases (name, members_json, folder, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(name) DO UPDATE SET
@@ -1332,9 +1385,18 @@ impl GlobalConfigStore {
                      updated_at = excluded.updated_at",
                 params![name, members_json, nf, now, now],
             )?;
+            if !nf.is_empty() {
+                Self::ensure_saved_folder_in_tx(
+                    &tx,
+                    SETTING_ALIAS_FOLDERS,
+                    "aliases",
+                    "folder != ''",
+                    nf,
+                )?;
+            }
         } else {
             // Preserve any existing `folder` when upserting without an explicit folder override.
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO aliases (name, members_json, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4)
                  ON CONFLICT(name) DO UPDATE SET
@@ -1354,10 +1416,12 @@ impl GlobalConfigStore {
                  FROM aliases WHERE name = ?1
              )"
         );
-        self.conn
+        let rec = tx
             .query_row(&sql, params![name], map_alias_row)
             .optional()?
-            .ok_or_else(|| StorageError::NotFound(format!("alias '{name}'")))
+            .ok_or_else(|| StorageError::NotFound(format!("alias '{name}'")))?;
+        tx.commit()?;
+        Ok(rec)
     }
 
     pub fn get_alias(&self, alias_id: i64) -> Result<Option<AliasRecord>> {
@@ -1423,21 +1487,30 @@ impl GlobalConfigStore {
         folder: Option<&str>,
     ) -> Result<bool> {
         let now = now_unix_secs();
+        let tx = self.conn.transaction()?;
         let changed = if let Some(f) = folder {
             let norm = normalize_folder_path(f);
-            if !norm.is_empty() {
-                let _ = self.create_alias_folder(&norm);
-            }
-            self.conn.execute(
+            let upd = tx.execute(
                 "UPDATE aliases SET name = ?2, members_json = ?3, folder = ?4, updated_at = ?5 WHERE alias_id = ?1",
                 params![alias_id, name, members_json, norm, now],
-            )?
+            )?;
+            if upd > 0 && !norm.is_empty() {
+                Self::ensure_saved_folder_in_tx(
+                    &tx,
+                    SETTING_ALIAS_FOLDERS,
+                    "aliases",
+                    "folder != ''",
+                    &norm,
+                )?;
+            }
+            upd
         } else {
-            self.conn.execute(
+            tx.execute(
                 "UPDATE aliases SET name = ?2, members_json = ?3, updated_at = ?4 WHERE alias_id = ?1",
                 params![alias_id, name, members_json, now],
             )?
         };
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -1446,9 +1519,6 @@ impl GlobalConfigStore {
             return Ok(0);
         }
         let norm = normalize_folder_path(folder);
-        if !norm.is_empty() {
-            let _ = self.create_alias_folder(&norm);
-        }
         let now = now_unix_secs();
         let tx = self.conn.transaction()?;
         let mut updated = 0usize;
@@ -1459,6 +1529,15 @@ impl GlobalConfigStore {
             for &aid in alias_ids {
                 updated += stmt.execute(params![norm, now, aid])?;
             }
+        }
+        if updated > 0 && !norm.is_empty() {
+            Self::ensure_saved_folder_in_tx(
+                &tx,
+                SETTING_ALIAS_FOLDERS,
+                "aliases",
+                "folder != ''",
+                &norm,
+            )?;
         }
         tx.commit()?;
         Ok(updated)

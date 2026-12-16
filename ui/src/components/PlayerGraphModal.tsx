@@ -219,7 +219,7 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
   const plotW = Math.max(200, W - PAD_L - PAD_R);
   const plotH = Math.max(160, H - PAD_T - PAD_B);
 
-  const valOf = (pt: PlayerGraphPointDto, k: 'net' | 'ev' | 'sd' | 'nsd') => {
+  const valOf = (pt: PlayerGraphPointDto, k: 'net' | 'ev' | 'sd' | 'nsd'): number | null => {
     if (unit === 'bb') {
       return k === 'net' ? pt.net_bb : k === 'ev' ? pt.ev_bb : k === 'sd' ? pt.sd_bb : pt.nsd_bb;
     }
@@ -239,29 +239,38 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
     const pts = data?.points ?? [];
     if (pts.length === 0) return null;
     const maxHand = Math.max(1, pts[pts.length - 1].hand_index);
+    const evAvailable = !data?.ev_backfill_pending && pts.some((p) => valOf(p, 'ev') != null);
 
     let yMin = 0;
     let yMax = 0;
     for (const pt of pts) {
       if (showNet) {
         const v = valOf(pt, 'net');
-        if (v < yMin) yMin = v;
-        if (v > yMax) yMax = v;
+        if (v != null) {
+          if (v < yMin) yMin = v;
+          if (v > yMax) yMax = v;
+        }
       }
-      if (showEv) {
+      if (showEv && evAvailable) {
         const v = valOf(pt, 'ev');
-        if (v < yMin) yMin = v;
-        if (v > yMax) yMax = v;
+        if (v != null) {
+          if (v < yMin) yMin = v;
+          if (v > yMax) yMax = v;
+        }
       }
       if (showSd) {
         const v = valOf(pt, 'sd');
-        if (v < yMin) yMin = v;
-        if (v > yMax) yMax = v;
+        if (v != null) {
+          if (v < yMin) yMin = v;
+          if (v > yMax) yMax = v;
+        }
       }
       if (showNsd) {
         const v = valOf(pt, 'nsd');
-        if (v < yMin) yMin = v;
-        if (v > yMax) yMax = v;
+        if (v != null) {
+          if (v < yMin) yMin = v;
+          if (v > yMax) yMax = v;
+        }
       }
     }
     const rawSpan = Math.max(1, yMax - yMin);
@@ -277,9 +286,16 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
     const yOf = (val: number) => PAD_T + ((hi - val) / Math.max(1e-6, hi - lo)) * plotH;
 
     const buildPath = (key: 'net' | 'ev' | 'sd' | 'nsd') => {
-      return pts
-        .map((p, i) => `${i === 0 ? 'M' : 'L'}${xOf(p.hand_index).toFixed(1)},${yOf(valOf(p, key)).toFixed(1)}`)
-        .join(' ');
+      if (key === 'ev' && !evAvailable) return '';
+      let started = false;
+      const parts: string[] = [];
+      for (const p of pts) {
+        const v = valOf(p, key);
+        if (v == null) continue;
+        parts.push(`${started ? 'L' : 'M'}${xOf(p.hand_index).toFixed(1)},${yOf(v).toFixed(1)}`);
+        started = true;
+      }
+      return parts.join(' ');
     };
 
     const yTicks: number[] = [];
@@ -298,6 +314,7 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
       maxHand,
       lo,
       hi,
+      evAvailable,
       zeroY: yOf(0),
       xOf,
       yOf,
@@ -314,7 +331,8 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
   }, [data, unit, showNet, showEv, showSd, showNsd, W, H]);
 
   const sym = data ? data.currency_symbol : '$';
-  const fmtVal = (v: number) => {
+  const fmtVal = (v: number | null | undefined) => {
+    if (v == null || !Number.isFinite(v)) return '--';
     const sign = v > 0 ? '+' : v < 0 ? '−' : '';
     const abs = Math.abs(v);
     if (unit === 'bb') {
@@ -330,14 +348,18 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
   };
 
   const fmtHoverRate = (pt: PlayerGraphPointDto, k: 'net' | 'ev' | 'sd' | 'nsd') => {
-    const rawStr = fmtVal(valOf(pt, k));
+    if (k === 'ev' && data?.ev_backfill_pending) return '--';
+    const v = valOf(pt, k);
+    if (v == null) return '--';
+    const rawStr = fmtVal(v);
     if (pt.hand_index <= 0) return rawStr;
     if (unit === 'chips') {
-      const rate = (valOf(pt, k) / pt.hand_index) * 100;
+      const rate = (v / pt.hand_index) * 100;
       return `${fmtSigned(rate, 1)} / 100 (${rawStr})`;
     }
     const bbVal =
       k === 'net' ? pt.net_bb : k === 'ev' ? pt.ev_bb : k === 'sd' ? pt.sd_bb : pt.nsd_bb;
+    if (bbVal == null) return '--';
     const rate = (bbVal / pt.hand_index) * 100;
     return `${fmtSigned(rate, 1)} bb/100 (${rawStr})`;
   };
@@ -532,30 +554,43 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
             </div>
             <div className="res-kpi-card" data-testid="graph-kpi-ev" style={{ borderColor: showEv ? 'var(--accent-border)' : undefined }}>
               <small style={{ color: LINE_COLORS.ev }}>All-in EV</small>
-              <b
-                style={{
-                  color:
-                    (unit === 'chips'
-                      ? (data.cev_per_game ?? data.ev_chips_per_100 ?? data.ev_chips ?? data.ev_cash)
-                      : (data.ev_bb_per_100 ?? (unit === 'bb' ? data.ev_bb : data.ev_cash))) >= 0
-                      ? 'var(--accent)'
-                      : 'var(--a-allin)',
-                }}
-              >
-                {unit === 'chips'
-                  ? data.cev_per_game != null
-                    ? `${fmtSigned(data.cev_per_game, 1)} ${tr('cEV/игру', 'cEV/game')}`
-                    : data.ev_chips_per_100 != null
-                      ? `${fmtSigned(data.ev_chips_per_100, 1)} / 100`
-                      : '--'
-                  : data.ev_bb_per_100 != null
-                    ? `${fmtSigned(data.ev_bb_per_100, 1)} bb/100`
-                    : '--'}
-              </b>
+              {(() => {
+                const evHead = data.ev_backfill_pending
+                  ? null
+                  : unit === 'chips'
+                    ? (data.cev_per_game ?? data.ev_chips_per_100 ?? data.ev_chips ?? data.ev_cash ?? null)
+                    : (data.ev_bb_per_100 ?? (unit === 'bb' ? data.ev_bb : data.ev_cash) ?? null);
+                return (
+                  <b
+                    style={{
+                      color:
+                        evHead == null
+                          ? 'var(--faint)'
+                          : evHead >= 0
+                            ? 'var(--accent)'
+                            : 'var(--a-allin)',
+                    }}
+                  >
+                    {data.ev_backfill_pending
+                      ? '--'
+                      : unit === 'chips'
+                        ? data.cev_per_game != null
+                          ? `${fmtSigned(data.cev_per_game, 1)} ${tr('cEV/игру', 'cEV/game')}`
+                          : data.ev_chips_per_100 != null
+                            ? `${fmtSigned(data.ev_chips_per_100, 1)} / 100`
+                            : '--'
+                        : data.ev_bb_per_100 != null
+                          ? `${fmtSigned(data.ev_bb_per_100, 1)} bb/100`
+                          : '--'}
+                  </b>
+                );
+              })()}
               <span>
-                {unit === 'chips'
-                  ? `${fmtVal(data.ev_chips ?? data.ev_cash)}${data.cev_per_game != null && data.ev_chips_per_100 != null ? ` · ${fmtSigned(data.ev_chips_per_100, 1)} / 100` : ''}`
-                  : fmtVal(unit === 'bb' ? data.ev_bb : data.ev_cash)}
+                {data.ev_backfill_pending
+                  ? tr('Пересчёт EV не завершён', 'EV backfill pending')
+                  : unit === 'chips'
+                    ? `${fmtVal(data.ev_chips ?? data.ev_cash)}${data.cev_per_game != null && data.ev_chips_per_100 != null ? ` · ${fmtSigned(data.ev_chips_per_100, 1)} / 100` : ''}`
+                    : fmtVal(unit === 'bb' ? data.ev_bb : data.ev_cash)}
               </span>
             </div>
             <div className="res-kpi-card" data-testid="graph-kpi-sd" style={{ borderColor: showSd ? 'var(--info-border)' : undefined }}>
@@ -756,7 +791,7 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
               {showNsd ? (
                 <path d={chart.paths.nsd} fill="none" stroke={LINE_COLORS.nsd} strokeWidth="1.7" strokeLinejoin="round" />
               ) : null}
-              {showEv ? (
+              {showEv && chart.evAvailable && chart.paths.ev ? (
                 <path d={chart.paths.ev} fill="none" stroke={LINE_COLORS.ev} strokeWidth="2.0" strokeLinejoin="round" />
               ) : null}
               {showNet ? (
@@ -778,10 +813,14 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
                   PAD_L + 4,
                   Math.min(W - PAD_R - tipW - 4, preferRight ? hx + 12 : hx - tipW - 12)
                 );
-                const anchorY = showNet
-                  ? chart.yOf(valOf(hoveredPt, 'net'))
-                  : showEv
-                    ? chart.yOf(valOf(hoveredPt, 'ev'))
+                const hNet = valOf(hoveredPt, 'net');
+                const hEv = chart.evAvailable ? valOf(hoveredPt, 'ev') : null;
+                const hSd = valOf(hoveredPt, 'sd');
+                const hNsd = valOf(hoveredPt, 'nsd');
+                const anchorY = showNet && hNet != null
+                  ? chart.yOf(hNet)
+                  : showEv && hEv != null
+                    ? chart.yOf(hEv)
                     : PAD_T + plotH * 0.35;
                 const tipY = Math.max(
                   PAD_T + 4,
@@ -797,17 +836,17 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
                       stroke={LINE_COLORS.crosshair}
                       strokeWidth="1"
                     />
-                    {showSd ? (
-                      <circle cx={hx} cy={chart.yOf(valOf(hoveredPt, 'sd'))} r="3.5" fill={LINE_COLORS.sd} />
+                    {showSd && hSd != null ? (
+                      <circle cx={hx} cy={chart.yOf(hSd)} r="3.5" fill={LINE_COLORS.sd} />
                     ) : null}
-                    {showNsd ? (
-                      <circle cx={hx} cy={chart.yOf(valOf(hoveredPt, 'nsd'))} r="3.5" fill={LINE_COLORS.nsd} />
+                    {showNsd && hNsd != null ? (
+                      <circle cx={hx} cy={chart.yOf(hNsd)} r="3.5" fill={LINE_COLORS.nsd} />
                     ) : null}
-                    {showEv ? (
-                      <circle cx={hx} cy={chart.yOf(valOf(hoveredPt, 'ev'))} r="4" fill={LINE_COLORS.ev} />
+                    {showEv && hEv != null ? (
+                      <circle cx={hx} cy={chart.yOf(hEv)} r="4" fill={LINE_COLORS.ev} />
                     ) : null}
-                    {showNet ? (
-                      <circle cx={hx} cy={chart.yOf(valOf(hoveredPt, 'net'))} r="4.5" fill={LINE_COLORS.net} stroke={LINE_COLORS.bg} strokeWidth="1.5" />
+                    {showNet && hNet != null ? (
+                      <circle cx={hx} cy={chart.yOf(hNet)} r="4.5" fill={LINE_COLORS.net} stroke={LINE_COLORS.bg} strokeWidth="1.5" />
                     ) : null}
                     <g transform={`translate(${tipX}, ${tipY})`}>
                       <rect

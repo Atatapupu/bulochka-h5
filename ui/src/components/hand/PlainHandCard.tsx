@@ -602,21 +602,21 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
               </div>
             ))}
 
-          {(hand.flags.has_allin_equity || hand.plain_view.result.allin_ev.length > 0) && (
+          {!hand.ev_pending && (hand.flags.has_allin_equity || hand.plain_view.result.allin_ev.length > 0) && (
             <div className="h2n-ev-strip">
               <span>All-in EV:</span>
               {hand.plain_view.result.allin_ev.length > 0
                 ? hand.plain_view.result.allin_ev.map((ev, i) => (
                     <span key={i}>
                       {dispName(ev.player_name)}{' '}
-                      <b style={{ color: ev.ev_net_bb >= 0 ? 'var(--hero)' : 'var(--a-allin)' }}>
+                      <b style={{ color: ev.ev_net_bb != null ? (ev.ev_net_bb >= 0 ? 'var(--hero)' : 'var(--a-allin)') : 'var(--faint)' }}>
                         {fmtSignedBb(ev.ev_net_bb, 2)}
                       </b>{' '}
                       <span className="faint">(Δ {fmtSignedBb(ev.ev_diff_bb, 2)})</span>
                     </span>
                   ))
                 : orderedSeats
-                    .filter((s) => s.is_target || Math.abs(s.ev_diff_bb) > 0.01)
+                    .filter((s) => s.is_target || (s.ev_diff_bb != null && Math.abs(s.ev_diff_bb) > 0.01))
                     .map((s) => (
                       <span key={s.seat_no}>
                         {dispName(s.player_name)}{' '}

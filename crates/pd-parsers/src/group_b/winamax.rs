@@ -1,7 +1,10 @@
-use crate::group_a::ps_common::StreetProgression;
+use crate::group_a::ps_common::{
+    classify_collect_pot_bucket, parse_collect_board_idx,
+    parse_required_collect_amount_and_validate_tail, strip_action_keyword_ws, StreetProgression,
+};
 use crate::group_b::common::{
     detect_currency, detect_game_type, extract_summary_won_amount, extract_table_name,
-    match_player_prefix, parse_blinds_paren_with_slice, parse_button_seat,
+    match_player_prefix_if, parse_blinds_paren_with_slice, parse_button_seat,
     parse_cards_in_brackets, parse_level, parse_table_max, parse_timestamp_utc,
     slice_has_currency_marker, split_stack_bounty,
 };
@@ -10,7 +13,9 @@ use crate::tournament_meta::{
 };
 use crate::RoomParser;
 use pd_model::{
-    parse_units, ActionKind, BoardSet, Currency, GameFormat, HoleCards, QuarantineReason, RawEvent,
+    parse_units,
+    pot_layers::{is_summary_monetary_line, parse_summary_pot_line_strict},
+    ActionKind, BoardSet, Currency, GameFormat, HoleCards, QuarantineReason, RawEvent,
     RawParsedHand, RawSeat, Room, Street, Units,
 };
 use std::collections::HashMap;
@@ -231,6 +236,7 @@ impl RoomParser for WinamaxParser {
         let mut rake_units: Units = 0;
         let mut splash_dropped_units: Units = 0;
         let mut total_pot_reported: Option<Units> = None;
+        let mut summary_monetary_buf = String::new();
 
         // Live tracking to compute per-street Uncalled bet (excluding PostDead & PostAnte)
         // AND normalize HU raise-over-allin
@@ -406,52 +412,69 @@ impl RoomParser for WinamaxParser {
             }
 
             if in_summary {
-                if line.starts_with("Total pot ") {
-                    for part in line.split('|') {
-                        let p = part.trim();
-                        if let Some(rest) = p.strip_prefix("Total pot ") {
-                            if let Some(tok) = rest.split_whitespace().next() {
-                                if let Some(u) = parse_units(tok) {
-                                    total_pot_reported = Some(u);
-                                }
-                            }
-                        } else if let Some(rest) = p.strip_prefix("Rake ") {
-                            if let Some(tok) = rest.split_whitespace().next() {
-                                if let Some(u) = parse_units(tok) {
-                                    rake_units = u;
-                                }
-                            }
-                        }
-                    }
-                } else if line.starts_with("Board:") || line.starts_with("Board [") {
+                if line.starts_with("Board:") || line.starts_with("Board [") {
                     if boards.lens[0] == 0 {
                         let cards = parse_cards_in_brackets(line);
                         if !cards.is_empty() {
                             boards.set_board(0, &cards);
                         }
                     }
-                } else if let Some(rest) = line.strip_prefix("Seat ") {
-                    if let Some(colon) = rest.find(':') {
-                        if let Ok(sno) = rest[..colon].trim().parse::<u8>() {
-                            let tail = &rest[colon + 1..];
-                            if (sno as usize) < seat_to_idx.len() && seat_to_idx[sno as usize] != 0xFF {
-                                let idx = seat_to_idx[sno as usize] as usize;
-                                if tail.contains(" showed [") {
-                                    let cards = parse_cards_in_brackets(tail);
-                                    if !cards.is_empty() && seats[idx].hole_cards.is_empty() {
-                                        seats[idx].hole_cards = HoleCards::from_slice(&cards);
-                                    }
-                                    seats[idx].showed_hand = true;
-                                }
-                                if let Some(amt) = extract_summary_won_amount(tail) {
-                                    if amt > 0 {
-                                        seat_had_activity[idx] = true;
-                                    }
-                                    summary_collects.push((idx, amt));
-                                }
+                } else if let Some((sno, tail)) =
+                    crate::group_b::common::parse_summary_seat_header(line)?
+                {
+                    if (sno as usize) < seat_to_idx.len() && seat_to_idx[sno as usize] != 0xFF {
+                        let idx = seat_to_idx[sno as usize] as usize;
+                        let after_name = if seats[idx].player_name.is_empty() {
+                            Some(tail)
+                        } else {
+                            crate::group_b::common::strip_summary_seat_player_name(
+                                tail,
+                                sno,
+                                &seats,
+                            )
+                        };
+                        let Some(valid_tail) = after_name else {
+                            if extract_summary_won_amount(tail)?.is_some()
+                                || tail.contains(" showed [")
+                                || tail.contains(" mucked [")
+                            {
+                                return Err(QuarantineReason::ParseError(format!(
+                                    "Winamax summary player name mismatch on Seat {sno}"
+                                )));
                             }
+                            continue;
+                        };
+                        if valid_tail.contains("showed [") {
+                            let cards = parse_cards_in_brackets(valid_tail);
+                            if !cards.is_empty() && seats[idx].hole_cards.is_empty() {
+                                seats[idx].hole_cards = HoleCards::from_slice(&cards);
+                            }
+                            seats[idx].showed_hand = true;
                         }
+                        if let Some(amt) = extract_summary_won_amount(valid_tail)? {
+                            if amt < 0 {
+                                return Err(QuarantineReason::ParseError(format!(
+                                    "Winamax negative summary won amount on Seat {sno}"
+                                )));
+                            }
+                            if amt > 0 {
+                                seat_had_activity[idx] = true;
+                            }
+                            summary_collects.push((idx, amt));
+                        }
+                    } else if extract_summary_won_amount(tail)?.is_some()
+                        || tail.contains(" showed [")
+                        || tail.contains(" mucked [")
+                    {
+                        return Err(QuarantineReason::ParseError(format!(
+                            "Winamax summary references unknown Seat {sno}"
+                        )));
                     }
+                } else if is_summary_monetary_line(line) {
+                    if !summary_monetary_buf.is_empty() {
+                        summary_monetary_buf.push('\n');
+                    }
+                    summary_monetary_buf.push_str(line);
                 }
                 continue;
             }
@@ -468,12 +491,19 @@ impl RoomParser for WinamaxParser {
                             seat_had_activity[idx] = true;
                         }
                     }
+                } else if is_summary_monetary_line(line) {
+                    if !summary_monetary_buf.is_empty() {
+                        summary_monetary_buf.push('\n');
+                    }
+                    summary_monetary_buf.push_str(line);
                 }
                 continue;
             }
 
-            // Match player prefix (longest name first)
-            let Some((sno, rest_after)) = match_player_prefix(line, &names_desc) else {
+            // Match player prefix (longest name with a valid Winamax verb suffix first)
+            let Some((sno, rest_after)) =
+                match_player_prefix_if(line, &names_desc, looks_like_winamax_player_action)
+            else {
                 continue;
             };
             let Some(idx) = seat_to_idx
@@ -484,7 +514,8 @@ impl RoomParser for WinamaxParser {
             else {
                 continue;
             };
-            let rest = rest_after.trim_start().trim_start_matches(':').trim();
+            let rest_norm = pd_model::pot_layers::normalize_summary_ws(rest_after);
+            let rest = rest_norm.trim_start().trim_start_matches(':').trim();
             let is_allin = rest.contains("and is all-in");
             let clean = rest.trim_end_matches("and is all-in").trim();
 
@@ -693,11 +724,37 @@ impl RoomParser for WinamaxParser {
                     current_street
                 };
                 events.push(RawEvent::simple(sno, show_street, ActionKind::Muck, 0));
-            } else if let Some(after) = clean.strip_prefix("collected ") {
-                if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
-                    seat_had_activity[idx] = true;
-                    collected_list.push((idx, 0, amt));
+            } else if let Some(after) = strip_action_keyword_ws(clean, "collected") {
+                let (amt, _) =
+                    parse_required_collect_amount_and_validate_tail(after, "winamax collected")?;
+                let is_side_pot = pd_model::pot_layers::contains_side_pot_kw(after);
+                let bidx = parse_collect_board_idx(after, 0, false, is_side_pot, true)?;
+                let _ = classify_collect_pot_bucket(after)?;
+                if bidx > 0
+                    && boards.lens.get(bidx as usize).copied().unwrap_or(0) == 0
+                {
+                    return Err(QuarantineReason::ParseError(format!(
+                        "winamax collected references nonexistent board {}",
+                        bidx + 1
+                    )));
                 }
+                seat_had_activity[idx] = true;
+                collected_list.push((idx, bidx, amt));
+            }
+        }
+
+        if !summary_monetary_buf.is_empty() {
+            let strict = parse_summary_pot_line_strict(&summary_monetary_buf);
+            if let Some(err_msg) = strict.first_error() {
+                return Err(QuarantineReason::ParseError(err_msg));
+            }
+            rake_units = strict
+                .rake
+                .checked_add(strict.jackpot)
+                .and_then(|v| v.checked_add(strict.splash_fee))
+                .ok_or_else(|| QuarantineReason::ParseError("monetary sum overflow".to_string()))?;
+            if let Some(tp) = strict.total_pot.as_ref().and_then(|r| r.as_ref().ok().copied()) {
+                total_pot_reported = Some(tp);
             }
         }
 
@@ -714,9 +771,19 @@ impl RoomParser for WinamaxParser {
             &mut events,
         );
 
+        // Track raw action collects per seat before uncalled deduction so we can reconcile
+        // against summary winnings (`R14-P1-10`).
+        let action_had_collect = !collected_list.is_empty();
+        let mut raw_action_by_seat = vec![0i128; n];
+        for &(sidx, _, amt) in &collected_list {
+            if sidx < n && amt > 0 {
+                raw_action_by_seat[sidx] += amt as i128;
+            }
+        }
+
         // Fallback to summary collects if action section had none
         if collected_list.is_empty() {
-            for (idx, amt) in summary_collects {
+            for &(idx, amt) in &summary_collects {
                 if amt > 0 {
                     collected_list.push((idx, 0, amt));
                 }
@@ -725,6 +792,26 @@ impl RoomParser for WinamaxParser {
 
         // 1) Deduct any fake HU raise-over-allin excess that Winamax included in collected
         let total_put: Units = put.iter().sum();
+        let excess_sum_i: i128 = normalized_excess.iter().map(|&x| x as i128).sum();
+        if excess_sum_i > 0 {
+            if let Some(rep) = total_pot_reported {
+                let rep_i = rep as i128;
+                let raw_gross_i = (total_put as i128) + (splash_dropped_units as i128) + excess_sum_i;
+                let tol_ex = if rake_units == 0 && splash_dropped_units == 0 {
+                    0i128
+                } else {
+                    100.max(bb_units / 100) as i128
+                };
+                if (rep_i - raw_gross_i).abs() <= tol_ex
+                    || (rep_i - (raw_gross_i - (rake_units as i128))).abs() <= tol_ex
+                {
+                    let adj = rep_i - excess_sum_i;
+                    if adj >= 0 && adj <= i64::MAX as i128 {
+                        total_pot_reported = Some(adj as Units);
+                    }
+                }
+            }
+        }
         let mut total_col: Units = collected_list.iter().map(|(_, _, a)| *a).sum();
         for idx in 0..n {
             if normalized_excess[idx] > 0 && total_col > total_put + splash_dropped_units - rake_units {
@@ -769,6 +856,38 @@ impl RoomParser for WinamaxParser {
                             rest -= d;
                         }
                     }
+                }
+            }
+        }
+
+        // Verify body vs summary agreement per seat when both exist (`R14-P1-10`, `R15-P1-10`)
+        if action_had_collect && !summary_collects.is_empty() {
+            let mut sum_by_seat = vec![0i128; n];
+            let mut has_sum = vec![false; n];
+            for &(sidx, amt) in &summary_collects {
+                if sidx < n && amt >= 0 {
+                    sum_by_seat[sidx] += amt as i128;
+                    has_sum[sidx] = true;
+                }
+            }
+            let mut net_action_by_seat = vec![0i128; n];
+            for &(sidx, _, amt) in &collected_list {
+                if sidx < n && amt > 0 {
+                    net_action_by_seat[sidx] += amt as i128;
+                }
+            }
+            let tol = 0i128;
+            for sidx in 0..n {
+                if !has_sum[sidx] {
+                    continue;
+                }
+                let d_raw = (sum_by_seat[sidx] - raw_action_by_seat[sidx]).abs();
+                let d_net = (sum_by_seat[sidx] - net_action_by_seat[sidx]).abs();
+                if d_raw.min(d_net) > tol {
+                    return Err(QuarantineReason::ChipImbalance {
+                        imbalance_units: d_raw.min(d_net).clamp(1, i64::MAX as i128) as Units,
+                        bb_units,
+                    });
                 }
             }
         }
@@ -881,6 +1000,28 @@ impl RoomParser for WinamaxParser {
             raw_text: raw_hand.to_string(),
         })
     }
+}
+
+fn looks_like_winamax_player_action(rest: &str) -> bool {
+    let norm = pd_model::pot_layers::normalize_summary_ws(rest);
+    let s = norm.trim_start().trim_start_matches(':').trim_start();
+    s.starts_with("posts ante ")
+        || s.starts_with("posts small blind ")
+        || s.starts_with("posts big blind ")
+        || s.starts_with("posts dead blind ")
+        || s.starts_with("posts dead ")
+        || s == "folds"
+        || s.starts_with("folds ")
+        || s == "checks"
+        || s.starts_with("checks ")
+        || s.starts_with("calls ")
+        || s.starts_with("bets ")
+        || s.starts_with("raises ")
+        || s.starts_with("shows [")
+        || s.starts_with("shows ")
+        || s == "mucks"
+        || s.starts_with("mucks ")
+        || s.starts_with("collected ")
 }
 
 fn extract_winamax_hand_id(header: &str) -> Option<String> {

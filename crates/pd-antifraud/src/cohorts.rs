@@ -75,6 +75,23 @@ impl CohortRule {
         }
     }
 
+    pub fn depends_on_ev(&self, reg: &StatRegistry) -> bool {
+        match self {
+            Self::All { rules } | Self::Any { rules } => {
+                rules.iter().any(|r| r.depends_on_ev(reg))
+            }
+            Self::Not { rule } => rule.depends_on_ev(reg),
+            Self::Stat {
+                stat_id, metric, ..
+            } => {
+                matches!(metric, CohortMetric::EvNetBb | CohortMetric::EvFromNodeBb)
+                    || reg.stat_depends_on_ev(stat_id)
+                    || reg.stat_membership_depends_on_ev(stat_id)
+            }
+            Self::Hands { .. } | Self::RoomIn { .. } | Self::MarkIn { .. } => false,
+        }
+    }
+
     /// Extract a conservative minimum hand floor from top-level `All` / `Hands` nodes for O(1) pruning.
     pub fn min_hands_lower_bound(&self) -> u64 {
         match self {
@@ -126,8 +143,10 @@ impl CohortRule {
                     CohortMetric::Actions => Some(res.actions as f64),
                     CohortMetric::Opps => Some(res.opps as f64),
                     CohortMetric::NetBb => Some(res.net_bb_total),
-                    CohortMetric::EvNetBb => Some(res.ev_net_bb_total),
-                    CohortMetric::EvFromNodeBb => Some(res.ev_from_node_bb_total),
+                    CohortMetric::EvNetBb => (!res.ev_pending).then_some(res.ev_net_bb_total),
+                    CohortMetric::EvFromNodeBb => {
+                        (!res.ev_pending).then_some(res.ev_from_node_bb_total)
+                    }
                 };
                 actual.and_then(|v| op.eval(v, *value)) == Some(true)
             }
@@ -493,6 +512,12 @@ where
             )));
         }
     }
+    if db.has_ev_overlay_backfill_pending() && rule.depends_on_ev(reg) {
+        return Err(AntiFraudError::InvalidCohortRule(
+            "cannot evaluate EV-dependent dynamic cohort rule while EV overlay backfill is pending"
+                .into(),
+        ));
+    }
     let stat_ids: Vec<&str> = stat_ids_owned.iter().map(String::as_str).collect();
 
     let min_hands_floor = rule.min_hands_lower_bound();
@@ -502,18 +527,14 @@ where
     let marks_list = db.list_player_marks(None)?;
     let marks_map = crate::PlayerMarkLookup::from_records_with_players(marks_list, &all_players);
 
-    // Pre-filter on O(1) hand count floor before entering StatVM
-    let pre_candidates: Vec<_> = all_players
-        .into_iter()
-        .filter_map(|p| {
-            let hc = db.player_hand_count(p.player_id);
-            if hc >= min_hands_floor {
-                Some((p, hc))
-            } else {
-                None
-            }
-        })
-        .collect();
+    // Pre-filter on checked O(1) CSR hand count floor before entering StatVM
+    let mut pre_candidates = Vec::with_capacity(all_players.len());
+    for p in all_players {
+        let hc = db.try_player_hand_count(p.player_id)?;
+        if hc >= min_hands_floor {
+            pre_candidates.push((p, hc));
+        }
+    }
 
     let candidate_ids: HashSet<u64> = pre_candidates.iter().map(|(p, _)| p.player_id).collect();
     let filtered_query = !query.is_unfiltered_for_summary();

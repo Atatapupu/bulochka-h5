@@ -12,7 +12,12 @@ fn main() {
         .flag_if_supported("-mpopcnt")
         .flag_if_supported("-ffp-contract=off")
         .flag_if_supported("-Wall")
-        .flag_if_supported("-Wextra");
+        .flag_if_supported("-Wextra")
+        .flag_if_supported("-Werror");
+
+    if std::env::var_os("PD_NATIVE_CPU").is_some() {
+        build.flag_if_supported("-march=native");
+    }
 
     if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
         let norm = manifest_dir.replace('\\', "/");

@@ -1796,6 +1796,7 @@ dependencies = [
  "memmap2",
  "pd-equity",
  "pd-model",
+ "pd-parsers",
  "rayon",
  "rusqlite",
  "serde",

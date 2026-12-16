@@ -54,7 +54,7 @@ export interface ResearchCellShape {
   value?: number | null;
   display?: string;
   delta?: number | null;
-  ev_from_node_bb_total?: number;
+  ev_from_node_bb_total?: number | null;
   ev_from_node_bb_mean?: number | null;
   net_bb_total?: number;
   net_bb_mean?: number | null;

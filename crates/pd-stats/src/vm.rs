@@ -1749,6 +1749,14 @@ impl NumericField {
             _ => None,
         }
     }
+
+    #[inline]
+    pub const fn depends_on_ev(self) -> bool {
+        matches!(
+            self,
+            Self::EvNetBb | Self::EvFromNodeBb | Self::EvNetCurrency
+        )
+    }
 }
 
 /// All canonical numeric field identifiers accepted by `Pred::cmp_expr` / `field_comparisons`.
@@ -1909,6 +1917,20 @@ impl ArithExpr {
             )));
         }
         Ok(Pred::ArithCmp { lhs, op, rhs })
+    }
+
+    pub fn depends_on_ev(&self) -> bool {
+        match self {
+            Self::Const(_) => false,
+            Self::Field(f) => f.depends_on_ev(),
+            Self::Neg(a) | Self::Abs(a) => a.depends_on_ev(),
+            Self::Add(a, b)
+            | Self::Sub(a, b)
+            | Self::Mul(a, b)
+            | Self::Div(a, b)
+            | Self::Min(a, b)
+            | Self::Max(a, b) => a.depends_on_ev() || b.depends_on_ev(),
+        }
     }
 }
 
@@ -2204,6 +2226,15 @@ impl Pred {
             Some(street),
             anchor,
         )?))
+    }
+
+    pub fn depends_on_ev(&self) -> bool {
+        match self {
+            Self::And(items) | Self::Or(items) => items.iter().any(Self::depends_on_ev),
+            Self::Not(p) => p.depends_on_ev(),
+            Self::ArithCmp { lhs, rhs, .. } => lhs.depends_on_ev() || rhs.depends_on_ev(),
+            _ => false,
+        }
     }
 }
 
@@ -4196,6 +4227,16 @@ pub enum StatValueMode {
     Count,
 }
 
+impl StatValueMode {
+    #[inline]
+    pub const fn depends_on_ev(self) -> bool {
+        match self {
+            Self::Mean { field, .. } => field.depends_on_ev(),
+            Self::Frequency | Self::Count => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlainStatDef {
     pub id: String,
@@ -4313,6 +4354,14 @@ impl PlainStatDef {
     pub fn with_missing_stub(mut self, is_missing_stub: bool) -> Self {
         self.is_missing_stub = is_missing_stub;
         self
+    }
+
+    pub fn depends_on_ev(&self) -> bool {
+        self.value_mode.depends_on_ev() || self.opp.depends_on_ev() || self.act.depends_on_ev()
+    }
+
+    pub fn membership_depends_on_ev(&self) -> bool {
+        self.opp.depends_on_ev() || self.act.depends_on_ev()
     }
 }
 
@@ -4487,6 +4536,50 @@ fn collect_expr_refs(ast: &ExprAst, out: &mut Vec<String>) {
             collect_expr_refs(cond, out);
             collect_expr_refs(then_branch, out);
             collect_expr_refs(else_branch, out);
+        }
+    }
+}
+
+impl ExprAst {
+    pub fn directly_uses_ev(&self) -> bool {
+        match self {
+            Self::EvTotalNetBb { .. } | Self::EvFromNodeBb(_) => true,
+            Self::Const(_)
+            | Self::NoData
+            | Self::Value(_)
+            | Self::Cases(_)
+            | Self::Opps(_)
+            | Self::AmountWon(_)
+            | Self::AmountWonCurrency(_)
+            | Self::WonAnyPotCases(_)
+            | Self::WentToSdCases(_)
+            | Self::WonAtSdCases(_)
+            | Self::LostAtSdCases(_) => false,
+            Self::IsNoData(a)
+            | Self::HasData(a)
+            | Self::Neg(a)
+            | Self::Not(a)
+            | Self::Abs(a)
+            | Self::Sqrt(a) => a.directly_uses_ev(),
+            Self::Pow(a, b)
+            | Self::BinArith { lhs: a, rhs: b, .. }
+            | Self::Cmp { lhs: a, rhs: b, .. }
+            | Self::And(a, b)
+            | Self::Or(a, b) => a.directly_uses_ev() || b.directly_uses_ev(),
+            Self::Min(v)
+            | Self::Max(v)
+            | Self::ArgMinIndex(v)
+            | Self::ArgMaxIndex(v)
+            | Self::Coalesce(v) => v.iter().any(Self::directly_uses_ev),
+            Self::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                cond.directly_uses_ev()
+                    || then_branch.directly_uses_ev()
+                    || else_branch.directly_uses_ev()
+            }
         }
     }
 }
@@ -5091,6 +5184,7 @@ impl StatAccumulator {
                 won_at_sd_cases: 0,
                 lost_at_sd_cases: 0,
                 missing_dep: true,
+                ev_pending: false,
             };
         }
         let (pct, value) = match def.value_mode {
@@ -5144,6 +5238,7 @@ impl StatAccumulator {
             won_at_sd_cases: self.won_at_sd_cases,
             lost_at_sd_cases: self.lost_at_sd_cases,
             missing_dep: false,
+            ev_pending: false,
         }
     }
 }
@@ -5177,6 +5272,9 @@ pub struct StatResult {
     /// `Cases(...)`/`Opps(...)`/sums return `NO_DATA` instead of synthetic zeros.
     #[serde(default)]
     pub missing_dep: bool,
+    /// True when database EV overlay backfill is pending so EV metrics/totals are withheld.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_pending: bool,
 }
 
 impl StatResult {
@@ -5216,8 +5314,66 @@ impl StatResult {
             won_at_sd_cases: 0,
             lost_at_sd_cases: 0,
             missing_dep,
+            ev_pending: false,
         }
     }
+}
+
+/// Redact EV totals on a `StatResult` (and its primary value when the stat itself depends on EV)
+/// while database EV overlay backfill is pending.
+pub fn redact_stat_result_for_pending_ev(
+    res: &mut StatResult,
+    stat_depends_on_ev: bool,
+    membership_depends_on_ev: bool,
+) {
+    res.ev_pending = true;
+    res.ev_net_bb_total = 0.0;
+    res.ev_from_node_bb_total = 0.0;
+    res.ev_from_street_bb_total = [0.0; 4];
+    res.ev_from_street_computed_mask = 0;
+    res.ev_currency_total = 0.0;
+    if stat_depends_on_ev || membership_depends_on_ev {
+        res.value = None;
+        res.pct = None;
+    }
+    if membership_depends_on_ev {
+        res.actions = 0;
+        res.opps = 0;
+        res.net_bb_total = 0.0;
+        res.net_from_node_bb_total = 0.0;
+        res.net_currency_total = 0.0;
+        res.won_any_pot_cases = 0;
+        res.went_to_sd_cases = 0;
+        res.won_at_sd_cases = 0;
+        res.lost_at_sd_cases = 0;
+    }
+}
+
+/// Redact every entry in a computed stat map using `registry.stat_depends_on_ev(id)`.
+pub fn redact_stat_map_for_pending_ev(
+    registry: &StatRegistry,
+    map: &mut HashMap<String, StatResult>,
+) {
+    for (id, res) in map.iter_mut() {
+        let deps_ev = registry.stat_depends_on_ev(id);
+        let mem_ev = registry.stat_membership_depends_on_ev(id);
+        redact_stat_result_for_pending_ev(res, deps_ev, mem_ev);
+    }
+}
+
+/// Convert a `StatResult` to an API/CLI/FFI JSON object, replacing pending EV placeholder totals
+/// with `null` when `res.ev_pending` is true while leaving non-pending output unchanged.
+pub fn stat_result_to_api_json(res: &StatResult) -> serde_json::Value {
+    let mut val = serde_json::to_value(res).unwrap_or_else(|_| serde_json::json!({}));
+    if res.ev_pending {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ev_net_bb_total".to_string(), serde_json::Value::Null);
+            obj.insert("ev_from_node_bb_total".to_string(), serde_json::Value::Null);
+            obj.insert("ev_from_street_bb_total".to_string(), serde_json::Value::Null);
+            obj.insert("ev_currency_total".to_string(), serde_json::Value::Null);
+        }
+    }
+    val
 }
 
 // ============================================================================
@@ -8593,6 +8749,67 @@ impl StatRegistry {
             }
         }
         Ok(())
+    }
+
+    pub fn stat_depends_on_ev(&self, stat_id: &str) -> bool {
+        let mut visiting = HashSet::new();
+        self.stat_depends_on_ev_rec(stat_id, &mut visiting)
+    }
+
+    fn stat_depends_on_ev_rec(&self, id: &str, visiting: &mut HashSet<String>) -> bool {
+        let key = id.to_ascii_lowercase();
+        if !visiting.insert(key.clone()) {
+            return false;
+        }
+        let res = match self.get(id) {
+            Some(StatDef::Plain(p)) => p.depends_on_ev(),
+            Some(StatDef::Expression(e)) => match e.ast() {
+                Ok(ast) => {
+                    if ast.directly_uses_ev() {
+                        true
+                    } else {
+                        let mut refs = Vec::new();
+                        collect_expr_refs(&ast, &mut refs);
+                        refs.iter().any(|r| self.stat_depends_on_ev_rec(r, visiting))
+                    }
+                }
+                Err(_) => false,
+            },
+            None => false,
+        };
+        visiting.remove(&key);
+        res
+    }
+
+    pub fn stat_membership_depends_on_ev(&self, stat_id: &str) -> bool {
+        let mut visiting = HashSet::new();
+        self.stat_membership_depends_on_ev_rec(stat_id, &mut visiting)
+    }
+
+    fn stat_membership_depends_on_ev_rec(
+        &self,
+        id: &str,
+        visiting: &mut HashSet<String>,
+    ) -> bool {
+        let key = id.to_ascii_lowercase();
+        if !visiting.insert(key.clone()) {
+            return false;
+        }
+        let res = match self.get(id) {
+            Some(StatDef::Plain(p)) => p.membership_depends_on_ev(),
+            Some(StatDef::Expression(e)) => match e.ast() {
+                Ok(ast) => {
+                    let mut refs = Vec::new();
+                    collect_expr_refs(&ast, &mut refs);
+                    refs.iter()
+                        .any(|r| self.stat_membership_depends_on_ev_rec(r, visiting))
+                }
+                Err(_) => false,
+            },
+            None => false,
+        };
+        visiting.remove(&key);
+        res
     }
 }
 
@@ -12043,9 +12260,17 @@ impl StatEngine {
             cache,
         )?;
 
+        let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
         let mut all_results_ci: HashMap<String, StatResult> =
             HashMap::with_capacity(plain_results_vec.len() + expr_ids.len());
-        for res in plain_results_vec {
+        for (mut res, def) in plain_results_vec.into_iter().zip(plain_defs.iter()) {
+            if ev_backfill_pending {
+                redact_stat_result_for_pending_ev(
+                    &mut res,
+                    def.depends_on_ev(),
+                    def.membership_depends_on_ev(),
+                );
+            }
             all_results_ci.insert(res.id.to_ascii_lowercase(), res);
         }
 
@@ -12073,6 +12298,9 @@ impl StatEngine {
                 out.insert(sid.to_string(), res.clone());
             }
         }
+        if ev_backfill_pending {
+            redact_stat_map_for_pending_ev(registry, &mut out);
+        }
         Ok(out)
     }
 
@@ -12084,7 +12312,7 @@ impl StatEngine {
         defs: &[PlainStatDef],
     ) -> Result<Vec<StatResult>> {
         let street_targets = HashMap::new();
-        Self::compute_plain_defs_with_street_targets(
+        let mut out = Self::compute_plain_defs_with_street_targets(
             db,
             subject,
             query,
@@ -12093,7 +12321,17 @@ impl StatEngine {
             &street_targets,
             &|| false,
             None,
-        )
+        )?;
+        if db.has_ev_overlay_backfill_pending() {
+            for (res, def) in out.iter_mut().zip(defs.iter()) {
+                redact_stat_result_for_pending_ev(
+                    res,
+                    def.depends_on_ev(),
+                    def.membership_depends_on_ev(),
+                );
+            }
+        }
+        Ok(out)
     }
 
     fn compute_plain_defs_with_street_targets<F>(
@@ -12713,7 +12951,7 @@ impl StatEngine {
         // 2. Build eligible player_id set via O(1) indexed `player_summary` lookup when `min_hands > 0`.
         let use_summary_min_hands = min_hands > 0
             && !db.is_summary_dirty()
-            && db.count_player_summaries().unwrap_or(0) > 0;
+            && db.count_player_summaries()? > 0;
         let eligible_set: Option<HashSet<u64>> = if let Some(explicit) = only_player_ids {
             if use_summary_min_hands {
                 let by_min: HashSet<u64> = db
@@ -13358,6 +13596,7 @@ impl StatEngine {
 
         // 3. Convert plain accumulators + evaluate expression stats per player in parallel
         let entries: Vec<(u64, Vec<StatAccumulator>)> = per_player_accs.into_iter().collect();
+        let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
 
         let evaluated: Result<Vec<(u64, HashMap<String, StatResult>)>> = stats_pool().install(|| {
             entries
@@ -13369,7 +13608,14 @@ impl StatEngine {
                     let mut all_ci: HashMap<String, StatResult> =
                         HashMap::with_capacity(plain_defs.len() + expr_ids.len());
                     for (acc, st) in accs.into_iter().zip(batch.stats.iter()) {
-                        let res = acc.into_result_with_mask(&st.def, st.street_ev_mask());
+                        let mut res = acc.into_result_with_mask(&st.def, st.street_ev_mask());
+                        if ev_backfill_pending {
+                            redact_stat_result_for_pending_ev(
+                                &mut res,
+                                st.def.depends_on_ev(),
+                                st.def.membership_depends_on_ev(),
+                            );
+                        }
                         all_ci.insert(res.id.to_ascii_lowercase(), res);
                     }
                     let mut expr_cache: HashMap<String, (Option<f64>, bool)> = HashMap::new();
@@ -13396,6 +13642,9 @@ impl StatEngine {
                         if let Some(res) = all_ci.get(&sid.to_ascii_lowercase()) {
                             out.insert(sid.clone(), res.clone());
                         }
+                    }
+                    if ev_backfill_pending {
+                        redact_stat_map_for_pending_ev(registry, &mut out);
                     }
                     Ok((pid, out))
                 })
@@ -13520,7 +13769,7 @@ fn eval_ast(
             let Some(r) = lookup_valid_stat(stat_id, results, hit_missing)? else {
                 return Ok(None);
             };
-            if r.actions == 0 {
+            if r.ev_pending || r.actions == 0 {
                 return Ok(None);
             }
             let v = match scope {
@@ -13538,7 +13787,13 @@ fn eval_ast(
         }
         // Empty-sum identity `0.0` preserves additive compound H2N3 formulas (`EVFromNodeBB(A) / ... + AmountWon(B)`).
         ExprAst::EvFromNodeBb(id) => {
-            Ok(lookup_valid_stat(id, results, hit_missing)?.map(|r| r.ev_from_node_bb_total))
+            let Some(r) = lookup_valid_stat(id, results, hit_missing)? else {
+                return Ok(None);
+            };
+            if r.ev_pending {
+                return Ok(None);
+            }
+            Ok(Some(r.ev_from_node_bb_total))
         }
         ExprAst::AmountWon(id) => {
             Ok(lookup_valid_stat(id, results, hit_missing)?.map(|r| r.net_bb_total))

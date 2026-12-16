@@ -6,8 +6,8 @@ use crate::vm::{
     stats_pool, vm_segment_corrupt_err, CompiledBatch, DecisionCtx, EvalView,
     EventSuperchunkCursor, HandScratch, MemberRoomChecker, MultiSeatScratch, PlainStatDef,
     ReplayOpts, StatAccumulator, StatDef, StatEngine, StatRegistry, StatResult, StatScope,
-    StatValueMode, DTAG_HERO_PFR, DTAG_HERO_VPIP, DTAG_IS_PFA, POOL_EVENT_SUPERCHUNK_BLOCKS,
-    POOL_NORMAL_SEG_MAX_PH, ZERO_PLAYER_HAND_REC,
+    StatValueMode, redact_stat_result_for_pending_ev, DTAG_HERO_PFR, DTAG_HERO_VPIP,
+    DTAG_IS_PFA, POOL_EVENT_SUPERCHUNK_BLOCKS, POOL_NORMAL_SEG_MAX_PH, ZERO_PLAYER_HAND_REC,
 };
 use pd_equity::classify::{
     classify_hand, unpack_draws, unpack_hand_class, unpack_postflop_category, HandClass,
@@ -849,6 +849,46 @@ pub struct CellDistribution {
     pub matrix: Matrix13x13,
     pub categories: PostflopCategoryBreakdown,
     pub postflop_diagram: PostflopDiagram19,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ev_pending: bool,
+}
+
+fn redact_distribution_and_dd_for_pending_ev(
+    dist: &mut CellDistribution,
+    dd_opt: &mut Option<HandDrilldownResult>,
+    stat_depends_on_ev: bool,
+    membership_depends_on_ev: bool,
+) {
+    dist.ev_pending = true;
+    redact_stat_result_for_pending_ev(
+        &mut dist.stat,
+        stat_depends_on_ev,
+        membership_depends_on_ev,
+    );
+    dist.extended.weak_ev_bb_sum = 0.0;
+    for hist in &mut dist.histograms {
+        for bucket in &mut hist.buckets {
+            bucket.ev_from_node_bb_sum = 0.0;
+        }
+    }
+    for cell in dist.matrix.cells.iter_mut() {
+        cell.ev_bb_sum = 0.0;
+        cell.action_ev_bb_sum = 0.0;
+    }
+    for cat in dist.categories.categories.iter_mut() {
+        cat.ev_bb_sum = 0.0;
+        cat.action_ev_bb_sum = 0.0;
+    }
+    for cls in &mut dist.postflop_diagram.classes {
+        cls.ev_from_node_bb_sum = 0.0;
+    }
+    if let Some(dd) = dd_opt.as_mut() {
+        dd.ev_pending = true;
+        for hand in &mut dd.hands {
+            hand.ev_net_bb = 0.0;
+            hand.ev_from_node_bb = 0.0;
+        }
+    }
 }
 
 impl CellDistribution {
@@ -1481,6 +1521,7 @@ where
                 .get(stat_id)
                 .cloned()
                 .unwrap_or_else(|| StatResult::from_expression(e.id.clone(), None));
+            let ev_pending = db.has_ev_overlay_backfill_pending();
             let empty_dd = inline_dd.map(|spec| HandDrilldownResult {
                 stat_id: stat_id.to_string(),
                 set: spec.set,
@@ -1491,6 +1532,7 @@ where
                 limit: spec.limit,
                 offset: spec.offset,
                 hands: Vec::new(),
+                ev_pending,
             });
             return Ok((
                 CellDistribution {
@@ -1501,6 +1543,7 @@ where
                     matrix: Matrix13x13::empty(),
                     categories: PostflopCategoryBreakdown::empty(),
                     postflop_diagram: PostflopDiagram19::empty(),
+                    ev_pending,
                 },
                 empty_dd,
             ));
@@ -3473,6 +3516,41 @@ where
     if is_cancelled() {
         return Err(StatsError::Cancelled);
     }
+    let ev_pending = db.has_ev_overlay_backfill_pending();
+    if ev_pending && def.membership_depends_on_ev() {
+        let mut empty_stat = StatAccumulator::default().into_result_with_mask(def, 0);
+        redact_stat_result_for_pending_ev(&mut empty_stat, true, true);
+        let empty_dd = inline_dd.map(|spec| HandDrilldownResult {
+            stat_id: def.id.clone(),
+            set: spec.set,
+            minus_stat_id: None,
+            resolved_dependency_stats: vec![def.id.clone()],
+            total_count: 0,
+            total_is_lower_bound: false,
+            limit: spec.limit,
+            offset: spec.offset,
+            hands: Vec::new(),
+            ev_pending: true,
+        });
+        let histograms = req
+            .histograms
+            .iter()
+            .map(|h| HistAcc::new(h).finish(0, false))
+            .collect();
+        return Ok((
+            CellDistribution {
+                stat_scope: def.scope,
+                stat: empty_stat,
+                extended: ExtendedStatSummary::default(),
+                histograms,
+                matrix: Matrix13x13::empty(),
+                categories: PostflopCategoryBreakdown::empty(),
+                postflop_diagram: PostflopDiagram19::empty(),
+                ev_pending: true,
+            },
+            empty_dd,
+        ));
+    }
     let batch = CompiledBatch::compile(std::slice::from_ref(def));
     let replay_cache = match subject {
         Subject::SinglePlayer(id) => cache.map(|c| (c, *id)),
@@ -3881,7 +3959,7 @@ where
     stat.went_to_sd_cases = state.extended.went_to_sd_cases;
     stat.won_at_sd_cases = state.extended.won_at_sd_cases;
     let use_facing = stat_uses_facing_histogram(def, &state.hists, &state.facing_hists, total_opps);
-    let dd_opt = inline_dd.map(|spec| {
+    let mut dd_opt = inline_dd.map(|spec| {
         state.compact_dd_top();
         let dd_use_facing = spec.is_facing_bet.unwrap_or(use_facing);
         let all_sorted: Vec<DrilldownEntry> = std::mem::take(&mut state.dd_top)
@@ -3908,6 +3986,7 @@ where
             limit: spec.limit,
             offset: spec.offset,
             hands: page,
+            ev_pending,
         }
     });
 
@@ -3925,18 +4004,25 @@ where
             .collect()
     };
 
-    Ok((
-        CellDistribution {
-            stat_scope: def.scope,
-            stat,
-            extended: state.extended,
-            histograms,
-            matrix: state.matrix,
-            categories: state.categories,
-            postflop_diagram: state.postflop_diagram,
-        },
-        dd_opt,
-    ))
+    let mut dist = CellDistribution {
+        stat_scope: def.scope,
+        stat,
+        extended: state.extended,
+        histograms,
+        matrix: state.matrix,
+        categories: state.categories,
+        postflop_diagram: state.postflop_diagram,
+        ev_pending,
+    };
+    if ev_pending {
+        redact_distribution_and_dd_for_pending_ev(
+            &mut dist,
+            &mut dd_opt,
+            def.depends_on_ev(),
+            def.membership_depends_on_ev(),
+        );
+    }
+    Ok((dist, dd_opt))
 }
 
 /// Convenience helper computing both a stat batch (`StatEngine::compute`) and a Cell Inspector
@@ -4019,4 +4105,72 @@ fn bump_action_counters(
         }
         _ => {}
     }
+}
+
+/// Serialize a [`CellDistribution`] to API/FFI JSON, converting pending EV placeholders into `null`.
+pub fn cell_distribution_to_api_json(dist: &CellDistribution) -> serde_json::Value {
+    let pending = dist.ev_pending || dist.stat.ev_pending;
+    let mut val = serde_json::to_value(dist).unwrap_or_else(|_| serde_json::json!({}));
+    if pending {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ev_pending".to_string(), serde_json::Value::Bool(true));
+            obj.insert(
+                "stat".to_string(),
+                crate::vm::stat_result_to_api_json(&dist.stat),
+            );
+            if let Some(ext) = obj.get_mut("extended").and_then(|v| v.as_object_mut()) {
+                ext.insert("weak_ev_bb_sum".to_string(), serde_json::Value::Null);
+            }
+            if let Some(hists) = obj.get_mut("histograms").and_then(|v| v.as_array_mut()) {
+                for h in hists {
+                    if let Some(buckets) = h.get_mut("buckets").and_then(|v| v.as_array_mut()) {
+                        for b in buckets {
+                            if let Some(bo) = b.as_object_mut() {
+                                bo.insert(
+                                    "ev_from_node_bb_sum".to_string(),
+                                    serde_json::Value::Null,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(cells) = obj
+                .get_mut("matrix")
+                .and_then(|v| v.get_mut("cells"))
+                .and_then(|v| v.as_array_mut())
+            {
+                for c in cells {
+                    if let Some(co) = c.as_object_mut() {
+                        co.insert("ev_bb_sum".to_string(), serde_json::Value::Null);
+                        co.insert("action_ev_bb_sum".to_string(), serde_json::Value::Null);
+                    }
+                }
+            }
+            if let Some(cats) = obj
+                .get_mut("categories")
+                .and_then(|v| v.get_mut("categories"))
+                .and_then(|v| v.as_array_mut())
+            {
+                for c in cats {
+                    if let Some(co) = c.as_object_mut() {
+                        co.insert("ev_bb_sum".to_string(), serde_json::Value::Null);
+                        co.insert("action_ev_bb_sum".to_string(), serde_json::Value::Null);
+                    }
+                }
+            }
+            if let Some(classes) = obj
+                .get_mut("postflop_diagram")
+                .and_then(|v| v.get_mut("classes"))
+                .and_then(|v| v.as_array_mut())
+            {
+                for cls in classes {
+                    if let Some(co) = cls.as_object_mut() {
+                        co.insert("ev_from_node_bb_sum".to_string(), serde_json::Value::Null);
+                    }
+                }
+            }
+        }
+    }
+    val
 }

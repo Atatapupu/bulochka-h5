@@ -7342,16 +7342,12 @@ mod tests {
                                hero_stack: Units,
                                hero_loses_all: bool| {
             let mut bs = BoardSet::EMPTY;
-            bs.set_board(
-                0,
-                &[
-                    Card::parse("As").unwrap(),
-                    Card::parse("Kd").unwrap(),
-                    Card::parse("7c").unwrap(),
-                    Card::parse("2h").unwrap(),
-                    Card::parse("9s").unwrap(),
-                ],
-            );
+            let board_cards = if hero_loses_all {
+                ["Qs", "8d", "7c", "2h", "9s"]
+            } else {
+                ["As", "Kd", "7c", "2h", "9s"]
+            };
+            bs.set_board(0, &board_cards.map(|c| Card::parse(c).unwrap()));
             let opp_stack = hero_stack * 2;
             let events = if hero_loses_all {
                 vec![
@@ -7931,16 +7927,12 @@ mod tests {
 
         let mk_hand = |hid: &str, ts: i64, hero_net_bb: i64, hero_ev_bb: i64| {
             let mut bs = BoardSet::EMPTY;
-            bs.set_board(
-                0,
-                &[
-                    Card::parse("As").unwrap(),
-                    Card::parse("7d").unwrap(),
-                    Card::parse("2c").unwrap(),
-                    Card::parse("9h").unwrap(),
-                    Card::parse("4c").unwrap(),
-                ],
-            );
+            let board_cards = if hero_net_bb >= 0 {
+                ["As", "7d", "2c", "9h", "4c"]
+            } else {
+                ["Qs", "7d", "2c", "9h", "4c"]
+            };
+            bs.set_board(0, &board_cards.map(|c| Card::parse(c).unwrap()));
             let pot_half = hero_net_bb.unsigned_abs() as i64;
             let winner_seat = if hero_net_bb >= 0 { 2 } else { 1 };
             let events = vec![
@@ -8159,7 +8151,7 @@ mod tests {
                         player_name: "Villain".into(),
                         starting_stack: 100 * bb,
                         bounty: 0,
-                        hole_cards: HoleCards::parse_tokens("Jd Td"),
+                        hole_cards: HoleCards::parse_tokens("9d 8d"),
                         is_hero: false,
                         is_sitting_out: false,
                         showed_hand: true,

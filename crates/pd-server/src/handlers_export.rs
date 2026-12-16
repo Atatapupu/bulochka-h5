@@ -2438,8 +2438,8 @@ mod tests {
             .unwrap();
             assert_eq!(gr_single.total_hands, 1);
             assert!(
-                (gr_single.ev_bb - 19.0909).abs() < 0.02,
-                "single-player graph filtered by HAS_ALLIN_EQUITY must return overlaid ~19.0909 bb, got {}",
+                (gr_single.ev_bb.unwrap() - 19.0909).abs() < 0.02,
+                "single-player graph filtered by HAS_ALLIN_EQUITY must return overlaid ~19.0909 bb, got {:?}",
                 gr_single.ev_bb
             );
 

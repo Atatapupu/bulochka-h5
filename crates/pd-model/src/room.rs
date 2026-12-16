@@ -40,18 +40,23 @@ pub fn parse_units(raw: &str) -> Option<Units> {
         };
     let mut s = normalized.as_ref();
     let mut neg = false;
+    let mut saw_sign = false;
     if let Some(rest) = s.strip_prefix('-') {
         neg = true;
+        saw_sign = true;
         s = rest.trim_start();
     } else if let Some(rest) = s.strip_prefix('+') {
+        saw_sign = true;
         s = rest.trim_start();
     }
+    let mut saw_leading_currency = false;
     for prefix in ["US$", "CA$", "AU$", "NZ$", "R$", "C$"] {
         if s.len() > prefix.len()
             && s.get(..prefix.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
         {
             s = &s[prefix.len()..];
+            saw_leading_currency = true;
             break;
         }
     }
@@ -89,13 +94,57 @@ pub fn parse_units(raw: &str) -> Option<Units> {
     let mut frac_digits: u32 = 0;
     let mut in_frac = false;
     let mut saw_digit = false;
+    let mut saw_trailing_currency = false;
+    let mut saw_frac_space = false;
+    let mut pending_int_space = false;
+    let mut digits_since_int_space: usize = 0;
+    let mut pending_int_comma = false;
+    let mut digits_since_int_comma: usize = 0;
+    let mut saw_thousands_comma = false;
+    let mut first_group_digits: usize = 0;
+    let mut first_digit_was_zero = false;
+    let mut saw_first_thousands = false;
 
     for ch in s.chars() {
         match ch {
-            '-' if !saw_digit => neg = true,
-            '+' if !saw_digit => {}
+            '-' if !saw_digit && !saw_sign && !in_frac => {
+                neg = true;
+                saw_sign = true;
+            }
+            '+' if !saw_digit && !saw_sign && !in_frac => {
+                saw_sign = true;
+            }
             '0'..='9' => {
+                if saw_trailing_currency || saw_frac_space {
+                    return None;
+                }
+                if pending_int_space {
+                    if saw_thousands_comma {
+                        return None;
+                    }
+                    if !saw_first_thousands {
+                        if !(1..=3).contains(&first_group_digits) || first_digit_was_zero {
+                            return None;
+                        }
+                        saw_first_thousands = true;
+                    }
+                    digits_since_int_space += 1;
+                    if digits_since_int_space > 3 {
+                        return None;
+                    }
+                } else if !in_frac && !saw_first_thousands {
+                    if !saw_digit {
+                        first_digit_was_zero = ch == '0';
+                    }
+                    first_group_digits += 1;
+                }
                 saw_digit = true;
+                if pending_int_comma {
+                    digits_since_int_comma += 1;
+                    if digits_since_int_comma > 3 {
+                        return None;
+                    }
+                }
                 let d = (ch as u8 - b'0') as i64;
                 if in_frac {
                     if frac_digits < 4 {
@@ -113,20 +162,109 @@ pub fn parse_units(raw: &str) -> Option<Units> {
                 }
             }
             '.' => {
-                if in_frac {
+                if in_frac || saw_trailing_currency || saw_frac_space {
                     return None;
                 }
+                if pending_int_space && digits_since_int_space != 3 {
+                    return None;
+                }
+                if pending_int_comma && digits_since_int_comma != 3 {
+                    return None;
+                }
+                pending_int_space = false;
+                digits_since_int_space = 0;
+                pending_int_comma = false;
+                digits_since_int_comma = 0;
                 in_frac = true;
             }
             ',' if comma_is_decimal => {
-                if in_frac {
+                if in_frac || saw_trailing_currency || saw_frac_space {
                     return None;
                 }
+                if pending_int_space && digits_since_int_space != 3 {
+                    return None;
+                }
+                if pending_int_comma && digits_since_int_comma != 3 {
+                    return None;
+                }
+                pending_int_space = false;
+                digits_since_int_space = 0;
+                pending_int_comma = false;
+                digits_since_int_comma = 0;
                 in_frac = true;
             }
-            ',' | '$' | '€' | '£' | '¥' | '₮' | '₽' | ' ' | '\u{00a0}' => {}
+            ',' => {
+                if !saw_digit
+                    || in_frac
+                    || saw_trailing_currency
+                    || pending_int_space
+                    || saw_frac_space
+                    || (pending_int_comma && digits_since_int_comma != 3)
+                {
+                    return None;
+                }
+                if !saw_first_thousands {
+                    if !(1..=3).contains(&first_group_digits) || first_digit_was_zero {
+                        return None;
+                    }
+                    saw_first_thousands = true;
+                }
+                pending_int_comma = true;
+                digits_since_int_comma = 0;
+                saw_thousands_comma = true;
+            }
+            '$' | '€' | '£' | '¥' | '₮' | '₽' => {
+                if saw_trailing_currency {
+                    return None;
+                }
+                if !saw_digit {
+                    if saw_leading_currency || in_frac {
+                        return None;
+                    }
+                    saw_leading_currency = true;
+                } else {
+                    if saw_leading_currency {
+                        return None;
+                    }
+                    if pending_int_space && digits_since_int_space != 0 && digits_since_int_space != 3 {
+                        return None;
+                    }
+                    if pending_int_comma && digits_since_int_comma != 3 {
+                        return None;
+                    }
+                    pending_int_space = false;
+                    digits_since_int_space = 0;
+                    pending_int_comma = false;
+                    digits_since_int_comma = 0;
+                    saw_trailing_currency = true;
+                }
+            }
+            ' ' | '\u{00a0}' => {
+                if !saw_digit || saw_trailing_currency {
+                    // Leading space or trailing space after trailing currency
+                } else if in_frac {
+                    saw_frac_space = true;
+                } else {
+                    if pending_int_comma && digits_since_int_comma != 3 {
+                        return None;
+                    }
+                    pending_int_comma = false;
+                    digits_since_int_comma = 0;
+                    if pending_int_space && digits_since_int_space != 0 && digits_since_int_space != 3 {
+                        return None;
+                    }
+                    pending_int_space = true;
+                    digits_since_int_space = 0;
+                }
+            }
             _ => return None,
         }
+    }
+    if pending_int_space && digits_since_int_space != 0 && digits_since_int_space != 3 {
+        return None;
+    }
+    if pending_int_comma && digits_since_int_comma != 3 {
+        return None;
     }
     if !saw_digit {
         return None;

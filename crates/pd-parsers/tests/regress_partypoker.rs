@@ -84,7 +84,7 @@ Main Pot: 20
 Board: [ Ac, 4h, 3s, 5d, 9c ]
 Player3 balance 620, didn't bet (folded)
 Hero balance 20, bet 10, collected 20, net +10[ Kd, 9d ] [ a pair of nines -- Ac,Kd,9d,9c,5d ]
-Player2 balance 260, bet 20, collected 10, lost 10[ Qs, 2c ] [ high card ace -- Ac,Qs,9c,5d,4h ]
+Player2 balance 260, bet 20, collected 10, lost 10[ 7d, Ks ] [ high card ace -- Ac,Ks,9c,7d,5d ]
 ";
     let raw2 = parse_hand_auto(delayed_allin).expect("parse delayed all-in");
     let ch2 = canonicalize_and_verify(raw2, 1, 2).expect("canonicalize delayed all-in");

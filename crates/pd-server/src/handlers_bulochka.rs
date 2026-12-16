@@ -52,11 +52,105 @@ const BULOCHKA_MAX_UPLOAD_EST_HANDS: usize = 100_000;
 const MAX_PLAIN_TXT_UPLOAD_BYTES: usize = 120 * 1024 * 1024;
 const BULK_UPLOAD_PUT_TIMEOUT: Duration = Duration::from_secs(180);
 
-struct PreparedUploadChunk {
+struct PreparedUploadFile {
+    inner_name: String,
     txt_bytes: Vec<u8>,
+    plain_txt_eligible: bool,
+}
+
+struct PreparedUploadChunk {
+    single_txt_bytes: Vec<u8>,
     zip_bytes: Vec<u8>,
     sent_entries: Vec<(u64, u64, String)>,
     upload_name: String,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum VychitkaUploadBucket {
+    RawPokerStars,
+    RawGgPoker,
+    RawWinamax,
+    RawIpokerXmlRoot,
+    RawIpokerXmlSession,
+    Raw888,
+    RawWpn,
+    RawCoinPoker,
+    RawClawPoker,
+    RawH2n,
+    FallbackH2nMtt,
+    FallbackCash,
+    FallbackPs,
+}
+
+impl VychitkaUploadBucket {
+    fn canonical_room(self) -> Option<Room> {
+        match self {
+            Self::RawPokerStars => Some(Room::PokerStars),
+            Self::RawGgPoker => Some(Room::GGPoker),
+            Self::RawWinamax => Some(Room::Winamax),
+            Self::RawIpokerXmlRoot | Self::RawIpokerXmlSession => Some(Room::IPoker),
+            Self::Raw888 => Some(Room::Poker888),
+            Self::RawWpn => Some(Room::Wpn),
+            Self::RawCoinPoker => Some(Room::CoinPoker),
+            Self::RawClawPoker => Some(Room::ClawPoker),
+            Self::RawH2n
+            | Self::FallbackH2nMtt
+            | Self::FallbackCash
+            | Self::FallbackPs => None,
+        }
+    }
+
+    fn inner_filename(self, chunk_one_based: usize, room_id: u8) -> String {
+        let room = Room::from_u8(room_id);
+        let room_tag = room.as_str();
+        let room_suffix = if room == Room::Unknown && room_id != 0 {
+            format!("unknown_{room_id}")
+        } else {
+            room_tag.to_string()
+        };
+        let extra = match self.canonical_room() {
+            Some(canon) if canon != room || (room == Room::Unknown && room_id != 0) => {
+                format!("_{room_suffix}")
+            }
+            _ => String::new(),
+        };
+        match self {
+            Self::RawPokerStars => format!("h2n5_part_{chunk_one_based}_pokerstars{extra}.txt"),
+            Self::RawGgPoker => format!("h2n5_part_{chunk_one_based}_ggpoker{extra}.txt"),
+            Self::RawWinamax => format!("h2n5_part_{chunk_one_based}_winamax{extra}.txt"),
+            Self::RawIpokerXmlRoot => {
+                format!("h2n5_part_{chunk_one_based}_ipoker_root{extra}.xml")
+            }
+            Self::RawIpokerXmlSession => {
+                format!("h2n5_part_{chunk_one_based}_ipoker_session{extra}.xml")
+            }
+            Self::Raw888 => format!("h2n5_part_{chunk_one_based}_888{extra}.txt"),
+            Self::RawWpn => format!("h2n5_part_{chunk_one_based}_wpn{extra}.txt"),
+            Self::RawCoinPoker => format!("h2n5_part_{chunk_one_based}_coinpoker{extra}.txt"),
+            Self::RawClawPoker => format!("h2n5_part_{chunk_one_based}_clawpoker{extra}.txt"),
+            Self::RawH2n => format!("h2n5_part_{chunk_one_based}_{room_suffix}_h2n.txt"),
+            Self::FallbackH2nMtt => {
+                format!("h2n5_part_{chunk_one_based}_{room_suffix}_fallback_h2n.txt")
+            }
+            Self::FallbackCash => {
+                format!("h2n5_part_{chunk_one_based}_{room_suffix}_fallback_cash.txt")
+            }
+            Self::FallbackPs => {
+                format!("h2n5_part_{chunk_one_based}_{room_suffix}_fallback_ps.txt")
+            }
+        }
+    }
+
+    fn is_plain_txt_eligible(self) -> bool {
+        !matches!(self, Self::RawIpokerXmlRoot | Self::RawIpokerXmlSession)
+    }
+
+    fn entry_separator(self) -> &'static str {
+        match self {
+            Self::RawIpokerXmlRoot | Self::RawIpokerXmlSession => "\n",
+            _ => "\n\n",
+        }
+    }
 }
 
 #[inline]
@@ -86,16 +180,6 @@ fn should_prefer_plain_txt(
     est_txt < est_zip
         && (est_zip > BULOCHKA_MAX_UPLOAD_EST_HANDS
             || remaining_budget.is_some_and(|left| est_zip as u64 > left))
-}
-
-#[inline]
-fn extract_ps_tournament_key(hh: &str) -> u64 {
-    let first_line = hh.lines().next().unwrap_or("");
-    let Some(after) = first_line.split("Tournament #").nth(1) else {
-        return 0;
-    };
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<u64>().unwrap_or(0)
 }
 
 fn extract_uint_after(text: &str, prefix: &str) -> Option<u64> {
@@ -2373,7 +2457,7 @@ fn build_cabinet_mistake_record(
                         .into_iter()
                         .collect();
                 if !ks.is_empty() {
-                    let hits = db.lookup_hand_uids_by_dedup_keys(&ks);
+                    let hits = db.lookup_hand_uids_by_dedup_keys(&ks)?;
                     hit = ks.iter().find_map(|k| hits.get(k).copied());
                 }
             }
@@ -2563,7 +2647,7 @@ pub(crate) fn extract_room_hand_id_from_raw(raw_text: &str) -> Option<String> {
     impl TakeIdChars for str {
         fn take_while_id_chars(&self) -> String {
             self.chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
                 .collect()
         }
     }
@@ -2572,6 +2656,7 @@ pub(crate) fn extract_room_hand_id_from_raw(raw_text: &str) -> Option<String> {
             .trim()
             .trim_start_matches('#')
             .take_while_id_chars();
+        let tok = tok.trim_end_matches('.').to_string();
         if !tok.is_empty() && tok.len() <= 40 && tok.chars().any(|c| c.is_ascii_digit()) {
             Some(tok)
         } else {
@@ -3355,6 +3440,27 @@ fn active_cash_players_sorted(stored: &StoredHand) -> Vec<pd_model::PlayerHandRe
     out
 }
 
+#[inline]
+fn contains_ascii_word_ci(haystack_lower: &str, word_lower: &[u8]) -> bool {
+    let b = haystack_lower.as_bytes();
+    if word_lower.is_empty() || b.len() < word_lower.len() {
+        return false;
+    }
+    let mut pos = 0usize;
+    while pos + word_lower.len() <= b.len() {
+        if b[pos..].starts_with(word_lower) {
+            let prev_ok = pos == 0 || (!b[pos - 1].is_ascii_alphanumeric() && b[pos - 1] != b'_');
+            let end = pos + word_lower.len();
+            let next_ok = end == b.len() || (!b[end].is_ascii_alphanumeric() && b[end] != b'_');
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
 pub fn classify_bulochka_stored(stored: &StoredHand) -> Option<BulochkaDiscipline> {
     let disc = classify_bulochka_format(&stored.hand)?;
     if disc == BulochkaDiscipline::Mtt {
@@ -3376,7 +3482,7 @@ pub fn classify_bulochka_stored(stored: &StoredHand) -> Option<BulochkaDisciplin
         let lo = raw_trimmed.to_ascii_lowercase();
         if lo.contains("bomb pot")
             || lo.contains("cash drop")
-            || lo.contains("straddle")
+            || contains_ascii_word_ci(&lo, b"straddle")
             || lo.contains("run it twice")
             || lo.contains("first flop")
             || lo.contains("second flop")
@@ -3554,9 +3660,14 @@ fn fmt_cash_ps(units: i64, sym: &str) -> String {
 
 fn format_hand_stakes_str(h: &HandRec) -> String {
     let (sym, _) = crate::handlers_hands::cash_currency_ps(Currency::from_u8(h.currency));
+    let sb_safe = if h.sb_units > 0 {
+        h.sb_units
+    } else {
+        (h.bb_units / 2).max(1)
+    };
     format!(
         "{}/{}",
-        fmt_cash_ps(h.sb_units.max(1), sym),
+        fmt_cash_ps(sb_safe, sym),
         fmt_cash_ps(h.bb_units.max(1), sym)
     )
 }
@@ -3606,7 +3717,8 @@ fn roman_level(lvl: i16) -> String {
 
 /// Formats a numeric PokerStars hand ID token accepted by `bulochka.gg` (`/^PokerStars (?:Zoom )?Hand #(\d+)/`),
 /// stripping letter prefixes like GGPoker `TM`/`SG`/`MB`/`BR` or ClubGG `CGG` while preserving Winamax `a-b-c`.
-pub(crate) fn ps_export_hand_id(raw_id: Option<&str>, hand_uid: u64) -> String {
+/// Non-conforming tokens (e.g. dotted IDs like `2599.162101`) fall back deterministically to `fallback_uid`.
+pub(crate) fn ps_export_hand_id(raw_id: Option<&str>, fallback_uid: u64) -> String {
     if let Some(s) = raw_id {
         let trimmed = s.trim().trim_start_matches(|c: char| !c.is_ascii_digit());
         if !trimmed.is_empty() && trimmed.len() <= 40 {
@@ -3620,13 +3732,9 @@ pub(crate) fn ps_export_hand_id(raw_id: Option<&str>, hand_uid: u64) -> String {
             {
                 return trimmed.to_string();
             }
-            let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() >= 6 && digits.len() <= 40 {
-                return digits;
-            }
         }
     }
-    hand_uid.to_string()
+    fallback_uid.to_string()
 }
 
 /// Renders any canonical `StoredHand` as a clean, valid PokerStars NLH hand history
@@ -3703,18 +3811,47 @@ where
     let mut seat_no_map: HashMap<u8, u8> = HashMap::new();
     players_sorted.sort_by_key(|p| p.seat_no);
 
+    let room = Room::from_u8(h.room_id);
+    let mut prepared_seats: Vec<(u8, u8, String, bool)> = Vec::with_capacity(players_sorted.len());
+    let mut used_names: HashSet<String> = HashSet::with_capacity(players_sorted.len());
     for p in &players_sorted {
         let raw_name = resolve_name(p.player_id)
             .unwrap_or_else(|| format!("Player_{}", p.player_id));
         // Sanitize colons/newlines in player nicks so PS regex never breaks.
-        let clean = raw_name.replace(['\r', '\n', ':'], "_").trim().to_string();
-        let clean = if clean.is_empty() {
-            format!("Player_{}", p.player_id)
+        let mut clean = raw_name.replace(['\r', '\n', ':'], "_").trim().to_string();
+        if clean.is_empty() {
+            clean = format!("Player_{}", p.player_id);
+        }
+        // Protect non-ClawPoker rooms from worker `Seat \d+: CLAW_` misrouting (`R17-P1-32`).
+        let needs_claw_rewrite =
+            ((is_cash && room != Room::ClawPoker) || (!is_cash && room == Room::PokerStars))
+                && clean.starts_with("CLAW_");
+        let sno = p.seat_no.max(1);
+        seat_no_map.insert(p.seat_idx, sno);
+        if !needs_claw_rewrite {
+            used_names.insert(clean.clone());
+            seat_name.insert(p.seat_idx, clean.clone());
+        }
+        prepared_seats.push((p.seat_idx, sno, clean, needs_claw_rewrite));
+    }
+    for (seat_idx, sno, clean, needs_claw_rewrite) in prepared_seats {
+        if !needs_claw_rewrite {
+            continue;
+        }
+        let base = format!("Claw_{}", &clean[5..]);
+        let unique = if !used_names.contains(&base) {
+            base
         } else {
-            clean
+            let mut cand = format!("{base}_s{sno}");
+            let mut k = 2usize;
+            while used_names.contains(&cand) {
+                cand = format!("{base}_s{sno}_{k}");
+                k += 1;
+            }
+            cand
         };
-        seat_name.insert(p.seat_idx, clean);
-        seat_no_map.insert(p.seat_idx, p.seat_no.max(1));
+        used_names.insert(unique.clone());
+        seat_name.insert(seat_idx, unique);
     }
 
     let hero_name = seat_name
@@ -3722,9 +3859,14 @@ where
         .cloned()
         .unwrap_or_else(|| format!("Hero_{}", hero_rec.player_id));
 
+    let fallback_uid = if h.dedup_key != 0 {
+        h.dedup_key
+    } else {
+        h.hand_uid
+    };
     let ps_hand_id = ps_export_hand_id(
         extract_room_hand_id_from_raw(&stored.raw_text).as_deref(),
-        h.hand_uid,
+        fallback_uid,
     );
     let dt = DateTime::<Utc>::from_timestamp(h.timestamp_utc.max(1_577_836_800), 0)
         .unwrap_or_else(Utc::now);
@@ -3757,10 +3899,15 @@ where
         } else {
             h.table_max.max(players_sorted.len() as u8).clamp(3, 6)
         };
+        let sb_safe = if h.sb_units > 0 {
+            h.sb_units
+        } else {
+            (h.bb_units / 2).max(1)
+        };
         let _ = writeln!(
             &mut out,
             "PokerStars Hand #{ps_hand_id}: Hold'em No Limit ({}/{} {cash_iso}) - {ts_utc}",
-            fmt_cash_ps(h.sb_units.max(1), cash_sym),
+            fmt_cash_ps(sb_safe, cash_sym),
             fmt_cash_ps(h.bb_units.max(1), cash_sym),
         );
         let _ = writeln!(
@@ -3816,16 +3963,32 @@ where
         } else {
             String::new()
         };
+        let clean_title = pd_parsers::tournament_meta::extract_tournament_title_from_raw(
+            Room::from_u8(h.room_id),
+            &stored.raw_text,
+        )
+        .map(|t| clean_ps_table_label(&t))
+        .unwrap_or_default();
+        let table_label = if clean_title.is_empty() {
+            format!("{tour_id} 1")
+        } else {
+            format!("{tour_id} {clean_title}")
+        };
         let table_max = h.table_max.max(h.n_players).clamp(2, 10);
+        let sb_safe = if h.sb_units > 0 {
+            h.sb_units
+        } else {
+            (h.bb_units / 2).max(100)
+        };
         let _ = writeln!(
             &mut out,
             "PokerStars Hand #{ps_hand_id}: Tournament #{tour_id}, {buyin_clause}Hold'em No Limit - Level {lvl} ({}/{}) - {ts_utc}",
-            fmt_chips_ps(h.sb_units.max(1)),
+            fmt_chips_ps(sb_safe),
             fmt_chips_ps(h.bb_units.max(1)),
         );
         let _ = writeln!(
             &mut out,
-            "Table '{tour_id} 1' {table_max}-max Seat #{btn_seat_no} is the button"
+            "Table '{table_label}' {table_max}-max Seat #{btn_seat_no} is the button"
         );
         for p in &players_sorted {
             let nm = seat_name
@@ -3837,7 +4000,7 @@ where
                 let b = units_to_f64(p.bounty_units);
                 let _ = writeln!(
                     &mut out,
-                    "Seat {}: {nm} ({stack_s} in chips, ${b:.2} bounty)",
+                    "Seat {}: {nm} ({stack_s} in chips, {bi_sym}{b:.2} bounty)",
                     p.seat_no.max(1)
                 );
             } else {
@@ -3872,6 +4035,50 @@ where
             let _ = writeln!(out, "Dealt to {hero_name} [{hero_cards_str}]");
         }
     };
+    let emit_board_streets_up_to = |max_st: u8,
+                                    out: &mut String,
+                                    hole_emitted: &mut bool,
+                                    flop_emitted: &mut bool,
+                                    turn_emitted: &mut bool,
+                                    river_emitted: &mut bool,
+                                    cur_street_u8: &mut u8,
+                                    cur_bet: &mut i64| {
+        if max_st >= 1 && !*flop_emitted && board_len >= 3 {
+            emit_hole_cards(out, hole_emitted);
+            *flop_emitted = true;
+            *cur_street_u8 = 1;
+            *cur_bet = 0;
+            let _ = writeln!(
+                out,
+                "*** FLOP *** [{}]",
+                fmt_cards_vec(&h.boards[0..3], 3)
+            );
+        }
+        if max_st >= 2 && !*turn_emitted && board_len >= 4 {
+            emit_hole_cards(out, hole_emitted);
+            *turn_emitted = true;
+            *cur_street_u8 = 2;
+            *cur_bet = 0;
+            let _ = writeln!(
+                out,
+                "*** TURN *** [{}] [{}]",
+                fmt_cards_vec(&h.boards[0..3], 3),
+                fmt_cards_vec(&h.boards[3..4], 1)
+            );
+        }
+        if max_st >= 3 && !*river_emitted && board_len >= 5 {
+            emit_hole_cards(out, hole_emitted);
+            *river_emitted = true;
+            *cur_street_u8 = 3;
+            *cur_bet = 0;
+            let _ = writeln!(
+                out,
+                "*** RIVER *** [{}] [{}]",
+                fmt_cards_vec(&h.boards[0..4], 4),
+                fmt_cards_vec(&h.boards[4..5], 1)
+            );
+        }
+    };
 
     for ev in &stored.events {
         let act = ActionKind::from_u8(ev.action);
@@ -3900,39 +4107,31 @@ where
             emit_hole_cards(&mut out, &mut hole_cards_emitted);
         }
         if st < 4 {
-            if st >= 1 && !flop_emitted && board_len >= 3 {
-                emit_hole_cards(&mut out, &mut hole_cards_emitted);
-                flop_emitted = true;
-                cur_street_u8 = 1;
-                cur_bet = 0;
-                let _ = writeln!(
-                    &mut out,
-                    "*** FLOP *** [{}]",
-                    fmt_cards_vec(&h.boards[0..3], 3)
-                );
-            }
-            if st >= 2 && !turn_emitted && board_len >= 4 {
-                turn_emitted = true;
-                cur_street_u8 = 2;
-                cur_bet = 0;
-                let _ = writeln!(
-                    &mut out,
-                    "*** TURN *** [{}] [{}]",
-                    fmt_cards_vec(&h.boards[0..3], 3),
-                    fmt_cards_vec(&h.boards[3..4], 1)
-                );
-            }
-            if st >= 3 && !river_emitted && board_len >= 5 {
-                river_emitted = true;
-                cur_street_u8 = 3;
-                cur_bet = 0;
-                let _ = writeln!(
-                    &mut out,
-                    "*** RIVER *** [{}] [{}]",
-                    fmt_cards_vec(&h.boards[0..4], 4),
-                    fmt_cards_vec(&h.boards[4..5], 1)
-                );
-            }
+            emit_board_streets_up_to(
+                st,
+                &mut out,
+                &mut hole_cards_emitted,
+                &mut flop_emitted,
+                &mut turn_emitted,
+                &mut river_emitted,
+                &mut cur_street_u8,
+                &mut cur_bet,
+            );
+        } else if matches!(
+            act,
+            ActionKind::Show | ActionKind::Muck | ActionKind::Collect | ActionKind::CashOut
+        ) {
+            emit_hole_cards(&mut out, &mut hole_cards_emitted);
+            emit_board_streets_up_to(
+                3,
+                &mut out,
+                &mut hole_cards_emitted,
+                &mut flop_emitted,
+                &mut turn_emitted,
+                &mut river_emitted,
+                &mut cur_street_u8,
+                &mut cur_bet,
+            );
         }
         if st == 4 && !sd_emitted && matches!(act, ActionKind::Show | ActionKind::Muck) {
             sd_emitted = true;
@@ -4029,6 +4228,16 @@ where
     }
 
     emit_hole_cards(&mut out, &mut hole_cards_emitted);
+    emit_board_streets_up_to(
+        3,
+        &mut out,
+        &mut hole_cards_emitted,
+        &mut flop_emitted,
+        &mut turn_emitted,
+        &mut river_emitted,
+        &mut cur_street_u8,
+        &mut cur_bet,
+    );
     let _ = writeln!(&mut out, "*** SUMMARY ***");
     let splash_fee_units = (-h.splash_units).max(0);
     let total_pot_units = (total_collected + h.rake_units.max(0) + splash_fee_units).max(h.bb_units);
@@ -4086,6 +4295,1762 @@ where
     }
 
     Some((ps_hand_id, hero_name, out))
+}
+
+fn clean_ps_table_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || matches!(ch, '\'' | '\r' | '\n') {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        out.push(ch);
+        prev_space = false;
+        if out.chars().count() >= 64 {
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn unescape_xml_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_xml_tag_text<'a>(src: &'a str, tag: &str) -> Option<&'a str> {
+    extract_xml_tag_text_raw(src, tag).map(str::trim)
+}
+
+fn extract_xml_tag_text_raw<'a>(src: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let s = src.find(&open)? + open.len();
+    let e = src[s..].find(&close)?;
+    Some(&src[s..s + e])
+}
+
+fn xml_strict_worker_syntax_ok(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = raw[pos..].find('<') {
+        let lt = pos + rel;
+        let Some(gt_rel) = raw[lt + 1..].find('>') else {
+            return false;
+        };
+        let gt = lt + 1 + gt_rel;
+        let inner = &raw[lt + 1..gt];
+        if inner.starts_with('?') && inner.ends_with('?') && lt == 0 {
+            pos = gt + 1;
+            continue;
+        }
+        if inner.contains('<') {
+            return false;
+        }
+        if let Some(close_name) = inner.strip_prefix('/') {
+            if close_name.is_empty() || !close_name.bytes().all(|b| b.is_ascii_lowercase()) {
+                return false;
+            }
+            pos = gt + 1;
+            continue;
+        }
+        let body = inner.strip_suffix('/').unwrap_or(inner);
+        let tag_end = body
+            .bytes()
+            .position(|b| !b.is_ascii_alphabetic())
+            .unwrap_or(body.len());
+        let tag = &body[..tag_end];
+        if tag.is_empty() || !tag.bytes().all(|b| b.is_ascii_lowercase()) {
+            return false;
+        }
+        let after = &body[tag_end..];
+        if !after.is_empty() {
+            if after.trim().is_empty() || !after.as_bytes()[0].is_ascii_whitespace() {
+                return false;
+            }
+            let mut rem = after;
+            loop {
+                rem = rem.trim_start();
+                if rem.is_empty() {
+                    break;
+                }
+                let eq_pos = match rem.find('=') {
+                    Some(p) if p > 0 => p,
+                    _ => return false,
+                };
+                let key = &rem[..eq_pos];
+                if !key
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return false;
+                }
+                let after_eq = &rem[eq_pos + 1..];
+                let Some(after_q) = after_eq.strip_prefix('"') else {
+                    return false;
+                };
+                let Some(val_end) = after_q.find('"') else {
+                    return false;
+                };
+                rem = &after_q[val_end + 1..];
+                if !rem.is_empty() && !rem.as_bytes()[0].is_ascii_whitespace() {
+                    return false;
+                }
+            }
+        }
+        pos = gt + 1;
+    }
+    !bytes[pos..].contains(&b'<')
+}
+
+fn ipoker_xml_gametype_rejected_by_worker(gametype: &str) -> bool {
+    let lo = gametype.to_ascii_lowercase();
+    let trimmed = lo.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let holdem_nl = trimmed.char_indices().any(|(i, _)| {
+        trimmed[i..].starts_with("holdem")
+            && trimmed
+                .get(i + 6..)
+                .is_some_and(|r| {
+                    let r2 = r.trim_start();
+                    r2.len() < r.len() && r2.starts_with("nl")
+                })
+    });
+    if holdem_nl {
+        return false;
+    }
+    if trimmed.contains("omaha")
+        || trimmed.contains("plo")
+        || trimmed.contains("shortdeck")
+        || trimmed.contains("short deck")
+        || trimmed.contains("6+")
+        || trimmed.contains("fixed")
+    {
+        return true;
+    }
+    let mut scan = 0usize;
+    while let Some(rel) = trimmed[scan..].find("limit") {
+        let abs = scan + rel + 5;
+        if !trimmed[abs..].trim().is_empty() {
+            return true;
+        }
+        scan = abs;
+    }
+    false
+}
+
+fn strip_leading_xml_prolog(raw: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut skipping_prolog = true;
+    for l in raw.lines() {
+        let t = l.trim_start_matches('\u{feff}').trim();
+        if skipping_prolog && (t.is_empty() || (t.starts_with("<?xml") && t.ends_with("?>"))) {
+            continue;
+        }
+        skipping_prolog = false;
+        lines.push(l.trim_end_matches('\r'));
+    }
+    lines.join("\n").trim().to_string()
+}
+
+fn looks_like_two_cards(inside: &str) -> bool {
+    let parts: Vec<&str> = inside
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    parts.len() == 2
+        && !parts.iter().any(|t| t.eq_ignore_ascii_case("X") || *t == "??")
+}
+
+fn raw_text_matches_vychitka_hero_text(raw: &str, hero_nick: &str) -> bool {
+    let want = hero_nick.trim();
+    if want.is_empty() {
+        return false;
+    }
+    let mut dealt_matches = 0usize;
+    let mut dealt_other = false;
+    for line in raw.lines() {
+        let t = line.trim_start_matches('\u{feff}').trim();
+        if let Some(rest) = t.strip_prefix("Dealt to ") {
+            let Some(lb) = rest.rfind('[') else {
+                continue;
+            };
+            let Some(rb_rel) = rest[lb + 1..].find(']') else {
+                continue;
+            };
+            let inside = rest[lb + 1..lb + 1 + rb_rel].trim();
+            if !looks_like_two_cards(inside) {
+                continue;
+            }
+            let who = rest[..lb].trim();
+            if who.eq_ignore_ascii_case(want) {
+                dealt_matches += 1;
+            } else {
+                dealt_other = true;
+            }
+        }
+    }
+    dealt_matches == 1 && !dealt_other
+}
+
+fn parse_plain_ipoker_xml_num(s: &str) -> Option<f64> {
+    let t = s.trim();
+    if t.is_empty() || t.starts_with('.') || t.ends_with('.') {
+        return None;
+    }
+    let mut dots = 0u8;
+    for b in t.bytes() {
+        if b == b'.' {
+            dots += 1;
+            if dots > 1 {
+                return None;
+            }
+        } else if !b.is_ascii_digit() {
+            return None;
+        }
+    }
+    t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn is_plain_ipoker_xml_num(s: &str, positive_required: bool) -> bool {
+    parse_plain_ipoker_xml_num(s).is_some_and(|v| !positive_required || v > 0.0)
+}
+
+fn is_plain_ipoker_xml_num_max2dec(s: &str, positive_required: bool) -> bool {
+    if !is_plain_ipoker_xml_num(s, positive_required) {
+        return false;
+    }
+    let t = s.trim();
+    if let Some((_, frac)) = t.split_once('.') {
+        frac.trim_end_matches('0').len() <= 2
+    } else {
+        true
+    }
+}
+
+fn is_valid_ipoker_xml_card_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    if b.len() < 2 || b.len() > 3 {
+        return false;
+    }
+    if !matches!(b[0].to_ascii_uppercase(), b'S' | b'H' | b'D' | b'C') {
+        return false;
+    }
+    let rank = &b[1..];
+    if rank == b"10" {
+        return true;
+    }
+    rank.len() == 1
+        && matches!(
+            rank[0].to_ascii_uppercase(),
+            b'2'..=b'9' | b'J' | b'Q' | b'K' | b'A'
+        )
+}
+
+fn find_next_xml_element(haystack: &str, from: usize, tag_name: &str) -> Option<usize> {
+    let needle = format!("<{tag_name}");
+    let mut pos = from;
+    while let Some(rel) = haystack[pos..].find(&needle) {
+        let abs = pos + rel;
+        let after = haystack.as_bytes().get(abs + needle.len()).copied();
+        if after.is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+            return Some(abs);
+        }
+        pos = abs + needle.len();
+    }
+    None
+}
+
+fn has_nonzero_rakeamount_attr(haystack: &str) -> bool {
+    let lo = haystack.to_ascii_lowercase();
+    let needle = "rakeamount=\"";
+    let mut pos = 0usize;
+    while let Some(rel) = lo[pos..].find(needle) {
+        let abs = pos + rel;
+        let prev_ok = abs == 0 || lo.as_bytes()[abs - 1].is_ascii_whitespace();
+        if prev_ok {
+            let val_s = abs + needle.len();
+            let Some(end_rel) = haystack[val_s..].find('"') else {
+                return true;
+            };
+            let raw_val = haystack[val_s..val_s + end_rel].trim();
+            if !raw_val.is_empty()
+                && !parse_plain_ipoker_xml_num(raw_val).is_some_and(|v| v == 0.0)
+            {
+                return true;
+            }
+        }
+        pos = abs + needle.len();
+    }
+    false
+}
+
+fn xml_double_quoted_attr<'a>(attrs: &'a str, key: &str) -> Option<&'a str> {
+    let mut pos = 0usize;
+    let needle = format!("{key}=\"");
+    while let Some(rel) = attrs[pos..].find(&needle) {
+        let abs = pos + rel;
+        let prev_ok = abs == 0
+            || attrs.as_bytes()[abs - 1].is_ascii_whitespace();
+        if prev_ok {
+            let val_start = abs + needle.len();
+            let end_rel = attrs[val_start..].find('"')?;
+            return Some(&attrs[val_start..val_start + end_rel]);
+        }
+        pos = abs + 1;
+    }
+    None
+}
+
+fn count_xml_elements(haystack: &str, tag_name: &str) -> usize {
+    let mut cnt = 0usize;
+    let mut pos = 0usize;
+    while let Some(at) = find_next_xml_element(haystack, pos, tag_name) {
+        cnt += 1;
+        pos = at + 1 + tag_name.len();
+    }
+    cnt
+}
+
+fn ipoker_xml_compatible_with_vychitka(
+    stored: &StoredHand,
+    raw: &str,
+    hero_nick: &str,
+    is_cash: bool,
+) -> bool {
+    // Reject native XML whenever canonical hand carries inferred/non-zero rake/fees or cashouts (`R17-P1-24`).
+    if stored.hand.rake_units != 0
+        || stored.hand.splash_units != 0
+        || stored.events.iter().any(|e| ActionKind::from_u8(e.action) == ActionKind::CashOut)
+    {
+        return false;
+    }
+    if !xml_strict_worker_syntax_ok(raw) {
+        return false;
+    }
+    let want = hero_nick.trim();
+    if want.is_empty() || want != hero_nick {
+        return false;
+    }
+    let Some(xml_hero_raw) = extract_xml_tag_text_raw(raw, "nickname").map(unescape_xml_entities) else {
+        return false;
+    };
+    if xml_hero_raw != want {
+        return false;
+    }
+    if let Some(root_gen) = extract_xml_tag_text(raw, "general") {
+        if is_cash {
+            let xml_cur_str = extract_xml_tag_text(root_gen, "currency")
+                .map(str::trim)
+                .unwrap_or("");
+            let worker_cur = match xml_cur_str.to_ascii_uppercase().as_str() {
+                "" | "EUR" => Currency::Eur,
+                "USD" => Currency::Usd,
+                "GBP" => Currency::Gbp,
+                "CNY" => Currency::Cny,
+                "RUB" => Currency::Rub,
+                _ => return false,
+            };
+            if worker_cur != Currency::from_u8(stored.hand.currency) {
+                return false;
+            }
+            if let Some(gt) = extract_xml_tag_text(root_gen, "gametype").map(unescape_xml_entities) {
+                if ipoker_xml_gametype_rejected_by_worker(&gt) {
+                    return false;
+                }
+            }
+        }
+        if let Some(ts_raw) = extract_xml_tag_text(root_gen, "tablesize") {
+            if !ts_raw.trim().is_empty() && !is_plain_ipoker_xml_num_max2dec(ts_raw, true) {
+                return false;
+            }
+        }
+        if let Some(root_rake) = extract_xml_tag_text(root_gen, "rake") {
+            if !root_rake.trim().is_empty()
+                && !parse_plain_ipoker_xml_num(root_rake).is_some_and(|v| v == 0.0)
+            {
+                return false;
+            }
+        }
+    }
+    if has_nonzero_rakeamount_attr(raw) {
+        return false;
+    }
+    if is_cash && (raw.contains("Flop2") || raw.to_ascii_lowercase().contains("runit")) {
+        return false;
+    }
+
+    // Worker matches `<game gamecode="([^"]+)">([\s\S]*?)<\/game>` literally with exact single ASCII space and no extra attrs.
+    let mut gpos = 0usize;
+    let mut game_count = 0usize;
+    while let Some(start) = find_next_xml_element(raw, gpos, "game") {
+        let Some(rest_gc) = raw[start..].strip_prefix("<game gamecode=\"") else {
+            return false;
+        };
+        let Some(code_end) = rest_gc.find('"') else {
+            return false;
+        };
+        if code_end == 0
+            || rest_gc[..code_end].contains('<')
+            || !rest_gc[code_end + 1..].starts_with('>')
+        {
+            return false;
+        }
+        let gbody_start = start + "<game gamecode=\"".len() + code_end + 2;
+        let Some(gend_rel) = raw[gbody_start..].find("</game>") else {
+            return false;
+        };
+        let gbody = &raw[gbody_start..gbody_start + gend_rel];
+        if find_next_xml_element(gbody, 0, "game").is_some() {
+            return false;
+        }
+        let Some(ggen) = extract_xml_tag_text(gbody, "general") else {
+            return false;
+        };
+        let Some(gbb_raw) = extract_xml_tag_text(ggen, "bigblind") else {
+            return false;
+        };
+        if !is_plain_ipoker_xml_num_max2dec(gbb_raw, true) {
+            return false;
+        }
+        let Some(bb_val) = parse_plain_ipoker_xml_num(gbb_raw).filter(|&v| v > 0.0) else {
+            return false;
+        };
+        let Some(gsb_raw) = extract_xml_tag_text(ggen, "smallblind") else {
+            return false;
+        };
+        if !is_plain_ipoker_xml_num_max2dec(gsb_raw, true) {
+            return false;
+        }
+        let Some(sb_val) = parse_plain_ipoker_xml_num(gsb_raw).filter(|&v| v > 0.0) else {
+            return false;
+        };
+        if sb_val > bb_val {
+            return false;
+        }
+        if let Some(rake_raw) = extract_xml_tag_text(ggen, "rake")
+            .or_else(|| extract_xml_tag_text(gbody, "rake"))
+        {
+            if !rake_raw.trim().is_empty()
+                && !parse_plain_ipoker_xml_num(rake_raw).is_some_and(|v| v == 0.0)
+            {
+                return false;
+            }
+        }
+        if let Some(rake_amt_raw) = extract_xml_tag_text(gbody, "rakeamount") {
+            if !rake_amt_raw.trim().is_empty()
+                && !parse_plain_ipoker_xml_num(rake_amt_raw).is_some_and(|v| v == 0.0)
+            {
+                return false;
+            }
+        }
+
+        // Validate every `<player ...>` element inside `<game>` (`/<player ([^>]*?)\/?>/`).
+        let mut player_left: HashMap<String, f64> = HashMap::new();
+        let mut player_win_units: HashMap<u8, i64> = HashMap::new();
+        let mut raw_win_sum_i: i128 = 0;
+        let mut player_count = 0usize;
+        let mut ppos = 0usize;
+        while let Some(pstart) = find_next_xml_element(gbody, ppos, "player") {
+            if gbody.as_bytes().get(pstart + 7) != Some(&b' ')
+                || gbody
+                    .as_bytes()
+                    .get(pstart + 8)
+                    .is_some_and(u8::is_ascii_whitespace)
+            {
+                return false;
+            }
+            let Some(gt_rel) = gbody[pstart..].find('>') else {
+                return false;
+            };
+            let tag_inner = gbody[pstart + 7..pstart + gt_rel].trim_end_matches('/');
+            ppos = pstart + gt_rel + 1;
+            let Some(seat_s) = xml_double_quoted_attr(tag_inner, "seat") else {
+                return false;
+            };
+            let Ok(seat_no) = seat_s.trim().parse::<u8>() else {
+                return false;
+            };
+            if seat_no < 1 {
+                return false;
+            }
+            let Some(name_s) = xml_double_quoted_attr(tag_inner, "name") else {
+                return false;
+            };
+            let pname = unescape_xml_entities(name_s);
+            if pname.is_empty() || pname != pname.trim() || player_left.contains_key(&pname) {
+                return false;
+            }
+            let Some(chips_s) = xml_double_quoted_attr(tag_inner, "chips") else {
+                return false;
+            };
+            if !is_plain_ipoker_xml_num_max2dec(chips_s, false) {
+                return false;
+            }
+            let Some(chips_f64) = parse_plain_ipoker_xml_num(chips_s) else {
+                return false;
+            };
+            let mut win_u: i64 = 0;
+            if let Some(win_s) = xml_double_quoted_attr(tag_inner, "win") {
+                if !win_s.trim().is_empty() {
+                    if !is_plain_ipoker_xml_num_max2dec(win_s, false) {
+                        return false;
+                    }
+                    let Some(wu) = parse_units(win_s.trim()) else {
+                        return false;
+                    };
+                    win_u = wu;
+                    raw_win_sum_i += wu as i128;
+                }
+            }
+            if let Some(ra_s) = xml_double_quoted_attr(tag_inner, "rakeamount") {
+                if !ra_s.trim().is_empty()
+                    && !parse_plain_ipoker_xml_num(ra_s).is_some_and(|v| v == 0.0)
+                {
+                    return false;
+                }
+            }
+            player_left.insert(pname, chips_f64);
+            player_win_units.insert(seat_no, win_u);
+            player_count += 1;
+        }
+        if player_count < 2 || (is_cash && player_count > 6) {
+            return false;
+        }
+        // Reject gross win attributes containing uncalled returns so worker never double-counts (`R17-P1-25`).
+        let mut canon_collect_sum_i: i128 = 0;
+        let mut canon_collect_by_seat: HashMap<u8, i64> = HashMap::new();
+        for ev in &stored.events {
+            if ActionKind::from_u8(ev.action) == ActionKind::Collect && ev.amount > 0 {
+                canon_collect_sum_i += ev.amount as i128;
+                if let Some(p) = stored.players.iter().find(|p| p.seat_idx == ev.actor_seat) {
+                    *canon_collect_by_seat.entry(p.seat_no).or_insert(0) += ev.amount;
+                }
+            }
+        }
+        if raw_win_sum_i != canon_collect_sum_i {
+            return false;
+        }
+        for (sno, wu) in &player_win_units {
+            if canon_collect_by_seat.get(sno).copied().unwrap_or(0) != *wu {
+                return false;
+            }
+        }
+
+        // Validate every `<round no="(\d+)">([\s\S]*?)<\/round>` and nested `<cards ...>` / `<action .../>`.
+        let mut found_hero_pocket_in_round1 = false;
+        let mut cards_in_rounds = 0usize;
+        let mut actions_in_rounds = 0usize;
+        let mut parsed_rounds: Vec<(u32, bool, Vec<(u32, String, u16, f64)>)> = Vec::new();
+        let mut rpos = 0usize;
+        while let Some(rstart) = find_next_xml_element(gbody, rpos, "round") {
+            let Some(rno_rest) = gbody[rstart..].strip_prefix("<round no=\"") else {
+                return false;
+            };
+            let Some(rno_end) = rno_rest.find('"') else {
+                return false;
+            };
+            let rno_val = &rno_rest[..rno_end];
+            let Ok(rno_num) = rno_val.parse::<u32>() else {
+                return false;
+            };
+            if rno_val.is_empty()
+                || !rno_val.bytes().all(|b| b.is_ascii_digit())
+                || !rno_rest[rno_end + 1..].starts_with('>')
+            {
+                return false;
+            }
+            let body_start = rstart + "<round no=\"".len() + rno_end + 2;
+            let Some(end_rel) = gbody[body_start..].find("</round>") else {
+                return false;
+            };
+            let rbody = &gbody[body_start..body_start + end_rel];
+            if find_next_xml_element(rbody, 0, "round").is_some() {
+                return false;
+            }
+            rpos = body_start + end_rel + "</round>".len();
+
+            let mut round_has_board = false;
+            let mut cpos = 0usize;
+            while let Some(cstart) = find_next_xml_element(rbody, cpos, "cards") {
+                cards_in_rounds += 1;
+                if rbody.as_bytes().get(cstart + 6) != Some(&b' ')
+                    || rbody
+                        .as_bytes()
+                        .get(cstart + 7)
+                        .is_some_and(u8::is_ascii_whitespace)
+                {
+                    return false;
+                }
+                let Some(cgt) = rbody[cstart..].find('>') else {
+                    return false;
+                };
+                let cattrs = &rbody[cstart + 6..cstart + cgt];
+                let cbody_start = cstart + cgt + 1;
+                let Some(cend) = rbody[cbody_start..].find("</cards>") else {
+                    return false;
+                };
+                let cbody = rbody[cbody_start..cbody_start + cend].trim();
+                if cbody.contains('<') {
+                    return false;
+                }
+                cpos = cbody_start + cend + "</cards>".len();
+                let Some(ctype) = xml_double_quoted_attr(cattrs, "type") else {
+                    return false;
+                };
+                let ctoks: Vec<&str> = cbody.split_whitespace().collect();
+                match ctype {
+                    "Pocket" => {
+                        let Some(cplayer) = xml_double_quoted_attr(cattrs, "player") else {
+                            return false;
+                        };
+                        let cp_unesc = unescape_xml_entities(cplayer);
+                        if cp_unesc.is_empty() || cp_unesc != cp_unesc.trim() {
+                            return false;
+                        }
+                        let all_x = !ctoks.is_empty() && ctoks.iter().all(|&t| t == "X");
+                        if rno_val != "1" {
+                            // Revealed pockets outside round 1 are dropped by `ipoker-xml.mjs` (`R17-P1-23`).
+                            if !ctoks.is_empty() && !all_x {
+                                return false;
+                            }
+                        } else if cp_unesc == want {
+                            if ctoks.len() != 2
+                                || cbody.contains('X')
+                                || !ctoks.iter().all(|t| is_valid_ipoker_xml_card_token(t))
+                            {
+                                return false;
+                            }
+                            found_hero_pocket_in_round1 = true;
+                        } else if !ctoks.is_empty()
+                            && !all_x
+                            && !ctoks.iter().all(|t| is_valid_ipoker_xml_card_token(t))
+                        {
+                            return false;
+                        }
+                    }
+                    "Flop" => {
+                        if ctoks.len() != 3
+                            || !ctoks.iter().all(|t| is_valid_ipoker_xml_card_token(t))
+                        {
+                            return false;
+                        }
+                        round_has_board = true;
+                    }
+                    "Turn" | "River" => {
+                        if ctoks.len() != 1 || !is_valid_ipoker_xml_card_token(ctoks[0]) {
+                            return false;
+                        }
+                        round_has_board = true;
+                    }
+                    _ => return false,
+                }
+            }
+
+            let mut round_actions = Vec::new();
+            let mut apos = 0usize;
+            while let Some(astart) = find_next_xml_element(rbody, apos, "action") {
+                actions_in_rounds += 1;
+                if rbody.as_bytes().get(astart + 7) != Some(&b' ')
+                    || rbody
+                        .as_bytes()
+                        .get(astart + 8)
+                        .is_some_and(u8::is_ascii_whitespace)
+                {
+                    return false;
+                }
+                let Some(agt) = rbody[astart..].find('>') else {
+                    return false;
+                };
+                let ainner = &rbody[astart + 7..astart + agt];
+                if !ainner.ends_with('/') {
+                    return false;
+                }
+                let aattrs = &ainner[..ainner.len() - 1];
+                apos = astart + agt + 1;
+                let Some(no_s) = xml_double_quoted_attr(aattrs, "no") else {
+                    return false;
+                };
+                let Ok(no_val) = no_s.parse::<u32>() else {
+                    return false;
+                };
+                if no_s.is_empty() || !no_s.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                let Some(aplayer_raw) = xml_double_quoted_attr(aattrs, "player") else {
+                    return false;
+                };
+                let aplayer = unescape_xml_entities(aplayer_raw);
+                if aplayer.is_empty() || aplayer != aplayer.trim() || !player_left.contains_key(&aplayer) {
+                    return false;
+                }
+                let Some(tp_s) = xml_double_quoted_attr(aattrs, "type") else {
+                    return false;
+                };
+                let Ok(tp_val) = tp_s.trim().parse::<u16>() else {
+                    return false;
+                };
+                if is_cash && matches!(tp_val, 6 | 15) {
+                    return false;
+                }
+                if !matches!(tp_val, 0 | 1 | 2 | 3 | 4 | 5 | 7 | 15 | 23) {
+                    return false;
+                }
+                let Some(sum_s) = xml_double_quoted_attr(aattrs, "sum") else {
+                    return false;
+                };
+                if !is_plain_ipoker_xml_num_max2dec(sum_s, false) {
+                    return false;
+                }
+                let Some(sum_v) = parse_plain_ipoker_xml_num(sum_s) else {
+                    return false;
+                };
+                round_actions.push((no_val, aplayer, tp_val, sum_v));
+            }
+            parsed_rounds.push((rno_num, round_has_board, round_actions));
+        }
+        if cards_in_rounds != count_xml_elements(gbody, "cards")
+            || actions_in_rounds != count_xml_elements(gbody, "action")
+            || !found_hero_pocket_in_round1
+        {
+            return false;
+        }
+        // Replicate `ipoker-xml.mjs` `type=23` and `type=7` state machine (`R17-P1-26`).
+        parsed_rounds.sort_by_key(|r| r.0);
+        let mut street: HashMap<String, f64> = HashMap::new();
+        let mut max_bet: f64 = 0.0;
+        for (_, has_board, mut acts) in parsed_rounds {
+            if has_board {
+                street.clear();
+                max_bet = 0.0;
+            }
+            acts.sort_by_key(|a| a.0);
+            for (_, who, tp, v) in acts {
+                match tp {
+                    15 => {
+                        if let Some(l) = player_left.get_mut(&who) {
+                            *l -= v;
+                        }
+                    }
+                    1 | 2 | 3 => {
+                        if let Some(l) = player_left.get_mut(&who) {
+                            *l -= v;
+                        }
+                        let st = street.entry(who).or_insert(0.0);
+                        *st += v;
+                        if *st > max_bet {
+                            max_bet = *st;
+                        }
+                    }
+                    5 | 23 | 7 => {
+                        let before = *street.get(&who).unwrap_or(&0.0);
+                        let cur_left = *player_left.get(&who).unwrap_or(&0.0);
+                        let add = if tp == 23 {
+                            (v - before).max(0.0)
+                        } else if tp == 7 {
+                            cur_left.max(0.0)
+                        } else {
+                            v
+                        };
+                        let to = before + add;
+                        if tp == 23
+                            && (to <= max_bet + 1e-9 || (max_bet <= 1e-9 && before > 1e-9))
+                        {
+                            return false;
+                        }
+                        if tp == 7 && (v <= 0.0 || (v - cur_left).abs() > 1e-6) {
+                            return false;
+                        }
+                        if let Some(l) = player_left.get_mut(&who) {
+                            *l -= add;
+                        }
+                        street.insert(who, to);
+                        if to > max_bet + 1e-9 {
+                            max_bet = to;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        game_count += 1;
+        gpos = gbody_start + gend_rel + "</game>".len();
+    }
+    game_count == 1
+}
+
+fn header_starts_with_ps_datetime(s: &str) -> bool {
+    let b = s.as_bytes();
+    let is_d = |i: usize| b.get(i).is_some_and(u8::is_ascii_digit);
+    if b.len() < 18
+        || !(is_d(0) && is_d(1) && is_d(2) && is_d(3))
+        || b[4] != b'/'
+        || !(is_d(5) && is_d(6))
+        || b[7] != b'/'
+        || !(is_d(8) && is_d(9))
+        || !b[10].is_ascii_whitespace()
+    {
+        return false;
+    }
+    let mut idx = 11;
+    while idx < b.len() && b[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    let mut h_digits = 0usize;
+    while idx < b.len() && b[idx].is_ascii_digit() {
+        h_digits += 1;
+        idx += 1;
+    }
+    if !(1..=2).contains(&h_digits) || b.get(idx) != Some(&b':') {
+        return false;
+    }
+    idx += 1;
+    is_d(idx) && is_d(idx + 1) && b.get(idx + 2) == Some(&b':') && is_d(idx + 3) && is_d(idx + 4)
+}
+
+fn header_has_ascii_word_ci(haystack: &str, word: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    if word.is_empty() || hb.len() < word.len() {
+        return false;
+    }
+    let is_w = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for i in 0..=(hb.len() - word.len()) {
+        if hb[i..i + word.len()].eq_ignore_ascii_case(word)
+            && (i == 0 || !is_w(hb[i - 1]))
+            && (i + word.len() == hb.len() || !is_w(hb[i + word.len()]))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn cash_header_has_non_nlh(l0: &str) -> bool {
+    let lo = l0.to_ascii_lowercase();
+    if [
+        b"omaha".as_slice(),
+        b"plo",
+        b"plo4",
+        b"plo5",
+        b"plo6",
+        b"shortdeck",
+        b"stud",
+        b"razz",
+        b"badugi",
+        b"courchevel",
+        b"aof",
+    ]
+    .iter()
+    .any(|kw| header_has_ascii_word_ci(&lo, kw))
+    {
+        return true;
+    }
+    if lo.contains("6+") || lo.contains("short deck") || lo.contains("fixed limit") || lo.contains("all-in or fold") {
+        return true;
+    }
+    false
+}
+
+fn parse_valid_cash_blinds_no_ante(blinds: &str) -> bool {
+    let lo = blinds.to_ascii_lowercase();
+    if lo.contains("ante") || blinds.contains(',') {
+        return false;
+    }
+    let parts: Vec<&str> = blinds.split('/').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    let parse_clean_num = |s: &str| -> Option<f64> {
+        let cleaned: String = s.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+        parse_plain_ipoker_xml_num(&cleaned).filter(|&v| v > 0.0)
+    };
+    let (Some(sb), Some(bb)) = (parse_clean_num(parts[0]), parse_clean_num(parts[1])) else {
+        return false;
+    };
+    bb >= sb
+}
+
+fn parse_ps_cash_head_id_for_prefix<'a>(l0: &'a str, prefix: &str) -> Option<&'a str> {
+    if header_has_ascii_word_ci(l0, b"ante")
+        || l0.to_ascii_lowercase().contains("tournament #")
+        || cash_header_has_non_nlh(l0)
+    {
+        return None;
+    }
+    let after_pfx = l0
+        .get(..prefix.len())
+        .filter(|h| h.eq_ignore_ascii_case(prefix))
+        .map(|_| &l0[prefix.len()..])?;
+    let (id_part, after_colon) = after_pfx.split_once(':')?;
+    if id_part.is_empty()
+        || !id_part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    if !after_colon.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let after_colon_ws = after_colon.trim_start();
+    const GAME_NAME: &str = "Hold'em No Limit";
+    let after_game = after_colon_ws
+        .get(..GAME_NAME.len())
+        .filter(|h| h.eq_ignore_ascii_case(GAME_NAME))
+        .map(|_| &after_colon_ws[GAME_NAME.len()..])?;
+    if !after_game.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let after_game_ws = after_game.trim_start();
+    let inside = after_game_ws.strip_prefix('(')?;
+    let close = inside.find(')')?;
+    if !parse_valid_cash_blinds_no_ante(&inside[..close]) {
+        return None;
+    }
+    let after_parens = inside[close + 1..].trim_start();
+    let after_dash = after_parens.strip_prefix('-')?;
+    if !header_starts_with_ps_datetime(after_dash.trim_start()) {
+        return None;
+    }
+    Some(id_part)
+}
+
+fn parse_vychitka_cash_table_name(l1: &str) -> Option<&str> {
+    const TABLE_OPEN: &str = "table '";
+    let after_open = l1
+        .get(..TABLE_OPEN.len())
+        .filter(|h| h.eq_ignore_ascii_case(TABLE_OPEN))
+        .map(|_| &l1[TABLE_OPEN.len()..])?;
+    let close_quote = after_open.find('\'')?;
+    let tname = &after_open[..close_quote];
+    let rest = &after_open[close_quote + 1..];
+    let rest_lo = rest.to_ascii_lowercase();
+    let mut spos = 0usize;
+    let mut found_seat = false;
+    while let Some(rel) = rest_lo[spos..].find("seat #") {
+        let abs = spos + rel + "seat #".len();
+        let after_hash = &rest_lo[abs..];
+        let digits = after_hash.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && after_hash[digits..].starts_with(" is the button") {
+            found_seat = true;
+            break;
+        }
+        spos = abs;
+    }
+    found_seat.then_some(tname)
+}
+
+fn is_winamax_dash_hand_id(id_raw: &str) -> bool {
+    let b = id_raw.as_bytes();
+    let stripped = if b.len() >= 3 && b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase() && b[2].is_ascii_digit() {
+        &id_raw[2..]
+    } else {
+        id_raw
+    };
+    let mut parts = stripped.split('-');
+    let (Some(p0), Some(p1), Some(p2), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    p0.len() >= 10
+        && p0.bytes().all(|c| c.is_ascii_digit())
+        && !p1.is_empty()
+        && p1.bytes().all(|c| c.is_ascii_digit())
+        && !p2.is_empty()
+        && p2.bytes().all(|c| c.is_ascii_digit())
+}
+
+fn line_has_claw_seat_prefix(line: &str) -> bool {
+    let Some(after_s) = line.strip_prefix("Seat ") else {
+        return false;
+    };
+    let dlen = after_s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    dlen > 0 && after_s[dlen..].starts_with(": CLAW_")
+}
+
+fn vychitka_worker_detected_ps_cash_room(
+    id_part: &str,
+    table_name: &str,
+    clean_raw: &str,
+) -> Option<Room> {
+    let mut detected = if is_winamax_dash_hand_id(id_part) {
+        Some(Room::Winamax)
+    } else if table_name.starts_with("CHC_") || table_name.starts_with("BON ") {
+        Some(Room::Chico)
+    } else if table_name.starts_with("IP_") {
+        Some(Room::IPoker)
+    } else if table_name.starts_with("WPN_") {
+        Some(Room::Wpn)
+    } else if table_name.starts_with("CGG_") {
+        Some(Room::ClubGG)
+    } else if table_name.starts_with("CPR_") {
+        Some(Room::CoinPoker)
+    } else if table_name.starts_with("PBRS_") {
+        None
+    } else {
+        Some(Room::PokerStars)
+    };
+    if clean_raw.lines().any(line_has_claw_seat_prefix) {
+        detected = Some(Room::ClawPoker);
+    }
+    detected
+}
+
+fn coinpoker_nlh_head_ok(l0: &str) -> bool {
+    if header_has_ascii_word_ci(l0, b"ante")
+        || l0.to_ascii_lowercase().contains("tournament #")
+        || cash_header_has_non_nlh(l0)
+    {
+        return false;
+    }
+    let Some(after_hash) = l0.strip_prefix("CoinPoker Hand #") else {
+        return false;
+    };
+    let Some((id_part, after_colon)) = after_hash.split_once(':') else {
+        return false;
+    };
+    if id_part.is_empty() || !id_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    if !after_colon.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+        return false;
+    }
+    let after_nlh = after_colon.trim_start();
+    let Some(rest) = after_nlh
+        .strip_prefix("NLH")
+        .or_else(|| after_nlh.strip_prefix("nlh"))
+    else {
+        return false;
+    };
+    if !rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+        return false;
+    }
+    let rest = rest.trim_start();
+    let Some(inside) = rest.strip_prefix('(') else {
+        return false;
+    };
+    let Some(close) = inside.find(')') else {
+        return false;
+    };
+    if !parse_valid_cash_blinds_no_ante(&inside[..close]) {
+        return false;
+    }
+    let after_parens = &inside[close + 1..];
+    if !after_parens.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+        return false;
+    }
+    header_starts_with_ps_datetime(after_parens.trim_start())
+}
+
+fn first_two_nonempty_lines_preserve_indent(raw: &str) -> (&str, &str) {
+    let mut it = raw
+        .lines()
+        .enumerate()
+        .map(|(idx, l)| {
+            let s = if idx == 0 {
+                l.trim_start_matches('\u{feff}')
+            } else {
+                l
+            };
+            s.trim_end()
+        })
+        .filter(|l| !l.is_empty());
+    let l0 = it.next().unwrap_or("");
+    let l1 = it.next().unwrap_or("");
+    (l0, l1)
+}
+
+fn token_has_european_decimal_comma(tok: &str) -> bool {
+    let stripped: String = tok
+        .chars()
+        .skip_while(|c| !c.is_ascii_digit() && *c != ',' && *c != '.')
+        .collect();
+    let trimmed = stripped.trim_end_matches(|c: char| !c.is_ascii_digit() && c != ',' && c != '.');
+    if trimmed.contains('.') || !trimmed.contains(',') {
+        return false;
+    }
+    if let Some((pre, frac)) = trimmed.rsplit_once(',') {
+        !pre.is_empty()
+            && pre.bytes().all(|b| b.is_ascii_digit() || b == b',')
+            && !frac.is_empty()
+            && frac.len() <= 2
+            && frac.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+fn monetary_slice_has_comma_or_spaced_thousands(s: &str) -> bool {
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    for (idx, &tok) in toks.iter().enumerate() {
+        if token_has_european_decimal_comma(tok) {
+            return true;
+        }
+        if idx + 1 < toks.len() {
+            let t0 = tok.trim_end_matches(|c: char| matches!(c, ',' | ';'));
+            let t1 = toks[idx + 1];
+            let ends_digit = t0.bytes().next_back().is_some_and(|b| b.is_ascii_digit());
+            let starts_digit = t1.bytes().next().is_some_and(|b| b.is_ascii_digit());
+            if ends_digit && starts_digit {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_strict_ps_card_pair(inside: &str) -> bool {
+    let b = inside.as_bytes();
+    let is_rank = |c: u8| matches!(c, b'2'..=b'9' | b'T' | b'J' | b'Q' | b'K' | b'A');
+    let is_suit = |c: u8| matches!(c, b'c' | b'd' | b'h' | b's');
+    b.len() == 5
+        && is_rank(b[0])
+        && is_suit(b[1])
+        && b[2] == b' '
+        && is_rank(b[3])
+        && is_suit(b[4])
+}
+
+fn raw_ps_cash_body_compatible_with_vychitka(
+    clean_raw: &str,
+    room: Room,
+    hero_nick: &str,
+) -> bool {
+    let want = hero_nick.trim();
+    if want.is_empty() {
+        return false;
+    }
+    let mut dealt_matches = 0usize;
+    let mut saw_other_dealt = false;
+    for (idx, line) in clean_raw.lines().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(char::is_whitespace) {
+            return false;
+        }
+        if idx >= 2 && room != Room::ClawPoker && line_has_claw_seat_prefix(line) {
+            return false;
+        }
+        if let Some(rest) = line.strip_prefix("Dealt to ") {
+            let Some(lb) = rest.rfind(" [") else {
+                continue;
+            };
+            let Some(rb_rel) = rest[lb + 2..].find(']') else {
+                continue;
+            };
+            let inside = &rest[lb + 2..lb + 2 + rb_rel];
+            if !is_strict_ps_card_pair(inside) || !rest[lb + 2 + rb_rel + 1..].trim().is_empty() {
+                if looks_like_two_cards(inside.trim()) {
+                    return false;
+                }
+                continue;
+            }
+            if &rest[..lb] == want {
+                dealt_matches += 1;
+            } else {
+                saw_other_dealt = true;
+            }
+            continue;
+        }
+        if idx >= 2 && line.starts_with("Seat ") {
+            if let Some(in_chips) = line.rfind(" in chips") {
+                if let Some(lp) = line[..in_chips].rfind(" (") {
+                    let raw_stack = line[lp + 2..in_chips].trim();
+                    if raw_stack.is_empty()
+                        || raw_stack.chars().any(char::is_whitespace)
+                        || token_has_european_decimal_comma(raw_stack)
+                    {
+                        return false;
+                    }
+                    let tail = &line[in_chips..];
+                    if tail.contains("bounty") && monetary_slice_has_comma_or_spaced_thousands(tail) {
+                        return false;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(after_unc) = line.strip_prefix("Uncalled bet (") {
+            let amt_s = after_unc.split(')').next().unwrap_or("");
+            if amt_s.chars().any(char::is_whitespace) || token_has_european_decimal_comma(amt_s) {
+                return false;
+            }
+            continue;
+        }
+        if line.starts_with("Total pot") || line.starts_with("Main pot") {
+            if monetary_slice_has_comma_or_spaced_thousands(line) {
+                return false;
+            }
+            continue;
+        }
+        if let Some((_, post_col)) = line.split_once(" collected ") {
+            let amt_part = post_col.split(" from").next().unwrap_or(post_col);
+            if monetary_slice_has_comma_or_spaced_thousands(amt_part) {
+                return false;
+            }
+            continue;
+        }
+        for (col_pos, _) in line.match_indices(": ") {
+            let act_tail = &line[col_pos + 2..];
+            let is_money_act = [
+                "posts small blind ",
+                "posts big blind ",
+                "posts the small blind ",
+                "posts the big blind ",
+                "calls ",
+                "bets ",
+                "raises ",
+                "RETURN ",
+                "ALLIN ",
+            ]
+            .iter()
+            .any(|kw| act_tail.starts_with(kw));
+            if is_money_act && monetary_slice_has_comma_or_spaced_thousands(act_tail) {
+                return false;
+            }
+        }
+    }
+    dealt_matches == 1 && !saw_other_dealt
+}
+
+fn has_two_slash_parts_no_ante(blinds: &str) -> bool {
+    let lower = blinds.to_ascii_lowercase();
+    if lower.contains("ante") {
+        return false;
+    }
+    let mut parts = blinds.split('/').map(str::trim).filter(|p| !p.is_empty());
+    parts.next().is_some() && parts.next().is_some() && parts.next().is_none()
+}
+
+fn parens_inner(s: &str) -> Option<&str> {
+    let l = s.find('(')?;
+    let r = s[l + 1..].find(')')?;
+    Some(&s[l + 1..l + 1 + r])
+}
+
+fn starts_with_h2n_head_line(l0: &str) -> bool {
+    const H2N_PREFIXES: &[&str] = &[
+        "Chico Hand #",
+        "IPoker Hand #",
+        "Winning Poker Network Hand #",
+        "ClubGG Hand #",
+        "GG Network Hand #",
+    ];
+    let Some(pref) = H2N_PREFIXES.iter().find(|p| l0.starts_with(*p)) else {
+        return false;
+    };
+    let after_num = &l0[pref.len()..];
+    let Some((id_tok, rest)) = after_num.split_once(':') else {
+        return false;
+    };
+    !id_tok.is_empty()
+        && id_tok.bytes().all(|b| b.is_ascii_digit())
+        && rest.trim_start().starts_with("Tournament #")
+        && rest.contains(" - Level")
+}
+
+fn normalize_888_banner_if_needed(raw: &str) -> String {
+    let mut out = Vec::new();
+    let mut patched = false;
+    for line in raw.lines() {
+        let clean = line.trim_start_matches('\u{feff}').trim_end_matches('\r');
+        if !patched {
+            if let Some(rest) = clean.strip_prefix("***** Hand History for Game ") {
+                patched = true;
+                out.push(format!("***** 888poker Hand History for Game {rest}"));
+                continue;
+            }
+        }
+        out.push(clean.to_string());
+    }
+    out.join("\n").trim().to_string()
+}
+
+fn normalize_wpn_tabs_for_vychitka(raw: &str) -> String {
+    raw.lines()
+        .map(|l| l.trim_end_matches('\r').replace('\t', " "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn try_format_native_raw_for_vychitka(
+    stored: &StoredHand,
+    hero_nick: &str,
+    disc: BulochkaDiscipline,
+) -> Option<(VychitkaUploadBucket, String)> {
+    let raw_trimmed = stored.raw_text.trim_start_matches('\u{feff}').trim();
+    if raw_trimmed.is_empty() {
+        return None;
+    }
+    let is_cash = disc.is_cash();
+    let room = Room::from_u8(stored.hand.room_id);
+
+    // 1. iPoker XML (`<root>` or `<session ...>`)
+    if raw_trimmed.starts_with('<') {
+        if room != Room::IPoker {
+            return None;
+        }
+        let xml_clean = strip_leading_xml_prolog(raw_trimmed);
+        let is_root = xml_clean.starts_with("<root>");
+        let is_sess = xml_clean.starts_with("<session ") || xml_clean.starts_with("<session>");
+        if (!is_root && !is_sess) || !xml_clean.contains("<general>") {
+            return None;
+        }
+        let raw_tour = extract_xml_tag_text(&xml_clean, "tournamentcode").unwrap_or("");
+        let raw_name = extract_xml_tag_text(&xml_clean, "tournamentname").unwrap_or("");
+        let raw_buy = extract_xml_tag_text(&xml_clean, "buyin").unwrap_or("");
+        let xml_looks_cash = (raw_tour.is_empty() || raw_tour == "0")
+            && raw_name.is_empty()
+            && raw_buy.is_empty();
+        if is_cash != xml_looks_cash {
+            return None;
+        }
+        if !ipoker_xml_compatible_with_vychitka(stored, &xml_clean, hero_nick, is_cash) {
+            return None;
+        }
+        let bucket = if is_root {
+            VychitkaUploadBucket::RawIpokerXmlRoot
+        } else {
+            VychitkaUploadBucket::RawIpokerXmlSession
+        };
+        return Some((bucket, xml_clean));
+    }
+
+    if !raw_text_matches_vychitka_hero_text(raw_trimmed, hero_nick) {
+        return None;
+    }
+    let clean_raw = stored
+        .raw_text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_matches('\n')
+        .to_string();
+    let (l0, l1) = first_two_nonempty_lines_preserve_indent(&clean_raw);
+
+    // 2. H2N3 export header (`GG Network Hand #`, `IPoker Hand #`, `Winning Poker Network Hand #`, `Chico Hand #`, `ClubGG Hand #`)
+    if !is_cash && starts_with_h2n_head_line(l0) && clean_raw.contains("*** SUMMARY ***") {
+        return Some((VychitkaUploadBucket::RawH2n, clean_raw));
+    }
+
+    // 3. ClawPoker (`ClawPoker Hand #...`)
+    if l0.starts_with("ClawPoker Hand #") && clean_raw.contains("*** SUMMARY ***") {
+        let ok = if is_cash {
+            parse_ps_cash_head_id_for_prefix(l0, "ClawPoker Hand #").is_some()
+                && parse_vychitka_cash_table_name(l1).is_some()
+                && raw_ps_cash_body_compatible_with_vychitka(&clean_raw, room, hero_nick)
+        } else {
+            l0.contains("Tournament #") && l0.contains("Hold'em No Limit")
+        };
+        if ok {
+            return Some((VychitkaUploadBucket::RawClawPoker, clean_raw));
+        }
+    }
+
+    // 4. PokerStars syntax & tracker exports (`PokerStars [Zoom ]Hand #...`, `TABLE_ROOM` prefixes)
+    let ps_pfx_opt = if l0.starts_with("PokerStars Hand #") {
+        Some("PokerStars Hand #")
+    } else if l0.starts_with("PokerStars Zoom Hand #") {
+        Some("PokerStars Zoom Hand #")
+    } else {
+        None
+    };
+    if let Some(ps_pfx) = ps_pfx_opt.filter(|_| clean_raw.contains("*** SUMMARY ***")) {
+        if is_cash {
+            if let Some(id_part) = parse_ps_cash_head_id_for_prefix(l0, ps_pfx) {
+                if let Some(tname) = parse_vychitka_cash_table_name(l1) {
+                    if vychitka_worker_detected_ps_cash_room(id_part, tname, &clean_raw) == Some(room)
+                        && raw_ps_cash_body_compatible_with_vychitka(&clean_raw, room, hero_nick)
+                    {
+                        return Some((VychitkaUploadBucket::RawPokerStars, clean_raw));
+                    }
+                }
+            }
+        } else if l0.contains("Tournament #")
+            && l0.contains("Hold'em No Limit")
+            && !matches!(room, Room::GGPoker | Room::Winamax | Room::Poker888 | Room::PartyPoker)
+        {
+            return Some((VychitkaUploadBucket::RawPokerStars, clean_raw));
+        }
+    }
+
+    match room {
+        Room::Winamax if clean_raw.contains("*** SUMMARY ***") => {
+            if is_cash {
+                if l0.starts_with("Winamax Poker - CashGame - HandId: #")
+                    && l0.contains("Holdem no limit (")
+                    && parens_inner(l0).is_some_and(has_two_slash_parts_no_ante)
+                    && (l1.starts_with("Table '") || l1.starts_with("Table: '"))
+                    && l1.contains(" is the button")
+                {
+                    return Some((VychitkaUploadBucket::RawWinamax, clean_raw));
+                }
+            } else if l0.starts_with("Winamax Poker - Tournament")
+                && l0.contains(" buyIn: ")
+                && l0.contains(" level: ")
+                && l0.contains("HandId: #")
+                && l0.contains("Holdem no limit (")
+                && (l1.starts_with("Table '") || l1.starts_with("Table: '"))
+                && l1.contains(" is the button")
+            {
+                return Some((VychitkaUploadBucket::RawWinamax, clean_raw));
+            }
+            None
+        }
+        Room::GGPoker if clean_raw.contains("*** SUMMARY ***") => {
+            if is_cash {
+                if parse_ps_cash_head_id_for_prefix(l0, "Poker Hand #").is_some()
+                    && parse_vychitka_cash_table_name(l1).is_some()
+                    && raw_ps_cash_body_compatible_with_vychitka(&clean_raw, room, hero_nick)
+                {
+                    return Some((VychitkaUploadBucket::RawGgPoker, clean_raw));
+                }
+            } else if let Some(after_hash) = l0.strip_prefix("Poker Hand #") {
+                let mut b = after_hash.bytes();
+                let two_alpha_digit = b.next().is_some_and(|c| c.is_ascii_uppercase())
+                    && b.next().is_some_and(|c| c.is_ascii_uppercase())
+                    && b.next().is_some_and(|c| c.is_ascii_digit());
+                if two_alpha_digit && l0.contains("Tournament #") && l0.contains("Hold'em No Limit")
+                {
+                    return Some((VychitkaUploadBucket::RawGgPoker, clean_raw));
+                }
+            }
+            None
+        }
+        Room::Wpn if clean_raw.contains("*** SUMMARY ***") => {
+            let norm = normalize_wpn_tabs_for_vychitka(&clean_raw);
+            let (wl0, wl1) = first_two_nonempty_lines_preserve_indent(&norm);
+            if !wl0.starts_with("Game Hand #") {
+                return None;
+            }
+            if is_cash {
+                if (wl0.contains(" - Holdem(No Limit) - ") || wl0.contains(" - Holdem (No Limit) - "))
+                    && !wl0.contains("Tournament #")
+                    && wl1.starts_with("Table '")
+                    && wl1.contains(" is the button")
+                {
+                    return Some((VychitkaUploadBucket::RawWpn, norm));
+                }
+            } else if wl0.contains(" - Tournament #")
+                && (wl0.contains("Holdem(No Limit) - Level ")
+                    || wl0.contains("Holdem (No Limit) - Level "))
+            {
+                return Some((VychitkaUploadBucket::RawWpn, norm));
+            }
+            None
+        }
+        Room::Poker888
+            if (l0.starts_with("#Game No")
+                || l0.starts_with("***** 888poker Hand History for Game ")
+                || l0.starts_with("***** Hand History for Game "))
+                && clean_raw.contains("Blinds No Limit Holdem - ***")
+                && clean_raw.contains("** Dealing down cards **")
+                && clean_raw.contains("** Summary **") =>
+        {
+            if is_cash {
+                if !clean_raw.contains("Tournament #")
+                    && clean_raw.lines().any(|l| {
+                        let t = l.trim();
+                        t.starts_with("Table ") && t.to_ascii_lowercase().contains(" max")
+                    })
+                {
+                    return Some((VychitkaUploadBucket::Raw888, clean_raw));
+                }
+            } else {
+                // `convert-888.mjs` expects numeric stacks without currency symbols in `Seat N: nick ( stack )`
+                // and `***** 888poker Hand History for Game` (or `#Game No`).
+                let has_tour = clean_raw.lines().any(|l| {
+                    let t = l.trim();
+                    t.starts_with("Tournament #") && t.contains(" - Table #") && t.contains(" Max")
+                });
+                let seats_numeric = clean_raw
+                    .lines()
+                    .filter(|l| l.trim_start().starts_with("Seat ") && l.contains('('))
+                    .all(|l| {
+                        let Some(in_p) = parens_inner(l) else {
+                            return false;
+                        };
+                        let t = in_p.trim();
+                        !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit() || b == b',' || b == b'.')
+                    });
+                if has_tour && seats_numeric {
+                    return Some((
+                        VychitkaUploadBucket::Raw888,
+                        normalize_888_banner_if_needed(&clean_raw),
+                    ));
+                }
+            }
+            None
+        }
+        Room::CoinPoker if clean_raw.contains("*** SUMMARY ***") => {
+            if is_cash {
+                let ps_like_ok =
+                    parse_ps_cash_head_id_for_prefix(l0, "CoinPoker Hand #").is_some()
+                        && parse_vychitka_cash_table_name(l1).is_some();
+                let cp_nlh_ok =
+                    coinpoker_nlh_head_ok(l0) && parse_vychitka_cash_table_name(l1).is_some();
+                if (ps_like_ok || cp_nlh_ok)
+                    && raw_ps_cash_body_compatible_with_vychitka(&clean_raw, room, hero_nick)
+                {
+                    return Some((VychitkaUploadBucket::RawCoinPoker, clean_raw));
+                }
+            } else if l0.starts_with("CoinPoker Hand #")
+                && l0.contains(": Tournament #")
+                && l0.contains("Hold'em No Limit")
+            {
+                return Some((VychitkaUploadBucket::RawCoinPoker, clean_raw));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn vychitka_h2n_mtt_room_prefix(room: Room) -> Option<&'static str> {
+    match room {
+        Room::GGPoker => Some("GG Network"),
+        Room::Winamax => Some("Winamax"),
+        Room::Poker888 => Some("888poker"),
+        Room::IPoker => Some("IPoker"),
+        Room::Wpn => Some("Winning Poker Network"),
+        Room::CoinPoker => Some("CoinPoker"),
+        Room::Chico => Some("Chico"),
+        Room::ClubGG => Some("ClubGG"),
+        Room::ClawPoker => Some("ClawPoker"),
+        Room::PartyPoker => Some("PartyPoker"),
+        Room::WptGlobal => Some("WPT Global"),
+        Room::Suprema => Some("Suprema"),
+        Room::PPPoker => Some("PPPoker"),
+        Room::Pokerdom => Some("Pokerdom"),
+        Room::XPoker => Some("XPoker"),
+        Room::VBet => Some("VBet"),
+        Room::PokerStars | Room::Unknown => None,
+    }
+}
+
+fn vychitka_cash_room_header_prefix(room: Room) -> Option<&'static str> {
+    match room {
+        Room::GGPoker => Some("Poker "),
+        Room::Winamax => Some("Winamax "),
+        Room::Poker888 => Some("888poker "),
+        Room::IPoker => Some("IPoker "),
+        Room::Wpn => Some("Winning Poker Network "),
+        Room::CoinPoker => Some("CoinPoker "),
+        Room::Chico => Some("Chico "),
+        Room::ClubGG => Some("ClubGG "),
+        Room::ClawPoker => Some("ClawPoker "),
+        Room::PartyPoker => Some("PartyPoker "),
+        Room::WptGlobal => Some("WPT Global "),
+        Room::Suprema => Some("Suprema "),
+        Room::PPPoker => Some("PPPoker "),
+        Room::Pokerdom => Some("Pokerdom "),
+        Room::XPoker => Some("XPoker "),
+        Room::VBet => Some("VBet "),
+        Room::PokerStars | Room::Unknown => None,
+    }
+}
+
+fn vychitka_table_room_prefix(room: Room) -> Option<&'static str> {
+    match room {
+        Room::CoinPoker => Some("CPR_"),
+        Room::Chico => Some("CHC_"),
+        Room::IPoker => Some("IP_"),
+        Room::Wpn => Some("WPN_"),
+        Room::ClubGG => Some("CGG_"),
+        _ => None,
+    }
+}
+
+fn apply_table_room_prefix(ps: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(ps.len() + prefix.len());
+    let mut replaced = false;
+    for (idx, line) in ps.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if !replaced && line.starts_with("Table '") && !line.starts_with(&format!("Table '{prefix}"))
+        {
+            replaced = true;
+            out.push_str("Table '");
+            out.push_str(prefix);
+            out.push_str(&line["Table '".len()..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    if ps.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn format_hand_for_vychitka_upload(
+    db: &Database,
+    stored: &StoredHand,
+    hero_player_id: u64,
+) -> Option<(VychitkaUploadBucket, u8, u64, String, String)> {
+    let disc = classify_bulochka_stored(stored)?;
+    let (ps_id, hero_nick, fallback_ps) =
+        format_hand_as_ps_tournament_utc(db, stored, hero_player_id)?;
+    let h = &stored.hand;
+    let room_id = h.room_id;
+    let room = Room::from_u8(room_id);
+    let sort_key = db
+        .segment_by_id(stored.segment_id)
+        .map(|seg| seg.tournament_hash(stored.local_idx))
+        .filter(|&th| th != 0)
+        .unwrap_or_else(|| {
+            pd_storage::extract_tournament_id_from_raw(room, &stored.raw_text)
+                .map(|tid| pd_model::compute_tournament_hash(room, &tid))
+                .unwrap_or(0)
+        });
+
+    if let Some((bucket, native_raw)) = try_format_native_raw_for_vychitka(stored, &hero_nick, disc)
+    {
+        return Some((bucket, room_id, sort_key, ps_id, native_raw));
+    }
+
+    if disc.is_cash() {
+        if let Some(hdr_pref) = vychitka_cash_room_header_prefix(room) {
+            if let Some(rest) = fallback_ps.strip_prefix("PokerStars ") {
+                let mut hh = format!("{hdr_pref}{rest}");
+                if let Some(tpref) = vychitka_table_room_prefix(room) {
+                    hh = apply_table_room_prefix(&hh, tpref);
+                }
+                return Some((VychitkaUploadBucket::FallbackCash, room_id, sort_key, ps_id, hh));
+            }
+        }
+        let mut hh = fallback_ps;
+        if let Some(tpref) = vychitka_table_room_prefix(room) {
+            hh = apply_table_room_prefix(&hh, tpref);
+        }
+        return Some((VychitkaUploadBucket::FallbackCash, room_id, sort_key, ps_id, hh));
+    }
+
+    if room == Room::ClawPoker {
+        if let Some(rest) = fallback_ps.strip_prefix("PokerStars Hand #") {
+            return Some((
+                VychitkaUploadBucket::RawClawPoker,
+                room_id,
+                sort_key,
+                ps_id,
+                format!("ClawPoker Hand #{rest}"),
+            ));
+        }
+    }
+
+    if !ps_id.is_empty() && ps_id.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        if let Some(h2n_pref) = vychitka_h2n_mtt_room_prefix(room) {
+            if let Some(rest) = fallback_ps.strip_prefix("PokerStars ") {
+                return Some((
+                    VychitkaUploadBucket::FallbackH2nMtt,
+                    room_id,
+                    sort_key,
+                    ps_id,
+                    format!("{h2n_pref} {rest}"),
+                ));
+            }
+        }
+    }
+
+    let hh = if let Some(tpref) = vychitka_table_room_prefix(room) {
+        apply_table_room_prefix(&fallback_ps, tpref)
+    } else {
+        fallback_ps
+    };
+    Some((VychitkaUploadBucket::FallbackPs, room_id, sort_key, ps_id, hh))
+}
+
+fn build_vychitka_upload_chunks(
+    base_name: &str,
+    items: Vec<(VychitkaUploadBucket, u8, u64, (u64, u64, String), String)>,
+) -> ApiResult<Vec<PreparedUploadChunk>> {
+    let total_chunks = (items.len() + MAX_UPLOAD_CHUNK_HANDS - 1) / MAX_UPLOAD_CHUNK_HANDS;
+    let mut out_chunks = Vec::with_capacity(total_chunks);
+    for (ci, chunk_items) in items.chunks(MAX_UPLOAD_CHUNK_HANDS).enumerate() {
+        let mut grouped: BTreeMap<(VychitkaUploadBucket, u8), Vec<(u64, String, (u64, u64, String))>> =
+            BTreeMap::new();
+        for (bucket, room_id, tkey, entry, hh) in chunk_items {
+            grouped
+                .entry((*bucket, *room_id))
+                .or_default()
+                .push((*tkey, hh.clone(), entry.clone()));
+        }
+        let mut sent_entries: Vec<(u64, u64, String)> = Vec::with_capacity(chunk_items.len());
+        let mut inner_files: Vec<PreparedUploadFile> = Vec::with_capacity(grouped.len());
+        for ((bucket, room_id), mut b_items) in grouped {
+            // Group same-tournament hands together so Deflate's 32 KB window compresses better.
+            b_items.sort_by_key(|item| item.0);
+            let sep = bucket.entry_separator();
+            let mut text_buf = String::with_capacity(b_items.len() * 1150);
+            for (i, (_, hh, entry)) in b_items.into_iter().enumerate() {
+                if i > 0 {
+                    text_buf.push_str(sep);
+                }
+                text_buf.push_str(hh.trim_end());
+                sent_entries.push(entry);
+            }
+            text_buf.push('\n');
+            inner_files.push(PreparedUploadFile {
+                inner_name: bucket.inner_filename(ci + 1, room_id),
+                txt_bytes: text_buf.into_bytes(),
+                plain_txt_eligible: bucket.is_plain_txt_eligible(),
+            });
+        }
+        let single_txt_bytes =
+            if inner_files.len() == 1 && inner_files[0].plain_txt_eligible {
+                inner_files[0].txt_bytes.clone()
+            } else {
+                Vec::new()
+            };
+        let mut zip_cur = Cursor::new(Vec::new());
+        {
+            let mut zw = ZipWriter::new(&mut zip_cur);
+            let opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(9));
+            for f in &inner_files {
+                zw.start_file(&f.inner_name, opts)
+                    .map_err(|e| ApiError::internal(format!("zip start failed: {e}")))?;
+                zw.write_all(&f.txt_bytes)
+                    .map_err(|e| ApiError::internal(format!("zip write failed: {e}")))?;
+            }
+            zw.finish()
+                .map_err(|e| ApiError::internal(format!("zip finish failed: {e}")))?;
+        }
+        let cname = if total_chunks > 1 {
+            format!("{base_name} ({}/{})", ci + 1, total_chunks)
+        } else {
+            base_name.to_string()
+        };
+        out_chunks.push(PreparedUploadChunk {
+            single_txt_bytes,
+            zip_bytes: zip_cur.into_inner(),
+            sent_entries,
+            upload_name: cname,
+        });
+    }
+    Ok(out_chunks)
 }
 
 // ============================================================================
@@ -4162,7 +6127,10 @@ fn unsupported_bulochka_hand_reason(stored: &StoredHand) -> String {
             return "Кеш-раздачи со страддлом, мёртвыми блайндами или авто олл-ин блайндом не поддерживаются.".to_string();
         }
         let lo = stored.raw_text.to_ascii_lowercase();
-        if lo.contains("bomb pot") || lo.contains("cash drop") || lo.contains("straddle") {
+        if lo.contains("bomb pot")
+            || lo.contains("cash drop")
+            || contains_ascii_word_ci(&lo, b"straddle")
+        {
             return "Кеш-раздачи со страддлом, бомб-потом или Cash Drop не поддерживаются."
                 .to_string();
         }
@@ -6277,7 +8245,7 @@ pub async fn get_cabinet_hand(
                 if rec.dedup_key != 0 && db.fast_live_hand_count() <= 2_000_000 {
                     let ks = HashSet::from([rec.dedup_key]);
                     uid_hit = db
-                        .lookup_hand_uids_by_dedup_keys(&ks)
+                        .lookup_hand_uids_by_dedup_keys(&ks)?
                         .get(&rec.dedup_key)
                         .copied();
                 }
@@ -7765,64 +9733,21 @@ async fn execute_vychitka_upload(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| format!("H2N5 {}", preview.subject_label));
             let target_hands = req_cl.max_hands.unwrap_or(100_000).clamp(1, 200_000);
-            let mut valid_formatted: Vec<(u64, String, (u64, u64, String))> =
+            let mut valid_formatted: Vec<(VychitkaUploadBucket, u8, u64, (u64, u64, String), String)> =
                 Vec::with_capacity(chosen.len().min(target_hands));
             for &(uid, pid) in &chosen {
                 if valid_formatted.len() >= target_hands {
                     break;
                 }
                 if let Ok(Some(stored)) = db.get_hand_by_uid(uid) {
-                    if let Some((ps_id, _nick, hh)) =
-                        format_hand_as_ps_tournament_utc(&db, &stored, pid)
+                    if let Some((bucket, room_id, tkey, ps_id, hh)) =
+                        format_hand_for_vychitka_upload(&db, &stored, pid)
                     {
-                        let tkey = extract_ps_tournament_key(&hh);
-                        valid_formatted.push((tkey, hh, (uid, pid, ps_id)));
+                        valid_formatted.push((bucket, room_id, tkey, (uid, pid, ps_id), hh));
                     }
                 }
             }
-            let total_chunks =
-                (valid_formatted.len() + MAX_UPLOAD_CHUNK_HANDS - 1) / MAX_UPLOAD_CHUNK_HANDS;
-            let mut out_chunks = Vec::with_capacity(total_chunks);
-            for (ci, chunk_items) in valid_formatted.chunks(MAX_UPLOAD_CHUNK_HANDS).enumerate() {
-                let mut formatted_items = chunk_items.to_vec();
-                // Group same-tournament hands together so Deflate's 32 KB window compresses much better
-                // while preserving chronological/segment order within each tournament.
-                formatted_items.sort_by_key(|item| item.0);
-                let mut text_buf = String::with_capacity(formatted_items.len() * 1150);
-                let mut sent_entries: Vec<(u64, u64, String)> =
-                    Vec::with_capacity(formatted_items.len());
-                for (_, hh, entry) in formatted_items {
-                    text_buf.push_str(&hh);
-                    text_buf.push_str("\n\n");
-                    sent_entries.push(entry);
-                }
-                let txt_bytes = text_buf.into_bytes();
-                let mut zip_cur = Cursor::new(Vec::new());
-                {
-                    let mut zw = ZipWriter::new(&mut zip_cur);
-                    let opts = SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Deflated)
-                        .compression_level(Some(9));
-                    let inner_name = format!("h2n5_part_{}.txt", ci + 1);
-                    zw.start_file(inner_name, opts)
-                        .map_err(|e| ApiError::internal(format!("zip start failed: {e}")))?;
-                    zw.write_all(&txt_bytes)
-                        .map_err(|e| ApiError::internal(format!("zip write failed: {e}")))?;
-                    zw.finish()
-                        .map_err(|e| ApiError::internal(format!("zip finish failed: {e}")))?;
-                }
-                let cname = if total_chunks > 1 {
-                    format!("{base_name} ({}/{})", ci + 1, total_chunks)
-                } else {
-                    base_name.clone()
-                };
-                out_chunks.push(PreparedUploadChunk {
-                    txt_bytes,
-                    zip_bytes: zip_cur.into_inner(),
-                    sent_entries,
-                    upload_name: cname,
-                });
-            }
+            let out_chunks = build_vychitka_upload_chunks(&base_name, valid_formatted)?;
             Ok((preview, out_chunks))
         },
     )
@@ -7860,13 +9785,13 @@ async fn execute_vychitka_upload(
         let zip_name = format!("h2n5_vychitka_{ts_now}_{}.zip", idx + 1);
         let txt_name = format!("h2n5_vychitka_{ts_now}_{}.txt", idx + 1);
         let mut use_txt = should_prefer_plain_txt(
-            chunk.txt_bytes.len(),
+            chunk.single_txt_bytes.len(),
             chunk.zip_bytes.len(),
             remaining_est_budget,
         );
         let req_payload = |as_txt: bool| -> serde_json::Value {
             if as_txt {
-                serde_json::json!({ "files": [{ "name": &txt_name, "size": chunk.txt_bytes.len() }] })
+                serde_json::json!({ "files": [{ "name": &txt_name, "size": chunk.single_txt_bytes.len() }] })
             } else {
                 serde_json::json!({ "files": [{ "name": &zip_name, "size": chunk.zip_bytes.len() }] })
             }
@@ -7890,11 +9815,12 @@ async fn execute_vychitka_upload(
         };
 
         // Reactive fallback when upstream pre-check (`estHands` 128 B/hand for zip vs 1205 B/hand
-        // for txt) rejects `.zip` while `.txt` estimates strictly fewer hands.
+        // for txt) rejects `.zip` while `.txt` estimates strictly fewer hands (only for single `.txt` chunks).
         if !use_txt
             && (s1 == 402 || s1 == 413)
-            && chunk.txt_bytes.len() <= MAX_PLAIN_TXT_UPLOAD_BYTES
-            && bulochka_est_hands(chunk.txt_bytes.len(), false)
+            && !chunk.single_txt_bytes.is_empty()
+            && chunk.single_txt_bytes.len() <= MAX_PLAIN_TXT_UPLOAD_BYTES
+            && bulochka_est_hands(chunk.single_txt_bytes.len(), false)
                 < bulochka_est_hands(chunk.zip_bytes.len(), true)
         {
             if let Ok(r_retry) = state
@@ -7947,7 +9873,7 @@ async fn execute_vychitka_upload(
             .to_string();
 
         let (payload_bytes, content_type) = if use_txt {
-            (chunk.txt_bytes, "text/plain; charset=utf-8")
+            (chunk.single_txt_bytes, "text/plain; charset=utf-8")
         } else {
             (chunk.zip_bytes, "application/zip")
         };
@@ -8618,7 +10544,7 @@ fn persist_remote_mistakes_into_db(
             }
         }
         if !remaining_keys.is_empty() {
-            dedup_hits.extend(db.lookup_hand_uids_by_dedup_keys(&remaining_keys));
+            dedup_hits.extend(db.lookup_hand_uids_by_dedup_keys(&remaining_keys)?);
         }
     }
 
@@ -10889,10 +12815,12 @@ pub async fn mark_vychitka_mistake(
                                     .then_some(rec.hero_nick.as_str());
                                 if rec.dedup_key != 0 && db.fast_live_hand_count() <= 2_000_000 {
                                     let ks = HashSet::from([rec.dedup_key]);
-                                    if let Some(&u) = db.lookup_hand_uids_by_dedup_keys(&ks).get(&rec.dedup_key) {
-                                        let pid = resolve_hero_pid_in_hand(&db, u, cab_hn, 0);
-                                        if pid > 0 {
-                                            uid_hit = Some((u, pid));
+                                    if let Ok(hits) = db.lookup_hand_uids_by_dedup_keys(&ks) {
+                                        if let Some(&u) = hits.get(&rec.dedup_key) {
+                                            let pid = resolve_hero_pid_in_hand(&db, u, cab_hn, 0);
+                                            if pid > 0 {
+                                                uid_hit = Some((u, pid));
+                                            }
                                         }
                                     }
                                 }
@@ -11038,10 +12966,12 @@ pub async fn mark_vychitka_mistake(
                                 }
                                 if uid_hit.is_none() && *dk != 0 && db.fast_live_hand_count() <= 2_000_000 {
                                     let ks = HashSet::from([*dk]);
-                                    if let Some(&u) = db.lookup_hand_uids_by_dedup_keys(&ks).get(dk) {
-                                        let resolved = resolve_hero_pid_in_hand(&db, u, study_hn, 0);
-                                        if resolved > 0 {
-                                            uid_hit = Some((u, resolved));
+                                    if let Ok(hits) = db.lookup_hand_uids_by_dedup_keys(&ks) {
+                                        if let Some(&u) = hits.get(dk) {
+                                            let resolved = resolve_hero_pid_in_hand(&db, u, study_hn, 0);
+                                            if resolved > 0 {
+                                                uid_hit = Some((u, resolved));
+                                            }
                                         }
                                     }
                                 }
@@ -15670,7 +17600,7 @@ pub(crate) async fn sync_cloud_evals_and_study_sets(
                                                 .filter(|dk| !dk_to_uid.contains_key(dk))
                                                 .collect();
                                             if !missing_dks.is_empty() {
-                                                dk_to_uid.extend(db.lookup_hand_uids_by_dedup_keys(&missing_dks));
+                                                dk_to_uid.extend(db.lookup_hand_uids_by_dedup_keys(&missing_dks)?);
                                             }
                                         }
                                         for (g, overwrite_flags) in local_mirrors {
@@ -16517,7 +18447,7 @@ pub async fn get_study_hand(
                 if uid_hit.is_none() && loaded.dedup_key != 0 && db.fast_live_hand_count() <= 2_000_000 {
                     let ks = HashSet::from([loaded.dedup_key]);
                     uid_hit = db
-                        .lookup_hand_uids_by_dedup_keys(&ks)
+                        .lookup_hand_uids_by_dedup_keys(&ks)?
                         .get(&loaded.dedup_key)
                         .copied();
                 }
@@ -18142,8 +20072,8 @@ Total pot 125 | Rake 0
     <general>
       <startdate>2026-12-01 18:05:00</startdate>
       <players>
-        <player seat="1" name="IpokerHero" chips="10000" dealer="1" win="0" bet="200" rebuy="0" addon="0" />
-        <player seat="2" name="IpokerVil" chips="10000" dealer="0" win="350" bet="150" rebuy="0" addon="0" />
+        <player seat="1" name="IpokerHero" chips="10000" dealer="1" win="0" bet="125" rebuy="0" addon="0" />
+        <player seat="2" name="IpokerVil" chips="10000" dealer="0" win="350" bet="225" rebuy="0" addon="0" />
       </players>
     </general>
     <round no="0">
@@ -18201,8 +20131,8 @@ Total pot 125 | Rake 0
     <bigblind>200</bigblind>
     <ante>25</ante>
     <players>
-      <player seat="1" name="BareHero" chips="10000" dealer="1" win="0" bet="200" rebuy="0" addon="0" />
-      <player seat="2" name="BareVil" chips="10000" dealer="0" win="350" bet="150" rebuy="0" addon="0" />
+      <player seat="1" name="BareHero" chips="10000" dealer="1" win="0" bet="125" rebuy="0" addon="0" />
+      <player seat="2" name="BareVil" chips="10000" dealer="0" win="350" bet="225" rebuy="0" addon="0" />
     </players>
   </general>
   <round no="0">
@@ -20856,5 +22786,1354 @@ Seat 2: Opp ($100 in chips)";
         // 4. `dto::parse_position` maps `MP1 -> LJ` and `MP2 -> HJ`
         assert_eq!(crate::dto::parse_position("MP1").unwrap(), pd_model::Position::Lj);
         assert_eq!(crate::dto::parse_position("MP2").unwrap(), pd_model::Position::Hj);
+    }
+
+    #[test]
+    fn v5105_vychitka_upload_preserves_native_rooms_titles_and_fallbacks() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_vychitka_rooms_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("rooms.pddb");
+        let mut db = Database::open_or_create(&db_path).expect("open db");
+
+        // Real-room MTT & Cash hand histories (same player `HeroMix` / `<nickname>HeroMix</nickname>`)
+        let wmx_mtt = "\
+Winamax Poker - Tournament \"APOLLO KO €50\" buyIn: 45€ + 5€ level: 3 - HandId: #5313753531683963052-97-1797377727 - Holdem no limit (100/200) - 2026/12/15 18:10:00 UTC
+Table: 'APOLLO KO €50(380319998)#02' 6-max (real money) Seat #1 is the button
+Seat 1: HeroMix (10000)
+Seat 2: WmxVillain (10000)
+*** ANTE/BLINDS ***
+HeroMix posts small blind 100
+WmxVillain posts big blind 200
+*** PRE-FLOP ***
+Dealt to HeroMix [Ah Kd]
+HeroMix raises 200 to 400
+WmxVillain folds
+*** SUMMARY ***
+Total pot 600 | No rake
+Seat 1: HeroMix (small blind) collected 600";
+
+        let wmx_cash = "\
+Winamax Poker - CashGame - HandId: #5313753531683963053-1-1797377800 - Holdem no limit (0.50€/1€) - 2026/12/15 18:12:00 UTC
+Table: 'WmxCashTbl' 6-max (real money) Seat #1 is the button
+Seat 1: HeroMix (100€)
+Seat 2: WmxVillain (100€)
+*** ANTE/BLINDS ***
+HeroMix posts small blind 0.50€
+WmxVillain posts big blind 1€
+*** PRE-FLOP ***
+Dealt to HeroMix [Qs Qd]
+HeroMix raises 1.50€ to 2.50€
+WmxVillain folds
+*** SUMMARY ***
+Total pot 3.50€ | No rake
+Seat 1: HeroMix (small blind) collected 3.50€";
+
+        let gg_mtt = "\
+Poker Hand #TM482910234: Tournament #19887766, Bounty Hunters $54 Hold'em No Limit - Level3(100/200) - 2026/12/15 18:14:00
+Table '42' 6-max Seat #1 is the button
+Seat 1: HeroMix (10,000 in chips)
+Seat 2: GgOpp (10,000 in chips)
+HeroMix: posts small blind 100
+GgOpp: posts big blind 200
+*** HOLE CARDS ***
+Dealt to HeroMix [Ac Kc]
+HeroMix: raises 200 to 400
+GgOpp: folds
+Uncalled bet (200) returned to HeroMix
+HeroMix collected 400 from pot
+*** SUMMARY ***
+Total pot 400 | Rake 0
+Seat 1: HeroMix (button) (small blind) collected (400)";
+
+        let ip_xml_mtt = r#"<?xml version="1.0" encoding="utf-8"?>
+<root>
+<general>
+  <nickname>HeroMix</nickname>
+  <tournamentcode>77441122</tournamentcode>
+  <tournamentname>BHS|€25 Mystery Main</tournamentname>
+  <buyin>€11.25 + €11.25 + €2.50</buyin>
+  <tablesize>6</tablesize>
+  <currency>EUR</currency>
+</general>
+<game gamecode="9911223344">
+  <general>
+    <startdate>2026-12-15 18:16:00</startdate>
+    <smallblind>100</smallblind>
+    <bigblind>200</bigblind>
+    <players>
+      <player seat="1" name="HeroMix" chips="10000" dealer="1" win="400" bet="400"/>
+      <player seat="2" name="IpOpp" chips="10000" dealer="0" win="0" bet="200"/>
+    </players>
+  </general>
+  <round no="0">
+    <action no="1" player="HeroMix" type="1" sum="100"/>
+    <action no="2" player="IpOpp" type="2" sum="200"/>
+  </round>
+  <round no="1">
+    <cards type="Pocket" player="HeroMix">HA DK</cards>
+    <cards type="Pocket" player="IpOpp">X X</cards>
+    <action no="3" player="HeroMix" type="23" sum="400"/>
+    <action no="4" player="IpOpp" type="0" sum="0"/>
+  </round>
+</game>
+</root>"#;
+
+        let e888_mtt = "\
+***** Hand History for Game 6655443322 *****
+100/200 Blinds No Limit Holdem - *** 15 12 2026 18:18:00
+Tournament #88112233 $10 + $1 - Table #7 6 Max (Real Money)
+Seat 1 is the button
+Total number of players : 2
+Seat 1: HeroMix ( 10,000 )
+Seat 2: Opp888 ( 10,000 )
+HeroMix posts small blind [100]
+Opp888 posts big blind [200]
+** Dealing down cards **
+Dealt to HeroMix [Ad, Ks]
+HeroMix raises [400]
+Opp888 folds
+** Summary **
+HeroMix collected [400]";
+
+        let wpn_mtt = "\
+Game Hand #2233445566 - Tournament #55667788 - Holdem(No Limit) - Level 2 (100/200) - 2026/12/15 18:20:00 UTC
+Table 'WPN Turbo' 6-max Seat #1 is the button
+Seat 1: HeroMix (10000)
+Seat 2: WpnOpp (10000)
+HeroMix posts the small blind 100
+WpnOpp posts the big blind 200
+*** HOLE CARDS ***
+Dealt to HeroMix [Qh Qs]
+HeroMix raises 200 to 400
+WpnOpp folds
+Uncalled bet (200) returned to HeroMix
+HeroMix collected 400 from pot
+*** SUMMARY ***
+Total pot 400 | Rake 0
+Seat 1: HeroMix (button) (small blind) collected 400";
+
+        let cp2026_mtt = "\
+CoinPoker Hand #4455667788: NLH (100/200) 2026/12/15 18:22:00 UTC
+Tournament 'Coin PKO €100' '33445566' 6-max Seat #1 is the button
+Seat 1: HeroMix (10000 in chips)
+Seat 2: CpOpp (10000 in chips)
+HeroMix: posts small blind 100
+CpOpp: posts big blind 200
+*** HOLE CARDS ***
+Dealt to HeroMix [Jh Jd]
+HeroMix: raises 200 to 400
+CpOpp: folds
+HeroMix: RETURN 200
+HeroMix collected 400 from pot
+*** SUMMARY ***
+Total pot 400 | Rake 0";
+
+        let ps_mtt = "\
+PokerStars Hand #2599887766: Tournament #11229988, $10+$1 USD Hold'em No Limit - Level II (100/200) - 2026/12/15 18:24:00 ET
+Table '11229988 12' 6-max Seat #1 is the button
+Seat 1: HeroMix (10000 in chips)
+Seat 2: PsOpp (10000 in chips)
+HeroMix: posts small blind 100
+PsOpp: posts big blind 200
+*** HOLE CARDS ***
+Dealt to HeroMix [Th Td]
+HeroMix: raises 200 to 400
+PsOpp: folds
+Uncalled bet (200) returned to HeroMix
+HeroMix collected 400 from pot
+*** SUMMARY ***
+Total pot 400 | Rake 0";
+
+        // Opponent-study hand from GG where `HeroMix` was NOT `Dealt to` (`Dealt to StudyOpp` instead) -> must use FallbackH2nMtt with `GG Network Hand #` & `Dealt to HeroMix`!
+        let gg_opp_mtt = "\
+Poker Hand #TM482910999: Tournament #19887767, Bounty Hunters $21 Hold'em No Limit - Level1(50/100) - 2026/12/15 18:26:00
+Table '9' 6-max Seat #1 is the button
+Seat 1: StudyOpp (10,000 in chips)
+Seat 2: HeroMix (10,000 in chips)
+StudyOpp: posts small blind 50
+HeroMix: posts big blind 100
+*** HOLE CARDS ***
+Dealt to StudyOpp [7s 2d]
+StudyOpp: calls 50
+HeroMix: raises 200 to 300
+StudyOpp: calls 200
+*** FLOP *** [As Kd Qh]
+HeroMix: bets 200
+StudyOpp: folds
+Uncalled bet (200) returned to HeroMix
+*** SHOW DOWN ***
+HeroMix: shows [Ac Ad]
+HeroMix collected 600 from pot
+*** SUMMARY ***
+Total pot 600 | Rake 0";
+
+        // Opponent-study Winamax hand (Dealt to StudyOpp, HeroMix shows at showdown) -> must route
+        // to FallbackH2nMtt with `Winamax Hand #<tour>-<seq>-<ts>` thanks to `-` in ps_id check.
+        let wmx_opp_mtt = "\
+Winamax Poker - Tournament \"WINAMAX SERIES €100\" buyIn: 90€ + 10€ level: 4 - HandId: #5313753531683963099-12-1797377900 - Holdem no limit (150/300) - 2026/12/15 18:28:00 UTC
+Table: 'WINAMAX SERIES €100(380320111)#01' 6-max (real money) Seat #1 is the button
+Seat 1: StudyOpp (10000)
+Seat 2: HeroMix (10000)
+*** ANTE/BLINDS ***
+StudyOpp posts small blind 150
+HeroMix posts big blind 300
+*** PRE-FLOP ***
+Dealt to StudyOpp [8c 3d]
+StudyOpp calls 150
+HeroMix raises 450 to 750
+StudyOpp calls 450
+*** FLOP *** [As Kd 9h]
+HeroMix bets 600
+StudyOpp folds
+HeroMix shows [Ah Ac]
+HeroMix collected 1500 from pot
+*** SUMMARY ***
+Total pot 1500 | No rake
+Seat 2: HeroMix (big blind) collected 1500";
+
+        // PartyPoker cash hand -> routes to FallbackCash with `PartyPoker Hand #<id>:`
+        let pp_cash = "\
+***** Hand History For Game 223344556677 *****
+$0.50/$1 USD NL Texas Hold'em - Tue Jan 16 14:10:06 EST 2024
+Table Badwater (Real Money) -- Seat 1 is the button
+Total number of players : 2/6
+Seat 1: HeroMix ($100 USD)
+Seat 2: PpOpp ($100 USD)
+HeroMix posts small blind [$0.50 USD].
+PpOpp posts big blind [$1 USD].
+** Dealing down cards **
+Dealt to HeroMix [ Ah, Kh ]
+HeroMix raises [$2 USD] to [$2.50 USD]
+PpOpp calls [$1.50 USD].
+** Dealing Flop ** : [ Ad, 7c, 2s ]
+PpOpp checks
+HeroMix bets [$3 USD].
+PpOpp folds
+** Summary **
+Main Pot: $5 | Rake $0
+Board: [ Ad, 7c, 2s ]
+HeroMix balance $102.50, bet $5.50, collected $5, net -$0.50 [ Ah, Kh ] [ a pair of aces -- Ah,Ad,Kh,7c,2s ]
+PpOpp balance $97.50, bet $2.50, lost $2.50";
+
+        let raws = vec![
+            wmx_mtt.to_string(),
+            wmx_cash.to_string(),
+            gg_mtt.to_string(),
+            ip_xml_mtt.to_string(),
+            e888_mtt.to_string(),
+            wpn_mtt.to_string(),
+            cp2026_mtt.to_string(),
+            ps_mtt.to_string(),
+            gg_opp_mtt.to_string(),
+            wmx_opp_mtt.to_string(),
+            pp_cash.to_string(),
+        ];
+        let (canon, quar) = crate::importer::process_hand_chunk(raws, true, 1);
+        assert!(quar.is_empty(), "quar={quar:?}");
+        db.ingest_hands("mixed_rooms.txt", canon, quar).expect("ingest");
+
+        let mut items = Vec::new();
+        let mut by_uid = HashMap::new();
+        for uid in 1..=11u64 {
+            let stored = db.get_hand_by_uid(uid).unwrap().unwrap();
+            let room = Room::from_u8(stored.hand.room_id);
+            let pid = db.resolve_player_id(room, "HeroMix").unwrap().unwrap();
+            let (bucket, room_id, tkey, ps_id, hh) =
+                format_hand_for_vychitka_upload(&db, &stored, pid).expect("format upload");
+            by_uid.insert(uid, (bucket, ps_id.clone(), hh.clone()));
+            items.push((bucket, room_id, tkey, (uid, pid, ps_id), hh));
+        }
+
+        // Verify each room stays native / room-tagged rather than flattened into `PokerStars Hand #`
+        assert_eq!(by_uid[&1].0, VychitkaUploadBucket::RawWinamax);
+        assert!(by_uid[&1].2.starts_with("Winamax Poker - Tournament"));
+        assert_eq!(by_uid[&1].1, "5313753531683963052-97-1797377727");
+
+        assert_eq!(by_uid[&2].0, VychitkaUploadBucket::RawWinamax);
+        assert!(by_uid[&2].2.starts_with("Winamax Poker - CashGame"));
+
+        assert_eq!(by_uid[&3].0, VychitkaUploadBucket::RawGgPoker);
+        assert!(by_uid[&3].2.starts_with("Poker Hand #TM482910234"));
+        assert_eq!(by_uid[&3].1, "482910234");
+
+        assert_eq!(by_uid[&4].0, VychitkaUploadBucket::RawIpokerXmlRoot);
+        assert!(by_uid[&4].2.starts_with("<root>"));
+        assert!(by_uid[&4].2.contains("<tournamentname>BHS|€25 Mystery Main</tournamentname>"));
+
+        assert_eq!(by_uid[&5].0, VychitkaUploadBucket::Raw888);
+        assert!(by_uid[&5].2.starts_with("***** 888poker Hand History for Game 6655443322"));
+
+        assert_eq!(by_uid[&6].0, VychitkaUploadBucket::RawWpn);
+        assert!(by_uid[&6].2.starts_with("Game Hand #2233445566"));
+
+        assert_eq!(by_uid[&7].0, VychitkaUploadBucket::FallbackH2nMtt);
+        assert!(
+            by_uid[&7].2.starts_with("CoinPoker Hand #4455667788:"),
+            "cp2026 fallback head mismatch:\n{}",
+            by_uid[&7].2
+        );
+
+        assert_eq!(by_uid[&8].0, VychitkaUploadBucket::RawPokerStars);
+        assert!(by_uid[&8].2.starts_with("PokerStars Hand #2599887766"));
+
+        assert_eq!(by_uid[&9].0, VychitkaUploadBucket::FallbackH2nMtt);
+        assert!(
+            by_uid[&9].2.starts_with("GG Network Hand #482910999:"),
+            "gg opp head mismatch:\n{}",
+            by_uid[&9].2
+        );
+        assert!(by_uid[&9].2.contains("Dealt to HeroMix [Ac Ad]"));
+        assert!(
+            by_uid[&9].2.contains("Bounty Hunters $21"),
+            "gg opp title mismatch:\n{}",
+            by_uid[&9].2
+        );
+
+        assert_eq!(by_uid[&10].0, VychitkaUploadBucket::FallbackH2nMtt);
+        assert_eq!(by_uid[&10].1, "5313753531683963099-12-1797377900");
+        assert!(
+            by_uid[&10].2.starts_with("Winamax Hand #5313753531683963099-12-1797377900:"),
+            "wmx opp head mismatch:\n{}",
+            by_uid[&10].2
+        );
+        assert!(by_uid[&10].2.contains("Dealt to HeroMix [Ah Ac]"));
+
+        assert_eq!(by_uid[&11].0, VychitkaUploadBucket::FallbackCash);
+        assert!(
+            by_uid[&11].2.starts_with("PartyPoker Hand #223344556677:"),
+            "pp cash head mismatch:\n{}",
+            by_uid[&11].2
+        );
+
+        let chunks = build_vychitka_upload_chunks("MultiRoom", items).expect("build zip");
+        assert_eq!(chunks.len(), 1);
+        assert!(
+            chunks[0].single_txt_bytes.is_empty(),
+            "multi-bucket upload must NOT force plain txt upload"
+        );
+        if let Ok(zip_out) = std::env::var("PD_TEST_VYCHITKA_ZIP_OUT") {
+            let zp = Path::new(&zip_out);
+            if let Some(parent) = zp.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(zp, &chunks[0].zip_bytes).unwrap();
+        }
+        let mut zr = zip::ZipArchive::new(std::io::Cursor::new(&chunks[0].zip_bytes)).unwrap();
+        let mut names: Vec<String> = (0..zr.len())
+            .map(|i| zr.by_index(i).unwrap().name().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "h2n5_part_1_888.txt",
+                "h2n5_part_1_coinpoker_fallback_h2n.txt",
+                "h2n5_part_1_ggpoker.txt",
+                "h2n5_part_1_ggpoker_fallback_h2n.txt",
+                "h2n5_part_1_ipoker_root.xml",
+                "h2n5_part_1_partypoker_fallback_cash.txt",
+                "h2n5_part_1_pokerstars.txt",
+                "h2n5_part_1_winamax.txt",
+                "h2n5_part_1_winamax_fallback_h2n.txt",
+                "h2n5_part_1_wpn.txt",
+            ]
+        );
+        if let Ok(dump_dir) = std::env::var("PD_TEST_VYCHITKA_DUMP_DIR") {
+            let dump = Path::new(&dump_dir);
+            let _ = std::fs::remove_dir_all(dump);
+            std::fs::create_dir_all(dump).unwrap();
+            for i in 0..zr.len() {
+                let mut f = zr.by_index(i).unwrap();
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+                std::fs::write(dump.join(f.name()), buf).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5105_vychitka_all_17_room_prefixes_and_eur_bounty() {
+        for id in 0..=Room::MAX_VALID_ID {
+            let r = Room::from_u8(id);
+            match r {
+                Room::Unknown | Room::PokerStars => {
+                    assert_eq!(vychitka_h2n_mtt_room_prefix(r), None);
+                    assert_eq!(vychitka_cash_room_header_prefix(r), None);
+                }
+                _ => {
+                    let mtt = vychitka_h2n_mtt_room_prefix(r)
+                        .unwrap_or_else(|| panic!("missing MTT Vychitka prefix for {r:?}"));
+                    let cash = vychitka_cash_room_header_prefix(r)
+                        .unwrap_or_else(|| panic!("missing Cash Vychitka prefix for {r:?}"));
+                    assert!(!mtt.is_empty());
+                    assert!(cash.ends_with(' '), "Cash prefix for {r:?} must end with space: {cash:?}");
+                }
+            }
+        }
+        assert_eq!(vychitka_h2n_mtt_room_prefix(Room::PartyPoker), Some("PartyPoker"));
+        assert_eq!(vychitka_cash_room_header_prefix(Room::PartyPoker), Some("PartyPoker "));
+        assert_eq!(vychitka_h2n_mtt_room_prefix(Room::WptGlobal), Some("WPT Global"));
+        assert_eq!(vychitka_cash_room_header_prefix(Room::WptGlobal), Some("WPT Global "));
+
+        // Verify EUR PKO fallback text emits `€<amount> bounty` instead of hardcoded `$`
+        let dir = std::env::temp_dir().join(format!(
+            "pd_vychitka_eur_bounty_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("eur_bounty.pddb");
+        let mut db = Database::open_or_create(&db_path).expect("open db");
+        let eur_pko_raw = "\
+Winamax Poker - Tournament \"APOLLO KO €50\" buyIn: 22.50€ + 22.50€ + 5€ level: 3 - HandId: #5313753531683963111-3-1797378000 - Holdem no limit (100/200) - 2026/12/15 18:30:00 UTC
+Table: 'APOLLO KO €50(380319998)#03' 6-max (real money) Seat #1 is the button
+Seat 1: HeroEur (10000, €22.50 bounty)
+Seat 2: OppEur (10000, €22.50 bounty)
+*** ANTE/BLINDS ***
+HeroEur posts small blind 100
+OppEur posts big blind 200
+*** PRE-FLOP ***
+Dealt to HeroEur [Ah Kd]
+HeroEur raises 200 to 400
+OppEur folds
+*** SUMMARY ***
+Total pot 600 | No rake
+Seat 1: HeroEur (small blind) collected 600";
+        let (canon, quar) = crate::importer::process_hand_chunk(vec![eur_pko_raw.into()], true, 1);
+        assert!(quar.is_empty(), "quar={quar:?}");
+        db.ingest_hands("eur_bounty.txt", canon, quar).expect("ingest");
+        let mut stored = db.get_hand_by_uid(1).unwrap().unwrap();
+        // Ensure explicit seat bounty units trigger the Seat bounty formatting branch
+        if stored.players.iter().all(|p| p.bounty_units == 0) {
+            let b_u = pd_model::parse_units("22.50").unwrap();
+            for p in &mut stored.players {
+                p.bounty_units = b_u;
+            }
+        }
+        stored.hand.buyin_currency = pd_model::Currency::Eur as u8;
+        let pid = db.resolve_player_id(Room::Winamax, "HeroEur").unwrap().unwrap();
+        let (_id, _nick, ps_out) =
+            format_hand_as_ps_tournament_utc(&db, &stored, pid).expect("format EUR bounty");
+        assert!(
+            ps_out.contains("€22.50 bounty"),
+            "EUR PKO bounty must render € symbol instead of $:\n{ps_out}"
+        );
+        assert!(
+            !ps_out.contains("$22.50 bounty"),
+            "EUR PKO bounty must NOT render $:\n{ps_out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5105_r15_p1_13_14_15_vychitka_edge_compat_and_collision_isolation() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_vychitka_r15_edge_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("r15_edge.pddb");
+        let mut db = Database::open_or_create(&db_path).expect("open db");
+
+        // R15-P1-13: CoinPoker Hold'em No Limit cash WITHOUT `-` before date + GG cash WITHOUT `-` before date
+        let cp_nodash_cash = "\
+CoinPoker Hand #991308001: Hold'em No Limit (₮0.50/₮1.00) 2026/11/10 10:25:00 GMT
+Table 'NoDashCp' 6-max Seat #1 is the button
+Seat 1: HeroEdge (₮100.00 in chips)
+Seat 2: OppCp (₮100.00 in chips)
+HeroEdge: posts small blind ₮0.50
+OppCp: posts big blind ₮1.00
+*** HOLE CARDS ***
+Dealt to HeroEdge [As Ks]
+HeroEdge: raises ₮1.50 to ₮2.50
+OppCp: folds
+Uncalled bet (₮1.50) returned to HeroEdge
+HeroEdge collected ₮2.00 from pot
+*** SUMMARY ***
+Total pot ₮2.00 | Rake ₮0.00";
+
+        let gg_nodash_cash = "\
+Poker Hand #HD991308002: Hold'em No Limit ($0.50/$1.00) 2026/11/10 10:26:00
+Table 'NoDashGg' 6-max Seat #1 is the button
+Seat 1: HeroEdge ($100.00 in chips)
+Seat 2: OppGg ($100.00 in chips)
+HeroEdge: posts small blind $0.50
+OppGg: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to HeroEdge [Ah Kh]
+HeroEdge: raises $1.50 to $2.50
+OppGg: folds
+Uncalled bet ($1.50) returned to HeroEdge
+HeroEdge collected $2.00 from pot
+*** SUMMARY ***
+Total pot $2.00 | Rake $0.00";
+
+        // R15-P1-14: iPoker XML with currency symbols (`€`), round-0 pocket cards, single-quoted attrs, or extra `<game>` attr
+        let ip_eur_xml = "\
+<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<session sessioncode=\"99151401\">
+<general><gametype>Holdem NL €0.50/€1</gametype><tablename>EurXml</tablename><tablecurrency>EUR</tablecurrency><smallblind>€0.50</smallblind><bigblind>€1.00</bigblind><nickname>HeroEdge</nickname></general>
+<game gamecode=\"99151401\">
+<general><startdate>2026-11-10 10:27:00</startdate><players>
+<player seat=\"1\" name=\"HeroEdge\" chips=\"€100.00\" dealer=\"1\" win=\"€2.00\" bet=\"€2.50\" />
+<player seat=\"2\" name=\"OppIp1\" chips=\"€100.00\" dealer=\"0\" win=\"€0.00\" bet=\"€1.00\" />
+</players></general>
+<round no=\"0\">
+<action no=\"1\" player=\"HeroEdge\" type=\"1\" sum=\"€0.50\" />
+<action no=\"2\" player=\"OppIp1\" type=\"2\" sum=\"€1.00\" />
+</round>
+<round no=\"1\"><cards type=\"Pocket\" player=\"HeroEdge\">As Ks</cards>
+<action no=\"3\" player=\"HeroEdge\" type=\"23\" sum=\"€2.50\" />
+<action no=\"4\" player=\"OppIp1\" type=\"0\" sum=\"€0.00\" />
+</round>
+</game></session>";
+
+        let ip_r0_xml = "\
+<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<root><general><gametype>Holdem NL 0.50/1</gametype><tablename>R0Xml</tablename><tablecurrency>EUR</tablecurrency><smallblind>0.50</smallblind><bigblind>1.00</bigblind><nickname>HeroEdge</nickname></general>
+<game gamecode=\"99151402\" gametype=\"Holdem NL\">
+<general><startdate>2026-11-10 10:28:00</startdate><players>
+<player seat=\"1\" name=\"HeroEdge\" chips=\"100.00\" dealer=\"1\" win=\"2.00\" bet=\"2.50\" />
+<player seat=\"2\" name=\"OppIp2\" chips=\"100.00\" dealer=\"0\" win=\"0.00\" bet=\"1.00\" />
+</players></general>
+<round no=\"0\"><cards type=\"Pocket\" player=\"HeroEdge\">Qd Qc</cards>
+<action no=\"1\" player=\"HeroEdge\" type=\"1\" sum=\"0.50\" />
+<action no=\"2\" player=\"OppIp2\" type=\"2\" sum=\"1.00\" />
+</round>
+<round no=\"1\">
+<action no=\"3\" player=\"HeroEdge\" type=\"23\" sum=\"2.50\" />
+<action no=\"4\" player=\"OppIp2\" type=\"0\" sum=\"0.00\" />
+</round>
+</game></session>";
+
+        // R15-P1-15: Identical hand IDs & identical tournament IDs across iPoker vs PartyPoker (Cash & MTT)
+        let pp_mtt_col = "\
+***** Hand History For Game 77766655 *****
+100/200 Tourney Texas Holdem Game Table (NL) (Tournament #33445566) (Buyin $10 + $1) - Tue Jan 16 14:15:00 EST 2024
+Table (33445566) Table #1 (Real Money) -- Seat 1 is the button
+Total number of players : 2/6
+Seat 1: HeroEdge (10000)
+Seat 2: OppPpM (10000)
+HeroEdge posts small blind (100)
+OppPpM posts big blind (200)
+** Dealing down cards **
+Dealt to HeroEdge [ Jc, Jd ]
+HeroEdge raises (300)
+OppPpM folds
+** Summary **
+Main Pot: 500
+HeroEdge balance 10300, collected 500 [ Jc, Jd ]
+OppPpM balance 9800, lost 200";
+
+        let ip_mtt_col = "\
+IPoker Hand #77766655: Tournament #33445566, $10+$1 USD Hold'em No Limit - Level 1 (100/200) - 2024/01/16 14:16:00 UTC
+Table '33445566 1' 6-max Seat #1 is the button
+Seat 1: HeroEdge (10000 in chips)
+Seat 2: OppIpM (10000 in chips)
+HeroEdge: posts small blind 100
+OppIpM: posts big blind 200
+*** HOLE CARDS ***
+Dealt to HeroEdge [Tc Ts]
+HeroEdge: raises 200 to 400
+OppIpM: folds
+Uncalled bet (200) returned to HeroEdge
+HeroEdge collected 400 from pot
+*** SUMMARY ***
+Total pot 400 | Rake 0";
+
+        let chico_mtt_col = "\
+Chico Hand #77766655: Tournament #33445566, $10+$1 USD Hold'em No Limit - Level 1 (100/200) - 2024/01/16 14:17:00 UTC
+Table '33445566 1' 6-max Seat #1 is the button
+Seat 1: HeroEdge (10000 in chips)
+Seat 2: OppChcM (10000 in chips)
+HeroEdge: posts small blind 100
+OppChcM: posts big blind 200
+*** HOLE CARDS ***
+Dealt to HeroEdge [7c 7d]
+HeroEdge: raises 200 to 400
+OppChcM: folds
+Uncalled bet (200) returned to HeroEdge
+HeroEdge collected 400 from pot
+*** SUMMARY ***
+Total pot 400 | Rake 0";
+
+        let pp_cash_col = "\
+***** Hand History For Game 88877766 *****
+$0.50/$1 USD NL Texas Hold'em - Tue Jan 16 14:20:00 EST 2024
+Table CollisionCash (Real Money) -- Seat 1 is the button
+Total number of players : 2/6
+Seat 1: HeroEdge ($100 USD)
+Seat 2: OppPpC ($100 USD)
+HeroEdge posts small blind [$0.50 USD].
+OppPpC posts big blind [$1 USD].
+** Dealing down cards **
+Dealt to HeroEdge [ 9s, 9d ]
+HeroEdge raises [$2 USD] to [$2.50 USD]
+OppPpC calls [$1.50 USD].
+** Dealing Flop ** : [ As, 7d, 2c ]
+OppPpC checks
+HeroEdge bets [$3 USD].
+OppPpC folds
+** Summary **
+Main Pot: $5 | Rake $0
+Board: [ As, 7d, 2c ]
+HeroEdge balance $102.50, collected $5, net -$0.50 [ 9s, 9d ]
+OppPpC balance $97.50, lost $2.50";
+
+        let ip_cash_col = "\
+IPoker Hand #88877766: Hold'em No Limit ($0.50/$1.00 USD) - 2024/01/16 14:21:00 UTC
+Table 'IpCashTbl' 6-max Seat #1 is the button
+Seat 1: HeroEdge ($100 in chips)
+Seat 2: OppIpC ($100 in chips)
+HeroEdge: posts small blind $0.50
+OppIpC: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to HeroEdge [8s 8d]
+HeroEdge: raises $1.50 to $2.50
+OppIpC: folds
+Uncalled bet ($1.50) returned to HeroEdge
+HeroEdge collected $2.00 from pot
+*** SUMMARY ***
+Total pot $2.00 | Rake $0";
+
+        // Normalize closing tag in ip_r0_xml (`</session>` -> `</root>`), keeping clean raw XML.
+        let ip_r0_clean = ip_r0_xml.replace("</session>", "</root>");
+        let raws = vec![
+            cp_nodash_cash.to_string(),
+            gg_nodash_cash.to_string(),
+            ip_eur_xml.to_string(),
+            ip_r0_clean,
+            pp_mtt_col.to_string(),
+            ip_mtt_col.to_string(),
+            chico_mtt_col.to_string(),
+            pp_cash_col.to_string(),
+            ip_cash_col.to_string(),
+        ];
+        let (canon, quar) = crate::importer::process_hand_chunk(raws, true, 1);
+        assert!(quar.is_empty(), "quar={quar:?}");
+        db.ingest_hands("r15_edge.txt", canon, quar).expect("ingest");
+
+        let mut items = Vec::new();
+        for uid in 1..=9u64 {
+            let stored = db.get_hand_by_uid(uid).unwrap().unwrap();
+            let room = Room::from_u8(stored.hand.room_id);
+            let pid = db.resolve_player_id(room, "HeroEdge").unwrap().unwrap();
+            let (bucket, room_id, tkey, ps_id, hh) =
+                format_hand_for_vychitka_upload(&db, &stored, pid).expect("format r15 edge");
+            if uid <= 4 {
+                assert_eq!(
+                    bucket,
+                    VychitkaUploadBucket::FallbackCash,
+                    "incompatible uid={uid} ({room:?}) must fall back to FallbackCash"
+                );
+            }
+            items.push((bucket, room_id, tkey, (uid, pid, ps_id), hh));
+        }
+
+        let chunks = build_vychitka_upload_chunks("R15Edge", items).expect("build zip");
+        assert_eq!(chunks.len(), 1);
+        let mut zr = zip::ZipArchive::new(std::io::Cursor::new(&chunks[0].zip_bytes)).unwrap();
+        let mut names: Vec<String> = (0..zr.len())
+            .map(|i| zr.by_index(i).unwrap().name().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "h2n5_part_1_chico_h2n.txt",
+                "h2n5_part_1_coinpoker_fallback_cash.txt",
+                "h2n5_part_1_ggpoker_fallback_cash.txt",
+                "h2n5_part_1_ipoker_fallback_cash.txt",
+                "h2n5_part_1_ipoker_h2n.txt",
+                "h2n5_part_1_partypoker_fallback_cash.txt",
+                "h2n5_part_1_partypoker_fallback_h2n.txt",
+            ]
+        );
+        if let Ok(dump_dir) = std::env::var("PD_TEST_VYCHITKA_R15_DUMP_DIR") {
+            let dump = Path::new(&dump_dir);
+            let _ = std::fs::remove_dir_all(dump);
+            std::fs::create_dir_all(dump).unwrap();
+            for i in 0..zr.len() {
+                let mut f = zr.by_index(i).unwrap();
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+                std::fs::write(dump.join(f.name()), buf).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5105_r17_r16_p1_16_to_23_vychitka_compat_and_zip_isolation() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_vychitka_r17_edge_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("r17_edge.pddb");
+        let mut db = Database::open_or_create(&db_path).expect("open db");
+
+        let xml_base = "\
+<root><general><gametype>Holdem NL</gametype><tablename>XmlZ</tablename><tablecurrency>EUR</tablecurrency><nickname>HeroMix</nickname><tablesize>6</tablesize></general>
+<game gamecode=\"9911223344\"><general><startdate>2026-12-15 18:00:00</startdate><smallblind>100</smallblind><bigblind>200</bigblind><players>
+<player seat=\"1\" name=\"HeroMix\" chips=\"10000\" dealer=\"1\" win=\"400\" bet=\"200\"/>
+<player seat=\"2\" name=\"OppXml\" chips=\"10000\" dealer=\"0\" win=\"0\" bet=\"200\"/>
+</players></general>
+<round no=\"0\"><action no=\"1\" player=\"HeroMix\" type=\"1\" sum=\"100\"/><action no=\"2\" player=\"OppXml\" type=\"2\" sum=\"200\"/></round>
+<round no=\"1\"><cards type=\"Pocket\" player=\"HeroMix\">SA HK</cards><cards type=\"Pocket\" player=\"OppXml\">CQ DK</cards><action no=\"3\" player=\"HeroMix\" type=\"3\" sum=\"100\"/><action no=\"4\" player=\"OppXml\" type=\"4\" sum=\"0\"/></round>
+<round no=\"2\"><cards type=\"Flop\">C2 D7 H9</cards><action no=\"5\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"6\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+<round no=\"3\"><cards type=\"Turn\">CJ</cards><action no=\"7\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"8\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+<round no=\"4\"><cards type=\"River\">S4</cards><action no=\"9\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"10\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+</game></root>";
+        let xml_ok = |raw: &str, hero: &str, cash: bool| -> bool {
+            let (mut canon, _) = crate::importer::process_hand_chunk(vec![raw.to_string()], true, 1);
+            let Some(ch) = canon.pop() else {
+                return false;
+            };
+            let stored = StoredHand {
+                hand: ch.hand_rec,
+                players: ch.players.iter().map(|p| p.rec).collect(),
+                events: ch.events,
+                raw_text: raw.to_string(),
+                segment_id: 0,
+                local_idx: 0,
+                room_hand_id_num: 0,
+            };
+            ipoker_xml_compatible_with_vychitka(&stored, raw, hero, cash)
+        };
+        assert!(xml_ok(xml_base, "HeroMix", true));
+        // R16-P1-16: exact worker whitespace
+        assert!(!xml_ok(
+            &xml_base.replace("<game gamecode=", "<game  gamecode="),
+            "HeroMix",
+            true
+        ));
+        assert!(!xml_ok(
+            &xml_base.replace("<round no=\"1\">", "<round  no=\"1\">"),
+            "HeroMix",
+            true
+        ));
+        assert!(!xml_ok(
+            &xml_base.replace("<action no=\"3\"", "<action\tno=\"3\""),
+            "HeroMix",
+            true
+        ));
+        // R16-P1-17: no comma decimals/thousands
+        assert!(!xml_ok(
+            &xml_base.replace("chips=\"10000\"", "chips=\"10000,00\""),
+            "HeroMix",
+            true
+        ));
+        assert!(!xml_ok(
+            &xml_base
+                .replace("<bigblind>200</bigblind>", "<bigblind>200,00</bigblind>")
+                .replace("sum=\"200\"", "sum=\"200,00\""),
+            "HeroMix",
+            true
+        ));
+        // R16-P1-18: suit-first card grammar (no Ah/2c/ST)
+        assert!(!xml_ok(
+            &xml_base.replace(">SA HK<", ">Ah Kd<"),
+            "HeroMix",
+            true
+        ));
+        assert!(!xml_ok(
+            &xml_base.replace(">C2 D7 H9<", ">2c 7d Jh<"),
+            "HeroMix",
+            true
+        ));
+        assert!(!xml_ok(
+            &xml_base.replace(">SA HK<", ">ST HK<"),
+            "HeroMix",
+            true
+        ));
+        assert!(xml_ok(
+            &xml_base.replace(">SA HK<", ">S10 HA<"),
+            "HeroMix",
+            true
+        ));
+        // R16-P1-19: mandatory positive smallblind
+        assert!(!xml_ok(
+            &xml_base.replace("<smallblind>100</smallblind>", ""),
+            "HeroMix",
+            true
+        ));
+        // R16-P1-20: non-zero cash rake or rakeamount falls back
+        assert!(!xml_ok(
+            &xml_base.replace("<bigblind>200</bigblind>", "<bigblind>200</bigblind><rake>10</rake>"),
+            "HeroMix",
+            true
+        ));
+        assert!(!xml_ok(
+            &xml_base.replace("bet=\"200\"/>", "bet=\"200\" rakeamount=\"10\"/>"),
+            "HeroMix",
+            true
+        ));
+
+        // End-to-end DB ingest + ZIP packaging for R16-P1-16..23:
+        let ps_colon_tpl = "\
+PokerStars Hand #__HID__: Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:00:00 ET
+Table '__TBL__' 2-max Seat #1 is the button
+Seat 1: ColonNick ($100.00 in chips)
+Seat 2: OppColon ($100.00 in chips)
+ColonNick: posts small blind $0.50
+OppColon: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to ColonNick [As Ah]
+ColonNick: raises $1.50 to $2.50
+OppColon: folds
+Uncalled bet ($1.50) returned to ColonNick
+ColonNick collected $2.00 from pot
+*** SUMMARY ***
+Total pot $2.00 | Rake $0.00";
+
+        let ip_cash_xml_rake = "\
+<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<root><general><gametype>Holdem NL</gametype><tablename>IpXmlRake</tablename><tablecurrency>EUR</tablecurrency><nickname>ColonNick</nickname><tablesize>6</tablesize></general>
+<game gamecode=\"99162001\"><general><startdate>2026-12-15 18:01:00</startdate><smallblind>0.05</smallblind><bigblind>0.10</bigblind><rake>0.02</rake><players>
+<player seat=\"1\" name=\"ColonNick\" chips=\"10\" dealer=\"1\" win=\"0.38\" bet=\"0.20\" rakeamount=\"0.02\"/>
+<player seat=\"2\" name=\"OppR20\" chips=\"10\" dealer=\"0\" win=\"0\" bet=\"0.20\"/>
+</players></general>
+<round no=\"0\"><action no=\"1\" player=\"ColonNick\" type=\"1\" sum=\"0.05\"/><action no=\"2\" player=\"OppR20\" type=\"2\" sum=\"0.10\"/></round>
+<round no=\"1\"><cards type=\"Pocket\" player=\"ColonNick\">SA SK</cards><action no=\"3\" player=\"ColonNick\" type=\"3\" sum=\"0.05\"/><action no=\"4\" player=\"OppR20\" type=\"4\" sum=\"0\"/></round>
+<round no=\"2\"><cards type=\"Flop\">C2 D7 H9</cards><action no=\"5\" player=\"OppR20\" type=\"5\" sum=\"0.10\"/><action no=\"6\" player=\"ColonNick\" type=\"3\" sum=\"0.10\"/></round>
+<round no=\"3\"><cards type=\"Turn\">CJ</cards><action no=\"7\" player=\"OppR20\" type=\"4\" sum=\"0\"/><action no=\"8\" player=\"ColonNick\" type=\"4\" sum=\"0\"/></round>
+<round no=\"4\"><cards type=\"River\">S4</cards><action no=\"9\" player=\"OppR20\" type=\"4\" sum=\"0\"/><action no=\"10\" player=\"ColonNick\" type=\"4\" sum=\"0\"/></round>
+</game></root>";
+
+        let ip_xml_tab = xml_base
+            .replace("HeroMix", "ColonNick")
+            .replace("<action no=\"3\"", "<action\tno=\"3\"");
+        let ps_bad_dot_id = ps_colon_tpl
+            .replace("__HID__", "2599.162101")
+            .replace("__TBL__", "PsBadDot");
+        let ps_zoom_in_game = ps_colon_tpl
+            .replace("__HID__", "2599162102")
+            .replace(": Hold'em No Limit", ": Zoom Hold'em No Limit")
+            .replace("__TBL__", "PsZoomGame");
+        let cp_nlh_nospace = "\
+CoinPoker Hand #2599162103: NLH (₮0.50/₮1.00)2026/05/01 12:00:00 GMT
+Table 'CpNoSpace' 2-max Seat #1 is the button
+Seat 1: ColonNick (₮100.00 in chips)
+Seat 2: OppCpNs (₮100.00 in chips)
+ColonNick: posts small blind ₮0.50
+OppCpNs: posts big blind ₮1.00
+*** HOLE CARDS ***
+Dealt to ColonNick [As Ks]
+ColonNick: raises ₮1.50 to ₮2.50
+OppCpNs: folds
+Uncalled bet (₮1.50) returned to ColonNick
+ColonNick collected ₮2.00 from pot
+*** SUMMARY ***
+Total pot ₮2.00 | Rake ₮0.00";
+
+        let wpn_converted = ps_colon_tpl
+            .replace("__HID__", "2599162201")
+            .replace("__TBL__", "WPN_ColonNick");
+        let ip_converted = ps_colon_tpl
+            .replace("__HID__", "2599162202")
+            .replace("__TBL__", "IP_ColonNick");
+        let wpt_converted = ps_colon_tpl
+            .replace("__HID__", "2599162301")
+            .replace("__TBL__", "WPT_ColonNick");
+        let spma_converted = ps_colon_tpl
+            .replace("__HID__", "2599162302")
+            .replace("__TBL__", "SPMA_ColonNick");
+
+        let raws = vec![
+            ip_cash_xml_rake.to_string(),
+            ip_xml_tab,
+            ps_bad_dot_id,
+            ps_zoom_in_game,
+            cp_nlh_nospace.to_string(),
+            wpn_converted,
+            ip_converted,
+            wpt_converted,
+            spma_converted,
+        ];
+        let (canon, quar) = crate::importer::process_hand_chunk(raws, true, 1);
+        assert!(quar.is_empty(), "R17 wychitka edge fixtures must ingest cleanly, quar={quar:?}");
+        db.ingest_hands("r17_edge.txt", canon, quar).expect("ingest");
+
+        let mut items = Vec::new();
+        for uid in 1..=9u64 {
+            let stored = db.get_hand_by_uid(uid).unwrap().unwrap();
+            let room = Room::from_u8(stored.hand.room_id);
+            let pid = db.resolve_player_id(room, "ColonNick").unwrap().unwrap();
+            let (bucket, room_id, tkey, ps_id, hh) =
+                format_hand_for_vychitka_upload(&db, &stored, pid).expect("format r17 edge");
+            match uid {
+                1..=5 => assert_eq!(bucket, VychitkaUploadBucket::FallbackCash, "uid={uid} must fall back"),
+                6 => assert_eq!(bucket, VychitkaUploadBucket::RawPokerStars, "WPN_ PS cash stays RawPokerStars"),
+                7 => assert_eq!(bucket, VychitkaUploadBucket::RawPokerStars, "IP_ PS cash stays RawPokerStars"),
+                8 => {
+                    assert_eq!(bucket, VychitkaUploadBucket::FallbackCash, "WPT_ PS cash must fall back to preserve WPT Global");
+                    assert!(hh.starts_with("WPT Global Hand #"), "WPT_ fallback must use WPT Global prefix: {hh}");
+                }
+                9 => {
+                    assert_eq!(bucket, VychitkaUploadBucket::FallbackCash, "SPMA_ PS cash must fall back to preserve Suprema");
+                    assert!(hh.starts_with("Suprema Hand #"), "SPMA_ fallback must use Suprema prefix: {hh}");
+                }
+                _ => {}
+            }
+            items.push((bucket, room_id, tkey, (uid, pid, ps_id), hh));
+        }
+
+        let chunks = build_vychitka_upload_chunks("R17Edge", items).expect("build collision-free zip");
+        assert_eq!(chunks.len(), 1);
+        let mut zr = zip::ZipArchive::new(std::io::Cursor::new(&chunks[0].zip_bytes)).unwrap();
+        let mut names: Vec<String> = (0..zr.len())
+            .map(|i| zr.by_index(i).unwrap().name().to_string())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "h2n5_part_1_coinpoker_fallback_cash.txt",
+                "h2n5_part_1_ipoker_fallback_cash.txt",
+                "h2n5_part_1_pokerstars_fallback_cash.txt",
+                "h2n5_part_1_pokerstars_ipoker.txt",
+                "h2n5_part_1_pokerstars_wpn.txt",
+                "h2n5_part_1_suprema_fallback_cash.txt",
+                "h2n5_part_1_wpt_fallback_cash.txt",
+            ]
+        );
+        if let Ok(dump_dir) = std::env::var("PD_TEST_VYCHITKA_R17_DUMP_DIR") {
+            let dump = Path::new(&dump_dir);
+            let _ = std::fs::remove_dir_all(dump);
+            std::fs::create_dir_all(dump).unwrap();
+            for i in 0..zr.len() {
+                let mut f = zr.by_index(i).unwrap();
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+                std::fs::write(dump.join(f.name()), buf).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5105_r18_r17_p1_19_to_33_vychitka_parity_and_id_isolation() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_vychitka_r18_edge_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("r18_edge.pddb");
+        let mut db = Database::open_or_create(&db_path).expect("open db");
+
+        let xml_base = "\
+<root><general><gametype>Holdem NL</gametype><tablename>XmlR18</tablename><tablecurrency>EUR</tablecurrency><nickname>HeroMix</nickname><tablesize>6</tablesize></general>
+<game gamecode=\"99180001\"><general><startdate>2026-12-15 18:00:00</startdate><smallblind>100</smallblind><bigblind>200</bigblind><players>
+<player seat=\"1\" name=\"HeroMix\" chips=\"10000\" dealer=\"1\" win=\"400\" bet=\"200\"/>
+<player seat=\"2\" name=\"OppXml\" chips=\"10000\" dealer=\"0\" win=\"0\" bet=\"200\"/>
+</players></general>
+<round no=\"0\"><action no=\"1\" player=\"HeroMix\" type=\"1\" sum=\"100\"/><action no=\"2\" player=\"OppXml\" type=\"2\" sum=\"200\"/></round>
+<round no=\"1\"><cards type=\"Pocket\" player=\"HeroMix\">SA HK</cards><cards type=\"Pocket\" player=\"OppXml\">CQ DK</cards><action no=\"3\" player=\"HeroMix\" type=\"3\" sum=\"100\"/><action no=\"4\" player=\"OppXml\" type=\"4\" sum=\"0\"/></round>
+<round no=\"2\"><cards type=\"Flop\">C2 D7 H9</cards><action no=\"5\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"6\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+<round no=\"3\"><cards type=\"Turn\">CJ</cards><action no=\"7\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"8\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+<round no=\"4\"><cards type=\"River\">S4</cards><action no=\"9\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"10\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+</game></root>";
+
+        // Direct XML gate assertions covering R17-P1-20..28:
+        let check_xml_compat = |raw: &str, cash: bool| -> bool {
+            let (mut canon, _) = crate::importer::process_hand_chunk(vec![raw.to_string()], true, 1);
+            let Some(ch) = canon.pop() else {
+                return false;
+            };
+            let stored = StoredHand {
+                hand: ch.hand_rec,
+                players: ch.players.iter().map(|p| p.rec).collect(),
+                events: ch.events,
+                raw_text: raw.to_string(),
+                segment_id: 0,
+                local_idx: 0,
+                room_hand_id_num: 0,
+            };
+            ipoker_xml_compatible_with_vychitka(&stored, raw, "HeroMix", cash)
+        };
+        assert!(check_xml_compat(xml_base, true));
+        // R17-P1-20 uppercase tags
+        assert!(!check_xml_compat(
+            &xml_base.replace("<action no=\"3\"", "<ACTION no=\"3\""),
+            true
+        ));
+        // R17-P1-21 attribute variants (`'...'`, whitespace around `=`, uppercase key, `data-win`)
+        assert!(!check_xml_compat(&xml_base.replace("win=\"400\"", "win='400'"), true));
+        assert!(!check_xml_compat(&xml_base.replace("win=\"400\"", "win = \"400\""), true));
+        assert!(!check_xml_compat(&xml_base.replace("win=\"400\"", "WIN=\"400\""), true));
+        assert!(!check_xml_compat(
+            &xml_base.replace("win=\"400\"", "win=\"400\" data-win=\"999\""),
+            true
+        ));
+        // R17-P1-22 untrimmed player names
+        assert!(!check_xml_compat(
+            &xml_base.replace("player=\"HeroMix\" type=\"3\"", "player=\" HeroMix \" type=\"3\""),
+            true
+        ));
+        assert!(!check_xml_compat(
+            &xml_base.replace("player=\"HeroMix\">SA HK", "player=\" HeroMix \">SA HK"),
+            true
+        ));
+        // R17-P1-23 revealed pocket outside round 1
+        assert!(!check_xml_compat(
+            &xml_base
+                .replace("<cards type=\"Pocket\" player=\"OppXml\">CQ DK</cards>", "")
+                .replace("<round no=\"0\">", "<round no=\"0\"><cards type=\"Pocket\" player=\"OppXml\">CQ DK</cards>"),
+            true
+        ));
+        // R17-P1-28 `<gametype>Holdem No Limit 100/200</gametype>`
+        assert!(!check_xml_compat(
+            &xml_base.replace("<gametype>Holdem NL</gametype>", "<gametype>Holdem No Limit 100/200</gametype>"),
+            true
+        ));
+
+        // End-to-end DB ingest -> format_hand_for_vychitka_upload -> ZIP dump for R17-P1-19..33:
+        let r19_xml_no_sb_cash = xml_base
+            .replace("gamecode=\"99180001\"", "gamecode=\"99181901\"")
+            .replace("<smallblind>100</smallblind>", "");
+        let r19_xml_no_sb_mtt = "\
+<root><general><tournamentcode>77889900</tournamentcode><tournamentname>R18Mtt</tournamentname><buyin>€10+€1</buyin><nickname>HeroMix</nickname><tablesize>6</tablesize><currency>EUR</currency></general>
+<game gamecode=\"99181902\"><general><startdate>2026-12-15 18:02:00</startdate><bigblind>200</bigblind><players>
+<player seat=\"1\" name=\"HeroMix\" chips=\"10000\" dealer=\"1\" win=\"400\" bet=\"200\"/>
+<player seat=\"2\" name=\"OppXml\" chips=\"10000\" dealer=\"0\" win=\"0\" bet=\"200\"/>
+</players></general>
+<round no=\"0\"><action no=\"1\" player=\"HeroMix\" type=\"1\" sum=\"100\"/><action no=\"2\" player=\"OppXml\" type=\"2\" sum=\"200\"/></round>
+<round no=\"1\"><cards type=\"Pocket\" player=\"HeroMix\">SA HK</cards><action no=\"3\" player=\"HeroMix\" type=\"3\" sum=\"100\"/><action no=\"4\" player=\"OppXml\" type=\"4\" sum=\"0\"/></round>
+<round no=\"2\"><cards type=\"Flop\">C2 D7 H9</cards><action no=\"5\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"6\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+<round no=\"3\"><cards type=\"Turn\">CJ</cards><action no=\"7\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"8\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+<round no=\"4\"><cards type=\"River\">S4</cards><action no=\"9\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"10\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+</game></root>";
+        let r23_xml_r0_opp = xml_base
+            .replace("gamecode=\"99180001\"", "gamecode=\"99182301\"")
+            .replace("<cards type=\"Pocket\" player=\"OppXml\">CQ DK</cards>", "")
+            .replace("<round no=\"0\">", "<round no=\"0\"><cards type=\"Pocket\" player=\"OppXml\">CQ DK</cards>");
+        let r24_xml_inferred_rake = "\
+<session sessioncode=\"1\"><general><gametype>Holdem NL</gametype><tablename>IpInfRake</tablename><tablecurrency>EUR</tablecurrency><nickname>HeroMix</nickname><tablesize>6</tablesize></general>
+<game gamecode=\"99182401\"><general><startdate>2026-12-15 18:03:00</startdate><smallblind>0.05</smallblind><bigblind>0.10</bigblind><players>
+<player seat=\"1\" name=\"HeroMix\" chips=\"10\" dealer=\"1\" win=\"0.38\" bet=\"0.20\"/>
+<player seat=\"2\" name=\"OppR24\" chips=\"10\" dealer=\"0\" win=\"0\" bet=\"0.20\"/>
+</players></general>
+<round no=\"0\"><action no=\"1\" player=\"HeroMix\" type=\"1\" sum=\"0.05\"/><action no=\"2\" player=\"OppR24\" type=\"2\" sum=\"0.10\"/></round>
+<round no=\"1\"><cards type=\"Pocket\" player=\"HeroMix\">SA SK</cards><action no=\"3\" player=\"HeroMix\" type=\"3\" sum=\"0.05\"/><action no=\"4\" player=\"OppR24\" type=\"4\" sum=\"0\"/></round>
+<round no=\"2\"><cards type=\"Flop\">C2 D7 H9</cards><action no=\"5\" player=\"OppR24\" type=\"5\" sum=\"0.10\"/><action no=\"6\" player=\"HeroMix\" type=\"3\" sum=\"0.10\"/></round>
+<round no=\"3\"><cards type=\"Turn\">CJ</cards><action no=\"7\" player=\"OppR24\" type=\"4\" sum=\"0\"/><action no=\"8\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+<round no=\"4\"><cards type=\"River\">S4</cards><action no=\"9\" player=\"OppR24\" type=\"4\" sum=\"0\"/><action no=\"10\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+</game></session>";
+        // R17-P1-25 gross win=600 when put=[400,200] & uncalled=200
+        let r25_xml_gross_uncalled = "\
+<root><general><gametype>Holdem NL</gametype><tablename>IpGross</tablename><tablecurrency>EUR</tablecurrency><nickname>HeroMix</nickname><tablesize>6</tablesize></general>
+<game gamecode=\"99182501\"><general><startdate>2026-12-15 18:04:00</startdate><smallblind>100</smallblind><bigblind>200</bigblind><players>
+<player seat=\"1\" name=\"HeroMix\" chips=\"10000\" dealer=\"1\" win=\"600\" bet=\"400\"/>
+<player seat=\"2\" name=\"OppXml\" chips=\"10000\" dealer=\"0\" win=\"0\" bet=\"200\"/>
+</players></general>
+<round no=\"0\"><action no=\"1\" player=\"HeroMix\" type=\"1\" sum=\"100\"/><action no=\"2\" player=\"OppXml\" type=\"2\" sum=\"200\"/></round>
+<round no=\"1\"><cards type=\"Pocket\" player=\"HeroMix\">SA HK</cards><action no=\"3\" player=\"HeroMix\" type=\"23\" sum=\"400\"/><action no=\"4\" player=\"OppXml\" type=\"0\" sum=\"0\"/></round>
+</game></root>";
+        // R17-P1-26 type=23 call-as-raise + type=7 sum=0
+        let r26_xml_type23 = xml_base
+            .replace("gamecode=\"99180001\"", "gamecode=\"99182601\"")
+            .replace("<action no=\"3\" player=\"HeroMix\" type=\"3\" sum=\"100\"/>", "<action no=\"3\" player=\"HeroMix\" type=\"23\" sum=\"200\"/>");
+        let r26_xml_type7 = "\
+<root><general><gametype>Holdem NL</gametype><tablename>IpT7</tablename><tablecurrency>EUR</tablecurrency><nickname>HeroMix</nickname><tablesize>6</tablesize></general>
+<game gamecode=\"99182602\"><general><startdate>2026-12-15 18:05:00</startdate><smallblind>100</smallblind><bigblind>200</bigblind><players>
+<player seat=\"1\" name=\"HeroMix\" chips=\"200\" dealer=\"1\" win=\"400\" bet=\"200\"/>
+<player seat=\"2\" name=\"OppXml\" chips=\"10000\" dealer=\"0\" win=\"0\" bet=\"200\"/>
+</players></general>
+<round no=\"0\"><action no=\"1\" player=\"HeroMix\" type=\"1\" sum=\"100\"/><action no=\"2\" player=\"OppXml\" type=\"2\" sum=\"200\"/></round>
+<round no=\"1\"><cards type=\"Pocket\" player=\"HeroMix\">SA HK</cards><action no=\"3\" player=\"HeroMix\" type=\"7\" sum=\"0\"/></round>
+<round no=\"2\"><cards type=\"Flop\">C2 D7 H9</cards></round>
+<round no=\"3\"><cards type=\"Turn\">CJ</cards></round>
+<round no=\"4\"><cards type=\"River\">S4</cards></round>
+</game></root>";
+        // R17-P1-27 3-decimal XML precision (`0.005/0.010`)
+        let r27_xml_3dec = "\
+<root><general><gametype>Holdem NL</gametype><tablename>Ip3Dec</tablename><tablecurrency>USD</tablecurrency><nickname>HeroMix</nickname><tablesize>6</tablesize></general>
+<game gamecode=\"99182701\"><general><startdate>2026-12-15 18:06:00</startdate><smallblind>0.005</smallblind><bigblind>0.010</bigblind><players>
+<player seat=\"1\" name=\"HeroMix\" chips=\"1\" dealer=\"1\" win=\"0.020\" bet=\"0.010\"/>
+<player seat=\"2\" name=\"OppXml\" chips=\"1\" dealer=\"0\" win=\"0\" bet=\"0.010\"/>
+</players></general>
+<round no=\"0\"><action no=\"1\" player=\"HeroMix\" type=\"1\" sum=\"0.005\"/><action no=\"2\" player=\"OppXml\" type=\"2\" sum=\"0.010\"/></round>
+<round no=\"1\"><cards type=\"Pocket\" player=\"HeroMix\">SA HK</cards><action no=\"3\" player=\"HeroMix\" type=\"3\" sum=\"0.005\"/><action no=\"4\" player=\"OppXml\" type=\"4\" sum=\"0\"/></round>
+<round no=\"2\"><cards type=\"Flop\">C2 D7 H9</cards><action no=\"5\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"6\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+<round no=\"3\"><cards type=\"Turn\">CJ</cards><action no=\"7\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"8\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+<round no=\"4\"><cards type=\"River\">S4</cards><action no=\"9\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"10\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+</game></root>";
+        let r28_xml_gametype = xml_base
+            .replace("gamecode=\"99180001\"", "gamecode=\"99182801\"")
+            .replace("<gametype>Holdem NL</gametype>", "<gametype>Holdem No Limit 100/200</gametype>");
+
+        let ps_cash_base = "\
+PokerStars Hand #__HID__: Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:00:00 ET
+Table '__TBL__' 2-max Seat #1 is the button
+Seat 1: HeroMix ($100.00 in chips)
+Seat 2: OppCash ($100.00 in chips)
+HeroMix: posts small blind $0.50
+OppCash: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to HeroMix [As Ah]
+HeroMix: raises $1.50 to $2.50
+OppCash: folds
+Uncalled bet ($1.50) returned to HeroMix
+HeroMix collected $2.00 from pot
+*** SUMMARY ***
+Total pot $2.00 | Rake $0.00";
+        let r29_ps_indent_table = ps_cash_base
+            .replace("__HID__", "99182901")
+            .replace("Table '__TBL__'", "  Table 'PsIndent'");
+        let r30_ps_spaced_stack = ps_cash_base
+            .replace("__HID__", "99183001")
+            .replace("__TBL__", "PsSpacedStack")
+            .replace("($100.00 in chips)", "($1 000 in chips)");
+        let r31_ps_comma_body = "\
+PokerStars Hand #99183101: Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:00:00 ET
+Table 'PsCommaBody' 2-max Seat #1 is the button
+Seat 1: HeroMix ($100,00 in chips)
+Seat 2: OppCash ($100,00 in chips)
+HeroMix: posts small blind $0.50
+OppCash: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to HeroMix [As Ah]
+HeroMix: raises $12,00 to $18,00
+OppCash: folds
+Uncalled bet ($17,00) returned to HeroMix
+HeroMix collected $2,00 from pot
+*** SUMMARY ***
+Total pot $2,00 | Rake $0.00";
+        let r32_ps_hero_10c = ps_cash_base
+            .replace("__HID__", "99183201")
+            .replace("__TBL__", "PsHero10c")
+            .replace("[As Ah]", "[10c 7d]");
+        let r32_gg_claw_seat = ps_cash_base
+            .replace("PokerStars Hand #__HID__: Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:00:00 ET", "Poker Hand #HD99183202: Hold'em No Limit ($0.50/$1.00) - 2026/05/01 12:00:00")
+            .replace("__TBL__", "GgClawSeat")
+            .replace("OppCash", "CLAW_Opp");
+        let r32_cp_claw_seat = "\
+CoinPoker Hand #99183203: NLH (₮0.50/₮1.00) 2026/05/01 12:00:00 GMT
+Table 'CpClawSeat' 2-max Seat #1 is the button
+Seat 1: HeroMix (₮100.00 in chips)
+Seat 2: CLAW_Opp (₮100.00 in chips)
+HeroMix: posts small blind ₮0.50
+CLAW_Opp: posts big blind ₮1.00
+*** HOLE CARDS ***
+Dealt to HeroMix [As Ah]
+HeroMix: raises ₮1.50 to ₮2.50
+CLAW_Opp: folds
+Uncalled bet (₮1.50) returned to HeroMix
+HeroMix collected ₮2.00 from pot
+*** SUMMARY ***
+Total pot ₮2.00 | Rake ₮0.00";
+        let r33_dot_id_a = ps_cash_base
+            .replace("__HID__", "2599.162101")
+            .replace("__TBL__", "DotA");
+        let r33_dot_id_b = ps_cash_base
+            .replace("__HID__", "2599.162102")
+            .replace("__TBL__", "DotB")
+            .replace("[As Ah]", "[Kd Kc]");
+
+        let raws = vec![
+            r19_xml_no_sb_cash,
+            r19_xml_no_sb_mtt.to_string(),
+            r23_xml_r0_opp,
+            r24_xml_inferred_rake.to_string(),
+            r25_xml_gross_uncalled.to_string(),
+            r26_xml_type23,
+            r26_xml_type7.to_string(),
+            r27_xml_3dec.to_string(),
+            r28_xml_gametype,
+            r29_ps_indent_table,
+            r30_ps_spaced_stack,
+            r31_ps_comma_body.to_string(),
+            r32_ps_hero_10c,
+            r32_gg_claw_seat,
+            r32_cp_claw_seat.to_string(),
+            r33_dot_id_a,
+            r33_dot_id_b,
+        ];
+        let (canon, quar) = crate::importer::process_hand_chunk(raws, true, 1);
+        assert!(quar.is_empty(), "R18 wychitka edge fixtures must ingest cleanly, quar={quar:?}");
+        db.ingest_hands("r18_edge.txt", canon, quar).expect("ingest");
+
+        let mut items = Vec::new();
+        let mut dot_ids = Vec::new();
+        for uid in 1..=17u64 {
+            let stored = db.get_hand_by_uid(uid).unwrap().unwrap();
+            let room = Room::from_u8(stored.hand.room_id);
+            let pid = db.resolve_player_id(room, "HeroMix").unwrap().unwrap();
+            let (bucket, room_id, tkey, ps_id, hh) =
+                format_hand_for_vychitka_upload(&db, &stored, pid).expect("format r18 edge");
+            if uid == 2 {
+                assert_eq!(bucket, VychitkaUploadBucket::FallbackH2nMtt, "MTT no-SB XML must use FallbackH2nMtt");
+                assert!(hh.contains("Level I (100/200)"), "R17-P1-19 MTT fallback must reconstruct 100/200, got:\n{hh}");
+            } else {
+                assert_eq!(bucket, VychitkaUploadBucket::FallbackCash, "uid={uid} must route to FallbackCash cleanly:\n{hh}");
+            }
+            if uid == 14 || uid == 15 {
+                assert!(!hh.contains("CLAW_Opp"), "R17-P1-32 CLAW_ must be neutralized to Claw_:\n{hh}");
+                assert!(hh.contains("Claw_Opp"), "R17-P1-32 expected Claw_Opp in:\n{hh}");
+            }
+            if uid == 16 || uid == 17 {
+                assert_ne!(ps_id, "2599", "R17-P1-33 dotted ID must not truncate to 2599");
+                dot_ids.push(ps_id.clone());
+            }
+            items.push((bucket, room_id, tkey, (uid, pid, ps_id), hh));
+        }
+        assert_eq!(dot_ids.len(), 2);
+        assert_ne!(dot_ids[0], dot_ids[1], "R17-P1-33 dotted IDs must remain distinct");
+
+        let chunks = build_vychitka_upload_chunks("R18Edge", items).expect("build r18 zip");
+        assert_eq!(chunks.len(), 1);
+        if let Ok(dump_dir) = std::env::var("PD_TEST_VYCHITKA_R18_DUMP_DIR") {
+            let dump = Path::new(&dump_dir);
+            let _ = std::fs::remove_dir_all(dump);
+            std::fs::create_dir_all(dump).unwrap();
+            let mut zr = zip::ZipArchive::new(std::io::Cursor::new(&chunks[0].zip_bytes)).unwrap();
+            for i in 0..zr.len() {
+                let mut f = zr.by_index(i).unwrap();
+                let mut buf = Vec::new();
+                std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
+                std::fs::write(dump.join(f.name()), buf).unwrap();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5105_r19_real_vychitka_and_utf8_fixes() {
+        // 1) UTF-8 `€` in `<gametype>` must not panic (`R18-P1-17`):
+        // `"Holdem No Limit €100/€200"` has `limit` followed by `€100/€200`, so worker rejects (`true`);
+        // `"€100 Holdem NL"` matches `holdem nl`, so worker accepts (`false`). Neither may slice mid-char.
+        assert!(ipoker_xml_gametype_rejected_by_worker("Holdem No Limit €100/€200"));
+        assert!(!ipoker_xml_gametype_rejected_by_worker("€100 Holdem NL"));
+
+        // 2) Cash nickname containing `straddle` must NOT exclude hand (`R18-P2-02`).
+        let backstraddle_raw = "\
+PokerStars Hand #99190001: Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:00:00 ET
+Table 'WordBoundary' 2-max Seat #1 is the button
+Seat 1: HeroMix ($100.00 in chips)
+Seat 2: BackstraddleX ($100.00 in chips)
+HeroMix: posts small blind $0.50
+BackstraddleX: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to HeroMix [As Ah]
+HeroMix: raises $99.50 to $100.00 and is all-in
+BackstraddleX: calls $99.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [2c 7d 9h] [Jh]
+*** RIVER *** [2c 7d 9h Jh] [4s]
+*** SHOW DOWN ***
+HeroMix: shows [As Ah]
+BackstraddleX: shows [Kd Kc]
+HeroMix collected $200.00 from pot
+*** SUMMARY ***
+Total pot $200.00 | Rake $0.00";
+
+        // 3) `CLAW_` collision disambiguation + preflop all-in board streets (`R18-P1-23`, `R18-P2-03`).
+        let claw_collision_raw = "\
+Poker Hand #HD99190002: Hold'em No Limit ($0.50/$1.00) - 2026/05/01 12:00:00
+Table 'ClawCollision' 3-max Seat #1 is the button
+Seat 1: HeroMix ($100.00 in chips)
+Seat 2: CLAW_Opp ($100.00 in chips)
+Seat 3: Claw_Opp ($100.00 in chips)
+HeroMix: posts small blind $0.50
+CLAW_Opp: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to HeroMix [As Ah]
+Claw_Opp: folds
+HeroMix: raises $99.50 to $100.00 and is all-in
+CLAW_Opp: calls $99.00 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [2c 7d 9h] [Jh]
+*** RIVER *** [2c 7d 9h Jh] [4s]
+*** SHOW DOWN ***
+HeroMix: shows [As Ah]
+CLAW_Opp: shows [Ks Kh]
+HeroMix collected $200.00 from pot
+*** SUMMARY ***
+Total pot $200.00 | Rake $0.00";
+
+        // 4) iPoker XML `<tablecurrency>USD</tablecurrency>` without `<currency>` must fall back to `$` USD (`R18-P1-19`).
+        let ipoker_tableusd_raw = "\
+<root><general><gametype>Holdem NL</gametype><tablename>IpTableUsd</tablename><tablecurrency>USD</tablecurrency><nickname>HeroMix</nickname><tablesize>6</tablesize></general>
+<game gamecode=\"99190003\"><general><startdate>2026-12-15 18:06:00</startdate><smallblind>0.50</smallblind><bigblind>1.00</bigblind><players>
+<player seat=\"1\" name=\"HeroMix\" chips=\"100\" dealer=\"1\" win=\"2\" bet=\"1\"/>
+<player seat=\"2\" name=\"OppXml\" chips=\"100\" dealer=\"0\" win=\"0\" bet=\"1\"/>
+</players></general>
+<round no=\"0\"><action no=\"1\" player=\"HeroMix\" type=\"1\" sum=\"0.50\"/><action no=\"2\" player=\"OppXml\" type=\"2\" sum=\"1.00\"/></round>
+<round no=\"1\"><cards type=\"Pocket\" player=\"HeroMix\">SA HK</cards><action no=\"3\" player=\"HeroMix\" type=\"3\" sum=\"0.50\"/><action no=\"4\" player=\"OppXml\" type=\"4\" sum=\"0\"/></round>
+<round no=\"2\"><cards type=\"Flop\">C2 D7 H9</cards><action no=\"5\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"6\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+<round no=\"3\"><cards type=\"Turn\">CJ</cards><action no=\"7\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"8\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+<round no=\"4\"><cards type=\"River\">S4</cards><action no=\"9\" player=\"OppXml\" type=\"4\" sum=\"0\"/><action no=\"10\" player=\"HeroMix\" type=\"4\" sum=\"0\"/></round>
+</game></root>";
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd_vychitka_r19_real_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir.join("r19.pddb")).expect("open db");
+        let (canon, quar) = crate::importer::process_hand_chunk(
+            vec![
+                backstraddle_raw.to_string(),
+                claw_collision_raw.to_string(),
+                ipoker_tableusd_raw.to_string(),
+            ],
+            true,
+            1,
+        );
+        assert!(quar.is_empty(), "R19 real fixtures must ingest cleanly: {quar:?}");
+        db.ingest_hands("r19.txt", canon, quar).expect("ingest");
+
+        let s1 = db.get_hand_by_uid(1).unwrap().unwrap();
+        assert_eq!(classify_bulochka_stored(&s1), Some(BulochkaDiscipline::CashHu), "BackstraddleX must not trigger straddle exclusion");
+        let pid1 = db.resolve_player_id(Room::PokerStars, "HeroMix").unwrap().unwrap();
+        let (_, _, _, _, hh1) = format_hand_for_vychitka_upload(&db, &s1, pid1).unwrap();
+        assert!(hh1.contains("*** FLOP *** [2c 7d 9h]"), "missing FLOP:\n{hh1}");
+
+        let s2 = db.get_hand_by_uid(2).unwrap().unwrap();
+        let pid2 = db.resolve_player_id(Room::GGPoker, "HeroMix").unwrap().unwrap();
+        let (b2, _, _, _, hh2) = format_hand_for_vychitka_upload(&db, &s2, pid2).unwrap();
+        assert_eq!(b2, VychitkaUploadBucket::FallbackCash);
+        assert!(hh2.contains("Seat 2: Claw_Opp_s2 ("), "CLAW_Opp must disambiguate against Seat 3 Claw_Opp:\n{hh2}");
+        assert!(hh2.contains("Seat 3: Claw_Opp ("), "Existing Claw_Opp seat preserved:\n{hh2}");
+        assert!(hh2.contains("*** FLOP *** [2c 7d 9h]"), "Preflop all-in fallback must emit FLOP:\n{hh2}");
+        assert!(hh2.contains("*** TURN *** [2c 7d 9h] [Jh]"), "Preflop all-in fallback must emit TURN:\n{hh2}");
+        assert!(hh2.contains("*** RIVER *** [2c 7d 9h Jh] [4s]"), "Preflop all-in fallback must emit RIVER:\n{hh2}");
+
+        let s3 = db.get_hand_by_uid(3).unwrap().unwrap();
+        assert_eq!(s3.hand.currency, Currency::Usd as u8);
+        let pid3 = db.resolve_player_id(Room::IPoker, "HeroMix").unwrap().unwrap();
+        let (b3, _, _, _, hh3) = format_hand_for_vychitka_upload(&db, &s3, pid3).unwrap();
+        assert_eq!(b3, VychitkaUploadBucket::FallbackCash, "iPoker <tablecurrency>USD without <currency> must fall back to USD cash:\n{hh3}");
+        assert!(hh3.contains("($0.50/$1 USD)"), "Expected USD stakes in fallback:\n{hh3}");
+
+        // 5) Colon nickname comma check in `raw_ps_cash_body_compatible_with_vychitka` (`R18-P1-22`).
+        let colon_comma_raw = "\
+PokerStars Hand #99190004: Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:00:00 ET
+Table 'ColonNick' 2-max Seat #1 is the button
+Seat 1: HeroMix ($100.00 in chips)
+Seat 2: P1: Bob ($100.00 in chips)
+HeroMix: posts small blind $0.50
+P1: Bob: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to HeroMix [As Ah]
+HeroMix: folds
+Uncalled bet ($0.50) returned to P1: Bob
+P1: Bob: raises $12,00 to $18,00
+P1: Bob collected $1.50 from pot
+*** SUMMARY ***
+Total pot $1.50 | Rake $0.00";
+        assert!(!raw_ps_cash_body_compatible_with_vychitka(colon_comma_raw, Room::PokerStars, "HeroMix"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3771,17 +3771,38 @@ Seat 3: DecoyThree (big blind) folded before Flop
                     async move {
                         let cur = std::io::Cursor::new(body.to_vec());
                         let mut archive = zip::ZipArchive::new(cur).unwrap();
-                        let mut text = String::new();
-                        std::io::Read::read_to_string(&mut archive.by_index(0).unwrap(), &mut text)
-                            .unwrap();
                         let mut found = Vec::new();
-                        for line in text.lines() {
-                            if let Some(rest) = line.strip_prefix("PokerStars Hand #") {
-                                if let Some(hid) = rest.split(':').next() {
-                                    found.push(hid.trim().to_string());
+                        let mut saw_ps_entry = false;
+                        let mut saw_gg_native_entry = false;
+                        for idx in 0..archive.len() {
+                            let mut entry = archive.by_index(idx).unwrap();
+                            let ename = entry.name().to_string();
+                            let mut text = String::new();
+                            std::io::Read::read_to_string(&mut entry, &mut text).unwrap();
+                            for line in text.lines() {
+                                if let Some(rest) = line.strip_prefix("PokerStars Hand #") {
+                                    saw_ps_entry = true;
+                                    if let Some(hid) = rest.split(':').next() {
+                                        found.push(hid.trim().to_string());
+                                    }
+                                } else if let Some(rest) = line.strip_prefix("Poker Hand #") {
+                                    assert!(
+                                        ename.contains("ggpoker"),
+                                        "GG hand must be in ggpoker zip entry, got {ename}"
+                                    );
+                                    saw_gg_native_entry = true;
+                                    if let Some(hid) = rest.split(':').next() {
+                                        let norm = hid
+                                            .trim()
+                                            .trim_start_matches(|c: char| c.is_ascii_alphabetic())
+                                            .to_string();
+                                        found.push(norm);
+                                    }
                                 }
                             }
                         }
+                        assert!(saw_ps_entry, "expected PokerStars zip entry");
+                        assert!(saw_gg_native_entry, "expected native GGPoker zip entry without PokerStars rewrite");
                         *slot.lock().unwrap() = found;
                         axum::http::StatusCode::OK
                     }
@@ -6719,7 +6740,8 @@ Total pot 200 | Rake 0
         });
         let st = http_request(addr, "POST", "/api/bulochka/vychitka/start", Some(&serde_json::json!({"subject": subj}))).await;
         assert_eq!(st.status, 200);
-        assert_eq!(*puts.lock().unwrap(), vec![vec!["3".to_string()]]);
+        let exp_id = pd_model::compute_hand_dedup_key(pd_model::Room::PokerStars, "88700003").to_string();
+        assert_eq!(*puts.lock().unwrap(), vec![vec![exp_id]]);
         assert_eq!(st.json()["hands_sent_total"], 1);
     }
 
@@ -13448,13 +13470,14 @@ Total pot $1.00 | Rake $0.00
             .unwrap()["player_id"]
             .as_u64()
             .unwrap();
-        assert!(crate::handlers_players::quick_stats_for_player_game_cancellable(
+        let cancel_err = crate::handlers_players::quick_stats_for_player_game_cancellable(
             &db,
             pid_mixed,
             pd_model::GameType::Nlh,
-            &|| true
+            &|| true,
         )
-        .is_none());
+        .expect_err("cancelled quick_stats should return ApiError::cancelled");
+        assert_eq!(cancel_err.status.as_u16(), 499);
     }
 
     #[tokio::test]

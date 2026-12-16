@@ -1096,8 +1096,8 @@ impl SegmentWriter {
     }
 
     /// Finalize, sort projections, build CSR & Bloom filter, compress event/player/raw blocks,
-    /// and flush all v2 segment files.
-    pub fn finish(mut self) -> Result<SegmentHeader> {
+    /// flush all v2/v3 segment files, and return `(header, expected_accounting_ext_hash)`.
+    pub fn finish_with_accounting_hash(mut self) -> Result<(SegmentHeader, Option<u64>)> {
         // Drop a stale dir left by a crash before the manifest save, so old sidecars are not reused.
         match fs::remove_dir_all(&self.segment_dir) {
             Ok(()) => {}
@@ -1471,13 +1471,15 @@ impl SegmentWriter {
             )?;
         }
 
-        if !self.accounting_ext.is_empty() {
+        let expected_acct_hash = if !self.accounting_ext.is_empty() {
             self.accounting_ext.sort_unstable_by_key(|(uid, _)| *uid);
-            write_accounting_ext_file(
+            Some(write_accounting_ext_file(
                 &self.segment_dir.join("accounting_ext.bin"),
                 &self.accounting_ext,
-            )?;
-        }
+            )?)
+        } else {
+            None
+        };
 
         let dict_hash_opt = if !player_csr.is_empty() {
             compute_segment_dict_hash(&player_csr, |pid| {
@@ -1523,7 +1525,12 @@ impl SegmentWriter {
             std::slice::from_ref(&header),
         )?;
 
-        Ok(header)
+        Ok((header, expected_acct_hash))
+    }
+
+    /// Finalize this segment writer and return its [`SegmentHeader`].
+    pub fn finish(self) -> Result<SegmentHeader> {
+        self.finish_with_accounting_hash().map(|(hdr, _)| hdr)
     }
 }
 
@@ -1539,7 +1546,7 @@ fn write_pod_slice<T: Pod>(path: &Path, slice: &[T]) -> Result<()> {
 fn write_accounting_ext_file(
     path: &Path,
     rows: &[(u64, crate::meta::HandAccountingExt)],
-) -> Result<()> {
+) -> Result<u64> {
     let needs_v2 = rows.iter().any(|(_, ext)| !ext.declared_net_layers.is_empty());
     let cnt = u32::try_from(rows.len()).map_err(|_| StorageError::Corrupt {
         path: path.to_path_buf(),
@@ -1588,11 +1595,11 @@ fn write_accounting_ext_file(
         }
         b
     };
+    let hash = xxhash_rust::xxh3::xxh3_64(&buf);
     let mut f = File::create(path)?;
     f.write_all(&buf)?;
     f.sync_all()?;
-    let _ = buf.len();
-    Ok(())
+    Ok(hash)
 }
 
 fn write_hand_players_index(
@@ -2356,6 +2363,114 @@ impl SegmentReader {
         }
     }
 
+    fn parse_accounting_ext_bytes(
+        segment_id: u32,
+        bytes: &[u8],
+    ) -> std::result::Result<(u64, HashMap<u64, crate::meta::HandAccountingExt>), String> {
+        if bytes.len() < 16 || bytes[0..4] != ACCOUNTING_EXT_MAGIC {
+            return Err(format!(
+                "segment {segment_id} invalid accounting_ext.bin magic/header"
+            ));
+        }
+        let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let cnt = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let mut map = HashMap::with_capacity(cnt);
+        if ver == ACCOUNTING_EXT_VERSION_V1 {
+            let expected_len =
+                16usize.saturating_add(cnt.saturating_mul(ACCOUNTING_EXT_RECORD_LEN_V1));
+            if bytes.len() != expected_len {
+                return Err(format!(
+                    "segment {segment_id} truncated or padded accounting_ext.bin v1 (len={}, expected {expected_len})",
+                    bytes.len()
+                ));
+            }
+            for idx in 0..cnt {
+                let off = 16 + idx * ACCOUNTING_EXT_RECORD_LEN_V1;
+                let uid = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                let splash_fee_units =
+                    i64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                let splash_dropped_units =
+                    i64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+                let jackpot_units =
+                    i64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
+                let cashout_fee_units =
+                    i64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap());
+                map.insert(
+                    uid,
+                    crate::meta::HandAccountingExt {
+                        splash_fee_units,
+                        splash_dropped_units,
+                        jackpot_units,
+                        cashout_fee_units,
+                        declared_net_layers: Vec::new(),
+                    },
+                );
+            }
+        } else if ver == ACCOUNTING_EXT_VERSION_V2 {
+            let mut off = 16usize;
+            for _ in 0..cnt {
+                if off + ACCOUNTING_EXT_RECORD_BASE_V2 > bytes.len() {
+                    return Err(format!(
+                        "segment {segment_id} truncated accounting_ext.bin v2"
+                    ));
+                }
+                let uid = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+                let splash_fee_units =
+                    i64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
+                let splash_dropped_units =
+                    i64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
+                let jackpot_units =
+                    i64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
+                let cashout_fee_units =
+                    i64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap());
+                let n_layers = bytes[off + 40] as usize;
+                if bytes[off + 41..off + 48] != [0u8; 7]
+                    || n_layers > ACCOUNTING_EXT_MAX_DECLARED_LAYERS
+                {
+                    return Err(format!(
+                        "segment {segment_id} corrupt accounting_ext.bin v2 layer header"
+                    ));
+                }
+                off += ACCOUNTING_EXT_RECORD_BASE_V2;
+                let layers_bytes = n_layers * 8;
+                if off + layers_bytes > bytes.len() {
+                    return Err(format!(
+                        "segment {segment_id} truncated accounting_ext.bin v2 layers"
+                    ));
+                }
+                let mut declared_net_layers = Vec::with_capacity(n_layers);
+                for l in 0..n_layers {
+                    let lo = off + l * 8;
+                    declared_net_layers
+                        .push(i64::from_le_bytes(bytes[lo..lo + 8].try_into().unwrap()));
+                }
+                off += layers_bytes;
+                map.insert(
+                    uid,
+                    crate::meta::HandAccountingExt {
+                        splash_fee_units,
+                        splash_dropped_units,
+                        jackpot_units,
+                        cashout_fee_units,
+                        declared_net_layers,
+                    },
+                );
+            }
+            if off != bytes.len() {
+                return Err(format!(
+                    "segment {segment_id} trailing bytes in accounting_ext.bin v2 (off={off}, len={})",
+                    bytes.len()
+                ));
+            }
+        } else {
+            return Err(format!(
+                "segment {segment_id} unsupported accounting_ext.bin version {ver}"
+            ));
+        }
+        let hash = xxhash_rust::xxh3::xxh3_64(bytes);
+        Ok((hash, map))
+    }
+
     fn load_accounting_ext_cached(
         &self,
     ) -> Result<Option<(u64, &HashMap<u64, crate::meta::HandAccountingExt>)>> {
@@ -2366,115 +2481,7 @@ impl SegmentReader {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(format!("io error reading accounting_ext.bin: {e}")),
             };
-            if bytes.len() < 16 || bytes[0..4] != ACCOUNTING_EXT_MAGIC {
-                return Err(format!(
-                    "segment {} invalid accounting_ext.bin magic/header",
-                    self.header.segment_id
-                ));
-            }
-            let ver = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-            let cnt = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
-            let mut map = HashMap::with_capacity(cnt);
-            if ver == ACCOUNTING_EXT_VERSION_V1 {
-                let expected_len =
-                    16usize.saturating_add(cnt.saturating_mul(ACCOUNTING_EXT_RECORD_LEN_V1));
-                if bytes.len() != expected_len {
-                    return Err(format!(
-                        "segment {} truncated or padded accounting_ext.bin v1 (len={}, expected {expected_len})",
-                        self.header.segment_id,
-                        bytes.len()
-                    ));
-                }
-                for idx in 0..cnt {
-                    let off = 16 + idx * ACCOUNTING_EXT_RECORD_LEN_V1;
-                    let uid = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-                    let splash_fee_units =
-                        i64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
-                    let splash_dropped_units =
-                        i64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
-                    let jackpot_units =
-                        i64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
-                    let cashout_fee_units =
-                        i64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap());
-                    map.insert(
-                        uid,
-                        crate::meta::HandAccountingExt {
-                            splash_fee_units,
-                            splash_dropped_units,
-                            jackpot_units,
-                            cashout_fee_units,
-                            declared_net_layers: Vec::new(),
-                        },
-                    );
-                }
-            } else if ver == ACCOUNTING_EXT_VERSION_V2 {
-                let mut off = 16usize;
-                for _ in 0..cnt {
-                    if off + ACCOUNTING_EXT_RECORD_BASE_V2 > bytes.len() {
-                        return Err(format!(
-                            "segment {} truncated accounting_ext.bin v2",
-                            self.header.segment_id
-                        ));
-                    }
-                    let uid = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
-                    let splash_fee_units =
-                        i64::from_le_bytes(bytes[off + 8..off + 16].try_into().unwrap());
-                    let splash_dropped_units =
-                        i64::from_le_bytes(bytes[off + 16..off + 24].try_into().unwrap());
-                    let jackpot_units =
-                        i64::from_le_bytes(bytes[off + 24..off + 32].try_into().unwrap());
-                    let cashout_fee_units =
-                        i64::from_le_bytes(bytes[off + 32..off + 40].try_into().unwrap());
-                    let n_layers = bytes[off + 40] as usize;
-                    if bytes[off + 41..off + 48] != [0u8; 7]
-                        || n_layers > ACCOUNTING_EXT_MAX_DECLARED_LAYERS
-                    {
-                        return Err(format!(
-                            "segment {} corrupt accounting_ext.bin v2 layer header",
-                            self.header.segment_id
-                        ));
-                    }
-                    off += ACCOUNTING_EXT_RECORD_BASE_V2;
-                    let layers_bytes = n_layers * 8;
-                    if off + layers_bytes > bytes.len() {
-                        return Err(format!(
-                            "segment {} truncated accounting_ext.bin v2 layers",
-                            self.header.segment_id
-                        ));
-                    }
-                    let mut declared_net_layers = Vec::with_capacity(n_layers);
-                    for l in 0..n_layers {
-                        let lo = off + l * 8;
-                        declared_net_layers
-                            .push(i64::from_le_bytes(bytes[lo..lo + 8].try_into().unwrap()));
-                    }
-                    off += layers_bytes;
-                    map.insert(
-                        uid,
-                        crate::meta::HandAccountingExt {
-                            splash_fee_units,
-                            splash_dropped_units,
-                            jackpot_units,
-                            cashout_fee_units,
-                            declared_net_layers,
-                        },
-                    );
-                }
-                if off != bytes.len() {
-                    return Err(format!(
-                        "segment {} trailing bytes in accounting_ext.bin v2 (off={off}, len={})",
-                        self.header.segment_id,
-                        bytes.len()
-                    ));
-                }
-            } else {
-                return Err(format!(
-                    "segment {} unsupported accounting_ext.bin version {ver}",
-                    self.header.segment_id
-                ));
-            }
-            let hash = xxhash_rust::xxh3::xxh3_64(&bytes);
-            Ok(Some((hash, map)))
+            Self::parse_accounting_ext_bytes(self.header.segment_id, &bytes).map(Some)
         });
         match res {
             Ok(Some((h, map))) => Ok(Some((*h, map))),
@@ -2483,6 +2490,52 @@ impl SegmentReader {
                 path,
                 detail: detail.clone(),
             }),
+        }
+    }
+
+    pub(crate) fn verify_accounting_ext_on_disk(&self, expected: Option<u64>) -> Result<Option<u64>> {
+        let path = self.dir.join("accounting_ext.bin");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let Some(exp) = expected else {
+                    return Err(StorageError::Corrupt {
+                        path,
+                        detail: format!(
+                            "segment {} unexpected staged accounting_ext.bin",
+                            self.header.segment_id
+                        ),
+                    });
+                };
+                let (actual, _) = Self::parse_accounting_ext_bytes(self.header.segment_id, &bytes)
+                    .map_err(|detail| StorageError::Corrupt {
+                        path: path.clone(),
+                        detail,
+                    })?;
+                if actual != exp {
+                    return Err(StorageError::Corrupt {
+                        path,
+                        detail: format!(
+                            "segment {} staged accounting_ext.bin hash mismatch ({actual:016x} != expected {exp:016x})",
+                            self.header.segment_id
+                        ),
+                    });
+                }
+                Ok(Some(actual))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(exp) = expected {
+                    Err(StorageError::Corrupt {
+                        path,
+                        detail: format!(
+                            "segment {} missing required staged accounting_ext.bin (expected {exp:016x})",
+                            self.header.segment_id
+                        ),
+                    })
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(e) => Err(e.into()),
         }
     }
 

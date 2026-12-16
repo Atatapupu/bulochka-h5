@@ -14,8 +14,8 @@ pub use canonicalize::{canonicalize_and_verify, CanonicalHand, CanonicalPlayer};
 pub use card::{BoardSet, Card, HoleCards, NO_CARD};
 pub use event::{ev_flags, ratio_bp, ActionKind, RawEvent, SizingBases, Street};
 pub use hand::{
-    compute_tournament_hash, hand_flags, pf_flags, HandAccounting, Position, QuarantineReason,
-    RawParsedHand, RawSeat,
+    compute_tournament_hash, hand_flags, pf_flags, EV_NET_UNITS_PENDING, HandAccounting, Position,
+    QuarantineReason, RawParsedHand, RawSeat,
 };
 pub use room::{
     compute_hand_dedup_key, parse_units, units_from_f64, units_to_f64, BattleRoyaleStage,

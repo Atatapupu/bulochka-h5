@@ -1015,7 +1015,7 @@ mod tests {
                         player_name: p2.into(),
                         starting_stack: s2,
                         bounty: 0,
-                        hole_cards: HoleCards::parse_tokens("Qs Js"),
+                        hole_cards: HoleCards::parse_tokens("6s 5s"),
                         is_hero: false,
                         is_sitting_out: false,
                         showed_hand: show,
@@ -1355,6 +1355,7 @@ mod tests {
                 won_at_sd_cases: 0,
                 lost_at_sd_cases: 0,
                 missing_dep: false,
+                ev_pending: false,
             },
         );
         let share_spec = crate::layers::ValueSpec::Detailed(crate::layers::ValueSpecObj {

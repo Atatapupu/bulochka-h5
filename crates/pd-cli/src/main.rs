@@ -532,6 +532,7 @@ fn format_plain_hand(db: &Database, stored: &StoredHand) -> String {
     // Seats
     let mut seat_labels: BTreeMap<u8, String> = BTreeMap::new();
     out.push_str("\nSeats:\n");
+    let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
     for p in &stored.players {
         let name = db
             .player_name(p.player_id)
@@ -547,14 +548,19 @@ fn format_plain_hand(db: &Database, stored: &StoredHand) -> String {
         } else {
             String::new()
         };
+        let ev_str = if ev_backfill_pending {
+            "--".to_string()
+        } else {
+            format!("{:+.2}bb", p.ev_net_units as f64 / bb)
+        };
         out.push_str(&format!(
-            "  Seat {} ({:<5}) {:<18} stack={:.1}bb  net={:+.2}bb  ev={:+.2}bb{}\n",
+            "  Seat {} ({:<5}) {:<18} stack={:.1}bb  net={:+.2}bb  ev={}{}\n",
             p.seat_no,
             pos,
             name,
             p.starting_stack as f64 / bb,
             p.net_units as f64 / bb,
-            p.ev_net_units as f64 / bb,
+            ev_str,
             cards_str
         ));
     }
@@ -1224,72 +1230,21 @@ async fn main() -> Result<()> {
         } => {
             let db_h = Database::open_read_only(&db)?;
             let room_opt = parse_room_opt(room.as_deref())?;
-            let page = db_h.query_player_summaries(&PlayerSummaryQuery {
-                room_id: room_opt.map(|r| r as u8),
-                name_contains: query.as_deref(),
-                min_hands: None,
-                sort_by: "hands",
-                limit,
-                offset,
-            })?;
-
-            let rows: Vec<serde_json::Value> = if page.total > 0 || db_h.stats_summary()?.total_hands == 0 {
-                page.rows
-                    .into_iter()
-                    .map(|r| {
-                        let s = &r.summary;
-                        let vpip_pct = if s.vpip_opps > 0 {
-                            Some((s.vpip_count as f64) * 100.0 / (s.vpip_opps as f64))
-                        } else {
-                            None
-                        };
-                        let pfr_pct = if s.vpip_opps > 0 {
-                            Some((s.pfr_count as f64) * 100.0 / (s.vpip_opps as f64))
-                        } else {
-                            None
-                        };
-                        let bb_per_100 = if s.hands > 0 {
-                            Some(s.net_bb_sum * 100.0 / (s.hands as f64))
-                        } else {
-                            None
-                        };
-                        serde_json::json!({
-                            "player_id": s.player_id,
-                            "room": Room::from_u8(r.room_id).as_str(),
-                            "name": r.name,
-                            "hands": s.hands,
-                            "vpip_pct": vpip_pct,
-                            "pfr_pct": pfr_pct,
-                            "net_bb": s.net_bb_sum,
-                            "ev_net_bb": s.ev_bb_sum,
-                            "bb_per_100": bb_per_100,
-                        })
-                    })
-                    .collect()
-            } else {
-                // Fallback for legacy read-only v1 databases without player_summary rows
-                let list = db_h.list_players(room_opt, query.as_deref(), limit, offset)?;
-                list.into_iter()
-                    .map(|p| {
-                        let hc = db_h.player_hand_count(p.player_id);
-                        serde_json::json!({
-                            "player_id": p.player_id,
-                            "room": Room::from_u8(p.room_id).as_str(),
-                            "name": p.name,
-                            "hands": hc,
-                            "vpip_pct": serde_json::Value::Null,
-                            "pfr_pct": serde_json::Value::Null,
-                            "net_bb": serde_json::Value::Null,
-                            "ev_net_bb": serde_json::Value::Null,
-                            "bb_per_100": serde_json::Value::Null,
-                        })
-                    })
-                    .collect()
-            };
+            let (rows, summary_dirty, ev_backfill_pending) =
+                collect_players_rows(&db_h, room_opt, query.as_deref(), limit, offset)?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             } else {
+                if summary_dirty {
+                    eprintln!(
+                        "note: player_summary is dirty/outdated; showing live hand counts without cached stats"
+                    );
+                } else if ev_backfill_pending {
+                    eprintln!(
+                        "note: EV overlay backfill pending; withholding stale ev_net_bb until backfill completes"
+                    );
+                }
                 println!(
                     "{:<8} {:<12} {:<24} {:>10} {:>8} {:>8} {:>10}",
                     "ID", "Room", "Player", "Hands", "VPIP%", "PFR%", "bb/100"
@@ -1527,6 +1482,7 @@ async fn main() -> Result<()> {
             };
 
             let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let ev_backfill_pending = db_h.has_ev_overlay_backfill_pending();
             let t0 = Instant::now();
             let res = StatEngine::compute(
                 &db_h,
@@ -1538,17 +1494,25 @@ async fn main() -> Result<()> {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
             if json {
+                let stats_json: std::collections::BTreeMap<String, serde_json::Value> = res
+                    .iter()
+                    .map(|(k, r)| (k.clone(), pd_stats::stat_result_to_api_json(r)))
+                    .collect();
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "player_id": pid,
                         "player_name": pname,
                         "elapsed_ms": elapsed_ms,
-                        "stats": res,
+                        "ev_backfill_pending": ev_backfill_pending,
+                        "stats": stats_json,
                     }))?
                 );
             } else {
                 println!("Stats for {pname} (id={pid}) — computed in {elapsed_ms:.2} ms:");
+                if ev_backfill_pending {
+                    println!("Notice: EV backfill pending (run `compact` to finalize All-in EV); EV metrics are withheld.");
+                }
                 println!(
                     "{:<28} {:>10} {:>10} {:>10} {:>12}",
                     "Stat", "Value", "Actions", "Opps", "EV/Node(bb)"
@@ -1556,7 +1520,9 @@ async fn main() -> Result<()> {
                 for id in &ids {
                     if let Some(r) = res.get(id) {
                         let val_s = r.display_value(2);
-                        let ev_s = if r.actions > 0 {
+                        let ev_s = if ev_backfill_pending || r.ev_pending {
+                            "--".to_string()
+                        } else if r.actions > 0 {
                             format!("{:+.2}", r.ev_from_node_bb_total / r.actions as f64)
                         } else {
                             "--".to_string()
@@ -1616,7 +1582,10 @@ async fn main() -> Result<()> {
             )?;
 
             if json {
-                println!("{}", serde_json::to_string_pretty(&dd)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&pd_stats::hand_drilldown_result_to_api_json(&dd))?
+                );
             } else {
                 println!(
                     "Hands for {pname} | stat={} set={:?} minus={:?} | total={} (showing {}..{})",
@@ -1627,18 +1596,26 @@ async fn main() -> Result<()> {
                     dd.offset,
                     dd.offset + dd.hands.len()
                 );
+                if dd.ev_pending {
+                    println!("Notice: EV backfill pending; EV/Node(bb) values are withheld.");
+                }
                 println!(
                     "{:<12} {:<6} {:<10} {:>10} {:>12}",
                     "hand_uid", "Pos", "Action", "Net(bb)", "EV/Node(bb)"
                 );
                 for e in &dd.hands {
+                    let ev_str = if dd.ev_pending {
+                        "--".to_string()
+                    } else {
+                        format!("{:+.2}", e.ev_from_node_bb)
+                    };
                     println!(
-                        "{:<12} {:<6} {:<10} {:>+10.2} {:>+12.2}",
+                        "{:<12} {:<6} {:<10} {:>+10.2} {:>12}",
                         e.hand_uid,
                         e.position.as_str(),
                         e.action.map_or("--".to_string(), |a| format!("{a:?}")),
                         e.net_bb,
-                        e.ev_from_node_bb
+                        ev_str
                     );
                 }
             }
@@ -1950,6 +1927,7 @@ fn build_hand_json_value(db_h: &Database, stored: &StoredHand) -> serde_json::Va
     let h = &stored.hand;
     let bb = h.bb_units.max(1) as f64;
     let has_raw_text = !stored.raw_text.is_empty();
+    let ev_pending = db_h.has_ev_overlay_backfill_pending();
     let seats: Vec<_> = stored
         .players
         .iter()
@@ -1964,7 +1942,8 @@ fn build_hand_json_value(db_h: &Database, stored: &StoredHand) -> serde_json::Va
                 "seat_no": p.seat_no,
                 "position": Position::from_u8(canonical_table_position(h, p)).as_str(),
                 "net_bb": p.net_units as f64 / bb,
-                "ev_net_bb": p.ev_net_units as f64 / bb,
+                "ev_net_bb": (!ev_pending).then_some(p.ev_net_units as f64 / bb),
+                "ev_pending": ev_pending,
             })
         })
         .collect();
@@ -1979,9 +1958,12 @@ fn build_hand_json_value(db_h: &Database, stored: &StoredHand) -> serde_json::Va
         "bb_units": h.bb_units,
         "n_players": h.n_players,
         "event_count": stored.events.len(),
+        "ev_pending": ev_pending,
         "allin_ev_available": (h.flags & pd_model::hand_flags::HAS_ALLIN_EQUITY) != 0,
         "allin_ev_unavailable_reason": if (h.flags & pd_model::hand_flags::ALLIN_EV_CONFLICTING_POT) != 0 {
             serde_json::Value::String("conflicting_main_pot".to_string())
+        } else if (h.flags & pd_model::hand_flags::ALLIN_EV_TOO_MANY_PLAYERS) != 0 {
+            serde_json::Value::String("too_many_players".to_string())
         } else {
             serde_json::Value::Null
         },
@@ -2202,4 +2184,240 @@ Total pot $40.00 | Rake $0
         drop(ro);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn r11_p2_02_03_players_respects_summary_dirty_and_propagates_csr_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_cli_r11_p2_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mk_ps = |id: u64, seat1: &str, seat2: &str| {
+            format!(
+                "PokerStars Hand #{id}: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC\n\
+                 Table 'CliPlayersT' 6-max Seat #1 is the button\n\
+                 Seat 1: {seat1} ($50.00 in chips)\n\
+                 Seat 2: {seat2} ($50.00 in chips)\n\
+                 {seat1}: posts small blind $0.50\n\
+                 {seat2}: posts big blind $1.00\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to {seat1} [As Kh]\n\
+                 {seat1}: raises $2.00 to $2.50\n\
+                 {seat2}: folds\n\
+                 Uncalled bet ($1.50) returned to {seat1}\n\
+                 {seat1} collected $2.00 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $2.00 | Rake $0\n"
+            )
+        };
+
+        // 1) Clean DB -> summary_dirty == false, cached stats populated
+        let db_clean = dir.join("clean.pddb");
+        let hero_pid = {
+            let mut db = Database::open_or_create(&db_clean).unwrap();
+            let ch1 = canonicalize_and_verify(
+                pd_parsers::parse_hand_auto(&mk_ps(1, "CliHero", "CliVil")).unwrap(),
+                1,
+                1,
+            )
+            .unwrap();
+            db.ingest_hands("clean.txt", vec![ch1], vec![]).unwrap();
+            db.resolve_player_id(Room::PokerStars, "CliHero")
+                .unwrap()
+                .unwrap()
+        };
+        {
+            let ro = Database::open_read_only(&db_clean).unwrap();
+            let (rows, dirty, ev_pending) =
+                collect_players_rows(&ro, None, Some("CliHero"), 50, 0).unwrap();
+            assert!(!dirty);
+            assert!(!ev_pending);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["summary_dirty"], false);
+            assert_eq!(rows[0]["ev_backfill_pending"], false);
+            assert_eq!(rows[0]["hands"], 1);
+            assert!(rows[0]["vpip_pct"].is_f64());
+            assert!(rows[0]["bb_per_100"].is_f64());
+            assert!(rows[0]["ev_net_bb"].is_f64());
+        }
+
+        // 1b) Clean summary with ev_overlay_backfill_pending=true -> keep O(1) hands/vpip/pfr/net_bb/bb_per_100,
+        //     withhold ev_net_bb (null) and report ev_backfill_pending=true!
+        {
+            let mf_path = db_clean.join("manifest.json");
+            let mut mf: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&mf_path).unwrap()).unwrap();
+            mf["ev_overlay_backfill_pending"] = serde_json::Value::Bool(true);
+            std::fs::write(&mf_path, serde_json::to_vec_pretty(&mf).unwrap()).unwrap();
+            let ro = Database::open_read_only(&db_clean).unwrap();
+            let (rows, dirty, ev_pending) =
+                collect_players_rows(&ro, None, Some("CliHero"), 50, 0).unwrap();
+            assert!(!dirty);
+            assert!(ev_pending);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["summary_dirty"], false);
+            assert_eq!(rows[0]["ev_backfill_pending"], true);
+            assert_eq!(rows[0]["hands"], 1);
+            assert!(rows[0]["vpip_pct"].is_f64());
+            assert!(rows[0]["pfr_pct"].is_f64());
+            assert!(rows[0]["net_bb"].is_f64());
+            assert!(rows[0]["bb_per_100"].is_f64());
+            assert!(rows[0]["ev_net_bb"].is_null());
+
+            mf["ev_overlay_backfill_pending"] = serde_json::Value::Bool(false);
+            std::fs::write(&mf_path, serde_json::to_vec_pretty(&mf).unwrap()).unwrap();
+        }
+
+        // 2) Dirty summary (stale player_summary=11 hands vs live CSR=1 hand, summary_dirty=true in manifest.json)
+        //    -> withhold stale stats, emit null stats, summary_dirty=true, and live hand count=1
+        {
+            let mut db = Database::open_or_create(&db_clean).unwrap();
+            db.debug_force_summary_dirty_delta(hero_pid, 10).unwrap();
+        }
+        {
+            let mf_path = db_clean.join("manifest.json");
+            let mut mf: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&mf_path).unwrap()).unwrap();
+            mf["summary_dirty"] = serde_json::Value::Bool(true);
+            std::fs::write(&mf_path, serde_json::to_vec_pretty(&mf).unwrap()).unwrap();
+        }
+        {
+            let ro = Database::open_read_only(&db_clean).unwrap();
+            let (rows, dirty, _) = collect_players_rows(&ro, None, Some("CliHero"), 50, 0).unwrap();
+            assert!(dirty);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["summary_dirty"], true);
+            assert_eq!(rows[0]["hands"], 1);
+            assert!(rows[0]["vpip_pct"].is_null());
+            assert!(rows[0]["pfr_pct"].is_null());
+            assert!(rows[0]["net_bb"].is_null());
+            assert!(rows[0]["ev_net_bb"].is_null());
+            assert!(rows[0]["bb_per_100"].is_null());
+        }
+
+        // 3) Dirty DB + corrupt CSR count=0 on segment 0 -> must return Err instead of silent hands=0
+        {
+            let mut seg_dirs: Vec<_> = std::fs::read_dir(db_clean.join("segments"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.join("hands.bin").is_file())
+                .collect();
+            seg_dirs.sort();
+            let idx_path = seg_dirs[0].join("player_csr.idx");
+            let mut bytes = std::fs::read(&idx_path).unwrap();
+            let sz = std::mem::size_of::<pd_model::PlayerCsrEntry>();
+            assert_eq!(sz, 24);
+            let pid_le = hero_pid.to_le_bytes();
+            let mut patched = false;
+            for chunk in bytes.chunks_exact_mut(sz) {
+                if chunk[..8] == pid_le {
+                    chunk[16..20].fill(0);
+                    patched = true;
+                    break;
+                }
+            }
+            assert!(patched);
+            std::fs::write(&idx_path, bytes).unwrap();
+        }
+        {
+            let ro = Database::open_read_only(&db_clean).unwrap();
+            let err = collect_players_rows(&ro, None, Some("CliHero"), 50, 0).unwrap_err();
+            assert!(
+                !err.to_string().is_empty(),
+                "corrupt CSR on dirty CLI players path must propagate error"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+fn collect_players_rows(
+    db_h: &Database,
+    room_opt: Option<Room>,
+    query: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Result<(Vec<serde_json::Value>, bool, bool)> {
+    let summary_dirty = db_h.is_summary_dirty();
+    let ev_backfill_pending = db_h.has_ev_overlay_backfill_pending();
+    let page = if summary_dirty {
+        None
+    } else {
+        Some(db_h.query_player_summaries(&PlayerSummaryQuery {
+            room_id: room_opt.map(|r| r as u8),
+            name_contains: query,
+            min_hands: None,
+            sort_by: "hands",
+            limit,
+            offset,
+        })?)
+    };
+
+    if let Some(page) = page {
+        if page.total > 0 || db_h.stats_summary()?.total_hands == 0 {
+            let rows = page
+                .rows
+                .into_iter()
+                .map(|r| {
+                    let s = &r.summary;
+                    let vpip_pct = if s.vpip_opps > 0 {
+                        Some((s.vpip_count as f64) * 100.0 / (s.vpip_opps as f64))
+                    } else {
+                        None
+                    };
+                    let pfr_pct = if s.vpip_opps > 0 {
+                        Some((s.pfr_count as f64) * 100.0 / (s.vpip_opps as f64))
+                    } else {
+                        None
+                    };
+                    let bb_per_100 = if s.hands > 0 {
+                        Some(s.net_bb_sum * 100.0 / (s.hands as f64))
+                    } else {
+                        None
+                    };
+                    let ev_net_bb = (!ev_backfill_pending).then_some(s.ev_bb_sum);
+                    serde_json::json!({
+                        "player_id": s.player_id,
+                        "room": Room::from_u8(r.room_id).as_str(),
+                        "name": r.name,
+                        "hands": s.hands,
+                        "vpip_pct": vpip_pct,
+                        "pfr_pct": pfr_pct,
+                        "net_bb": s.net_bb_sum,
+                        "ev_net_bb": ev_net_bb,
+                        "bb_per_100": bb_per_100,
+                        "summary_dirty": false,
+                        "ev_backfill_pending": ev_backfill_pending,
+                    })
+                })
+                .collect();
+            return Ok((rows, false, ev_backfill_pending));
+        }
+    }
+
+    // Fallback for dirty summaries or legacy read-only v1 databases without player_summary rows
+    let list = db_h.list_players(room_opt, query, limit, offset)?;
+    let mut rows = Vec::with_capacity(list.len());
+    for p in list {
+        let hc = db_h.try_player_hand_count(p.player_id)?;
+        rows.push(serde_json::json!({
+            "player_id": p.player_id,
+            "room": Room::from_u8(p.room_id).as_str(),
+            "name": p.name,
+            "hands": hc,
+            "vpip_pct": serde_json::Value::Null,
+            "pfr_pct": serde_json::Value::Null,
+            "net_bb": serde_json::Value::Null,
+            "ev_net_bb": serde_json::Value::Null,
+            "bb_per_100": serde_json::Value::Null,
+            "summary_dirty": summary_dirty,
+            "ev_backfill_pending": ev_backfill_pending,
+        }));
+    }
+    Ok((rows, summary_dirty, ev_backfill_pending))
 }

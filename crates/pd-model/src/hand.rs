@@ -99,6 +99,7 @@ pub mod hand_flags {
     pub const HAS_TIMINGS: u32 = 1 << 12;
     pub const BUYIN_KNOWN: u32 = 1 << 13;
     pub const ALLIN_EV_CONFLICTING_POT: u32 = 1 << 14;
+    pub const ALLIN_EV_TOO_MANY_PLAYERS: u32 = 1 << 15;
 }
 
 /// Seat/PlayerHand position & quick-filter bitflags (`u64`).
@@ -139,7 +140,13 @@ pub mod pf_flags {
     pub const HAS_HOLE_CARDS: u64 = 1 << 33;
     pub const IS_HERO: u64 = 1 << 34;
     pub const POSTED_STRADDLE: u64 = 1 << 35;
+    /// Set by FFI iterators when EV backfill overlays are still pending and numeric EV is redacted.
+    pub const EV_PENDING: u64 = 1 << 36;
 }
+
+/// Sentinel stored in [`crate::PlayerHandRec::ev_net_units`] by FFI raw iterators when EV
+/// backfill overlays are still pending (`R15-P2-02`).
+pub const EV_NET_UNITS_PENDING: Units = i64::MIN;
 
 /// Seat data emitted by a room parser.
 #[derive(Clone, Debug, Serialize, Deserialize)]

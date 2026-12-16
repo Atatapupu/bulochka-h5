@@ -32,6 +32,8 @@ pub struct SummaryPotLine {
     pub side_pots: Vec<Units>,
     pub side_pots_error: Option<String>,
     pub fee_error: Option<String>,
+    pub negative_rake_error: Option<String>,
+    pub has_explicit_rake: bool,
     pub rake: Units,
     pub splash_fee: Units,
     pub jackpot: Units,
@@ -49,8 +51,150 @@ impl SummaryPotLine {
         if let Some(ref err) = self.side_pots_error {
             return Some(err.clone());
         }
-        self.fee_error.clone()
+        if let Some(ref err) = self.fee_error {
+            return Some(err.clone());
+        }
+        self.negative_rake_error.clone()
     }
+}
+
+pub fn normalize_summary_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for c in s.chars() {
+        if c == '\r' || c == '\n' {
+            out.push('\n');
+            prev_space = false;
+        } else if c.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+#[inline]
+fn strip_kw_ci<'a>(s: &'a str, kw_lower: &str) -> Option<&'a str> {
+    let kb = kw_lower.as_bytes();
+    let prefix = s.as_bytes().get(..kb.len())?;
+    if !prefix.eq_ignore_ascii_case(kb) {
+        return None;
+    }
+    let rest = &s[kb.len()..];
+    if rest.is_empty() {
+        Some("")
+    } else if let Some(after_colon) = rest.strip_prefix(':') {
+        Some(after_colon.trim_start())
+    } else if rest.starts_with(' ') {
+        Some(rest.trim_start())
+    } else if kw_lower == "no rake" && rest.starts_with(['.', ',', ';']) {
+        Some(rest[1..].trim_start())
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `line` inside `*** SUMMARY ***` is a summary monetary declaration line
+/// (`Total pot ...`, `Main pot ...`, `Side pot...`, `Rake ...`, `No rake`, `Splash fee ...`, `Jackpot ...`, etc.).
+pub fn is_summary_monetary_line(line: &str) -> bool {
+    let norm = normalize_summary_ws(line);
+    let l = norm.trim().trim_start_matches('|').trim();
+    strip_kw_ci(l, "total pot").is_some()
+        || strip_kw_ci(l, "main pot").is_some()
+        || starts_with_ascii_ci(l, "side pot")
+        || strip_kw_ci(l, "rake").is_some()
+        || strip_kw_ci(l, "no rake").is_some()
+        || strip_kw_ci(l, "splash fee").is_some()
+        || strip_kw_ci(l, "jackpot").is_some()
+        || strip_kw_ci(l, "jp").is_some()
+        || strip_kw_ci(l, "bingo").is_some()
+        || strip_kw_ci(l, "fortune").is_some()
+        || strip_kw_ci(l, "tax").is_some()
+}
+
+/// Shared predicate checking whether CoinPoker's negative summary `Rake` represents a valid
+/// HisHands-recovered splash drop rather than a malformed or conflicting fee declaration.
+pub fn is_recovered_coinpoker_negative_rake(
+    room: crate::Room,
+    splash_dropped_units: Units,
+    rake_units: Units,
+    sp: &SummaryPotLine,
+) -> bool {
+    room == crate::Room::CoinPoker
+        && splash_dropped_units > 0
+        && rake_units >= 0
+        && sp.rake < 0
+        && sp.total_pot.as_ref().is_none_or(Result::is_ok)
+        && sp.main_pot_error.is_none()
+        && sp.side_pots_error.is_none()
+        && sp.fee_error.is_none()
+        && sp.negative_rake_error.is_some()
+}
+
+fn find_inline_kw_ci(
+    s: &str,
+    kw_lower: &str,
+    exclude_no_prefix: bool,
+) -> Option<(usize, usize)> {
+    let is_no_before = |before_raw: &str| -> bool {
+        let bb = before_raw.trim_end().as_bytes();
+        bb.len() >= 2
+            && bb[bb.len() - 2..].eq_ignore_ascii_case(b"no")
+            && (bb.len() == 2 || !bb[bb.len() - 3].is_ascii_alphanumeric())
+    };
+    let mut pos = 0usize;
+    while let Some(rel) = find_ascii_ci(&s[pos..], kw_lower) {
+        let abs = pos + rel;
+        let kw_end = abs + kw_lower.len();
+        let prev_ok = abs == 0
+            || (!s.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                && !matches!(s.as_bytes()[abs - 1], b'-' | b'_'));
+        let next_b = s.as_bytes().get(kw_end).copied();
+        let boundary_ok = match next_b {
+            None => true,
+            Some(b' ') | Some(b':') | Some(b'=') => true,
+            Some(b'.') | Some(b',') | Some(b';') if kw_lower == "no rake" => true,
+            Some(_) => false,
+        };
+        if prev_ok && boundary_ok && (!exclude_no_prefix || !is_no_before(&s[..abs])) {
+            let arg_start = if matches!(
+                next_b,
+                Some(b':') | Some(b'=') | Some(b' ') | Some(b'.') | Some(b',') | Some(b';')
+            ) {
+                kw_end + 1
+            } else {
+                kw_end
+            };
+            return Some((abs, arg_start));
+        }
+        pos = kw_end;
+    }
+    None
+}
+
+fn find_inline_fee_keyword(rest: &str) -> Option<&'static str> {
+    let norm_owned = normalize_summary_ws(rest);
+    let r = norm_owned.as_str().trim_end();
+    for (kw, exclude_no, name) in [
+        ("no rake", false, "No rake"),
+        ("rake", true, "Rake"),
+        ("splash fee", false, "Splash fee"),
+        ("jackpot", false, "Jackpot"),
+        ("jp", false, "JP"),
+        ("bingo", false, "Bingo"),
+        ("fortune", false, "Fortune"),
+        ("tax", false, "Tax"),
+    ] {
+        if find_inline_kw_ci(r, kw, exclude_no).is_some() {
+            return Some(name);
+        }
+    }
+    None
 }
 
 fn take_leading_amount(words: &mut std::str::SplitWhitespace<'_>) -> Option<Units> {
@@ -223,13 +367,17 @@ fn scan_side_pots_in_fragment(
 
 fn scan_main_pot_in_fragment(frag: &str, out: &mut SummaryPotLine) {
     let mut cursor = 0usize;
-    while let Some(rel) = find_ascii_ci(&frag[cursor..], "main pot ") {
-        let after_start = cursor + rel + "main pot ".len();
-        cursor = after_start;
-        let Some(rest) = frag.get(after_start..) else {
+    while let Some(rel) = find_ascii_ci(&frag[cursor..], "main pot") {
+        let kw_end = cursor + rel + "main pot".len();
+        cursor = kw_end;
+        let next_b = frag.as_bytes().get(kw_end).copied();
+        if !matches!(next_b, Some(b' ') | Some(b':')) {
+            continue;
+        }
+        let Some(rest) = frag.get(kw_end + 1..) else {
             break;
         };
-        let mut slice = rest;
+        let mut slice = rest.trim_start();
         if let Some(spos) = find_ascii_ci(slice, "side pot") {
             slice = &slice[..spos];
         }
@@ -251,23 +399,49 @@ fn scan_main_pot_in_fragment(frag: &str, out: &mut SummaryPotLine) {
 }
 
 /// Strict parser for `"Total pot X [Main pot Y] [Side pot Z] | Rake R | ..."` summary lines.
-/// Never stops early at `Rake`, checks every `|` segment, validates explicit side-pot indices
-/// (`1..=K` contiguous without duplicates), and rejects malformed numbers.
+/// Never stops early at `Rake`, checks every `|` / newline segment, validates explicit side-pot indices
+/// (`1..=K` contiguous without duplicates), enforces singleton fee categories, and rejects malformed numbers.
 pub fn parse_summary_pot_line_strict(line: &str) -> SummaryPotLine {
     let mut out = SummaryPotLine::default();
     let mut side_map: BTreeMap<u8, Units> = BTreeMap::new();
     let mut next_seq: u8 = 1;
     let mut saw_total_pot = false;
+    let mut saw_rake = false;
+    let mut saw_splash_fee = false;
+    let mut saw_jackpot = false;
+    let mut saw_bingo = false;
+    let mut saw_fortune = false;
+    let mut saw_tax = false;
+    let mut jackpot_acc: i128 = 0;
 
-    let check_fee_fragment = |label: &str, rest: &str, out: &mut SummaryPotLine, side_map: &mut BTreeMap<u8, Units>, next_seq: &mut u8| -> Option<Units> {
-        if find_ascii_ci(rest, "total pot ").is_some() && !matches!(out.total_pot, Some(Err(_))) {
+    let check_fee_fragment = |label: &str,
+                              rest: &str,
+                              out: &mut SummaryPotLine,
+                              side_map: &mut BTreeMap<u8, Units>,
+                              next_seq: &mut u8|
+     -> Option<Units> {
+        if find_inline_kw_ci(rest, "total pot", false).is_some()
+            && !matches!(out.total_pot, Some(Err(_)))
+        {
             out.total_pot = Some(Err("duplicate inline Total pot declaration".to_string()));
+        }
+        if out.fee_error.is_none() {
+            if let Some(extra_kw) = find_inline_fee_keyword(rest) {
+                out.fee_error = Some(format!(
+                    "duplicate inline fee declaration `{extra_kw}` in {label}"
+                ));
+            }
         }
         scan_main_pot_in_fragment(rest, out);
         scan_side_pots_in_fragment(rest, side_map, next_seq, &mut out.side_pots_error);
         match parse_leading_units_local(rest) {
             Some(u) if u < 0 => {
-                if out.fee_error.is_none() {
+                if label == "Rake" {
+                    if out.negative_rake_error.is_none() {
+                        out.negative_rake_error =
+                            Some(format!("negative {label} amount ({u} units)"));
+                    }
+                } else if out.fee_error.is_none() {
                     out.fee_error = Some(format!("negative {label} amount ({u} units)"));
                 }
                 Some(u)
@@ -285,20 +459,20 @@ pub fn parse_summary_pot_line_strict(line: &str) -> SummaryPotLine {
         }
     };
 
-    for raw_part in line.split(['|', '\r', '\n']) {
+    let norm_line = normalize_summary_ws(line);
+    for raw_part in norm_line.split(['|', '\r', '\n']) {
         let s = raw_part.trim();
         if s.is_empty() {
             continue;
         }
-        if starts_with_ascii_ci(s, "total pot ") {
-            let rest = &s["total pot ".len()..];
+        if let Some(rest) = strip_kw_ci(s, "total pot") {
             if saw_total_pot {
                 if !matches!(out.total_pot, Some(Err(_))) {
                     out.total_pot = Some(Err("duplicate Total pot declaration".to_string()));
                 }
             } else {
                 saw_total_pot = true;
-                if find_ascii_ci(rest, "total pot ").is_some() {
+                if find_inline_kw_ci(rest, "total pot", false).is_some() {
                     out.total_pot = Some(Err("duplicate inline Total pot declaration".to_string()));
                 } else {
                     match parse_leading_units_local(rest) {
@@ -314,53 +488,283 @@ pub fn parse_summary_pot_line_strict(line: &str) -> SummaryPotLine {
                     }
                 }
             }
-            scan_main_pot_in_fragment(rest, &mut out);
-            scan_side_pots_in_fragment(rest, &mut side_map, &mut next_seq, &mut out.side_pots_error);
-        } else if starts_with_ascii_ci(s, "main pot ") {
-            if find_ascii_ci(s, "total pot ").is_some() && !matches!(out.total_pot, Some(Err(_))) {
+            let pot_part = {
+                let nr_hit = find_inline_kw_ci(rest, "no rake", false);
+                let mut rk_hit = find_inline_kw_ci(rest, "rake", true);
+                if rk_hit.is_none() && rest.eq_ignore_ascii_case("rake") {
+                    rk_hit = Some((0, rest.len()));
+                }
+                if let (Some(_), Some(_)) = (nr_hit, rk_hit) {
+                    if out.fee_error.is_none() {
+                        out.fee_error = Some("duplicate Rake declaration".to_string());
+                    }
+                    rest
+                } else if let Some((nr_pos, nr_end)) = nr_hit {
+                    if saw_rake {
+                        if out.fee_error.is_none() {
+                            out.fee_error = Some("duplicate Rake declaration".to_string());
+                        }
+                    } else {
+                        saw_rake = true;
+                        out.has_explicit_rake = true;
+                        out.rake = 0;
+                        let after_nr = rest[nr_end..].trim_start();
+                        if !after_nr.is_empty() {
+                            if find_inline_kw_ci(after_nr, "total pot", false).is_some()
+                                && !matches!(out.total_pot, Some(Err(_)))
+                            {
+                                out.total_pot = Some(Err(
+                                    "unexpected inline Total pot declaration".to_string(),
+                                ));
+                            }
+                            if out.fee_error.is_none()
+                                && find_inline_fee_keyword(after_nr).is_some()
+                            {
+                                out.fee_error =
+                                    Some("unexpected inline fee declaration".to_string());
+                            }
+                            scan_main_pot_in_fragment(after_nr, &mut out);
+                            scan_side_pots_in_fragment(
+                                after_nr,
+                                &mut side_map,
+                                &mut next_seq,
+                                &mut out.side_pots_error,
+                            );
+                        }
+                    }
+                    &rest[..nr_pos]
+                } else if let Some((rpos, r_arg_start)) = rk_hit {
+                    let ppart = &rest[..rpos];
+                    let rake_rest = rest[r_arg_start..].trim_start();
+                    if saw_rake {
+                        if out.fee_error.is_none() {
+                            out.fee_error = Some("duplicate Rake declaration".to_string());
+                        }
+                    } else {
+                        saw_rake = true;
+                        out.has_explicit_rake = true;
+                        if let Some(u) = check_fee_fragment(
+                            "Rake",
+                            rake_rest,
+                            &mut out,
+                            &mut side_map,
+                            &mut next_seq,
+                        ) {
+                            out.rake = u;
+                        }
+                    }
+                    ppart
+                } else {
+                    rest
+                }
+            };
+            if out.fee_error.is_none() && find_inline_fee_keyword(pot_part).is_some() {
+                out.fee_error = Some("unexpected inline fee declaration".to_string());
+            }
+            scan_main_pot_in_fragment(pot_part, &mut out);
+            scan_side_pots_in_fragment(
+                pot_part,
+                &mut side_map,
+                &mut next_seq,
+                &mut out.side_pots_error,
+            );
+        } else if let Some(_rest) = strip_kw_ci(s, "main pot") {
+            let pot_part = if let Some((nr_pos, nr_end)) = find_inline_kw_ci(s, "no rake", false) {
+                if saw_rake {
+                    if out.fee_error.is_none() {
+                        out.fee_error = Some("duplicate Rake declaration".to_string());
+                    }
+                } else {
+                    saw_rake = true;
+                    out.has_explicit_rake = true;
+                    out.rake = 0;
+                    if out.fee_error.is_none() && find_inline_fee_keyword(&s[nr_end..]).is_some() {
+                        out.fee_error = Some("unexpected inline fee declaration".to_string());
+                    }
+                }
+                &s[..nr_pos]
+            } else {
+                s
+            };
+            if find_inline_kw_ci(s, "total pot", false).is_some()
+                && !matches!(out.total_pot, Some(Err(_)))
+            {
                 out.total_pot = Some(Err("unexpected inline Total pot declaration".to_string()));
             }
-            scan_main_pot_in_fragment(s, &mut out);
-            scan_side_pots_in_fragment(s, &mut side_map, &mut next_seq, &mut out.side_pots_error);
+            if out.fee_error.is_none() && find_inline_fee_keyword(pot_part).is_some() {
+                out.fee_error = Some("unexpected inline fee declaration".to_string());
+            }
+            scan_main_pot_in_fragment(pot_part, &mut out);
+            scan_side_pots_in_fragment(
+                pot_part,
+                &mut side_map,
+                &mut next_seq,
+                &mut out.side_pots_error,
+            );
         } else if starts_with_ascii_ci(s, "side pot") {
-            if find_ascii_ci(s, "total pot ").is_some() && !matches!(out.total_pot, Some(Err(_))) {
+            let pot_part = if let Some((nr_pos, nr_end)) = find_inline_kw_ci(s, "no rake", false) {
+                if saw_rake {
+                    if out.fee_error.is_none() {
+                        out.fee_error = Some("duplicate Rake declaration".to_string());
+                    }
+                } else {
+                    saw_rake = true;
+                    out.has_explicit_rake = true;
+                    out.rake = 0;
+                    if out.fee_error.is_none() && find_inline_fee_keyword(&s[nr_end..]).is_some() {
+                        out.fee_error = Some("unexpected inline fee declaration".to_string());
+                    }
+                }
+                &s[..nr_pos]
+            } else {
+                s
+            };
+            if find_inline_kw_ci(s, "total pot", false).is_some()
+                && !matches!(out.total_pot, Some(Err(_)))
+            {
                 out.total_pot = Some(Err("unexpected inline Total pot declaration".to_string()));
             }
-            scan_side_pots_in_fragment(s, &mut side_map, &mut next_seq, &mut out.side_pots_error);
-        } else if starts_with_ascii_ci(s, "rake ") {
-            let rest = &s["rake ".len()..];
-            if let Some(u) = check_fee_fragment("Rake", rest, &mut out, &mut side_map, &mut next_seq) {
-                out.rake = u;
+            if out.fee_error.is_none() && find_inline_fee_keyword(pot_part).is_some() {
+                out.fee_error = Some("unexpected inline fee declaration".to_string());
             }
-        } else if starts_with_ascii_ci(s, "splash fee ") {
-            let rest = &s["splash fee ".len()..];
-            if let Some(u) = check_fee_fragment("Splash fee", rest, &mut out, &mut side_map, &mut next_seq) {
-                out.splash_fee = u;
+            scan_main_pot_in_fragment(pot_part, &mut out);
+            scan_side_pots_in_fragment(
+                pot_part,
+                &mut side_map,
+                &mut next_seq,
+                &mut out.side_pots_error,
+            );
+        } else if let Some(rest) = strip_kw_ci(s, "no rake") {
+            if saw_rake {
+                if out.fee_error.is_none() {
+                    out.fee_error = Some("duplicate Rake declaration".to_string());
+                }
+            } else {
+                saw_rake = true;
+                out.has_explicit_rake = true;
+                out.rake = 0;
+                if !rest.is_empty() {
+                    if find_inline_kw_ci(rest, "total pot", false).is_some()
+                        && !matches!(out.total_pot, Some(Err(_)))
+                    {
+                        out.total_pot =
+                            Some(Err("unexpected inline Total pot declaration".to_string()));
+                    }
+                    if out.fee_error.is_none() && find_inline_fee_keyword(rest).is_some() {
+                        out.fee_error = Some("unexpected inline fee declaration".to_string());
+                    }
+                    scan_main_pot_in_fragment(rest, &mut out);
+                    scan_side_pots_in_fragment(
+                        rest,
+                        &mut side_map,
+                        &mut next_seq,
+                        &mut out.side_pots_error,
+                    );
+                }
             }
-        } else if starts_with_ascii_ci(s, "jackpot ")
-            || starts_with_ascii_ci(s, "bingo ")
-            || starts_with_ascii_ci(s, "fortune ")
+        } else if let Some(rest) = strip_kw_ci(s, "rake") {
+            if saw_rake {
+                if out.fee_error.is_none() {
+                    out.fee_error = Some("duplicate Rake declaration".to_string());
+                }
+            } else {
+                saw_rake = true;
+                out.has_explicit_rake = true;
+                if let Some(u) = check_fee_fragment("Rake", rest, &mut out, &mut side_map, &mut next_seq) {
+                    out.rake = u;
+                }
+            }
+        } else if let Some(rest) = strip_kw_ci(s, "splash fee") {
+            if saw_splash_fee {
+                if out.fee_error.is_none() {
+                    out.fee_error = Some("duplicate Splash fee declaration".to_string());
+                }
+            } else {
+                saw_splash_fee = true;
+                if let Some(u) =
+                    check_fee_fragment("Splash fee", rest, &mut out, &mut side_map, &mut next_seq)
+                {
+                    out.splash_fee = u;
+                }
+            }
+        } else if let Some((label, rest)) = strip_kw_ci(s, "jackpot")
+            .map(|r| ("Jackpot", r))
+            .or_else(|| strip_kw_ci(s, "jp").map(|r| ("JP", r)))
         {
-            let skip = s.find(' ').map_or(0, |p| p + 1);
-            let label = &s[..skip.saturating_sub(1)];
-            let rest = &s[skip..];
-            if let Some(u) = check_fee_fragment(label, rest, &mut out, &mut side_map, &mut next_seq) {
-                out.jackpot += u;
+            if saw_jackpot {
+                if out.fee_error.is_none() {
+                    out.fee_error = Some("duplicate Jackpot declaration".to_string());
+                }
+            } else {
+                saw_jackpot = true;
+                if let Some(u) = check_fee_fragment(label, rest, &mut out, &mut side_map, &mut next_seq) {
+                    jackpot_acc += u as i128;
+                }
             }
-        } else if starts_with_ascii_ci(s, "tax ") {
-            let rest = &s["tax ".len()..];
-            if let Some(u) = check_fee_fragment("Tax", rest, &mut out, &mut side_map, &mut next_seq) {
-                out.jackpot += u;
+        } else if let Some(rest) = strip_kw_ci(s, "bingo") {
+            if saw_bingo {
+                if out.fee_error.is_none() {
+                    out.fee_error = Some("duplicate Bingo declaration".to_string());
+                }
+            } else {
+                saw_bingo = true;
+                if let Some(u) =
+                    check_fee_fragment("Bingo", rest, &mut out, &mut side_map, &mut next_seq)
+                {
+                    jackpot_acc += u as i128;
+                }
+            }
+        } else if let Some(rest) = strip_kw_ci(s, "fortune") {
+            if saw_fortune {
+                if out.fee_error.is_none() {
+                    out.fee_error = Some("duplicate Fortune declaration".to_string());
+                }
+            } else {
+                saw_fortune = true;
+                if let Some(u) =
+                    check_fee_fragment("Fortune", rest, &mut out, &mut side_map, &mut next_seq)
+                {
+                    jackpot_acc += u as i128;
+                }
+            }
+        } else if let Some(rest) = strip_kw_ci(s, "tax") {
+            if saw_tax {
+                if out.fee_error.is_none() {
+                    out.fee_error = Some("duplicate Tax declaration".to_string());
+                }
+            } else {
+                saw_tax = true;
+                if let Some(u) = check_fee_fragment("Tax", rest, &mut out, &mut side_map, &mut next_seq) {
+                    jackpot_acc += u as i128;
+                }
             }
         } else {
-            if find_ascii_ci(s, "total pot ").is_some() && !matches!(out.total_pot, Some(Err(_))) {
+            if find_inline_kw_ci(s, "total pot", false).is_some()
+                && !matches!(out.total_pot, Some(Err(_)))
+            {
                 out.total_pot = Some(Err("unexpected inline Total pot declaration".to_string()));
+            }
+            if out.fee_error.is_none() && find_inline_fee_keyword(s).is_some() {
+                out.fee_error = Some("unexpected inline fee declaration".to_string());
             }
             // Even inside unrecognized summary segments, scan for any inline Main/Side pot clauses.
             scan_main_pot_in_fragment(s, &mut out);
             scan_side_pots_in_fragment(s, &mut side_map, &mut next_seq, &mut out.side_pots_error);
         }
     }
+
+    let total_fees_acc = (out.rake.max(0) as i128)
+        + (out.splash_fee.max(0) as i128)
+        + jackpot_acc.max(0);
+    if jackpot_acc < 0
+        || jackpot_acc > i64::MAX as i128
+        || total_fees_acc > i64::MAX as i128
+    {
+        if out.fee_error.is_none() {
+            out.fee_error = Some("aggregate fee overflow".to_string());
+        }
+    }
+    out.jackpot = jackpot_acc.clamp(i64::MIN as i128, i64::MAX as i128) as Units;
 
     if out.side_pots_error.is_none() && !side_map.is_empty() {
         let mut expected_idx = 1u8;
@@ -378,37 +782,572 @@ pub fn parse_summary_pot_line_strict(line: &str) -> SummaryPotLine {
         }
         out.side_pots = ordered;
     }
+    out.has_explicit_rake = saw_rake;
 
     out
 }
 
-/// Finds the `Total pot ...` line under `*** SUMMARY ***` in raw text and parses it strictly.
+/// Finds all monetary lines under `*** SUMMARY ***` in raw text and parses them together strictly.
 pub fn parse_declared_pots_from_raw_text(raw_text: &str) -> Option<SummaryPotLine> {
     if raw_text.is_empty() {
         return None;
     }
     let mut in_summary = false;
-    let mut found: Option<SummaryPotLine> = None;
+    let mut monetary_buf = String::new();
     for raw_line in raw_text.lines() {
         let l = raw_line.trim();
         if l.starts_with("*** SUMMARY ***") {
             in_summary = true;
             continue;
         }
-        if !in_summary {
+        if !in_summary || l.is_empty() {
             continue;
         }
-        if starts_with_ascii_ci(l, "total pot ") {
-            if let Some(ref mut sp) = found {
-                if !matches!(sp.total_pot, Some(Err(_))) {
-                    sp.total_pot = Some(Err("duplicate Total pot line".to_string()));
+        if is_summary_monetary_line(l) {
+            if !monetary_buf.is_empty() {
+                monetary_buf.push('\n');
+            }
+            monetary_buf.push_str(l);
+        }
+    }
+    if monetary_buf.is_empty() {
+        None
+    } else {
+        Some(parse_summary_pot_line_strict(&monetary_buf))
+    }
+}
+
+fn strip_collected_keyword_ws(after_name: &str) -> Option<&str> {
+    let tail = if let Some(after_colon) = after_name.strip_prefix(':') {
+        after_colon.trim_start()
+    } else if after_name.starts_with(char::is_whitespace) {
+        after_name.trim_start()
+    } else {
+        return None;
+    };
+    let rest = tail.strip_prefix("collected")?;
+    if rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+pub fn parse_collect_side_pot_index(after_side_pot: &str) -> Result<u8, String> {
+    let norm = normalize_summary_ws(after_side_pot);
+    let t = norm.trim_start();
+    if t.is_empty() || t.starts_with([';', '|', ')']) {
+        return Ok(1);
+    }
+    if t.starts_with('.') || t.starts_with(',') {
+        let rem = t[1..].trim_start();
+        let word_end = rem
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(rem.len());
+        let word = &rem[..word_end];
+        let after_word = &rem[word_end..];
+        let word_boundary = after_word.is_empty()
+            || after_word
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || matches!(c, ';' | '|' | ')' | ',' | '.'));
+        if rem.is_empty()
+            || rem.starts_with(';')
+            || rem.starts_with('|')
+            || rem.starts_with(')')
+            || (word_boundary
+                && (word.eq_ignore_ascii_case("on")
+                    || word.eq_ignore_ascii_case("from")
+                    || word.eq_ignore_ascii_case("for")
+                    || word.eq_ignore_ascii_case("in")
+                    || word.eq_ignore_ascii_case("at")))
+        {
+            return Ok(1);
+        }
+        return Err(format!("invalid side pot qualifier `{t}`"));
+    }
+    if let Some(delim) = t.chars().next().filter(|c| matches!(c, '-' | '#' | '(' | ':')) {
+        let rem = t[delim.len_utf8()..].trim_start();
+        let raw_tok: String = rem
+            .chars()
+            .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ';' | '|'))
+            .collect();
+        let tok = raw_tok.trim_end_matches(|c| matches!(c, '.' | ','));
+        if tok.is_empty() || tok.starts_with('0') || !tok.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid side pot index `{raw_tok}`"));
+        }
+        let n = tok
+            .parse::<u8>()
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| format!("invalid side pot index `{raw_tok}`"))?;
+        return Ok(n);
+    }
+    let raw_tok: String = t
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ';' | '|'))
+        .collect();
+    let tok = raw_tok.trim_end_matches(|c| matches!(c, '.' | ','));
+    if tok.eq_ignore_ascii_case("on")
+        || tok.eq_ignore_ascii_case("from")
+        || tok.eq_ignore_ascii_case("for")
+        || tok.eq_ignore_ascii_case("in")
+        || tok.eq_ignore_ascii_case("at")
+        || (tok.is_empty() && raw_tok.chars().all(|c| matches!(c, '.' | ',')))
+    {
+        return Ok(1);
+    }
+    if tok.starts_with('0') || !tok.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid side pot index `{raw_tok}`"));
+    }
+    tok.parse::<u8>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| format!("invalid side pot index `{raw_tok}`"))
+}
+
+/// Parse strict collect pot layer from a collect tail:
+/// Word-bounded case-insensitive check for `"side pot"` or `"side-pot"`.
+pub fn contains_side_pot_kw(s: &str) -> bool {
+    let norm = normalize_summary_ws(s);
+    let low = norm.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    let mut pos = 0usize;
+    while pos < low.len() {
+        let next = match (low[pos..].find("side pot"), low[pos..].find("side-pot")) {
+            (Some(a), Some(b)) => Some(pos + a.min(b)),
+            (Some(a), None) => Some(pos + a),
+            (None, Some(b)) => Some(pos + b),
+            (None, None) => None,
+        };
+        let Some(abs) = next else { break };
+        let prev_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_kw = abs + 8;
+        let next_ok = after_kw == low.len() || !bytes[after_kw].is_ascii_alphabetic();
+        if prev_ok && next_ok {
+            return true;
+        }
+        pos = after_kw;
+    }
+    false
+}
+
+/// Strict parser for `"collected X from [main pot|side pot(-k)]"` pot bucket qualifiers.
+/// `Some(0)` = main pot, `Some(k >= 1)` = side pot-k, `None` = untagged pot.
+/// Rejects malformed indices (`side pot-1.5`, `side pot-1,5`) and multiple/conflicting pot clauses.
+pub fn parse_collect_pot_bucket_strict(rest: &str) -> Result<Option<usize>, String> {
+    let norm = normalize_summary_ws(rest);
+    let low = norm.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    let mut found: Option<Option<usize>> = None;
+    let mut pos = 0usize;
+    while pos < low.len() {
+        let next_side = match (low[pos..].find("side pot"), low[pos..].find("side-pot")) {
+            (Some(a), Some(b)) => Some((pos + a.min(b), true)),
+            (Some(a), None) => Some((pos + a, true)),
+            (None, Some(b)) => Some((pos + b, true)),
+            (None, None) => None,
+        };
+        let next_main = match (low[pos..].find("main pot"), low[pos..].find("main-pot")) {
+            (Some(a), Some(b)) => Some((pos + a.min(b), false)),
+            (Some(a), None) => Some((pos + a, false)),
+            (None, Some(b)) => Some((pos + b, false)),
+            (None, None) => None,
+        };
+        let (abs, is_side) = match (next_side, next_main) {
+            (Some(a), Some(b)) => {
+                if a.0 <= b.0 {
+                    a
+                } else {
+                    b
                 }
+            }
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let kw_len = 8; // "side pot" / "side-pot" / "main pot" / "main-pot"
+        let prev_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_kw = abs + kw_len;
+        let next_ok = if is_side {
+            after_kw == low.len() || !bytes[after_kw].is_ascii_alphabetic()
+        } else {
+            if prev_ok
+                && after_kw < low.len()
+                && matches!(bytes[after_kw], b'-' | b'#' | b':' | b'(')
+            {
+                return Err("invalid index qualifier on main pot".to_string());
+            }
+            after_kw == low.len() || !bytes[after_kw].is_ascii_alphanumeric()
+        };
+        if prev_ok && next_ok {
+            let bucket = if is_side {
+                let pot_idx = parse_collect_side_pot_index(&low[after_kw..])? as usize;
+                Some(pot_idx)
             } else {
-                found = Some(parse_summary_pot_line_strict(l));
+                Some(0)
+            };
+            if found.is_some() {
+                return Err("conflicting multiple pot qualifiers in collect line".to_string());
+            }
+            found = Some(bucket);
+        }
+        pos = after_kw;
+    }
+    Ok(found.flatten())
+}
+
+/// Resolve collect `board_idx` (`0..=2`), rejecting malformed (`board 1.5`, `board: 0`, `board xyz`,
+/// trailing `board`, `pot-9`, `pot-0`) or conflicting explicit `board` / `pot-N` qualifiers.
+pub fn parse_collect_board_idx_strict(
+    rest: &str,
+    default_bidx: u8,
+    is_rit: bool,
+    _is_side_pot: bool,
+    allow_pot_dash_without_rit: bool,
+) -> Result<u8, String> {
+    let norm = normalize_summary_ws(rest);
+    let low = norm.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    let mut explicit: Option<u8> = None;
+    let mut pos = 0usize;
+    while let Some(rel) = find_ascii_ci(&low[pos..], "board") {
+        let abs = pos + rel;
+        let prev_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_kw = abs + "board".len();
+        let is_board_word = prev_ok && (after_kw == low.len() || !bytes[after_kw].is_ascii_alphabetic());
+        if is_board_word {
+            let delim_ok = bytes
+                .get(after_kw)
+                .is_some_and(|&b| b.is_ascii_whitespace() || b == b':');
+            if !delim_ok {
+                return Err(format!("invalid collect board qualifier in `{norm}`"));
+            }
+            let after_delim = low[after_kw..]
+                .trim_start()
+                .trim_start_matches(':')
+                .trim_start();
+            let raw_tok: String = after_delim
+                .chars()
+                .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ';' | '|'))
+                .collect();
+            let tok = raw_tok.trim_end_matches(|c| matches!(c, '.' | ','));
+            if tok.starts_with('0') {
+                return Err(format!("invalid collect board index `{raw_tok}`"));
+            }
+            let b_num = tok
+                .parse::<u8>()
+                .ok()
+                .filter(|&n| (1..=3).contains(&n))
+                .ok_or_else(|| format!("invalid collect board index `{raw_tok}`"))?;
+            let bidx = b_num - 1;
+            if explicit.is_some() {
+                return Err("multiple board qualifiers on collect line".to_string());
+            }
+            explicit = Some(bidx);
+        }
+        pos = after_kw;
+    }
+
+    let mut pot_board: Option<u8> = None;
+    let mut pot_pos = 0usize;
+    while let Some(rel) = find_ascii_ci(&low[pot_pos..], "pot") {
+        let abs = pot_pos + rel;
+        let prev_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let after_pot = abs + 3;
+        if prev_ok {
+            let preceded_by_side = abs >= 5
+                && (&low[abs - 5..abs] == "side " || &low[abs - 5..abs] == "side-")
+                && (abs == 5 || !bytes[abs - 6].is_ascii_alphanumeric());
+            let preceded_by_main = abs >= 5
+                && (&low[abs - 5..abs] == "main " || &low[abs - 5..abs] == "main-")
+                && (abs == 5 || !bytes[abs - 6].is_ascii_alphanumeric());
+            if preceded_by_side {
+                pot_pos = after_pot;
+                continue;
+            }
+            if preceded_by_main {
+                if bytes
+                    .get(after_pot)
+                    .is_some_and(|&b| {
+                        matches!(b, b'-' | b'#' | b':' | b'(' | b'[') || b.is_ascii_digit()
+                    })
+                {
+                    return Err("invalid index qualifier on main pot".to_string());
+                }
+                let after_ws = low[after_pot..].trim_start();
+                let next_tok: String = after_ws
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ';' | '|'))
+                    .collect();
+                let clean_next = next_tok.trim_end_matches(|c| matches!(c, '.' | ','));
+                if after_ws
+                    .chars()
+                    .next()
+                    .is_some_and(|c| matches!(c, '-' | '#' | ':' | '(' | '['))
+                    || (!clean_next.is_empty()
+                        && clean_next.chars().next().is_some_and(|c| c.is_ascii_digit()))
+                {
+                    return Err(format!("invalid qualifier `{next_tok}` after main pot"));
+                }
+                pot_pos = after_pot;
+                continue;
+            }
+            if let Some(&delim) = bytes.get(after_pot) {
+                if matches!(delim, b'(' | b'[') {
+                    return Err("invalid collect pot-board delimiter".to_string());
+                }
+                if matches!(delim, b'-' | b'#' | b':') {
+                    let after_delim = low[after_pot + 1..].trim_start();
+                    let raw_tok: String = after_delim
+                        .chars()
+                        .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ';' | '|'))
+                        .collect();
+                    let tok = raw_tok.trim_end_matches(|c| matches!(c, '.' | ','));
+                    if tok.starts_with('0') {
+                        return Err(format!("invalid collect pot-board index `{raw_tok}`"));
+                    }
+                    let b_num = tok
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&n| (1..=3).contains(&n))
+                        .ok_or_else(|| format!("invalid collect pot-board index `{raw_tok}`"))?;
+                    let idx = b_num - 1;
+                    if !is_rit && !allow_pot_dash_without_rit && idx > 0 {
+                        return Err("pot-board qualifier requires Run It Twice".to_string());
+                    }
+                    if pot_board.is_some() {
+                        return Err("conflicting pot-board qualifiers on collect line".to_string());
+                    }
+                    pot_board = Some(idx);
+                    pot_pos = after_pot;
+                    continue;
+                }
+            }
+            if after_pot == low.len() || !bytes[after_pot].is_ascii_alphanumeric() {
+                let after_ws = low[after_pot..].trim_start();
+                if after_ws.starts_with('(') || after_ws.starts_with('[') {
+                    return Err(format!("invalid collect pot qualifier `{after_ws}`"));
+                }
+                if after_ws
+                    .chars()
+                    .next()
+                    .is_some_and(|c| matches!(c, '-' | '#' | ':'))
+                {
+                    let after_delim = after_ws[1..].trim_start();
+                    let raw_tok: String = after_delim
+                        .chars()
+                        .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ';' | '|'))
+                        .collect();
+                    let tok = raw_tok.trim_end_matches(|c| matches!(c, '.' | ','));
+                    if tok.starts_with('0') {
+                        return Err(format!("invalid collect pot-board index `{raw_tok}`"));
+                    }
+                    let b_num = tok
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&n| (1..=3).contains(&n))
+                        .ok_or_else(|| format!("invalid collect pot-board index `{raw_tok}`"))?;
+                    let idx = b_num - 1;
+                    if !is_rit && !allow_pot_dash_without_rit {
+                        return Err("pot-board qualifier requires Run It Twice".to_string());
+                    }
+                    if pot_board.is_some() {
+                        return Err("conflicting pot-board qualifiers on collect line".to_string());
+                    }
+                    pot_board = Some(idx);
+                    pot_pos = after_pot;
+                    continue;
+                }
+                let raw_tok: String = after_ws
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && !matches!(c, ')' | ';' | '|'))
+                    .collect();
+                let tok = raw_tok.trim_end_matches(|c| matches!(c, '.' | ','));
+                if !tok.is_empty() && tok.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    if tok.starts_with('0') {
+                        return Err(format!("invalid collect pot index `{raw_tok}`"));
+                    }
+                    let b_num = tok
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&n| (1..=3).contains(&n))
+                        .ok_or_else(|| format!("invalid collect pot index `{raw_tok}`"))?;
+                    let idx = b_num - 1;
+                    if !is_rit {
+                        return Err("spaced pot index requires Run It Twice".to_string());
+                    }
+                    if pot_board.is_some() {
+                        return Err("conflicting pot-board qualifiers on collect line".to_string());
+                    }
+                    pot_board = Some(idx);
+                }
+            }
+        }
+        pot_pos = after_pot;
+    }
+
+    match (explicit, pot_board) {
+        (Some(exp), Some(pot_b)) if exp != pot_b => {
+            Err("conflicting board and pot-board qualifiers on collect line".to_string())
+        }
+        (Some(exp), _) => Ok(exp),
+        (None, Some(pot_b)) => {
+            if is_rit || allow_pot_dash_without_rit {
+                Ok(pot_b)
+            } else {
+                Ok(default_bidx)
+            }
+        }
+        (None, None) => Ok(default_bidx),
+    }
+}
+
+pub fn try_extract_all_single_board_collects_from_raw_text(
+    seats: &[crate::RawSeat],
+    raw_text: &str,
+) -> Result<Vec<(usize, Option<usize>, Units)>, String> {
+    if raw_text.is_empty() || seats.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut order: Vec<(usize, &str)> = seats
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.player_name.is_empty())
+        .map(|(i, s)| (i, s.player_name.as_str()))
+        .collect();
+    order.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+
+    let mut out = Vec::new();
+    let mut in_second_board = false;
+    for raw_line in raw_text.lines() {
+        let l = raw_line.trim();
+        if l.starts_with("*** SUMMARY ***") {
+            break;
+        }
+        if l.starts_with("*** SECOND SHOW") {
+            in_second_board = true;
+            continue;
+        }
+        if l.starts_with("*** FIRST SHOW") || l.starts_with("*** SHOW DOWN") || l.starts_with("*** SHOWDOWN") {
+            in_second_board = false;
+            continue;
+        }
+        if in_second_board || find_ascii_ci(l, "collected").is_none() {
+            continue;
+        }
+        for &(sidx, name) in &order {
+            let Some(after_name) = l.strip_prefix(name) else {
+                continue;
+            };
+            let Some(rest) = strip_collected_keyword_ws(after_name) else {
+                continue;
+            };
+            let rest_norm_owned = normalize_summary_ws(rest);
+            let rest_norm = rest_norm_owned.as_str();
+            let is_side = contains_side_pot_kw(rest_norm);
+            let bidx = parse_collect_board_idx_strict(rest_norm, 0, false, is_side, true)?;
+            if bidx > 0 {
+                break;
+            }
+            let Some(amt) = parse_leading_units_local(rest_norm) else {
+                break;
+            };
+            if amt <= 0 {
+                break;
+            }
+            let bucket = parse_collect_pot_bucket_strict(rest_norm)?;
+            out.push((sidx, bucket, amt));
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn extract_all_single_board_collects_from_raw_text(
+    seats: &[crate::RawSeat],
+    raw_text: &str,
+) -> Vec<(usize, Option<usize>, Units)> {
+    try_extract_all_single_board_collects_from_raw_text(seats, raw_text).unwrap_or_default()
+}
+
+/// Extracts single-board explicit collection constraints `(seat_idx, layer_idx, amount)` from raw
+/// hand text so canonicalization and EV apply identical pot-layer constraints without empty slices.
+pub fn extract_explicit_seat_layers_from_raw_text(
+    seats: &[crate::RawSeat],
+    raw_text: &str,
+) -> Vec<(usize, usize, Units)> {
+    extract_all_single_board_collects_from_raw_text(seats, raw_text)
+        .into_iter()
+        .filter_map(|(sidx, layer_opt, amt)| layer_opt.map(|layer_idx| (sidx, layer_idx, amt)))
+        .collect()
+}
+
+/// Extracts single-board explicit collection constraints `(seat_idx, layer_idx, amount)` from raw
+/// hand text and replays WPN whole-hand proportional fee deduction across ALL single-board collects
+/// (both tagged `main pot`/`side pot` and untagged `pot`) when WPN reported collects GROSS of fees.
+pub fn extract_explicit_seat_layers_from_raw_text_normalized(
+    seats: &[crate::RawSeat],
+    raw_text: &str,
+    room: crate::Room,
+    fees_total: Units,
+    gross_pot: i128,
+    chip_tolerance: Units,
+    collected_total: &[Units],
+) -> Vec<(usize, usize, Units)> {
+    let mut all = extract_all_single_board_collects_from_raw_text(seats, raw_text);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    if room == crate::Room::Wpn && fees_total > 0 {
+        let sum_col: i128 = collected_total.iter().map(|&v| v as i128).sum();
+        let net_pot: i128 = gross_pot - (fees_total as i128);
+        let wpn_tol: i128 = (chip_tolerance.max(100)) as i128;
+        if gross_pot > 0 && net_pot > 0 && (sum_col - net_pot).abs() <= wpn_tol {
+            let sum_raw: i128 = all.iter().map(|&(_, _, a)| a.max(0) as i128).sum();
+            let diff_gross = (sum_raw - gross_pot).abs();
+            let diff_net = (sum_raw - net_pot).abs();
+            if sum_raw > 0 && diff_gross <= wpn_tol && diff_gross < diff_net {
+                let ded = (sum_raw - net_pot).max(0).min(sum_raw);
+                if ded > 0 {
+                    let mut shares: Vec<(usize, i128, i128)> = Vec::with_capacity(all.len());
+                    let mut assigned: i128 = 0;
+                    for (i, &(_, _, amt)) in all.iter().enumerate() {
+                        let a = amt.max(0) as i128;
+                        let num = ded * a;
+                        let q = num / sum_raw;
+                        let r = num % sum_raw;
+                        assigned += q;
+                        shares.push((i, q, r));
+                    }
+                    let mut rem = ded - assigned;
+                    shares.sort_by(|a, b| {
+                        b.2.cmp(&a.2)
+                            .then_with(|| all[b.0].2.cmp(&all[a.0].2))
+                    });
+                    for s in &mut shares {
+                        if rem <= 0 {
+                            break;
+                        }
+                        if s.1 < all[s.0].2 as i128 {
+                            s.1 += 1;
+                            rem -= 1;
+                        }
+                    }
+                    for (i, d, _) in shares {
+                        all[i].2 = (all[i].2 - d as Units).max(0);
+                    }
+                }
             }
         }
     }
-    found
+    all.into_iter()
+        .filter_map(|(sidx, layer_opt, amt)| {
+            layer_opt
+                .filter(|_| amt > 0)
+                .map(|layer_idx| (sidx, layer_idx, amt))
+        })
+        .collect()
 }
 
 /// Exact structural pot layer (Main = index 0, Side 1 = index 1, ...).
@@ -749,6 +1688,7 @@ pub enum ClassifiedDeclaredPots {
     None,
     Gross,
     Net(Vec<Units>),
+    PartialNet(Vec<Option<Units>>),
     Invalid(Units),
 }
 
@@ -773,10 +1713,12 @@ pub fn classify_declared_pot_layers(
     let Some(decl) = declared else {
         return ClassifiedDeclaredPots::None;
     };
-    let Some(mp_raw) = decl.main_pot else {
+    if decl.main_pot.is_none() && decl.side_pots.is_empty() {
         return ClassifiedDeclaredPots::None;
-    };
-    let mp = mp_raw as i128;
+    }
+    if decl.side_pots.len() >= n_layers {
+        return ClassifiedDeclaredPots::Invalid(1);
+    }
     let ct = chip_tolerance as i128;
     let total_gross: i128 = eff_g.iter().sum();
     let total_net: i128 = (total_gross - fees_nn.max(0)).max(0);
@@ -786,72 +1728,339 @@ pub fn classify_declared_pot_layers(
             || (splash_bonus > 0 && (val - (eff_g[0] - splash_bonus)).abs() <= ct)
     };
 
-    if decl.side_pots.is_empty() {
-        if n_layers == 1 {
-            if gross_matches_main(mp) {
-                return ClassifiedDeclaredPots::Gross;
-            }
-            if fees_nn > 0 && (mp - total_net).abs() <= ct {
-                return ClassifiedDeclaredPots::Net(vec![mp_raw]);
-            }
-            let diff = (mp - total_net).abs().max(1).min(i64::MAX as i128) as Units;
-            return ClassifiedDeclaredPots::Invalid(diff);
-        }
-        if gross_matches_main(mp) {
-            return ClassifiedDeclaredPots::None;
-        }
-        let lo0 = (eff_g[0] - fees_nn.max(0)).max(0) - splash_tol0;
-        let hi0 = eff_g[0] + splash_tol0;
-        if fees_nn > 0 && mp >= lo0 && mp <= hi0 {
-            return ClassifiedDeclaredPots::None;
-        }
-        let diff = (mp - eff_g[0]).abs().max(1).min(i64::MAX as i128) as Units;
-        return ClassifiedDeclaredPots::Invalid(diff);
+    let mut explicit_decl: Vec<Option<i128>> = vec![None; n_layers];
+    if let Some(mp_raw) = decl.main_pot {
+        explicit_decl[0] = Some(mp_raw as i128);
     }
-
-    if decl.side_pots.len() + 1 != n_layers {
+    for (idx, &sp) in decl.side_pots.iter().enumerate() {
+        explicit_decl[idx + 1] = Some(sp as i128);
+    }
+    let present_cnt = explicit_decl.iter().filter(|v| v.is_some()).count();
+    if present_cnt == 0 {
         return ClassifiedDeclaredPots::None;
     }
 
-    let mut dec_vec = Vec::with_capacity(n_layers);
-    dec_vec.push(mp);
-    for &sp in decl.side_pots {
-        dec_vec.push(sp as i128);
-    }
-    let dec_sum: i128 = dec_vec.iter().sum();
-
-    let side_gross_exact = (1..n_layers).all(|r| dec_vec[r] == eff_g[r]);
-    if side_gross_exact && gross_matches_main(dec_vec[0]) {
+    let all_present_gross = explicit_decl.iter().enumerate().all(|(r, opt)| match opt {
+        None => true,
+        Some(v) if r == 0 => gross_matches_main(*v),
+        Some(v) => *v == eff_g[r],
+    });
+    if all_present_gross {
         return ClassifiedDeclaredPots::Gross;
     }
 
-    if fees_nn > 0 {
-        let sum_tol = if splash_bonus > 0 {
-            (n_layers as i128) * ct
+    let mut sum_present_net: i128 = 0;
+    let mut sum_present_gross: i128 = 0;
+    let mut absent_idx: Option<usize> = None;
+    for (r, opt) in explicit_decl.iter().enumerate() {
+        if let Some(v) = opt {
+            let layer_tol = if r == 0 && splash_bonus > 0 { ct } else { 0 };
+            let lo_r = (eff_g[r] - fees_nn.max(0)).max(0) - layer_tol;
+            let hi_r = eff_g[r] + layer_tol;
+            if *v < lo_r || *v > hi_r {
+                return ClassifiedDeclaredPots::Invalid(
+                    (*v - eff_g[r]).abs().max(1).min(i64::MAX as i128) as Units,
+                );
+            }
+            sum_present_net += *v;
+            sum_present_gross += eff_g[r];
         } else {
-            ct
-        };
-        if (dec_sum - total_net).abs() <= sum_tol {
-            let mut bounds_ok = true;
-            for r in 0..n_layers {
-                let layer_tol = if r == 0 && splash_bonus > 0 { ct } else { 0 };
-                let lo_r = (eff_g[r] - fees_nn).max(0) - layer_tol;
-                let hi_r = eff_g[r] + layer_tol;
-                if dec_vec[r] < lo_r || dec_vec[r] > hi_r {
-                    bounds_ok = false;
+            absent_idx = Some(r);
+        }
+    }
+
+    if fees_nn <= 0 {
+        let diff = (sum_present_net - sum_present_gross)
+            .abs()
+            .max(1)
+            .min(i64::MAX as i128) as Units;
+        return ClassifiedDeclaredPots::Invalid(diff);
+    }
+
+    let sum_tol = if splash_bonus > 0 {
+        (n_layers as i128) * ct
+    } else {
+        0
+    };
+
+    if present_cnt == n_layers {
+        if (sum_present_net - total_net).abs() <= sum_tol {
+            return ClassifiedDeclaredPots::Net(
+                explicit_decl.into_iter().map(|v| v.unwrap() as Units).collect(),
+            );
+        }
+        let diff = (sum_present_net - total_net)
+            .abs()
+            .max(1)
+            .min(i64::MAX as i128) as Units;
+        return ClassifiedDeclaredPots::Invalid(diff);
+    }
+
+    let missing_tol = if splash_bonus > 0 { sum_tol } else { 0 };
+    if present_cnt + 1 == n_layers {
+        let m = absent_idx.expect("exactly one absent layer");
+        let rem = total_net - sum_present_net;
+        let layer_tol_m = if m == 0 && splash_bonus > 0 { ct } else { 0 };
+        let lo_m = (eff_g[m] - fees_nn).max(0) - layer_tol_m;
+        let hi_m = eff_g[m] + layer_tol_m;
+        if rem < 0 || rem < lo_m - missing_tol || rem > hi_m + missing_tol {
+            let diff = (rem - total_net.min(hi_m)).abs().max(1).min(i64::MAX as i128) as Units;
+            return ClassifiedDeclaredPots::Invalid(diff);
+        }
+        explicit_decl[m] = Some(rem);
+        return ClassifiedDeclaredPots::Net(
+            explicit_decl.into_iter().map(|v| v.unwrap() as Units).collect(),
+        );
+    }
+
+    let sum_absent_gross = total_gross - sum_present_gross;
+    if (sum_present_gross - sum_present_net) > fees_nn + missing_tol
+        || (total_net - sum_present_net) > sum_absent_gross + missing_tol
+        || sum_present_net > total_net + missing_tol
+    {
+        return ClassifiedDeclaredPots::Invalid(1);
+    }
+
+    ClassifiedDeclaredPots::PartialNet(
+        explicit_decl
+            .into_iter()
+            .map(|o| o.map(|v| v.clamp(0, i64::MAX as i128) as Units))
+            .collect(),
+    )
+}
+
+/// Deterministically resolves `ClassifiedDeclaredPots::PartialNet` into concrete per-layer net
+/// amounts matching conserved `total_net`. Unknown layers receive proportional share of the
+/// remaining net using largest-remainder allocation tie-broken by lowest layer index.
+pub fn resolve_partial_declared_net_layers(
+    eff_g: &[i128],
+    fees_nn: i128,
+    splash_bonus: i128,
+    partial: &[Option<Units>],
+) -> Option<Vec<Units>> {
+    resolve_partial_declared_net_layers_with_floors(eff_g, fees_nn, splash_bonus, partial, &[])
+}
+
+pub fn resolve_partial_declared_net_layers_with_explicit(
+    eff_g: &[i128],
+    fees_nn: i128,
+    splash_bonus: i128,
+    partial: &[Option<Units>],
+    explicit_seat_layer: &[(usize, usize, Units)],
+) -> Option<Vec<Units>> {
+    let mut floors = vec![0i128; eff_g.len()];
+    for &(_, r, amt) in explicit_seat_layer {
+        if amt > 0 && r < floors.len() {
+            floors[r] = floors[r].saturating_add(amt as i128);
+        }
+    }
+    resolve_partial_declared_net_layers_with_floors(eff_g, fees_nn, splash_bonus, partial, &floors)
+}
+
+pub fn resolve_partial_declared_net_layers_with_floors(
+    eff_g: &[i128],
+    fees_nn: i128,
+    splash_bonus: i128,
+    partial: &[Option<Units>],
+    unpinned_floors: &[i128],
+) -> Option<Vec<Units>> {
+    let n = eff_g.len();
+    if n == 0 || partial.len() != n {
+        return None;
+    }
+    let total_gross: i128 = eff_g.iter().sum();
+    let total_net: i128 = (total_gross - fees_nn.max(0)).max(0);
+    let mut known_sum: i128 = 0;
+    let mut unknown_indices: Vec<usize> = Vec::new();
+    let mut unknown_gross: i128 = 0;
+    let mut resolved: Vec<i128> = vec![0; n];
+
+    for r in 0..n {
+        if let Some(v) = partial[r] {
+            let vi = v as i128;
+            if vi < 0 {
+                return None;
+            }
+            known_sum = known_sum.checked_add(vi)?;
+            resolved[r] = vi;
+        } else {
+            if eff_g[r] < 0 {
+                return None;
+            }
+            unknown_indices.push(r);
+            unknown_gross = unknown_gross.checked_add(eff_g[r])?;
+        }
+    }
+
+    if unknown_indices.is_empty() {
+        return Some(
+            resolved
+                .into_iter()
+                .map(|v| v.clamp(0, i64::MAX as i128) as Units)
+                .collect(),
+        );
+    }
+
+    let rem_net = if splash_bonus == 0 {
+        if known_sum > total_net || (total_net - known_sum) > unknown_gross {
+            return None;
+        }
+        total_net - known_sum
+    } else {
+        (total_net - known_sum).clamp(0, unknown_gross)
+    };
+
+    if unknown_gross == 0 {
+        if rem_net != 0 {
+            return None;
+        }
+        return Some(
+            resolved
+                .into_iter()
+                .map(|v| v.clamp(0, i64::MAX as i128) as Units)
+                .collect(),
+        );
+    }
+
+    let mut floor_sum: i128 = 0;
+    let mut floor_vec: Vec<(usize, i128)> = Vec::with_capacity(unknown_indices.len());
+    let mut use_floors = !unpinned_floors.is_empty();
+    for &idx in &unknown_indices {
+        let fl = unpinned_floors
+            .get(idx)
+            .copied()
+            .unwrap_or(0)
+            .clamp(0, eff_g[idx]);
+        floor_sum = floor_sum.saturating_add(fl);
+        floor_vec.push((idx, fl));
+    }
+    if floor_sum > rem_net {
+        use_floors = false;
+    }
+
+    if use_floors && floor_sum > 0 {
+        let slack_net = rem_net - floor_sum;
+        let mut total_room: i128 = 0;
+        for &(idx, fl) in &floor_vec {
+            resolved[idx] = fl;
+            total_room += (eff_g[idx] - fl).max(0);
+        }
+        if slack_net == 0 {
+            return Some(
+                resolved
+                    .into_iter()
+                    .map(|v| v.clamp(0, i64::MAX as i128) as Units)
+                    .collect(),
+            );
+        }
+        if total_room > 0 {
+            let mut added_sum: i128 = 0;
+            let mut rems: Vec<(i128, usize)> = Vec::with_capacity(floor_vec.len());
+            for &(idx, fl) in &floor_vec {
+                let rm = (eff_g[idx] - fl).max(0);
+                let (add_fl, rmd) = if let Some(num) = slack_net.checked_mul(rm) {
+                    (num / total_room, num % total_room)
+                } else {
+                    let q = slack_net / total_room;
+                    let r = slack_net % total_room;
+                    let base = q.saturating_mul(rm);
+                    if let Some(rmul) = r.checked_mul(rm) {
+                        (base + rmul / total_room, rmul % total_room)
+                    } else {
+                        (base, 0)
+                    }
+                };
+                let capped = add_fl.min(rm);
+                resolved[idx] += capped;
+                added_sum += capped;
+                rems.push((rmd, idx));
+            }
+            let mut left = slack_net - added_sum;
+            rems.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for &(_, idx) in &rems {
+                if left <= 0 {
                     break;
                 }
+                if resolved[idx] < eff_g[idx] {
+                    resolved[idx] += 1;
+                    left -= 1;
+                }
             }
-            if bounds_ok {
-                return ClassifiedDeclaredPots::Net(
-                    dec_vec.into_iter().map(|v| v as Units).collect(),
-                );
+            if left > 0 {
+                for &idx in &unknown_indices {
+                    if left <= 0 {
+                        break;
+                    }
+                    let room = eff_g[idx] - resolved[idx];
+                    if room > 0 {
+                        let add = room.min(left);
+                        resolved[idx] += add;
+                        left -= add;
+                    }
+                }
+            }
+            return Some(
+                resolved
+                    .into_iter()
+                    .map(|v| v.clamp(0, i64::MAX as i128) as Units)
+                    .collect(),
+            );
+        }
+    }
+
+    let mut assigned_sum: i128 = 0;
+    let mut rems: Vec<(i128, usize)> = Vec::with_capacity(unknown_indices.len());
+    for &idx in &unknown_indices {
+        let (floor_val, remainder) = if let Some(num) = rem_net.checked_mul(eff_g[idx]) {
+            (num / unknown_gross, num % unknown_gross)
+        } else {
+            // Avoid overflow if eff_g exceeds sqrt(i128::MAX)
+            let q = rem_net / unknown_gross;
+            let r = rem_net % unknown_gross;
+            let base = q.saturating_mul(eff_g[idx]);
+            if let Some(rmul) = r.checked_mul(eff_g[idx]) {
+                (base + rmul / unknown_gross, rmul % unknown_gross)
+            } else {
+                (base, 0)
+            }
+        };
+        let capped = floor_val.min(eff_g[idx]);
+        resolved[idx] = capped;
+        assigned_sum += capped;
+        rems.push((remainder, idx));
+    }
+
+    let mut left = rem_net - assigned_sum;
+    rems.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for &(_, idx) in &rems {
+        if left <= 0 {
+            break;
+        }
+        if resolved[idx] < eff_g[idx] {
+            resolved[idx] += 1;
+            left -= 1;
+        }
+    }
+    if left > 0 {
+        for &idx in &unknown_indices {
+            if left <= 0 {
+                break;
+            }
+            let room = eff_g[idx] - resolved[idx];
+            if room > 0 {
+                let add = room.min(left);
+                resolved[idx] += add;
+                left -= add;
             }
         }
     }
 
-    let diff = (dec_sum - total_net).abs().max(1).min(i64::MAX as i128) as Units;
-    ClassifiedDeclaredPots::Invalid(diff)
+    Some(
+        resolved
+            .into_iter()
+            .map(|v| v.clamp(0, i64::MAX as i128) as Units)
+            .collect(),
+    )
 }
 
 #[inline]
@@ -931,6 +2140,122 @@ fn eval_5(cards: [Card; 5]) -> u32 {
     pack(0, ranks[0], ranks[1], ranks[2], ranks[3], ranks[4])
 }
 
+/// Evaluates the exact 5-card Short Deck (6+, ranks `6..A`) hand rank:
+/// Flush (`cat=6`) beats Full House (`cat=5`), and wheel straight is `A-6-7-8-9` (`Some(7)`).
+#[inline]
+fn eval_short_deck_5(cards: [Card; 5]) -> Option<u32> {
+    let mut ranks = [0u8; 5];
+    let mut rank_counts = [0u8; 13];
+    let s0 = cards[0].suit();
+    let mut is_flush = true;
+    for (i, c) in cards.iter().enumerate() {
+        let r = c.rank();
+        if r < 4 {
+            return None;
+        }
+        ranks[i] = r;
+        rank_counts[r as usize] += 1;
+        if c.suit() != s0 {
+            is_flush = false;
+        }
+    }
+    ranks.sort_unstable_by(|a, b| b.cmp(a));
+
+    let mut groups: [(u8, u8); 5] = [(0, 0); 5];
+    let mut n_groups = 0usize;
+    for r in (4..13u8).rev() {
+        let cnt = rank_counts[r as usize];
+        if cnt > 0 {
+            groups[n_groups] = (cnt, r);
+            n_groups += 1;
+        }
+    }
+    groups[..n_groups].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    let straight_hi = if n_groups == 5 {
+        if ranks[0] - ranks[4] == 4 {
+            Some(ranks[0])
+        } else if ranks == [12, 7, 6, 5, 4] {
+            Some(7) // A-6-7-8-9 wheel (9-high)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let pack = |cat: u32, k0: u8, k1: u8, k2: u8, k3: u8, k4: u8| -> u32 {
+        (cat << 20)
+            | ((k0 as u32) << 16)
+            | ((k1 as u32) << 12)
+            | ((k2 as u32) << 8)
+            | ((k3 as u32) << 4)
+            | (k4 as u32)
+    };
+
+    if is_flush {
+        if let Some(hi) = straight_hi {
+            return Some(pack(8, hi, 0, 0, 0, 0));
+        }
+    }
+    if groups[0].0 == 4 {
+        return Some(pack(7, groups[0].1, groups[1].1, 0, 0, 0));
+    }
+    if is_flush {
+        return Some(pack(6, ranks[0], ranks[1], ranks[2], ranks[3], ranks[4]));
+    }
+    if groups[0].0 == 3 && groups[1].0 == 2 {
+        return Some(pack(5, groups[0].1, groups[1].1, 0, 0, 0));
+    }
+    if let Some(hi) = straight_hi {
+        return Some(pack(4, hi, 0, 0, 0, 0));
+    }
+    if groups[0].0 == 3 {
+        return Some(pack(3, groups[0].1, groups[1].1, groups[2].1, 0, 0));
+    }
+    if groups[0].0 == 2 && groups[1].0 == 2 {
+        return Some(pack(2, groups[0].1, groups[1].1, groups[2].1, 0, 0));
+    }
+    if groups[0].0 == 2 {
+        return Some(pack(1, groups[0].1, groups[1].1, groups[2].1, groups[3].1, 0));
+    }
+    Some(pack(0, ranks[0], ranks[1], ranks[2], ranks[3], ranks[4]))
+}
+
+/// Evaluates the exact 7-card Short Deck (6+) hand rank (`None` if invalid, `< 6`, or duplicated).
+pub fn eval_short_deck_7(hole: [Card; 2], board: [Card; 5]) -> Option<u32> {
+    let all = [hole[0], hole[1], board[0], board[1], board[2], board[3], board[4]];
+    let mut seen: u64 = 0;
+    for c in all {
+        if !c.is_valid() || c.rank() < 4 {
+            return None;
+        }
+        let bit = 1u64 << (c.0 as u32);
+        if (seen & bit) != 0 {
+            return None;
+        }
+        seen |= bit;
+    }
+    let mut best = 0u32;
+    for skip_a in 0..6usize {
+        for skip_b in (skip_a + 1)..7usize {
+            let mut five = [all[0]; 5];
+            let mut idx = 0usize;
+            for (k, &c) in all.iter().enumerate() {
+                if k != skip_a && k != skip_b {
+                    five[idx] = c;
+                    idx += 1;
+                }
+            }
+            let score = eval_short_deck_5(five)?;
+            if score > best {
+                best = score;
+            }
+        }
+    }
+    Some(best)
+}
+
 /// Evaluates the exact 7-card Texas Hold'em hand rank (`None` if any card is invalid or duplicated).
 pub fn eval_nlh_7(hole: [Card; 2], board: [Card; 5]) -> Option<u32> {
     let all = [hole[0], hole[1], board[0], board[1], board[2], board[3], board[4]];
@@ -965,6 +2290,539 @@ pub fn eval_nlh_7(hole: [Card; 2], board: [Card; 5]) -> Option<u32> {
     Some(best)
 }
 
+/// Evaluates the exact Omaha (PLO4/5/6, using strictly 2 hole cards + 3 board cards) hand rank.
+pub fn eval_plo_hand(hole: &[Card], board: [Card; 5]) -> Option<u32> {
+    if !(4..=6).contains(&hole.len()) {
+        return None;
+    }
+    let mut seen: u64 = 0;
+    for &c in board.iter().chain(hole.iter()) {
+        if !c.is_valid() {
+            return None;
+        }
+        let bit = 1u64 << (c.0 as u32);
+        if (seen & bit) != 0 {
+            return None;
+        }
+        seen |= bit;
+    }
+    let mut best = 0u32;
+    for i in 0..hole.len() {
+        for j in (i + 1)..hole.len() {
+            for a in 0..3usize {
+                for b in (a + 1)..4usize {
+                    for c in (b + 1)..5usize {
+                        let score = eval_5([hole[i], hole[j], board[a], board[b], board[c]]);
+                        if score > best {
+                            best = score;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(best)
+}
+
+/// Shared NLH single-board showdown rank, 1-card partial exposure, and forced-board-tie context.
+#[derive(Clone, Debug)]
+pub struct NlhShowdownContext {
+    pub ranks: Vec<Option<u32>>,
+    pub partial_cards: Vec<Option<Card>>,
+    pub board: [Card; 5],
+    pub dead_mask: u64,
+}
+
+fn one_card_rank_bounds(known: Card, board: [Card; 5], dead_mask: u64) -> Option<(u32, u32)> {
+    let mut lo = u32::MAX;
+    let mut hi = 0u32;
+    for c2_raw in 0..52u8 {
+        if c2_raw == known.0 || (dead_mask & (1u64 << (c2_raw as u32))) != 0 {
+            continue;
+        }
+        if let Some(rk) = eval_nlh_7([known, Card(c2_raw)], board) {
+            lo = lo.min(rk);
+            hi = hi.max(rk);
+        }
+    }
+    (lo <= hi).then_some((lo, hi))
+}
+
+fn one_card_completions(known: Card, board: [Card; 5], dead_mask: u64) -> Vec<(u8, u32)> {
+    let mut out = Vec::with_capacity(47);
+    for c2_raw in 0..52u8 {
+        if c2_raw == known.0 || (dead_mask & (1u64 << (c2_raw as u32))) != 0 {
+            continue;
+        }
+        if let Some(rk) = eval_nlh_7([known, Card(c2_raw)], board) {
+            out.push((c2_raw, rk));
+        }
+    }
+    out
+}
+
+fn can_assign_disjoint_tie_group(
+    target_rk: u32,
+    one_card_comps: &[Vec<(u8, u32)>],
+    hidden_cnt: usize,
+    board: [Card; 5],
+    dead_mask: u64,
+) -> bool {
+    if target_rk < eval_5(board) {
+        return false;
+    }
+    for comps in one_card_comps {
+        if !comps.iter().any(|&(_, rk)| rk == target_rk) {
+            return false;
+        }
+    }
+    let hidden_pairs: Vec<(u8, u8)> = if hidden_cnt > 0 {
+        let mut hp = Vec::new();
+        for c1_raw in 0..51u8 {
+            if (dead_mask & (1u64 << (c1_raw as u32))) != 0 {
+                continue;
+            }
+            let c1 = Card(c1_raw);
+            for c2_raw in (c1_raw + 1)..52u8 {
+                if (dead_mask & (1u64 << (c2_raw as u32))) != 0 {
+                    continue;
+                }
+                if eval_nlh_7([c1, Card(c2_raw)], board) == Some(target_rk) {
+                    hp.push((c1_raw, c2_raw));
+                }
+            }
+        }
+        if hp.len() < hidden_cnt {
+            return false;
+        }
+        hp
+    } else {
+        Vec::new()
+    };
+
+    fn dfs_hidden(
+        start_idx: usize,
+        rem_hidden: usize,
+        used_mask: u64,
+        hidden_pairs: &[(u8, u8)],
+        budget: &mut usize,
+    ) -> bool {
+        if rem_hidden == 0 {
+            return true;
+        }
+        if *budget == 0 || start_idx + rem_hidden > hidden_pairs.len() {
+            return false;
+        }
+        *budget -= 1;
+        for idx in start_idx..=hidden_pairs.len() - rem_hidden {
+            let (c1, c2) = hidden_pairs[idx];
+            let pair_mask = (1u64 << (c1 as u32)) | (1u64 << (c2 as u32));
+            if (used_mask & pair_mask) != 0 {
+                continue;
+            }
+            if dfs_hidden(idx + 1, rem_hidden - 1, used_mask | pair_mask, hidden_pairs, budget) {
+                return true;
+            }
+            if *budget == 0 {
+                break;
+            }
+        }
+        false
+    }
+
+    fn dfs_one_card(
+        idx: usize,
+        target_rk: u32,
+        one_card_comps: &[Vec<(u8, u32)>],
+        used_mask: u64,
+        hidden_cnt: usize,
+        hidden_pairs: &[(u8, u8)],
+        budget: &mut usize,
+    ) -> bool {
+        if idx == one_card_comps.len() {
+            if hidden_cnt == 0 {
+                return true;
+            }
+            return dfs_hidden(0, hidden_cnt, used_mask, hidden_pairs, budget);
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        for &(c2_raw, rk) in &one_card_comps[idx] {
+            if rk != target_rk {
+                continue;
+            }
+            let bit = 1u64 << (c2_raw as u32);
+            if (used_mask & bit) != 0 {
+                continue;
+            }
+            if dfs_one_card(
+                idx + 1,
+                target_rk,
+                one_card_comps,
+                used_mask | bit,
+                hidden_cnt,
+                hidden_pairs,
+                budget,
+            ) {
+                return true;
+            }
+            if *budget == 0 {
+                break;
+            }
+        }
+        false
+    }
+
+    let mut budget = 16_384usize;
+    dfs_one_card(
+        0,
+        target_rk,
+        one_card_comps,
+        dead_mask,
+        hidden_cnt,
+        &hidden_pairs,
+        &mut budget,
+    )
+}
+
+fn seat_min_rank(ctx: &NlhShowdownContext, seat_idx: usize) -> Option<u32> {
+    if let Some(rk) = ctx.ranks.get(seat_idx).copied().flatten() {
+        return Some(rk);
+    }
+    if let Some(known) = ctx.partial_cards.get(seat_idx).copied().flatten() {
+        return one_card_rank_bounds(known, ctx.board, ctx.dead_mask).map(|(lo, _)| lo);
+    }
+    Some(eval_5(ctx.board))
+}
+
+fn resolve_tie_group_rank(
+    group_mask: u32,
+    ranks: &[Option<u32>],
+    showdown_ctx: Option<&NlhShowdownContext>,
+) -> Option<Option<u32>> {
+    let mut group_rk: Option<u32> = None;
+    let mut m = group_mask;
+    while m != 0 {
+        let s = m.trailing_zeros() as usize;
+        m &= m - 1;
+        if let Some(rk) = ranks.get(s).copied().flatten() {
+            if let Some(prev) = group_rk {
+                if prev != rk {
+                    return None;
+                }
+            } else {
+                group_rk = Some(rk);
+            }
+        }
+    }
+    if let Some(ctx) = showdown_ctx {
+        let mut one_card_comps: Vec<Vec<(u8, u32)>> = Vec::new();
+        let mut hidden_cnt = 0usize;
+        let mut pm = group_mask;
+        while pm != 0 {
+            let s = pm.trailing_zeros() as usize;
+            pm &= pm - 1;
+            if ranks.get(s).copied().flatten().is_none() {
+                if let Some(known) = ctx.partial_cards.get(s).copied().flatten() {
+                    let comps = one_card_completions(known, ctx.board, ctx.dead_mask);
+                    if comps.is_empty() {
+                        return None;
+                    }
+                    one_card_comps.push(comps);
+                } else {
+                    hidden_cnt += 1;
+                }
+            }
+        }
+        if let Some(target_rk) = group_rk {
+            if (!one_card_comps.is_empty() || hidden_cnt > 0)
+                && !can_assign_disjoint_tie_group(
+                    target_rk,
+                    &one_card_comps,
+                    hidden_cnt,
+                    ctx.board,
+                    ctx.dead_mask,
+                )
+            {
+                return None;
+            }
+        } else if !one_card_comps.is_empty() {
+            let mut cand_rks: Vec<u32> = one_card_comps[0].iter().map(|&(_, rk)| rk).collect();
+            cand_rks.sort_unstable();
+            cand_rks.dedup();
+            let feasible = cand_rks.into_iter().any(|r| {
+                can_assign_disjoint_tie_group(
+                    r,
+                    &one_card_comps,
+                    hidden_cnt,
+                    ctx.board,
+                    ctx.dead_mask,
+                )
+            });
+            if !feasible {
+                return None;
+            }
+        }
+    }
+    Some(group_rk)
+}
+
+fn can_1card_hand_beat(known: Card, board: [Card; 5], dead_mask: u64, target_rk: u32) -> bool {
+    let cat = target_rk >> 20;
+    if cat == 8 && ((target_rk >> 16) & 0xF) == 12 {
+        return false;
+    }
+    for c2_raw in 0..52u8 {
+        if c2_raw == known.0 || (dead_mask & (1u64 << (c2_raw as u32))) != 0 {
+            continue;
+        }
+        if let Some(rk) = eval_nlh_7([known, Card(c2_raw)], board) {
+            if rk > target_rk {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn can_1card_hand_lose_to(known: Card, board: [Card; 5], dead_mask: u64, target_rk: u32) -> bool {
+    if target_rk <= eval_5(board) {
+        return false;
+    }
+    for c2_raw in 0..52u8 {
+        if c2_raw == known.0 || (dead_mask & (1u64 << (c2_raw as u32))) != 0 {
+            continue;
+        }
+        if let Some(rk) = eval_nlh_7([known, Card(c2_raw)], board) {
+            if rk < target_rk {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn can_seat_beat_rank(ctx: &NlhShowdownContext, seat_idx: usize, target_rk: u32) -> bool {
+    if let Some(known) = ctx.partial_cards.get(seat_idx).copied().flatten() {
+        can_1card_hand_beat(known, ctx.board, ctx.dead_mask, target_rk)
+    } else {
+        can_any_hidden_hand_beat(ctx.board, ctx.dead_mask, target_rk)
+    }
+}
+
+#[inline]
+fn can_seat_lose_to_rank(ctx: &NlhShowdownContext, seat_idx: usize, target_rk: u32) -> bool {
+    if let Some(known) = ctx.partial_cards.get(seat_idx).copied().flatten() {
+        can_1card_hand_lose_to(known, ctx.board, ctx.dead_mask, target_rk)
+    } else {
+        can_any_hidden_hand_lose_to(ctx.board, ctx.dead_mask, target_rk)
+    }
+}
+
+/// Returns `true` iff at least one hidden 2-card holding outside `dead_mask`
+/// strictly beats `target_rk` on `board`.
+pub fn can_any_hidden_hand_beat(board: [Card; 5], dead_mask: u64, target_rk: u32) -> bool {
+    let cat = target_rk >> 20;
+    if cat == 8 && ((target_rk >> 16) & 0xF) == 12 {
+        return false;
+    }
+    for c1_raw in 0..51u8 {
+        if (dead_mask & (1u64 << (c1_raw as u32))) != 0 {
+            continue;
+        }
+        let c1 = Card(c1_raw);
+        for c2_raw in (c1_raw + 1)..52u8 {
+            if (dead_mask & (1u64 << (c2_raw as u32))) != 0 {
+                continue;
+            }
+            if let Some(rk) = eval_nlh_7([c1, Card(c2_raw)], board) {
+                if rk > target_rk {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` iff at least one hidden 2-card holding outside `dead_mask`
+/// evaluates strictly weaker than `target_rk` on `board` (`min_rank >= eval_5(board)`).
+pub fn can_any_hidden_hand_lose_to(board: [Card; 5], dead_mask: u64, target_rk: u32) -> bool {
+    if target_rk <= eval_5(board) {
+        return false;
+    }
+    for c1_raw in 0..51u8 {
+        if (dead_mask & (1u64 << (c1_raw as u32))) != 0 {
+            continue;
+        }
+        let c1 = Card(c1_raw);
+        for c2_raw in (c1_raw + 1)..52u8 {
+            if (dead_mask & (1u64 << (c2_raw as u32))) != 0 {
+                continue;
+            }
+            if let Some(rk) = eval_nlh_7([c1, Card(c2_raw)], board) {
+                if rk < target_rk {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Computes single-board NLH showdown ranks + dead-card mask for canonicalize and parsers.
+pub fn compute_nlh_showdown_context(
+    game_type: crate::GameType,
+    seats: &[crate::RawSeat],
+    boards: &crate::BoardSet,
+    is_multi_board: bool,
+) -> Option<NlhShowdownContext> {
+    if game_type != crate::GameType::Nlh
+        || is_multi_board
+        || boards.num_boards > 1
+        || boards.lens[1] != 0
+        || boards.lens[0] != 5
+    {
+        return None;
+    }
+    let board = boards.boards[0];
+    let mut dead_mask: u64 = 0;
+    for c in board {
+        if !c.is_valid() {
+            return None;
+        }
+        let bit = 1u64 << (c.0 as u32);
+        if (dead_mask & bit) != 0 {
+            return None;
+        }
+        dead_mask |= bit;
+    }
+    for s in seats {
+        let len = (s.hole_cards.len as usize).min(6);
+        for idx in 0..len {
+            let c = s.hole_cards.cards[idx];
+            if c.is_valid() {
+                dead_mask |= 1u64 << (c.0 as u32);
+            }
+        }
+    }
+    let board_rk = eval_5(board);
+    let forced_board_tie = !can_any_hidden_hand_beat(board, dead_mask, board_rk);
+    let partial_cards: Vec<Option<Card>> = seats
+        .iter()
+        .map(|s| {
+            if s.hole_cards.len == 1 && s.hole_cards.cards[0].is_valid() {
+                Some(s.hole_cards.cards[0])
+            } else {
+                None
+            }
+        })
+        .collect();
+    let ranks: Vec<Option<u32>> = seats
+        .iter()
+        .map(|s| {
+            if s.hole_cards.len == 2 {
+                eval_nlh_7([s.hole_cards.cards[0], s.hole_cards.cards[1]], board)
+            } else if s.hole_cards.len == 1 && s.hole_cards.cards[0].is_valid() {
+                one_card_rank_bounds(s.hole_cards.cards[0], board, dead_mask)
+                    .and_then(|(lo, hi)| (lo == hi).then_some(lo))
+            } else if s.hole_cards.len == 0 && forced_board_tie {
+                Some(board_rk)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let _ = forced_board_tie;
+    Some(NlhShowdownContext {
+        ranks,
+        partial_cards,
+        board,
+        dead_mask,
+    })
+}
+
+/// Computes single-board NLH, Short Deck, or PLO showdown ranks for cashout reconciliation (`None` for unsupported/multi-board/incomplete).
+pub fn compute_showdown_ranks_for_cashout(
+    game_type: crate::GameType,
+    seats: &[crate::RawSeat],
+    boards: &crate::BoardSet,
+    is_multi_board: bool,
+    nlh_ctx: Option<&NlhShowdownContext>,
+) -> Option<Vec<Option<u32>>> {
+    if let Some(ctx) = nlh_ctx {
+        return Some(ctx.ranks.clone());
+    }
+    if game_type == crate::GameType::ShortDeck {
+        if is_multi_board
+            || boards.num_boards > 1
+            || boards.lens[1] != 0
+            || boards.lens[0] != 5
+        {
+            return None;
+        }
+        let board = boards.boards[0];
+        let mut board_mask = 0u64;
+        for c in board {
+            if !c.is_valid() || c.rank() < 4 {
+                return None;
+            }
+            let bit = 1u64 << (c.0 as u32);
+            if (board_mask & bit) != 0 {
+                return None;
+            }
+            board_mask |= bit;
+        }
+        let ranks = seats
+            .iter()
+            .map(|s| {
+                if s.hole_cards.len == 2 {
+                    eval_short_deck_7([s.hole_cards.cards[0], s.hole_cards.cards[1]], board)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        return Some(ranks);
+    }
+    if !matches!(
+        game_type,
+        crate::GameType::Plo4 | crate::GameType::Plo5 | crate::GameType::Plo6
+    ) || is_multi_board
+        || boards.num_boards > 1
+        || boards.lens[1] != 0
+        || boards.lens[0] != 5
+    {
+        return None;
+    }
+    let board = boards.boards[0];
+    let mut board_mask = 0u64;
+    for c in board {
+        if !c.is_valid() {
+            return None;
+        }
+        let bit = 1u64 << (c.0 as u32);
+        if (board_mask & bit) != 0 {
+            return None;
+        }
+        board_mask |= bit;
+    }
+    let ranks = seats
+        .iter()
+        .map(|s| {
+            if s.hole_cards.len >= 4 {
+                eval_plo_hand(s.hole_cards.as_slice(), board)
+            } else {
+                None
+            }
+        })
+        .collect();
+    Some(ranks)
+}
+
 fn infer_odd_chip_quantum(
     eff_g: &[i128],
     w_seats: &[usize],
@@ -988,6 +2846,8 @@ fn infer_odd_chip_quantum(
         unit_scale_i
     } else if all_mult(100) {
         100
+    } else if all_mult(10) {
+        10
     } else {
         1
     }
@@ -1179,13 +3039,24 @@ fn verify_fixed_net_assignment(
     }
 
     let mut has_split = false;
+    let eff_tol: i128 = infer_odd_chip_quantum(
+        net_g,
+        w_seats,
+        collected,
+        explicit,
+        fees.max(0) as i128,
+        n_layers,
+        chip_tolerance,
+        is_chip_currency,
+    )
+    .min(chip_tolerance.max(1) as i128);
     let mut layer_tols = [0i128; MAX_EXACT_LAYERS];
     let mut shares = [0i128; MAX_EXACT_LAYERS];
     let mut raked_layers = 0i128;
     for r in 0..n_layers {
         let kr = subsets[r].count_ones() as i128;
         if kr <= 0 {
-            if net_g[r] > chip_tolerance as i128 {
+            if net_g[r] > eff_tol {
                 return false;
             }
             continue;
@@ -1200,7 +3071,7 @@ fn verify_fixed_net_assignment(
             raked_layers += 1;
         }
         layer_tols[r] = if split_or_splash || raked_hint {
-            chip_tolerance as i128
+            eff_tol
         } else {
             0
         };
@@ -1251,9 +3122,34 @@ fn verify_fixed_net_assignment(
         }
     }
 
+    if splash_dropped == 0 {
+        if total_collected > total_net {
+            return false;
+        }
+        if !has_split {
+            return total_collected == total_net;
+        }
+        if n_layers == 1 {
+            let k0 = subsets[0].count_ones() as i128;
+            let q = infer_odd_chip_quantum(
+                net_g,
+                w_seats,
+                collected,
+                explicit,
+                fees.max(0) as i128,
+                n_layers,
+                chip_tolerance,
+                is_chip_currency,
+            )
+            .max(1);
+            if k0 >= 2 && ((total_net / q) % k0) == 0 && total_collected != total_net {
+                return false;
+            }
+        }
+    }
     let global_tol: i128 = if has_split || splash_dropped > 0 || fees > 0 {
         let mul = (raked_layers.max(1)).max(if has_split { 1 } else { 0 });
-        (chip_tolerance as i128) * mul
+        eff_tol * mul
     } else {
         0
     };
@@ -1483,9 +3379,11 @@ fn verify_two_layer_raked_interval(
     (total_col - total_net).abs() <= global_tol
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_multi_layer_raked_laminar(
     n_layers: usize,
     eff_g: &[i128; MAX_EXACT_LAYERS],
+    partial_net: Option<&[Option<i128>; MAX_EXACT_LAYERS]>,
     subsets: &[u32; MAX_EXACT_LAYERS],
     w_seats: &[usize],
     collected: &[Units],
@@ -1524,6 +3422,8 @@ fn verify_multi_layer_raked_laminar(
         winners: u32,
         k: i128,
         gross: i128,
+        pinned_net: i128,
+        unpinned_gross: i128,
         net_lo: i128,
         net_hi: i128,
         split_layers: i128,
@@ -1532,11 +3432,28 @@ fn verify_multi_layer_raked_laminar(
         has_split_or_splash: bool,
     }
 
+    let rem_fees_nn: i128 = if let Some(pnet) = partial_net {
+        let used: i128 = (0..n_layers)
+            .filter_map(|r| pnet[r].map(|v| eff_g[r] - v))
+            .sum();
+        (fees_nn - used).max(0)
+    } else {
+        fees_nn
+    };
+
     let mut supers: Vec<SuperLayer> = Vec::with_capacity(n_layers);
     for r in 0..n_layers {
         let w = subsets[r];
         if w == 0 {
-            if eff_g[r] > fees_nn {
+            if let Some(pnet) = partial_net {
+                if let Some(v) = pnet[r] {
+                    if v > 0 {
+                        return Some(false);
+                    }
+                    continue;
+                }
+            }
+            if eff_g[r] > rem_fees_nn {
                 return Some(false);
             }
             continue;
@@ -1545,13 +3462,19 @@ fn verify_multi_layer_raked_laminar(
         if k <= 0 || k > 10 || (Q % k) != 0 {
             return None;
         }
-        let layer_splash = r == 0 && splash_dropped > 0;
+        let pin_v = partial_net.and_then(|p| p[r]);
+        let eff_r = pin_v.unwrap_or(eff_g[r]);
+        let layer_splash = pin_v.is_none() && r == 0 && splash_dropped > 0;
         let split_or_splash = k >= 2 || layer_splash;
-        let is_gross_indiv = i128::from(k >= 2 && split_q > 0 && (eff_g[r] % (k * split_q)) != 0);
+        let is_gross_indiv = i128::from(k >= 2 && split_q > 0 && (eff_r % (k * split_q)) != 0);
         let splash_tol = if layer_splash { split_q } else { 0 };
         let odd_slack = if k >= 2 { (k - 1) * split_q } else { 0 };
-        let mut r_lo = (eff_g[r] - fees_nn).max(0);
-        let mut r_hi = eff_g[r];
+        let mut r_lo = if let Some(v) = pin_v {
+            v
+        } else {
+            (eff_g[r] - rem_fees_nn).max(0)
+        };
+        let mut r_hi = eff_r;
         let mut exp_min_r = i128::MAX;
         let mut exp_max_r = i128::MIN;
         let mut exp_cnt_r = 0i128;
@@ -1594,7 +3517,11 @@ fn verify_multi_layer_raked_laminar(
             return Some(false);
         }
         if let Some(existing) = supers.iter_mut().find(|g| g.winners == w) {
-            existing.gross += eff_g[r];
+            existing.gross += eff_r;
+            existing.pinned_net += pin_v.unwrap_or(0);
+            if pin_v.is_none() {
+                existing.unpinned_gross += eff_g[r];
+            }
             existing.net_lo += r_lo;
             existing.net_hi += r_hi;
             existing.split_layers += i128::from(k >= 2);
@@ -1605,7 +3532,9 @@ fn verify_multi_layer_raked_laminar(
             supers.push(SuperLayer {
                 winners: w,
                 k,
-                gross: eff_g[r],
+                gross: eff_r,
+                pinned_net: pin_v.unwrap_or(0),
+                unpinned_gross: if pin_v.is_none() { eff_g[r] } else { 0 },
                 net_lo: r_lo,
                 net_hi: r_hi,
                 split_layers: i128::from(k >= 2),
@@ -1618,7 +3547,8 @@ fn verify_multi_layer_raked_laminar(
 
     let p = supers.len();
     for g in &mut supers {
-        g.net_lo = g.net_lo.max((g.gross - fees_nn).max(0));
+        let min_by_rem_fees = g.pinned_net + (g.unpinned_gross - rem_fees_nn).max(0);
+        g.net_lo = g.net_lo.max(min_by_rem_fees);
         g.net_hi = g.net_hi.min(g.gross);
         if g.net_lo > g.net_hi {
             return Some(false);
@@ -1666,11 +3596,14 @@ fn verify_multi_layer_raked_laminar(
     let mut total_max_net: i128 = 0;
     let mut any_split = false;
     let all_quantum_aligned = split_q > 0
-        && (fees_nn % split_q == 0)
-        && eff_g[..n_layers].iter().all(|&g| g % split_q == 0)
+        && (rem_fees_nn % split_q == 0)
+        && (0..n_layers).all(|r| {
+            let v = partial_net.and_then(|p| p[r]).unwrap_or(eff_g[r]);
+            v % split_q == 0
+        })
         && w_seats.iter().all(|&s| (collected[s] as i128) % split_q == 0);
-    let max_raked_quanta = if split_q > 0 && fees_nn > 0 {
-        fees_nn / split_q
+    let max_raked_quanta = if split_q > 0 && rem_fees_nn > 0 {
+        rem_fees_nn / split_q
     } else {
         0
     };
@@ -1939,6 +3872,7 @@ enum DiscreteExactResult {
 fn verify_raked_laminar_discrete_exact(
     n_layers: usize,
     eff_g: &[i128; MAX_EXACT_LAYERS],
+    partial_net: Option<&[Option<i128>; MAX_EXACT_LAYERS]>,
     subsets: &[u32; MAX_EXACT_LAYERS],
     w_seats: &[usize],
     collected: &[Units],
@@ -1954,10 +3888,16 @@ fn verify_raked_laminar_discrete_exact(
     if fees_nn <= 0 || (fees_nn % split_q) != 0 {
         return DiscreteExactResult::NotApplicable;
     }
-    for &r_g in &eff_g[..n_layers] {
-        if r_g < 0 || (r_g % split_q) != 0 {
+    let mut g_q = [0i128; MAX_EXACT_LAYERS];
+    let mut pinned = [false; MAX_EXACT_LAYERS];
+    for r in 0..n_layers {
+        let pin_v = partial_net.and_then(|p| p[r]);
+        pinned[r] = pin_v.is_some();
+        let val = pin_v.unwrap_or(eff_g[r]);
+        if val < 0 || (val % split_q) != 0 {
             return DiscreteExactResult::NotApplicable;
         }
+        g_q[r] = val / split_q;
     }
     for &s in w_seats {
         let c = collected[s] as i128;
@@ -1973,10 +3913,6 @@ fn verify_raked_laminar_discrete_exact(
     }
 
     let fee_q = fees_nn / split_q;
-    let mut g_q = [0i128; MAX_EXACT_LAYERS];
-    for r in 0..n_layers {
-        g_q[r] = eff_g[r] / split_q;
-    }
 
     let mut total_gross_q = 0i128;
     let mut any_split = false;
@@ -1999,8 +3935,39 @@ fn verify_raked_laminar_discrete_exact(
         total_col_q += cq;
     }
 
-    let tol_q = i128::from(any_split || splash_dropped > 0);
-    if total_col_q > total_gross_q || (total_col_q - (total_gross_q - fee_q)).abs() > tol_q {
+    if splash_dropped == 0 {
+        let total_net_q = total_gross_q - fee_q;
+        if total_col_q > total_net_q {
+            return DiscreteExactResult::Resolved(false);
+        }
+        let shortfall_q = total_net_q - total_col_q;
+        if shortfall_q > 1 || (shortfall_q > 0 && !any_split) {
+            return DiscreteExactResult::Resolved(false);
+        }
+        if shortfall_q > 0 {
+            if n_layers == 1 {
+                let k0 = subsets[0].count_ones() as i128;
+                if k0 < 2 || (total_net_q % k0) == 0 {
+                    return DiscreteExactResult::Resolved(false);
+                }
+                let fl = total_net_q / k0;
+                let extra_allowed = i128::from((total_net_q % k0) > shortfall_q);
+                for &s in w_seats {
+                    if seat_c[s] < fl || seat_c[s] > fl + extra_allowed {
+                        return DiscreteExactResult::Resolved(false);
+                    }
+                }
+            } else {
+                let all_splits_known_divisible = (0..n_layers).all(|r| {
+                    let kr = subsets[r].count_ones() as i128;
+                    kr < 2 || (pinned[r] && (g_q[r] % kr) == 0)
+                });
+                if all_splits_known_divisible {
+                    return DiscreteExactResult::Resolved(false);
+                }
+            }
+        }
+    } else if total_col_q > total_gross_q || (total_col_q - (total_gross_q - fee_q)).abs() > 1 {
         return DiscreteExactResult::Resolved(false);
     }
 
@@ -2290,6 +4257,7 @@ fn verify_raked_laminar_discrete_exact(
         struct ChainStepInfo {
             own_mask: u32,
             q_max: i128,
+            pinned_q_min: i128,
             p_lo: i128,
             p_hi: i128,
             upgradable_cnt: i128,
@@ -2330,10 +4298,16 @@ fn verify_raked_laminar_discrete_exact(
                     .map(|&r| (r, g_q[r] / g.k, g_q[r] % g.k, g.k))
                     .collect();
                 lg.sort_unstable_by_key(|t| t.2);
-                let upgradable_cnt = lg.iter().filter(|t| t.1 > 0).count() as i128;
+                let pinned_q_min: i128 = lg
+                    .iter()
+                    .filter(|t| pinned[t.0])
+                    .map(|t| t.1)
+                    .sum();
+                let upgradable_cnt = lg.iter().filter(|t| t.1 > 0 && !pinned[t.0]).count() as i128;
                 steps.push(ChainStepInfo {
                     own_mask,
                     q_max: g.q_max,
+                    pinned_q_min,
                     p_lo: lo,
                     p_hi: hi,
                     upgradable_cnt,
@@ -2346,11 +4320,12 @@ fn verify_raked_laminar_discrete_exact(
             // Forward + backward monotone bound propagation along the chain before DFS.
             for pos in 0..steps.len() {
                 if pos == 0 {
+                    steps[pos].p_lo = steps[pos].p_lo.max(steps[pos].pinned_q_min);
                     steps[pos].p_hi = steps[pos].p_hi.min(steps[pos].q_max);
                 } else {
                     let prev_lo = steps[pos - 1].p_lo;
                     let prev_hi = steps[pos - 1].p_hi;
-                    steps[pos].p_lo = steps[pos].p_lo.max(prev_lo);
+                    steps[pos].p_lo = steps[pos].p_lo.max(prev_lo + steps[pos].pinned_q_min);
                     steps[pos].p_hi = steps[pos].p_hi.min(prev_hi.saturating_add(steps[pos].q_max));
                 }
                 if steps[pos].p_lo > steps[pos].p_hi {
@@ -2361,8 +4336,9 @@ fn verify_raked_laminar_discrete_exact(
                 let next_lo = steps[pos + 1].p_lo;
                 let next_hi = steps[pos + 1].p_hi;
                 let next_q = steps[pos + 1].q_max;
+                let next_min = steps[pos + 1].pinned_q_min;
                 steps[pos].p_lo = steps[pos].p_lo.max(next_lo.saturating_sub(next_q));
-                steps[pos].p_hi = steps[pos].p_hi.min(next_hi);
+                steps[pos].p_hi = steps[pos].p_hi.min(next_hi.saturating_sub(next_min));
                 if steps[pos].p_lo > steps[pos].p_hi {
                     return Some(false);
                 }
@@ -2387,6 +4363,7 @@ fn verify_raked_laminar_discrete_exact(
             chain_infos: &[Vec<ChainStepInfo>],
             supers: &[FreeSuper],
             chains: &[Vec<usize>],
+            pinned: &[bool; MAX_EXACT_LAYERS],
             fixed_cap_sum: i128,
             prev_p: &mut [i128],
             d_cur: &mut [i128; 32],
@@ -2409,7 +4386,7 @@ fn verify_raked_laminar_discrete_exact(
             let step = &chain_infos[ci][pos];
             let g = &supers[chains[ci][pos]];
             let p_before = if pos == 0 { 0 } else { prev_p[ci] };
-            let min_p = step.p_lo.max(p_before);
+            let min_p = step.p_lo.max(p_before + step.pinned_q_min);
             let max_p = step.p_hi.min(p_before + step.q_max);
             if min_p > max_p {
                 return Some(false);
@@ -2417,7 +4394,7 @@ fn verify_raked_laminar_discrete_exact(
 
             // Dominance-reduced candidate list on monotone block-push chains:
             // push `max_p`, all upgradable-threshold values `p_before + q_max - u` (1..=upgradable_cnt),
-            // and `p_before`, sorted descending without duplicates (at most `MAX_EXACT_LAYERS + 2` branches).
+            // and `min_step_p = p_before + pinned_q_min`, sorted descending without duplicates.
             let mut cands_p = [0i128; MAX_EXACT_LAYERS + 3];
             let mut cand_len = 0usize;
             let mut push_cand = |val: i128| {
@@ -2430,8 +4407,8 @@ fn verify_raked_laminar_discrete_exact(
             for u in 1..=step.upgradable_cnt {
                 push_cand(p_before + step.q_max - u);
             }
-            if pos > 0 {
-                push_cand(p_before);
+            if pos > 0 || step.pinned_q_min > 0 {
+                push_cand(p_before + step.pinned_q_min);
             }
             cands_p[..cand_len].sort_unstable_by(|a, b| b.cmp(a));
 
@@ -2441,7 +4418,7 @@ fn verify_raked_laminar_discrete_exact(
                 let mut upgrades_left = s_q.min(step.upgradable_cnt);
                 let old_len = chosen_caps.len();
                 for &(r, gq, gr, k) in &step.layer_g {
-                    let cap_r = if gq > 0 && upgrades_left > 0 {
+                    let cap_r = if gq > 0 && !pinned[r] && upgrades_left > 0 {
                         upgrades_left -= 1;
                         (k - 1) as i32
                     } else {
@@ -2490,6 +4467,7 @@ fn verify_raked_laminar_discrete_exact(
                             chain_infos,
                             supers,
                             chains,
+                            pinned,
                             fixed_cap_sum,
                             prev_p,
                             d_cur,
@@ -2532,6 +4510,7 @@ fn verify_raked_laminar_discrete_exact(
             &chain_infos,
             &supers,
             &chains,
+            &pinned,
             fixed_cap_sum,
             &mut prev_p,
             &mut d_cur,
@@ -2724,8 +4703,1817 @@ pub fn check_joint_payout_feasibility_with_currency(
     declared: Option<DeclaredPotBreakdown<'_>>,
     nlh_showdown_ranks: Option<&[Option<u32>]>,
 ) -> Result<bool, Units> {
+    check_joint_payout_feasibility_with_showdown(
+        layers,
+        collected,
+        explicit_seat_layer,
+        fees,
+        splash_dropped,
+        chip_tolerance,
+        is_chip_currency,
+        declared,
+        nlh_showdown_ranks,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_joint_payout_feasibility_with_showdown(
+    layers: &[ExactPotLayer],
+    collected: &[Units],
+    explicit_seat_layer: &[(usize, usize, Units)],
+    fees: Units,
+    splash_dropped: Units,
+    chip_tolerance: Units,
+    is_chip_currency: bool,
+    declared: Option<DeclaredPotBreakdown<'_>>,
+    nlh_showdown_ranks: Option<&[Option<u32>]>,
+    showdown_ctx: Option<&NlhShowdownContext>,
+) -> Result<bool, Units> {
+    check_joint_payout_feasibility_and_resolve_net(
+        layers,
+        collected,
+        explicit_seat_layer,
+        fees,
+        splash_dropped,
+        chip_tolerance,
+        is_chip_currency,
+        declared,
+        nlh_showdown_ranks,
+        showdown_ctx,
+    )
+    .map(|(split, _)| split)
+}
+
+fn resolve_feasible_partial_net_layers(
+    n_layers: usize,
+    eff_g: &[i128],
+    fees_nn: i128,
+    splash_bonus: i128,
+    splash_dropped: Units,
+    pnet: &[Option<i128>],
+    chosen_arr: &[u32; MAX_EXACT_LAYERS],
+    w_seats: &[usize],
+    collected: &[Units],
+    explicit: &[[Units; MAX_EXACT_LAYERS]],
+    chip_tolerance: Units,
+    is_chip_currency: bool,
+) -> Option<Vec<Units>> {
+    if n_layers == 0 || n_layers > MAX_EXACT_LAYERS {
+        return None;
+    }
+    let total_gross: i128 = eff_g[..n_layers].iter().sum();
+    let total_net: i128 = (total_gross - fees_nn.max(0)).max(0);
+    let mut lo = [0i128; MAX_EXACT_LAYERS];
+    let mut hi = [0i128; MAX_EXACT_LAYERS];
+    let mut pref: [Option<i128>; MAX_EXACT_LAYERS] = [None; MAX_EXACT_LAYERS];
+    for r in 0..n_layers {
+        if let Some(v) = pnet[r] {
+            if v < 0 || v > eff_g[r] {
+                return None;
+            }
+            lo[r] = v;
+            hi[r] = v;
+            pref[r] = Some(v);
+        } else {
+            lo[r] = 0;
+            hi[r] = eff_g[r].max(0);
+        }
+    }
+
+    let q = infer_odd_chip_quantum(
+        &eff_g[..n_layers],
+        w_seats,
+        collected,
+        explicit,
+        fees_nn,
+        n_layers,
+        chip_tolerance,
+        is_chip_currency,
+    );
+    if splash_bonus == 0 {
+        for &s in w_seats {
+            for r in 0..n_layers {
+                let ex = explicit[s][r] as i128;
+                if ex > 0 {
+                    let k = chosen_arr[r].count_ones() as i128;
+                    if k == 1 {
+                        lo[r] = lo[r].max(ex);
+                    } else if k >= 2 {
+                        let b_lo = k.saturating_mul(ex).saturating_sub((k - 1) * q);
+                        let b_hi = k.saturating_mul(ex).saturating_add((k - 1) * q);
+                        lo[r] = lo[r].max(b_lo);
+                        hi[r] = hi[r].min(b_hi);
+                        if pref[r].is_none() {
+                            pref[r] = Some(k.saturating_mul(ex));
+                        }
+                    }
+                }
+            }
+        }
+        for _ in 0..16 {
+            let lo_sum: i128 = lo[..n_layers].iter().sum();
+            let hi_sum: i128 = hi[..n_layers].iter().sum();
+            for r in 0..n_layers {
+                let other_hi = hi_sum - hi[r];
+                let other_lo = lo_sum - lo[r];
+                lo[r] = lo[r].max(total_net - other_hi);
+                hi[r] = hi[r].min(total_net - other_lo);
+                if lo[r] > hi[r] {
+                    return None;
+                }
+            }
+            for &s in w_seats {
+                let mut won_layers: Vec<(usize, i128)> = Vec::new();
+                for r in 0..n_layers {
+                    if (chosen_arr[r] & (1u32 << s)) != 0 {
+                        won_layers.push((r, chosen_arr[r].count_ones() as i128));
+                    }
+                }
+                if won_layers.len() == 1 {
+                    let (r0, k) = won_layers[0];
+                    let c = collected[s] as i128;
+                    if k == 1 {
+                        lo[r0] = lo[r0].max(c);
+                        hi[r0] = hi[r0].min(c);
+                    } else if k >= 2 {
+                        let b_lo = k.saturating_mul(c).saturating_sub((k - 1) * q);
+                        let b_hi = k.saturating_mul(c).saturating_add((k - 1) * q);
+                        lo[r0] = lo[r0].max(b_lo);
+                        hi[r0] = hi[r0].min(b_hi);
+                        if pref[r0].is_none() {
+                            pref[r0] = Some(k.saturating_mul(c));
+                        }
+                    }
+                    if lo[r0] > hi[r0] {
+                        return None;
+                    }
+                } else if !won_layers.is_empty() {
+                    let c = collected[s] as i128;
+                    let mut total_min_s = 0i128;
+                    let mut total_max_s = 0i128;
+                    let mut s_mins = [0i128; MAX_EXACT_LAYERS];
+                    let mut s_maxs = [0i128; MAX_EXACT_LAYERS];
+                    for &(r, kr) in &won_layers {
+                        let mn = if kr == 1 {
+                            lo[r]
+                        } else {
+                            ((lo[r] / kr) - q).max(0)
+                        };
+                        let mx = if kr == 1 {
+                            hi[r]
+                        } else {
+                            ((hi[r] + kr - 1) / kr) + q
+                        };
+                        s_mins[r] = mn;
+                        s_maxs[r] = mx;
+                        total_min_s += mn;
+                        total_max_s += mx;
+                    }
+                    for &(r, kr) in &won_layers {
+                        let other_min = total_min_s - s_mins[r];
+                        let other_max = total_max_s - s_maxs[r];
+                        let s_lo = c - other_max;
+                        let s_hi = c - other_min;
+                        if kr == 1 {
+                            lo[r] = lo[r].max(s_lo);
+                            hi[r] = hi[r].min(s_hi);
+                        } else {
+                            lo[r] = lo[r].max(kr.saturating_mul((s_lo - q).max(0)));
+                            hi[r] = hi[r].min(
+                                kr.saturating_mul(s_hi.max(0))
+                                    .saturating_add((kr - 1) * q + (kr - 1)),
+                            );
+                        }
+                        if lo[r] > hi[r] {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let validate_vec = |cand: &[i128]| -> bool {
+        splash_bonus > 0
+            || verify_fixed_net_assignment(
+                n_layers,
+                &cand[..n_layers],
+                &chosen_arr[..n_layers],
+                w_seats,
+                collected,
+                explicit,
+                0,
+                splash_dropped,
+                chip_tolerance,
+                is_chip_currency,
+            )
+    };
+
+    // Group layers sharing identical winner bitmasks `chosen_arr[r]` and solve aggregate
+    // group targets `S_g` against seat collection equations and total net.
+    let mut groups: Vec<(u32, Vec<usize>)> = Vec::with_capacity(n_layers);
+    for r in 0..n_layers {
+        let w = chosen_arr[r];
+        if let Some((_, idxs)) = groups.iter_mut().find(|(gw, _)| *gw == w) {
+            idxs.push(r);
+        } else {
+            groups.push((w, vec![r]));
+        }
+    }
+    let m_groups = groups.len();
+    let mut g_lo = vec![0i128; m_groups];
+    let mut g_hi = vec![0i128; m_groups];
+    for (gi, (_, idxs)) in groups.iter().enumerate() {
+        g_lo[gi] = idxs.iter().map(|&r| lo[r]).sum();
+        g_hi[gi] = idxs.iter().map(|&r| hi[r]).sum();
+    }
+    if splash_bonus == 0 && m_groups > 0 {
+        for _ in 0..16 {
+            let g_lo_sum: i128 = g_lo.iter().sum();
+            let g_hi_sum: i128 = g_hi.iter().sum();
+            for gi in 0..m_groups {
+                let other_hi = g_hi_sum - g_hi[gi];
+                let other_lo = g_lo_sum - g_lo[gi];
+                g_lo[gi] = g_lo[gi].max(total_net - other_hi);
+                g_hi[gi] = g_hi[gi].min(total_net - other_lo);
+                if g_lo[gi] > g_hi[gi] {
+                    return None;
+                }
+            }
+            for &s in w_seats {
+                let bit = 1u32 << s;
+                let c = collected[s] as i128;
+                let mut total_min_s = 0i128;
+                let mut total_max_s = 0i128;
+                let mut s_mins = vec![0i128; m_groups];
+                let mut s_maxs = vec![0i128; m_groups];
+                for (gi, &(w, ref idxs)) in groups.iter().enumerate() {
+                    if (w & bit) == 0 {
+                        continue;
+                    }
+                    let kg = w.count_ones() as i128;
+                    let cnt_g = idxs.len() as i128;
+                    let mn = if kg == 1 {
+                        g_lo[gi]
+                    } else {
+                        ((g_lo[gi] / kg) - cnt_g * q).max(0)
+                    };
+                    let mx = if kg == 1 {
+                        g_hi[gi]
+                    } else {
+                        ((g_hi[gi] + kg - 1) / kg) + cnt_g * q
+                    };
+                    s_mins[gi] = mn;
+                    s_maxs[gi] = mx;
+                    total_min_s += mn;
+                    total_max_s += mx;
+                }
+                for (gi, &(w, ref idxs)) in groups.iter().enumerate() {
+                    if (w & bit) == 0 {
+                        continue;
+                    }
+                    let kg = w.count_ones() as i128;
+                    let cnt_g = idxs.len() as i128;
+                    let other_min = total_min_s - s_mins[gi];
+                    let other_max = total_max_s - s_maxs[gi];
+                    let s_lo = c - other_max;
+                    let s_hi = c - other_min;
+                    if kg == 1 {
+                        g_lo[gi] = g_lo[gi].max(s_lo);
+                        g_hi[gi] = g_hi[gi].min(s_hi);
+                    } else {
+                        g_lo[gi] = g_lo[gi].max(kg.saturating_mul((s_lo - cnt_g * q).max(0)));
+                        g_hi[gi] = g_hi[gi].min(
+                            kg.saturating_mul(s_hi.max(0))
+                                .saturating_add((kg - 1) * cnt_g * q + (kg - 1)),
+                        );
+                    }
+                    if g_lo[gi] > g_hi[gi] {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    let distribute_group_targets = |g_targets: &[i128]| -> Option<Vec<Units>> {
+        if g_targets.len() != m_groups {
+            return None;
+        }
+        let mut cand = vec![0i128; n_layers];
+        for (gi, (_, idxs)) in groups.iter().enumerate() {
+            let mut sum_lo_g = 0i128;
+            let mut sum_cap_g = 0i128;
+            for &r in idxs {
+                cand[r] = lo[r];
+                sum_lo_g += lo[r];
+                sum_cap_g += (hi[r] - lo[r]).max(0);
+            }
+            let rem = g_targets[gi] - sum_lo_g;
+            if rem < 0 || rem > sum_cap_g {
+                return None;
+            }
+            if rem > 0 {
+                if q > 1 {
+                    let cap_q_sum: i128 = idxs.iter().map(|&r| (hi[r] - cand[r]).max(0) / q).sum();
+                    let rem_q = (rem / q).min(cap_q_sum);
+                    if rem_q > 0 && cap_q_sum > 0 {
+                        let mut q_rems: Vec<(usize, i128, i128, i128)> =
+                            Vec::with_capacity(idxs.len());
+                        let mut q_assigned = 0i128;
+                        for (pos, &r) in idxs.iter().enumerate() {
+                            let cap_qr = (hi[r] - cand[r]).max(0) / q;
+                            let num = rem_q.saturating_mul(cap_qr);
+                            let add_q = num / cap_q_sum;
+                            let md = num % cap_q_sum;
+                            cand[r] += add_q * q;
+                            q_assigned += add_q;
+                            q_rems.push((
+                                r,
+                                add_q,
+                                cap_qr,
+                                md * (idxs.len() as i128) - (pos as i128),
+                            ));
+                        }
+                        let mut left_q = rem_q - q_assigned;
+                        q_rems.sort_by(|a, b| b.3.cmp(&a.3));
+                        for (r, add_q, cap_qr, _) in q_rems {
+                            if left_q <= 0 {
+                                break;
+                            }
+                            if add_q < cap_qr {
+                                cand[r] += q;
+                                left_q -= 1;
+                            }
+                        }
+                    }
+                }
+                let rem_after_q = g_targets[gi] - idxs.iter().map(|&r| cand[r]).sum::<i128>();
+                let sum_cap_rem: i128 = idxs.iter().map(|&r| (hi[r] - cand[r]).max(0)).sum();
+                if rem_after_q < 0 || rem_after_q > sum_cap_rem {
+                    return None;
+                }
+                if rem_after_q > 0 {
+                    let mut rems: Vec<(usize, i128, i128, i128)> = Vec::with_capacity(idxs.len());
+                    let mut assigned = 0i128;
+                    for (pos, &r) in idxs.iter().enumerate() {
+                        let cap_r = (hi[r] - cand[r]).max(0);
+                        let num = rem_after_q.saturating_mul(cap_r);
+                        let add = num / sum_cap_rem;
+                        let md = num % sum_cap_rem;
+                        cand[r] += add;
+                        assigned += add;
+                        rems.push((r, add, cap_r, md * (idxs.len() as i128) - (pos as i128)));
+                    }
+                    let mut left = rem_after_q - assigned;
+                    rems.sort_by(|a, b| b.3.cmp(&a.3));
+                    for (r, add, cap_r, _) in rems {
+                        if left <= 0 {
+                            break;
+                        }
+                        if add < cap_r {
+                            cand[r] += 1;
+                            left -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        if cand.iter().any(|&v| v < 0 || v > i64::MAX as i128) {
+            return None;
+        }
+        if validate_vec(&cand) {
+            return Some(cand.into_iter().map(|v| v as Units).collect());
+        }
+
+        // Exact odd-chip parity / remainder search over unpinned tied layers in each tied group.
+        if splash_bonus == 0 && q > 0 {
+            let div_ceil = |a: i128, b: i128| -> i128 {
+                if a >= 0 {
+                    (a + b - 1) / b
+                } else {
+                    a / b
+                }
+            };
+            let div_floor = |a: i128, b: i128| -> i128 {
+                if a >= 0 {
+                    a / b
+                } else {
+                    (a - b + 1) / b
+                }
+            };
+
+            let tied_gis: Vec<usize> = (0..m_groups)
+                .filter(|&gi| {
+                    let (w, ref idxs) = groups[gi];
+                    w.count_ones() >= 2
+                        && idxs
+                            .iter()
+                            .filter(|&&r| pnet[r].is_none() && lo[r] < hi[r])
+                            .count()
+                            >= 2
+                })
+                .collect();
+
+            #[allow(clippy::too_many_arguments)]
+            fn try_solve_groups_odd_parity(
+                t_pos: usize,
+                tied_gis: &[usize],
+                groups: &[(u32, Vec<usize>)],
+                pnet: &[Option<i128>],
+                lo: &[i128],
+                hi: &[i128],
+                q: i128,
+                cand: &mut [i128],
+                validate_vec: &dyn Fn(&[i128]) -> bool,
+                div_ceil: &dyn Fn(i128, i128) -> i128,
+                div_floor: &dyn Fn(i128, i128) -> i128,
+            ) -> Option<Vec<Units>> {
+                if t_pos == tied_gis.len() {
+                    return if cand.iter().all(|&v| v >= 0 && v <= i64::MAX as i128)
+                        && validate_vec(cand)
+                    {
+                        Some(cand.iter().map(|&v| v as Units).collect())
+                    } else {
+                        None
+                    };
+                }
+                let gi = tied_gis[t_pos];
+                let (w, ref idxs) = groups[gi];
+                let k = w.count_ones() as i128;
+                let u_idxs: Vec<usize> = idxs
+                    .iter()
+                    .copied()
+                    .filter(|&r| pnet[r].is_none() && lo[r] < hi[r])
+                    .collect();
+                let fine: Vec<i128> = u_idxs.iter().map(|&r| cand[r] % q).collect();
+                let t_u: i128 = u_idxs.iter().map(|&r| cand[r]).sum();
+                let fine_sum: i128 = fine.iter().sum();
+                if (t_u - fine_sum) % q != 0 {
+                    return None;
+                }
+                let t_q = (t_u - fine_sum) / q;
+                let lo_q: Vec<i128> = u_idxs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &r)| div_ceil(lo[r] - fine[i], q))
+                    .collect();
+                let hi_q: Vec<i128> = u_idxs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &r)| div_floor(hi[r] - fine[i], q))
+                    .collect();
+                if (0..u_idxs.len()).any(|i| lo_q[i] > hi_q[i] || lo_q[i] < 0) {
+                    return None;
+                }
+
+                let m_u = u_idxs.len();
+                let max_rem_sum = (m_u as i128) * (k - 1);
+                let rem_mod = ((t_q % k) + k) % k;
+                let mut r_sum = rem_mod;
+                while r_sum <= max_rem_sum && r_sum <= t_q {
+                    let b_sum = (t_q - r_sum) / k;
+                    let mut suf_max_rem = vec![0i128; m_u + 1];
+                    for i in (0..m_u).rev() {
+                        suf_max_rem[i] =
+                            suf_max_rem[i + 1] + (k - 1).min(hi_q[i] - lo_q[i] + k - 1);
+                    }
+                    let mut chosen_rem = vec![0i128; m_u];
+                    let mut chosen_blo = vec![0i128; m_u];
+                    let mut chosen_bhi = vec![0i128; m_u];
+                    let mut attempts = 0usize;
+
+                    #[allow(clippy::too_many_arguments)]
+                    fn dfs_rem_multi(
+                        i: usize,
+                        rem_left: i128,
+                        b_lo_acc: i128,
+                        b_hi_acc: i128,
+                        b_sum: i128,
+                        k: i128,
+                        q: i128,
+                        m_u: usize,
+                        u_idxs: &[usize],
+                        fine: &[i128],
+                        lo_q: &[i128],
+                        hi_q: &[i128],
+                        suf_max_rem: &[i128],
+                        chosen_rem: &mut [i128],
+                        chosen_blo: &mut [i128],
+                        chosen_bhi: &mut [i128],
+                        cand: &mut [i128],
+                        attempts: &mut usize,
+                        t_pos: usize,
+                        tied_gis: &[usize],
+                        groups: &[(u32, Vec<usize>)],
+                        pnet: &[Option<i128>],
+                        lo: &[i128],
+                        hi: &[i128],
+                        validate_vec: &dyn Fn(&[i128]) -> bool,
+                        div_ceil: &dyn Fn(i128, i128) -> i128,
+                        div_floor: &dyn Fn(i128, i128) -> i128,
+                    ) -> Option<Vec<Units>> {
+                        if rem_left < 0 || rem_left > suf_max_rem[i] || *attempts >= 64 {
+                            return None;
+                        }
+                        if i == m_u {
+                            if rem_left != 0 || b_sum < b_lo_acc || b_sum > b_hi_acc {
+                                return None;
+                            }
+                            *attempts += 1;
+                            let mut b_vec = chosen_blo.to_vec();
+                            let rem_b_init = b_sum - b_lo_acc;
+                            let cap_b_sum: i128 = (0..m_u)
+                                .map(|j| (chosen_bhi[j] - b_vec[j]).max(0))
+                                .sum();
+                            if rem_b_init > 0 && cap_b_sum > 0 {
+                                let mut b_rems: Vec<(usize, i128, i128, i128)> =
+                                    Vec::with_capacity(m_u);
+                                let mut assigned_b = 0i128;
+                                for j in 0..m_u {
+                                    let cap_j = (chosen_bhi[j] - b_vec[j]).max(0);
+                                    let num = rem_b_init.saturating_mul(cap_j);
+                                    let add = num / cap_b_sum;
+                                    let md = num % cap_b_sum;
+                                    b_vec[j] += add;
+                                    assigned_b += add;
+                                    b_rems.push((j, add, cap_j, md * (m_u as i128) - (j as i128)));
+                                }
+                                let mut left_b = rem_b_init - assigned_b;
+                                b_rems.sort_by(|a, b| b.3.cmp(&a.3));
+                                for (j, add, cap_j, _) in b_rems {
+                                    if left_b <= 0 {
+                                        break;
+                                    }
+                                    if add < cap_j {
+                                        b_vec[j] += 1;
+                                        left_b -= 1;
+                                    }
+                                }
+                            }
+                            let rem_b = b_sum - b_vec.iter().sum::<i128>();
+                            if rem_b != 0 {
+                                return None;
+                            }
+                            let saved: Vec<i128> = u_idxs.iter().map(|&r| cand[r]).collect();
+                            for j in 0..m_u {
+                                cand[u_idxs[j]] = (k * b_vec[j] + chosen_rem[j]) * q + fine[j];
+                            }
+                            if let Some(found) = try_solve_groups_odd_parity(
+                                t_pos + 1,
+                                tied_gis,
+                                groups,
+                                pnet,
+                                lo,
+                                hi,
+                                q,
+                                cand,
+                                validate_vec,
+                                div_ceil,
+                                div_floor,
+                            ) {
+                                return Some(found);
+                            }
+                            for j in 0..m_u {
+                                cand[u_idxs[j]] = saved[j];
+                            }
+                            return None;
+                        }
+                        for rem in (0..k).rev() {
+                            if rem > rem_left {
+                                continue;
+                            }
+                            let b_lo = div_ceil(lo_q[i] - rem, k).max(0);
+                            let b_hi = div_floor(hi_q[i] - rem, k);
+                            if b_lo <= b_hi {
+                                chosen_rem[i] = rem;
+                                chosen_blo[i] = b_lo;
+                                chosen_bhi[i] = b_hi;
+                                if let Some(found) = dfs_rem_multi(
+                                    i + 1,
+                                    rem_left - rem,
+                                    b_lo_acc + b_lo,
+                                    b_hi_acc + b_hi,
+                                    b_sum,
+                                    k,
+                                    q,
+                                    m_u,
+                                    u_idxs,
+                                    fine,
+                                    lo_q,
+                                    hi_q,
+                                    suf_max_rem,
+                                    chosen_rem,
+                                    chosen_blo,
+                                    chosen_bhi,
+                                    cand,
+                                    attempts,
+                                    t_pos,
+                                    tied_gis,
+                                    groups,
+                                    pnet,
+                                    lo,
+                                    hi,
+                                    validate_vec,
+                                    div_ceil,
+                                    div_floor,
+                                ) {
+                                    return Some(found);
+                                }
+                            }
+                        }
+                        None
+                    }
+
+                    if let Some(found) = dfs_rem_multi(
+                        0,
+                        r_sum,
+                        0,
+                        0,
+                        b_sum,
+                        k,
+                        q,
+                        m_u,
+                        &u_idxs,
+                        &fine,
+                        &lo_q,
+                        &hi_q,
+                        &suf_max_rem,
+                        &mut chosen_rem,
+                        &mut chosen_blo,
+                        &mut chosen_bhi,
+                        cand,
+                        &mut attempts,
+                        t_pos,
+                        tied_gis,
+                        groups,
+                        pnet,
+                        lo,
+                        hi,
+                        validate_vec,
+                        div_ceil,
+                        div_floor,
+                    ) {
+                        return Some(found);
+                    }
+                    r_sum += k;
+                }
+                None
+            }
+
+            if !tied_gis.is_empty() {
+                let mut work_cand = cand.clone();
+                if let Some(found) = try_solve_groups_odd_parity(
+                    0,
+                    &tied_gis,
+                    &groups,
+                    pnet,
+                    &lo,
+                    &hi,
+                    q,
+                    &mut work_cand,
+                    &validate_vec,
+                    &div_ceil,
+                    &div_floor,
+                ) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    };
+
+    if g_lo.iter().zip(g_hi.iter()).all(|(&a, &b)| a == b) {
+        if let Some(found) = distribute_group_targets(&g_lo) {
+            return Some(found);
+        }
+    }
+
+    let orig_pinned: Vec<Option<Units>> = (0..n_layers)
+        .map(|r| pnet[r].map(|v| v.clamp(0, i64::MAX as i128) as Units))
+        .collect();
+    if m_groups > 0 && splash_bonus == 0 {
+        let mid_init: Vec<f64> = (0..m_groups)
+            .map(|gi| 0.5 * (g_lo[gi] + g_hi[gi]) as f64)
+            .collect();
+        let prop_init: Option<Vec<f64>> = resolve_partial_declared_net_layers_with_floors(
+            &eff_g[..n_layers],
+            fees_nn,
+            splash_bonus,
+            &orig_pinned,
+            &lo[..n_layers],
+        )
+        .map(|pv| {
+            groups
+                .iter()
+                .enumerate()
+                .map(|(gi, (_, idxs))| {
+                    let s: i128 = idxs.iter().map(|&r| pv[r] as i128).sum();
+                    s.clamp(g_lo[gi], g_hi[gi]) as f64
+                })
+                .collect()
+        });
+        let starts: Vec<Vec<f64>> = prop_init.into_iter().chain(std::iter::once(mid_init)).collect();
+        for start in starts {
+            let mut x = start;
+            for _ in 0..160 {
+                for &s in w_seats {
+                    let bit = 1u32 << s;
+                    let mut pred = 0.0f64;
+                    let mut denom = 0.0f64;
+                    for (gi, &(w, _)) in groups.iter().enumerate() {
+                        if (w & bit) != 0 {
+                            let kf = w.count_ones() as f64;
+                            pred += x[gi] / kf;
+                            denom += 1.0 / (kf * kf);
+                        }
+                    }
+                    if denom > 0.0 {
+                        let err = (collected[s] as f64) - pred;
+                        let step = err / denom;
+                        for (gi, &(w, _)) in groups.iter().enumerate() {
+                            if (w & bit) != 0 {
+                                let kf = w.count_ones() as f64;
+                                x[gi] = (x[gi] + step / kf)
+                                    .clamp(g_lo[gi] as f64, g_hi[gi] as f64);
+                            }
+                        }
+                    }
+                }
+                for _ in 0..8 {
+                    let cur: f64 = x.iter().sum();
+                    let delta = (total_net as f64) - cur;
+                    if delta.abs() <= 1e-6 {
+                        break;
+                    }
+                    let room_sum: f64 = if delta > 0.0 {
+                        (0..m_groups)
+                            .map(|gi| (g_hi[gi] as f64 - x[gi]).max(0.0))
+                            .sum()
+                    } else {
+                        (0..m_groups)
+                            .map(|gi| (x[gi] - g_lo[gi] as f64).max(0.0))
+                            .sum()
+                    };
+                    if room_sum <= 1e-9 {
+                        break;
+                    }
+                    let scale = (delta.abs() / room_sum).min(1.0);
+                    for gi in 0..m_groups {
+                        if delta > 0.0 {
+                            let r = (g_hi[gi] as f64 - x[gi]).max(0.0);
+                            x[gi] = (x[gi] + r * scale).min(g_hi[gi] as f64);
+                        } else {
+                            let r = (x[gi] - g_lo[gi] as f64).max(0.0);
+                            x[gi] = (x[gi] - r * scale).max(g_lo[gi] as f64);
+                        }
+                    }
+                }
+            }
+
+            let mut s_int: Vec<i128> = (0..m_groups)
+                .map(|gi| (x[gi].round() as i128).clamp(g_lo[gi], g_hi[gi]))
+                .collect();
+            let mut diff = total_net - s_int.iter().sum::<i128>();
+            if diff.abs() > (m_groups as i128) * 2 {
+                let cap_sum: i128 = if diff > 0 {
+                    (0..m_groups).map(|gi| (g_hi[gi] - s_int[gi]).max(0)).sum()
+                } else {
+                    (0..m_groups).map(|gi| (s_int[gi] - g_lo[gi]).max(0)).sum()
+                };
+                if cap_sum > 0 {
+                    let abs_diff = diff.abs().min(cap_sum);
+                    for gi in 0..m_groups {
+                        if diff > 0 {
+                            let c = (g_hi[gi] - s_int[gi]).max(0);
+                            s_int[gi] += (abs_diff.saturating_mul(c)) / cap_sum;
+                        } else {
+                            let c = (s_int[gi] - g_lo[gi]).max(0);
+                            s_int[gi] -= (abs_diff.saturating_mul(c)) / cap_sum;
+                        }
+                    }
+                    diff = total_net - s_int.iter().sum::<i128>();
+                }
+            }
+            while diff != 0 {
+                let mut best_gi: Option<(usize, f64)> = None;
+                if diff > 0 {
+                    for gi in 0..m_groups {
+                        if s_int[gi] < g_hi[gi] {
+                            let cost = (s_int[gi] + 1) as f64 - x[gi];
+                            if best_gi.is_none_or(|(_, bc)| cost < bc) {
+                                best_gi = Some((gi, cost));
+                            }
+                        }
+                    }
+                    if let Some((gi, _)) = best_gi {
+                        s_int[gi] += 1;
+                        diff -= 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    for gi in 0..m_groups {
+                        if s_int[gi] > g_lo[gi] {
+                            let cost = x[gi] - (s_int[gi] - 1) as f64;
+                            if best_gi.is_none_or(|(_, bc)| cost < bc) {
+                                best_gi = Some((gi, cost));
+                            }
+                        }
+                    }
+                    if let Some((gi, _)) = best_gi {
+                        s_int[gi] -= 1;
+                        diff += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if diff == 0 {
+                if let Some(found) = distribute_group_targets(&s_int) {
+                    return Some(found);
+                }
+                if splash_bonus == 0 && m_groups >= 2 && q > 0 {
+                    for step_mul in 1..=16i128 {
+                        let d = step_mul * q;
+                        for a in 0..m_groups {
+                            if s_int[a] + d > g_hi[a] {
+                                continue;
+                            }
+                            for b in 0..m_groups {
+                                if a == b || s_int[b] - d < g_lo[b] {
+                                    continue;
+                                }
+                                let mut trial = s_int.clone();
+                                trial[a] += d;
+                                trial[b] -= d;
+                                if let Some(found) = distribute_group_targets(&trial) {
+                                    return Some(found);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut split_pref_layers: Vec<(usize, Vec<i128>)> = Vec::new();
+    let mut fixed_for_alloc: Vec<Option<Units>> = vec![None; n_layers];
+    for r in 0..n_layers {
+        if let Some(pv) = pnet[r] {
+            fixed_for_alloc[r] = Some(pv.clamp(0, i64::MAX as i128) as Units);
+        } else if lo[r] == hi[r] {
+            fixed_for_alloc[r] = Some(lo[r].clamp(0, i64::MAX as i128) as Units);
+        } else if let Some(pr) = pref[r] {
+            let center = pr.clamp(lo[r], hi[r]);
+            let mut opts = vec![center];
+            if splash_bonus == 0 {
+                for step in 1..=3i128 {
+                    let m = center - step * q;
+                    if m >= lo[r] && m <= hi[r] && !opts.contains(&m) {
+                        opts.push(m);
+                    }
+                    let p = center + step * q;
+                    if p >= lo[r] && p <= hi[r] && !opts.contains(&p) {
+                        opts.push(p);
+                    }
+                }
+                if opts.len() < 4 && (hi[r] - lo[r]) <= 4 {
+                    for v in lo[r]..=hi[r] {
+                        if !opts.contains(&v) {
+                            opts.push(v);
+                        }
+                    }
+                }
+            }
+            split_pref_layers.push((r, opts));
+        }
+    }
+
+    let distribute_and_check = |pinned_arr: &[Option<Units>]| -> Option<Vec<Units>> {
+        let mut floors = vec![0i128; n_layers];
+        for r in 0..n_layers {
+            if pinned_arr[r].is_none() {
+                floors[r] = lo[r];
+            }
+        }
+        let cand_u = resolve_partial_declared_net_layers_with_floors(
+            &eff_g[..n_layers],
+            fees_nn,
+            splash_bonus,
+            pinned_arr,
+            &floors,
+        )?;
+        let cand_i: Vec<i128> = cand_u.iter().map(|&v| v as i128).collect();
+        if validate_vec(&cand_i) {
+            Some(cand_u)
+        } else {
+            None
+        }
+    };
+
+    if split_pref_layers.is_empty() {
+        return distribute_and_check(&fixed_for_alloc);
+    }
+
+    let mut cur_alloc = fixed_for_alloc;
+    fn search_pref(
+        idx: usize,
+        split_pref_layers: &[(usize, Vec<i128>)],
+        cur_alloc: &mut [Option<Units>],
+        distribute_and_check: &dyn Fn(&[Option<Units>]) -> Option<Vec<Units>>,
+    ) -> Option<Vec<Units>> {
+        if idx == split_pref_layers.len() {
+            return distribute_and_check(cur_alloc);
+        }
+        let (r, ref opts) = split_pref_layers[idx];
+        for &val in opts {
+            cur_alloc[r] = Some(val.clamp(0, i64::MAX as i128) as Units);
+            if let Some(found) =
+                search_pref(idx + 1, split_pref_layers, cur_alloc, distribute_and_check)
+            {
+                return Some(found);
+            }
+        }
+        cur_alloc[r] = None;
+        None
+    }
+    if let Some(found) = search_pref(0, &split_pref_layers, &mut cur_alloc, &distribute_and_check) {
+        return Some(found);
+    }
+    distribute_and_check(&orig_pinned)
+}
+
+fn layer_winners_beat_losers_with_ranks(
+    eligible_mask: u32,
+    win_sub: u32,
+    fixed_win_rk: Option<u32>,
+    ranks: &[Option<u32>],
+    showdown_ctx: Option<&NlhShowdownContext>,
+) -> bool {
+    let mut em = eligible_mask & !win_sub;
+    let mut unknown_losers: Vec<usize> = Vec::new();
+    let mut known_loser_max: u32 = 0;
+    while em != 0 {
+        let s = em.trailing_zeros() as usize;
+        em &= em - 1;
+        if let Some(lrk) = ranks.get(s).copied().flatten() {
+            known_loser_max = known_loser_max.max(lrk);
+            if let Some(br) = fixed_win_rk {
+                if lrk >= br {
+                    return false;
+                }
+            } else if let Some(ctx) = showdown_ctx {
+                let mut wm = win_sub;
+                while wm != 0 {
+                    let ws = wm.trailing_zeros() as usize;
+                    wm &= wm - 1;
+                    if !can_seat_beat_rank(ctx, ws, lrk) {
+                        return false;
+                    }
+                }
+            }
+        } else if let Some(ctx) = showdown_ctx {
+            unknown_losers.push(s);
+            if let Some(br) = fixed_win_rk {
+                if !can_seat_lose_to_rank(ctx, s, br) {
+                    return false;
+                }
+            } else if let Some(l_min) = seat_min_rank(ctx, s) {
+                known_loser_max = known_loser_max.max(l_min);
+                let mut wm = win_sub;
+                while wm != 0 {
+                    let ws = wm.trailing_zeros() as usize;
+                    wm &= wm - 1;
+                    if !can_seat_beat_rank(ctx, ws, l_min) {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+    }
+    if fixed_win_rk.is_none() && win_sub.count_ones() >= 2 {
+        if let Some(ctx) = showdown_ctx {
+            let mut one_card_comps: Vec<Vec<(u8, u32)>> = Vec::new();
+            let mut hidden_cnt = 0usize;
+            let mut wm = win_sub;
+            while wm != 0 {
+                let s = wm.trailing_zeros() as usize;
+                wm &= wm - 1;
+                if ranks.get(s).copied().flatten().is_none() {
+                    if let Some(known) = ctx.partial_cards.get(s).copied().flatten() {
+                        one_card_comps.push(one_card_completions(known, ctx.board, ctx.dead_mask));
+                    } else {
+                        hidden_cnt += 1;
+                    }
+                }
+            }
+            if !one_card_comps.is_empty() {
+                let mut cand_rks: Vec<u32> = one_card_comps[0]
+                    .iter()
+                    .filter_map(|&(_, rk)| (rk > known_loser_max).then_some(rk))
+                    .collect();
+                cand_rks.sort_unstable();
+                cand_rks.dedup();
+                let ok = cand_rks.into_iter().any(|r| {
+                    unknown_losers
+                        .iter()
+                        .all(|&ls| can_seat_lose_to_rank(ctx, ls, r))
+                        && can_assign_disjoint_tie_group(
+                            r,
+                            &one_card_comps,
+                            hidden_cnt,
+                            ctx.board,
+                            ctx.dead_mask,
+                        )
+                });
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+    /// Exact general-graph maximum matching on <= 52 physical cards via greedy pass + Edmonds blossom.
+    /// Returns `Some(used_vertices_mask)` containing **exactly** `target` vertex-disjoint edges (`2 * target` cards),
+    /// or `None` if maximum matching size in the subgraph disjoint from `used_mask` is strictly `< target`.
+fn edmonds_find_matching(pairs: &[(u8, u8)], used_mask: u64, target: usize) -> Option<u64> {
+    if target == 0 {
+        return Some(0);
+    }
+    let avail_cards = 52usize.saturating_sub(used_mask.count_ones() as usize);
+    if avail_cards < target * 2 || pairs.len() < target {
+        return None;
+    }
+    let mut adj = [0u64; 52];
+    let mut active_verts = 0u64;
+    for &(c1, c2) in pairs {
+        if c1 < 52 && c2 < 52 && c1 != c2 {
+            let m1 = 1u64 << (c1 as u32);
+            let m2 = 1u64 << (c2 as u32);
+            if (used_mask & (m1 | m2)) == 0 {
+                adj[c1 as usize] |= m2;
+                adj[c2 as usize] |= m1;
+                active_verts |= m1 | m2;
+            }
+        }
+    }
+    if (active_verts.count_ones() as usize) < target * 2 {
+        return None;
+    }
+
+    let mut match_to = [-1i8; 52];
+    let mut matched_mask = 0u64;
+    let mut matched_edges = 0usize;
+
+    // Fast greedy pass capped at `target` edges.
+    let mut vm = active_verts;
+    while vm != 0 && matched_edges < target {
+        let u = vm.trailing_zeros() as usize;
+        vm &= vm - 1;
+        if match_to[u] != -1 {
+            continue;
+        }
+        let cand = adj[u] & !matched_mask;
+        if cand != 0 {
+            let v = cand.trailing_zeros() as usize;
+            match_to[u] = v as i8;
+            match_to[v] = u as i8;
+            matched_mask |= (1u64 << u) | (1u64 << v);
+            matched_edges += 1;
+        }
+    }
+    if matched_edges >= target {
+        return Some(matched_mask);
+    }
+
+    fn lca(base: &[usize; 52], match_to: &[i8; 52], p: &[i8; 52], mut a: usize, mut b: usize) -> usize {
+        let mut used_path = [false; 52];
+        loop {
+            a = base[a];
+            used_path[a] = true;
+            if match_to[a] == -1 {
+                break;
+            }
+            a = p[match_to[a] as usize] as usize;
+        }
+        loop {
+            b = base[b];
+            if used_path[b] {
+                return b;
+            }
+            b = p[match_to[b] as usize] as usize;
+        }
+    }
+
+    fn mark_path(
+        base: &[usize; 52],
+        match_to: &[i8; 52],
+        p: &mut [i8; 52],
+        blossom: &mut [bool; 52],
+        mut v: usize,
+        b: usize,
+        mut children: usize,
+    ) {
+        while base[v] != b {
+            let mv = match_to[v] as usize;
+            blossom[base[v]] = true;
+            blossom[base[mv]] = true;
+            p[v] = children as i8;
+            children = mv;
+            v = p[mv] as usize;
+        }
+    }
+
+    let mut p = [-1i8; 52];
+    let mut base = [0usize; 52];
+    let mut used = [false; 52];
+    let mut blossom = [false; 52];
+    let mut q = [0usize; 64];
+
+    let mut roots = active_verts;
+    while roots != 0 && matched_edges < target {
+        let root = roots.trailing_zeros() as usize;
+        roots &= roots - 1;
+        if match_to[root] != -1 {
+            continue;
+        }
+
+        used.fill(false);
+        p.fill(-1);
+        for (i, b) in base.iter_mut().enumerate() {
+            *b = i;
+        }
+        let mut qh = 0usize;
+        let mut qt = 0usize;
+        used[root] = true;
+        q[qt] = root;
+        qt += 1;
+
+        let mut aug_end: Option<usize> = None;
+        while qh < qt && aug_end.is_none() {
+            let v = q[qh];
+            qh += 1;
+            let mut nbrs = adj[v];
+            while nbrs != 0 {
+                let to = nbrs.trailing_zeros() as usize;
+                nbrs &= nbrs - 1;
+                if base[v] == base[to] || match_to[v] == to as i8 {
+                    continue;
+                }
+                if to == root || (match_to[to] != -1 && p[match_to[to] as usize] != -1) {
+                    let curbase = lca(&base, &match_to, &p, v, to);
+                    blossom.fill(false);
+                    mark_path(&base, &match_to, &mut p, &mut blossom, v, curbase, to);
+                    mark_path(&base, &match_to, &mut p, &mut blossom, to, curbase, v);
+                    for i in 0..52 {
+                        if blossom[base[i]] {
+                            base[i] = curbase;
+                            if !used[i] {
+                                used[i] = true;
+                                q[qt] = i;
+                                qt += 1;
+                            }
+                        }
+                    }
+                } else if p[to] == -1 {
+                    p[to] = v as i8;
+                    if match_to[to] == -1 {
+                        aug_end = Some(to);
+                        break;
+                    }
+                    let nxt = match_to[to] as usize;
+                    used[nxt] = true;
+                    q[qt] = nxt;
+                    qt += 1;
+                }
+            }
+        }
+
+        if let Some(end_v) = aug_end {
+            let mut cur = end_v as i8;
+            while cur != -1 {
+                let pv = p[cur as usize] as usize;
+                let ppv = match_to[pv];
+                match_to[cur as usize] = pv as i8;
+                match_to[pv] = cur;
+                cur = ppv;
+            }
+            matched_edges += 1;
+            if matched_edges >= target {
+                let mut final_mask = 0u64;
+                let mut edge_cnt = 0usize;
+                for (u, &mv) in match_to.iter().enumerate() {
+                    if mv >= 0 && (u as i8) < mv {
+                        final_mask |= (1u64 << u) | (1u64 << (mv as u32));
+                        edge_cnt += 1;
+                        if edge_cnt == target {
+                            break;
+                        }
+                    }
+                }
+                return (edge_cnt >= target).then_some(final_mask);
+            }
+        }
+    }
+    None
+}
+
+fn verify_global_showdown_card_assignment(
+    n_layers: usize,
+    layers: &[ExactPotLayer],
+    chosen: &[u32; MAX_EXACT_LAYERS],
+    eff_ranks: Option<&[Option<u32>]>,
+    showdown_ctx: Option<&NlhShowdownContext>,
+    hidden_cache: &std::sync::OnceLock<Vec<(u32, Vec<(u8, u8)>)>>,
+) -> bool {
+    let (Some(ranks), Some(ctx)) = (eff_ranks, showdown_ctx) else {
+        return true;
+    };
+
+    let mut all_elig: u32 = 0;
+    for r in 0..n_layers {
+        all_elig |= layers[r].eligible_mask;
+    }
+    if all_elig == 0 {
+        return true;
+    }
+
+    // Union-Find seats tied in any winning subset `chosen[r]`.
+    let mut parent = [0usize; 32];
+    for s in 0..32 {
+        parent[s] = s;
+    }
+    fn uf_find(parent: &mut [usize; 32], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    for r in 0..n_layers {
+        let w = chosen[r];
+        if w.count_ones() >= 2 {
+            let first = w.trailing_zeros() as usize;
+            let r_first = uf_find(&mut parent, first);
+            let mut rem = w & (w - 1);
+            while rem != 0 {
+                let s = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                let rs = uf_find(&mut parent, s);
+                parent[rs] = r_first;
+            }
+        }
+    }
+
+    let mut root_to_cid = [usize::MAX; 32];
+    let mut cls_seats: Vec<u32> = Vec::new();
+    let mut m_elig = all_elig;
+    while m_elig != 0 {
+        let s = m_elig.trailing_zeros() as usize;
+        m_elig &= m_elig - 1;
+        let rt = uf_find(&mut parent, s);
+        if root_to_cid[rt] == usize::MAX {
+            root_to_cid[rt] = cls_seats.len();
+            cls_seats.push(0);
+        }
+        cls_seats[root_to_cid[rt]] |= 1u32 << s;
+    }
+    let nc = cls_seats.len();
+    let mut seat_cid = [0usize; 32];
+    for (ci, &mask) in cls_seats.iter().enumerate() {
+        let mut sm = mask;
+        while sm != 0 {
+            let s = sm.trailing_zeros() as usize;
+            sm &= sm - 1;
+            seat_cid[s] = ci;
+        }
+    }
+
+    // Fixed rank & per-seat missing-card requirements per class.
+    let mut cls_fixed_rk: Vec<Option<u32>> = vec![None; nc];
+    let mut cls_one_card: Vec<Vec<(u8, Vec<(u8, u32)>)>> = vec![Vec::new(); nc];
+    let mut cls_hidden_cnt: Vec<usize> = vec![0; nc];
+    let mut any_unknown_seats = false;
+    let board_rk = eval_5(ctx.board);
+
+    for (ci, &mask) in cls_seats.iter().enumerate() {
+        let mut sm = mask;
+        while sm != 0 {
+            let s = sm.trailing_zeros() as usize;
+            sm &= sm - 1;
+            let known_opt = ctx.partial_cards.get(s).copied().flatten();
+            let rk_opt = ranks.get(s).copied().flatten();
+            if let Some(known) = known_opt {
+                any_unknown_seats = true;
+                let comps = one_card_completions(known, ctx.board, ctx.dead_mask);
+                if comps.is_empty() {
+                    return false;
+                }
+                cls_one_card[ci].push((known.0, comps));
+            } else if let Some(rk) = rk_opt {
+                if let Some(prev) = cls_fixed_rk[ci] {
+                    if prev != rk {
+                        return false;
+                    }
+                } else {
+                    cls_fixed_rk[ci] = Some(rk);
+                }
+            } else {
+                any_unknown_seats = true;
+                cls_hidden_cnt[ci] += 1;
+            }
+        }
+        if let Some(rk) = cls_fixed_rk[ci] {
+            for (_, comps) in &cls_one_card[ci] {
+                if !comps.iter().any(|&(_, r)| r == rk) {
+                    return false;
+                }
+            }
+        }
+    }
+    if !any_unknown_seats {
+        return true;
+    }
+    if n_layers == 1
+        && chosen[0].count_ones() == 1
+        && all_elig.count_ones() <= 10
+        && cls_fixed_rk.iter().all(Option::is_none)
+        && cls_one_card.iter().all(Vec::is_empty)
+    {
+        return true;
+    }
+
+    // Build strict-dominance DAG edges: `class(winner) -> class(loser)`.
+    let mut wins_over: Vec<u32> = vec![0; nc];
+    let mut indeg: Vec<usize> = vec![0; nc];
+    for r in 0..n_layers {
+        let win_sub = chosen[r];
+        let losers = layers[r].eligible_mask & !win_sub;
+        if win_sub == 0 || losers == 0 {
+            continue;
+        }
+        let mut w_cids = 0u32;
+        let mut wm = win_sub;
+        while wm != 0 {
+            let ws = wm.trailing_zeros() as usize;
+            wm &= wm - 1;
+            w_cids |= 1u32 << seat_cid[ws];
+        }
+        let mut l_cids = 0u32;
+        let mut lm = losers;
+        while lm != 0 {
+            let ls = lm.trailing_zeros() as usize;
+            lm &= lm - 1;
+            l_cids |= 1u32 << seat_cid[ls];
+        }
+        if (w_cids & l_cids) != 0 {
+            return false;
+        }
+        let mut wc = w_cids;
+        while wc != 0 {
+            let wci = wc.trailing_zeros() as usize;
+            wc &= wc - 1;
+            let added = l_cids & !wins_over[wci];
+            wins_over[wci] |= l_cids;
+            let mut ac = added;
+            while ac != 0 {
+                let lci = ac.trailing_zeros() as usize;
+                ac &= ac - 1;
+                indeg[lci] += 1;
+            }
+        }
+    }
+
+    // Topological sort (strongest classes first).
+    let mut topo = Vec::with_capacity(nc);
+    let mut queue: Vec<usize> = (0..nc).filter(|&ci| indeg[ci] == 0).collect();
+    let mut head = 0usize;
+    while head < queue.len() {
+        let u = queue[head];
+        head += 1;
+        topo.push(u);
+        let mut adj = wins_over[u];
+        while adj != 0 {
+            let v = adj.trailing_zeros() as usize;
+            adj &= adj - 1;
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                queue.push(v);
+            }
+        }
+    }
+    if topo.len() != nc {
+        return false;
+    }
+
+    let mut lost_to: Vec<u32> = vec![0; nc];
+    for u in 0..nc {
+        let mut adj = wins_over[u];
+        while adj != 0 {
+            let v = adj.trailing_zeros() as usize;
+            adj &= adj - 1;
+            lost_to[v] |= 1u32 << u;
+        }
+    }
+
+    // Propagate tight rank bounds (`lo_rk < rk < hi_rk`).
+    let mut min_strict_below: Vec<u32> = vec![0; nc];
+    for &u in topo.iter().rev() {
+        let mut req = min_strict_below[u];
+        if let Some(rk) = cls_fixed_rk[u] {
+            req = rk;
+        } else if !cls_one_card[u].is_empty() {
+            let cls_min = cls_one_card[u]
+                .iter()
+                .filter_map(|(_, comps)| comps.iter().map(|&(_, r)| r).min())
+                .max()
+                .unwrap_or(board_rk);
+            req = req.max(cls_min);
+        } else {
+            req = req.max(board_rk);
+        }
+        let mut par = lost_to[u];
+        while par != 0 {
+            let p = par.trailing_zeros() as usize;
+            par &= par - 1;
+            min_strict_below[p] = min_strict_below[p].max(req);
+        }
+    }
+
+    let mut max_strict_above: Vec<u32> = vec![u32::MAX; nc];
+    for &u in &topo {
+        let mut bound = max_strict_above[u];
+        if let Some(rk) = cls_fixed_rk[u] {
+            bound = bound.min(rk);
+        } else if !cls_one_card[u].is_empty() {
+            let cls_max = cls_one_card[u]
+                .iter()
+                .filter_map(|(_, comps)| comps.iter().map(|&(_, r)| r).max())
+                .min()
+                .unwrap_or(u32::MAX);
+            bound = bound.min(cls_max);
+        }
+        let mut ch = wins_over[u];
+        while ch != 0 {
+            let v = ch.trailing_zeros() as usize;
+            ch &= ch - 1;
+            max_strict_above[v] = max_strict_above[v].min(bound);
+        }
+    }
+
+    let need_hidden_table = (0..nc).any(|ci| cls_hidden_cnt[ci] > 0);
+    let hidden_by_rank: &[(u32, Vec<(u8, u8)>)] = if need_hidden_table {
+        hidden_cache.get_or_init(|| {
+            let mut by_rk: BTreeMap<u32, Vec<(u8, u8)>> = BTreeMap::new();
+            for c1_raw in 0..51u8 {
+                if (ctx.dead_mask & (1u64 << (c1_raw as u32))) != 0 {
+                    continue;
+                }
+                for c2_raw in (c1_raw + 1)..52u8 {
+                    if (ctx.dead_mask & (1u64 << (c2_raw as u32))) != 0 {
+                        continue;
+                    }
+                    if let Some(rk) = eval_nlh_7([Card(c1_raw), Card(c2_raw)], ctx.board) {
+                        by_rk.entry(rk).or_default().push((c1_raw, c2_raw));
+                    }
+                }
+            }
+            by_rk.into_iter().rev().collect()
+        })
+    } else {
+        &[]
+    };
+
+    // Restrict `topo` to classes that require unknown physical card assignment or impose bounds.
+    let mut cls_assigned_rk: Vec<Option<u32>> = vec![None; nc];
+    let mut rem_cards_needed: Vec<usize> = vec![0; topo.len() + 1];
+    let mut last_unknown_idx: Option<usize> = None;
+    for pos in (0..topo.len()).rev() {
+        let ci = topo[pos];
+        let need_ci = cls_one_card[ci].len() + cls_hidden_cnt[ci] * 2;
+        rem_cards_needed[pos] = rem_cards_needed[pos + 1] + need_ci;
+        if need_ci > 0 && last_unknown_idx.is_none() {
+            last_unknown_idx = Some(pos);
+        }
+    }
+    let last_unknown_pos = last_unknown_idx.unwrap_or(usize::MAX);
+    let mut budget: usize = 200_000;
+
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    enum ShowdownSearchResult {
+        Feasible,
+        Infeasible,
+        Exhausted,
+    }
+
+    fn assign_class_hidden_pairs(
+        idx: usize,
+        need: usize,
+        pairs: &[(u8, u8)],
+        used_mask: u64,
+        is_last_unknown_class: bool,
+        step_next: &mut dyn FnMut(u64, &mut usize) -> ShowdownSearchResult,
+        budget: &mut usize,
+    ) -> ShowdownSearchResult {
+        if need == 0 {
+            return step_next(used_mask, budget);
+        }
+        if (52usize.saturating_sub(used_mask.count_ones() as usize)) < need * 2 {
+            return ShowdownSearchResult::Infeasible;
+        }
+        if *budget == 0 {
+            return ShowdownSearchResult::Exhausted;
+        }
+        *budget -= 1;
+
+        let Some(match_mask) = edmonds_find_matching(&pairs[idx..], used_mask, need) else {
+            return ShowdownSearchResult::Infeasible;
+        };
+
+        let r_match = step_next(used_mask | match_mask, budget);
+        if r_match == ShowdownSearchResult::Feasible || is_last_unknown_class {
+            return r_match;
+        }
+        if *budget == 0 {
+            return ShowdownSearchResult::Exhausted;
+        }
+
+        let any_exhausted = r_match == ShowdownSearchResult::Exhausted;
+        for pos in idx..pairs.len() {
+            if *budget == 0 {
+                return ShowdownSearchResult::Exhausted;
+            }
+            let (c1, c2) = pairs[pos];
+            let m = (1u64 << (c1 as u32)) | (1u64 << (c2 as u32));
+            if (used_mask & m) != 0 {
+                continue;
+            }
+            match assign_class_hidden_pairs(
+                pos + 1,
+                need - 1,
+                pairs,
+                used_mask | m,
+                is_last_unknown_class,
+                step_next,
+                budget,
+            ) {
+                ShowdownSearchResult::Feasible => return ShowdownSearchResult::Feasible,
+                ShowdownSearchResult::Exhausted => return ShowdownSearchResult::Exhausted,
+                ShowdownSearchResult::Infeasible => {}
+            }
+        }
+        if any_exhausted {
+            ShowdownSearchResult::Exhausted
+        } else {
+            ShowdownSearchResult::Infeasible
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assign_class_cards(
+        rk: u32,
+        one_card_idx: usize,
+        one_cards: &[(u8, Vec<(u8, u32)>)],
+        hidden_cnt: usize,
+        is_last_unknown_class: bool,
+        hidden_by_rank: &[(u32, Vec<(u8, u8)>)],
+        used_mask: u64,
+        step_next_class: &mut dyn FnMut(u64, &mut usize) -> ShowdownSearchResult,
+        budget: &mut usize,
+    ) -> ShowdownSearchResult {
+        let rem_here = one_cards.len().saturating_sub(one_card_idx) + hidden_cnt * 2;
+        if (52usize.saturating_sub(used_mask.count_ones() as usize)) < rem_here {
+            return ShowdownSearchResult::Infeasible;
+        }
+        if *budget == 0 {
+            return ShowdownSearchResult::Exhausted;
+        }
+        if one_card_idx == one_cards.len() {
+            if hidden_cnt == 0 {
+                return step_next_class(used_mask, budget);
+            }
+            let Ok(hidx) = hidden_by_rank.binary_search_by(|(r, _)| rk.cmp(r)) else {
+                return ShowdownSearchResult::Infeasible;
+            };
+            let pairs = &hidden_by_rank[hidx].1;
+            return assign_class_hidden_pairs(
+                0,
+                hidden_cnt,
+                pairs,
+                used_mask,
+                is_last_unknown_class,
+                step_next_class,
+                budget,
+            );
+        }
+        let comps = &one_cards[one_card_idx].1;
+        let mut any_exhausted = false;
+        for &(c2_raw, crk) in comps {
+            if crk != rk {
+                continue;
+            }
+            let bit = 1u64 << (c2_raw as u32);
+            if (used_mask & bit) != 0 {
+                continue;
+            }
+            if *budget == 0 {
+                return ShowdownSearchResult::Exhausted;
+            }
+            *budget -= 1;
+            match assign_class_cards(
+                rk,
+                one_card_idx + 1,
+                one_cards,
+                hidden_cnt,
+                is_last_unknown_class,
+                hidden_by_rank,
+                used_mask | bit,
+                step_next_class,
+                budget,
+            ) {
+                ShowdownSearchResult::Feasible => return ShowdownSearchResult::Feasible,
+                ShowdownSearchResult::Exhausted => {
+                    any_exhausted = true;
+                    if *budget == 0 {
+                        return ShowdownSearchResult::Exhausted;
+                    }
+                }
+                ShowdownSearchResult::Infeasible => {}
+            }
+        }
+        if any_exhausted {
+            ShowdownSearchResult::Exhausted
+        } else {
+            ShowdownSearchResult::Infeasible
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs_classes(
+        pos: usize,
+        topo: &[usize],
+        cls_fixed_rk: &[Option<u32>],
+        cls_one_card: &[Vec<(u8, Vec<(u8, u32)>)>],
+        cls_hidden_cnt: &[usize],
+        rem_cards_needed: &[usize],
+        last_unknown_pos: usize,
+        lost_to: &[u32],
+        min_strict_below: &[u32],
+        max_strict_above: &[u32],
+        hidden_by_rank: &[(u32, Vec<(u8, u8)>)],
+        cls_assigned_rk: &mut [Option<u32>],
+        used_mask: u64,
+        budget: &mut usize,
+    ) -> ShowdownSearchResult {
+        if pos == topo.len() {
+            return ShowdownSearchResult::Feasible;
+        }
+        if (52usize.saturating_sub(used_mask.count_ones() as usize)) < rem_cards_needed[pos] {
+            return ShowdownSearchResult::Infeasible;
+        }
+        if *budget == 0 {
+            return ShowdownSearchResult::Exhausted;
+        }
+        let ci = topo[pos];
+        let mut hi_bound = max_strict_above[ci];
+        let mut pm = lost_to[ci];
+        while pm != 0 {
+            let p = pm.trailing_zeros() as usize;
+            pm &= pm - 1;
+            if let Some(prk) = cls_assigned_rk[p] {
+                hi_bound = hi_bound.min(prk);
+            }
+        }
+        let lo_bound = min_strict_below[ci];
+        if lo_bound >= hi_bound {
+            return ShowdownSearchResult::Infeasible;
+        }
+
+        let mut cand_rks: Vec<u32> = if let Some(rk) = cls_fixed_rk[ci] {
+            if rk > lo_bound && rk < hi_bound {
+                vec![rk]
+            } else {
+                Vec::new()
+            }
+        } else if !cls_one_card[ci].is_empty() {
+            let mut rks: Vec<u32> = cls_one_card[ci][0]
+                .1
+                .iter()
+                .filter_map(|&(_, r)| (r > lo_bound && r < hi_bound).then_some(r))
+                .collect();
+            rks.sort_unstable();
+            rks.dedup();
+            rks.reverse();
+            rks
+        } else if cls_hidden_cnt[ci] > 0 {
+            hidden_by_rank
+                .iter()
+                .filter_map(|(r, _)| (*r > lo_bound && *r < hi_bound).then_some(*r))
+                .collect()
+        } else {
+            return ShowdownSearchResult::Infeasible;
+        };
+
+        let is_last_unknown = pos >= last_unknown_pos;
+        let mut any_exhausted = false;
+        for rk in cand_rks.drain(..) {
+            if *budget == 0 {
+                return ShowdownSearchResult::Exhausted;
+            }
+            cls_assigned_rk[ci] = Some(rk);
+            let res = assign_class_cards(
+                rk,
+                0,
+                &cls_one_card[ci],
+                cls_hidden_cnt[ci],
+                is_last_unknown,
+                hidden_by_rank,
+                used_mask,
+                &mut |next_mask, b| {
+                    dfs_classes(
+                        pos + 1,
+                        topo,
+                        cls_fixed_rk,
+                        cls_one_card,
+                        cls_hidden_cnt,
+                        rem_cards_needed,
+                        last_unknown_pos,
+                        lost_to,
+                        min_strict_below,
+                        max_strict_above,
+                        hidden_by_rank,
+                        cls_assigned_rk,
+                        next_mask,
+                        b,
+                    )
+                },
+                budget,
+            );
+            cls_assigned_rk[ci] = None;
+            match res {
+                ShowdownSearchResult::Feasible => return ShowdownSearchResult::Feasible,
+                ShowdownSearchResult::Exhausted => {
+                    any_exhausted = true;
+                    if *budget == 0 {
+                        return ShowdownSearchResult::Exhausted;
+                    }
+                }
+                ShowdownSearchResult::Infeasible => {}
+            }
+        }
+        if any_exhausted {
+            ShowdownSearchResult::Exhausted
+        } else {
+            ShowdownSearchResult::Infeasible
+        }
+    }
+
+    matches!(
+        dfs_classes(
+            0,
+            &topo,
+            &cls_fixed_rk,
+            &cls_one_card,
+            &cls_hidden_cnt,
+            &rem_cards_needed,
+            last_unknown_pos,
+            &lost_to,
+            &min_strict_below,
+            &max_strict_above,
+            hidden_by_rank,
+            &mut cls_assigned_rk,
+            ctx.dead_mask,
+            &mut budget,
+        ),
+        ShowdownSearchResult::Feasible
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_joint_payout_feasibility_and_resolve_net(
+    layers: &[ExactPotLayer],
+    collected: &[Units],
+    explicit_seat_layer: &[(usize, usize, Units)],
+    fees: Units,
+    splash_dropped: Units,
+    chip_tolerance: Units,
+    is_chip_currency: bool,
+    declared: Option<DeclaredPotBreakdown<'_>>,
+    nlh_showdown_ranks: Option<&[Option<u32>]>,
+    showdown_ctx: Option<&NlhShowdownContext>,
+) -> Result<(bool, Option<Vec<Units>>), Units> {
+    let eff_ranks = showdown_ctx
+        .map(|ctx| ctx.ranks.as_slice())
+        .or(nlh_showdown_ranks);
     if layers.is_empty() {
-        return Ok(false);
+        return Ok((false, None));
     }
     let alloc_tol = if fees > 0 || splash_dropped > 0 {
         chip_tolerance
@@ -2792,7 +6580,7 @@ pub fn check_joint_payout_feasibility_with_currency(
 
     let w_seats: Vec<usize> = (0..n_seats).filter(|&s| collected[s] > 0).collect();
     if w_seats.is_empty() {
-        return Ok(false);
+        return Ok((false, None));
     }
 
     let fees_nn = fees.max(0) as i128;
@@ -2834,24 +6622,12 @@ pub fn check_joint_payout_feasibility_with_currency(
         }
     }
 
-    if let Some(ranks) = nlh_showdown_ranks {
+    if let Some(ranks) = eff_ranks {
         for &(_, cls_mask) in &eq_classes {
-            if cls_mask.count_ones() >= 2 {
-                let mut cls_rk: Option<u32> = None;
-                let mut m = cls_mask;
-                while m != 0 {
-                    let s = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    if let Some(rk) = ranks.get(s).copied().flatten() {
-                        if let Some(prev) = cls_rk {
-                            if prev != rk {
-                                return Err(1);
-                            }
-                        } else {
-                            cls_rk = Some(rk);
-                        }
-                    }
-                }
+            if cls_mask.count_ones() >= 2
+                && resolve_tie_group_rank(cls_mask, ranks, showdown_ctx).is_none()
+            {
+                return Err(1);
             }
         }
     }
@@ -2883,8 +6659,9 @@ pub fn check_joint_payout_feasibility_with_currency(
         chip_tolerance,
         is_chip_currency,
     );
-    let split_q = (chip_tolerance.max(1) as i128).max(odd_chip_q);
+    let split_q = odd_chip_q.max(1);
     let mut declared_net_layers: Option<[i128; MAX_EXACT_LAYERS]> = None;
+    let mut partial_net_layers: Option<[Option<i128>; MAX_EXACT_LAYERS]> = None;
     match classify_declared_pot_layers(
         &eff_g[..n_layers],
         fees_nn,
@@ -2900,39 +6677,108 @@ pub fn check_joint_payout_feasibility_with_currency(
             }
             declared_net_layers = Some(dec_arr);
         }
+        ClassifiedDeclaredPots::PartialNet(v) => {
+            let mut part_arr = [None; MAX_EXACT_LAYERS];
+            for (r, opt) in v.iter().enumerate().take(n_layers) {
+                part_arr[r] = opt.map(|a| a as i128);
+            }
+            partial_net_layers = Some(part_arr);
+        }
         ClassifiedDeclaredPots::Gross | ClassifiedDeclaredPots::None => {}
     }
 
     let mut l3_candidates: Vec<[i128; MAX_EXACT_LAYERS]> = Vec::new();
     if fees_nn > 0 && n_layers >= 3 {
-        let mut prop = [0i128; MAX_EXACT_LAYERS];
-        if total_gross > 0 {
+        if let Some(pnet) = partial_net_layers {
+            let mut partial_u: Vec<Option<Units>> = Vec::with_capacity(n_layers);
             for r in 0..n_layers {
-                prop[r] = (eff_g[r] * total_net) / total_gross;
+                partial_u.push(pnet[r].map(|v| v.clamp(0, i64::MAX as i128) as Units));
             }
-        }
-        l3_candidates.push(prop);
+            if let Some(exp_res) = resolve_partial_declared_net_layers_with_floors(
+                &eff_g[..n_layers],
+                fees_nn,
+                splash_bonus as i128,
+                &partial_u,
+                &explicit_per_layer,
+            ) {
+                let mut arr = [0i128; MAX_EXACT_LAYERS];
+                for (r, &v) in exp_res.iter().enumerate().take(n_layers) {
+                    arr[r] = v as i128;
+                }
+                l3_candidates.push(arr);
+            }
+            let mut base = eff_g;
+            let mut unpinned_gross = 0i128;
+            let mut pinned_used = 0i128;
+            for r in 0..n_layers {
+                if let Some(v) = pnet[r] {
+                    base[r] = v;
+                    pinned_used += eff_g[r] - v;
+                } else {
+                    unpinned_gross += eff_g[r];
+                }
+            }
+            let rem_fees = (fees_nn - pinned_used).max(0);
+            if unpinned_gross > 0 {
+                let mut prop = base;
+                let unpinned_net = (unpinned_gross - rem_fees).max(0);
+                for r in 0..n_layers {
+                    if pnet[r].is_none() {
+                        prop[r] = (eff_g[r] * unpinned_net) / unpinned_gross;
+                    }
+                }
+                l3_candidates.push(prop);
+            }
+            let mut wf_main = base;
+            let mut rem = rem_fees;
+            for r in 0..n_layers {
+                if pnet[r].is_none() {
+                    let d = rem.min(wf_main[r]);
+                    wf_main[r] -= d;
+                    rem -= d;
+                }
+            }
+            l3_candidates.push(wf_main);
+            let mut wf_side = base;
+            let mut rem_s = rem_fees;
+            for r in (0..n_layers).rev() {
+                if pnet[r].is_none() {
+                    let d = rem_s.min(wf_side[r]);
+                    wf_side[r] -= d;
+                    rem_s -= d;
+                }
+            }
+            l3_candidates.push(wf_side);
+        } else {
+            let mut prop = [0i128; MAX_EXACT_LAYERS];
+            if total_gross > 0 {
+                for r in 0..n_layers {
+                    prop[r] = (eff_g[r] * total_net) / total_gross;
+                }
+            }
+            l3_candidates.push(prop);
 
-        let mut wf_main = eff_g;
-        let mut rem = fees_nn;
-        for r in 0..n_layers {
-            let d = rem.min(wf_main[r]);
-            wf_main[r] -= d;
-            rem -= d;
-        }
-        l3_candidates.push(wf_main);
+            let mut wf_main = eff_g;
+            let mut rem = fees_nn;
+            for r in 0..n_layers {
+                let d = rem.min(wf_main[r]);
+                wf_main[r] -= d;
+                rem -= d;
+            }
+            l3_candidates.push(wf_main);
 
-        let mut wf_side = eff_g;
-        let mut rem_s = fees_nn;
-        for r in (0..n_layers).rev() {
-            let d = rem_s.min(wf_side[r]);
-            wf_side[r] -= d;
-            rem_s -= d;
-        }
-        l3_candidates.push(wf_side);
+            let mut wf_side = eff_g;
+            let mut rem_s = fees_nn;
+            for r in (0..n_layers).rev() {
+                let d = rem_s.min(wf_side[r]);
+                wf_side[r] -= d;
+                rem_s -= d;
+            }
+            l3_candidates.push(wf_side);
 
-        if let Some(dec_vec) = declared_net_layers {
-            l3_candidates.push(dec_vec);
+            if let Some(dec_vec) = declared_net_layers {
+                l3_candidates.push(dec_vec);
+            }
         }
     }
 
@@ -2976,6 +6822,9 @@ pub fn check_joint_payout_feasibility_with_currency(
             let total_col: i128 = w_seats.iter().map(|&s| collected[s] as i128).sum();
             let dec_sum: i128 = dec_net[..n_layers].iter().sum();
             let any_split = (0..n_layers).any(|r| subsets[r].count_ones() >= 2);
+            if n_layers == 1 && splash_dropped == 0 && total_col != dec_sum {
+                return false;
+            }
             if total_col == dec_sum {
                 return verify_fixed_net_assignment(
                     n_layers,
@@ -2990,37 +6839,159 @@ pub fn check_joint_payout_feasibility_with_currency(
                     is_chip_currency,
                 );
             }
-            if (any_split || splash_dropped > 0) && total_col < dec_sum && (dec_sum - total_col) <= split_q {
+            if total_col < dec_sum && splash_dropped == 0 {
+                let denom_q: i128 = if is_chip_currency || chip_tolerance >= crate::UNIT_SCALE {
+                    crate::UNIT_SCALE as i128
+                } else {
+                    100
+                };
+                let mut indiv_rems = [0i128; MAX_EXACT_LAYERS];
+                let mut total_indiv_cap: i128 = 0;
+                for r in 0..n_layers {
+                    let kr = subsets[r].count_ones() as i128;
+                    if kr >= 2 {
+                        let rem = (dec_net[r] % denom_q)
+                            + ((dec_net[r] / denom_q) % kr) * denom_q;
+                        let capped = rem.min(dec_net[r]).max(0);
+                        if capped > 0 {
+                            indiv_rems[r] = capped;
+                            total_indiv_cap += capped;
+                        }
+                    }
+                }
+                let deficit = dec_sum - total_col;
+                if any_split && deficit > 0 && deficit <= total_indiv_cap {
+                    let mut adj = [0i128; MAX_EXACT_LAYERS];
+                    for r in 0..n_layers {
+                        adj[r] = dec_net[r];
+                    }
+                    #[allow(clippy::too_many_arguments)]
+                    fn search_indiv_drop(
+                        r: usize,
+                        n_layers: usize,
+                        rem_deficit: i128,
+                        indiv_rems: &[i128; MAX_EXACT_LAYERS],
+                        adj: &mut [i128; MAX_EXACT_LAYERS],
+                        subsets: &[u32],
+                        w_seats: &[usize],
+                        collected: &[Units],
+                        explicit: &[[Units; MAX_EXACT_LAYERS]],
+                        chip_tolerance: Units,
+                        is_chip_currency: bool,
+                        denom_q: i128,
+                    ) -> bool {
+                        if rem_deficit == 0 {
+                            return verify_fixed_net_assignment(
+                                n_layers,
+                                &adj[..n_layers],
+                                &subsets[..n_layers],
+                                w_seats,
+                                collected,
+                                explicit,
+                                0,
+                                0,
+                                chip_tolerance,
+                                is_chip_currency,
+                            );
+                        }
+                        if r == n_layers {
+                            return false;
+                        }
+                        let cap = indiv_rems[r].min(rem_deficit);
+                        if cap == 0 {
+                            return search_indiv_drop(
+                                r + 1,
+                                n_layers,
+                                rem_deficit,
+                                indiv_rems,
+                                adj,
+                                subsets,
+                                w_seats,
+                                collected,
+                                explicit,
+                                chip_tolerance,
+                                is_chip_currency,
+                                denom_q,
+                            );
+                        }
+                        let sub_rem = indiv_rems[r] % denom_q;
+                        let whole_rem = indiv_rems[r] - sub_rem;
+                        let max_steps = (whole_rem / denom_q).min(16);
+                        let mut drops = Vec::with_capacity(((max_steps as usize) + 1) * 2);
+                        drops.push(0);
+                        if sub_rem > 0 && sub_rem <= rem_deficit {
+                            drops.push(sub_rem);
+                        }
+                        for step in 1..=max_steps {
+                            let base_d = step * denom_q;
+                            if base_d <= rem_deficit {
+                                drops.push(base_d);
+                            }
+                            if sub_rem > 0 {
+                                let with_sub = base_d + sub_rem;
+                                if with_sub <= rem_deficit {
+                                    drops.push(with_sub);
+                                }
+                            }
+                        }
+                        for d in drops {
+                            if d <= rem_deficit && adj[r] >= d {
+                                adj[r] -= d;
+                                let ok = search_indiv_drop(
+                                    r + 1,
+                                    n_layers,
+                                    rem_deficit - d,
+                                    indiv_rems,
+                                    adj,
+                                    subsets,
+                                    w_seats,
+                                    collected,
+                                    explicit,
+                                    chip_tolerance,
+                                    is_chip_currency,
+                                    denom_q,
+                                );
+                                adj[r] += d;
+                                if ok {
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    }
+                    return search_indiv_drop(
+                        0,
+                        n_layers,
+                        deficit,
+                        &indiv_rems,
+                        &mut adj,
+                        subsets,
+                        &w_seats,
+                        collected,
+                        &explicit,
+                        chip_tolerance,
+                        is_chip_currency,
+                        denom_q,
+                    );
+                }
+                return false;
+            }
+            if splash_dropped > 0 && total_col < dec_sum && (dec_sum - total_col) <= split_q {
                 let dec_loss = (dec_sum - total_col) as Units;
-                match verify_raked_laminar_discrete_exact(
+                return verify_fixed_net_assignment(
                     n_layers,
-                    &dec_net,
-                    subsets,
+                    &dec_net[..n_layers],
+                    &subsets[..n_layers],
                     &w_seats,
                     collected,
                     &explicit,
                     dec_loss,
                     splash_dropped,
-                    split_q,
-                ) {
-                    DiscreteExactResult::Resolved(ans) => return ans,
-                    DiscreteExactResult::NotApplicable => {
-                        return verify_fixed_net_assignment(
-                            n_layers,
-                            &dec_net[..n_layers],
-                            &subsets[..n_layers],
-                            &w_seats,
-                            collected,
-                            &explicit,
-                            dec_loss,
-                            splash_dropped,
-                            chip_tolerance,
-                            is_chip_currency,
-                        );
-                    }
-                }
+                    chip_tolerance,
+                    is_chip_currency,
+                );
             }
-            if (any_split || splash_dropped > 0) && total_col > dec_sum && (total_col - dec_sum) <= split_q {
+            if splash_dropped > 0 && total_col > dec_sum && (total_col - dec_sum) <= split_q {
                 return verify_fixed_net_assignment(
                     n_layers,
                     &dec_net[..n_layers],
@@ -3036,11 +7007,87 @@ pub fn check_joint_payout_feasibility_with_currency(
             }
             return false;
         }
+        if let Some(pnet) = partial_net_layers {
+            let mut eff_g_pin = eff_g;
+            let mut pinned_used = 0i128;
+            for r in 0..n_layers {
+                if let Some(v) = pnet[r] {
+                    eff_g_pin[r] = v;
+                    pinned_used += eff_g[r] - v;
+                }
+            }
+            let rem_fees = fees_nn - pinned_used;
+            if rem_fees < 0 && splash_dropped == 0 {
+                return false;
+            }
+            let rem_fees_u = rem_fees.clamp(0, i64::MAX as i128) as Units;
+            if rem_fees_u == 0 {
+                return verify_fixed_net_assignment(
+                    n_layers,
+                    &eff_g_pin[..n_layers],
+                    &subsets[..n_layers],
+                    &w_seats,
+                    collected,
+                    &explicit,
+                    0,
+                    if pnet[0].is_some() { 0 } else { splash_dropped },
+                    chip_tolerance,
+                    is_chip_currency,
+                );
+            }
+            match verify_raked_laminar_discrete_exact(
+                n_layers,
+                &eff_g,
+                Some(&pnet),
+                subsets,
+                &w_seats,
+                collected,
+                &explicit,
+                rem_fees_u,
+                if pnet[0].is_some() { 0 } else { splash_dropped },
+                split_q,
+            ) {
+                DiscreteExactResult::Resolved(exact) => return exact,
+                DiscreteExactResult::NotApplicable => {}
+            }
+            if let Some(exact) = verify_multi_layer_raked_laminar(
+                n_layers,
+                &eff_g,
+                Some(&pnet),
+                subsets,
+                &w_seats,
+                collected,
+                &explicit,
+                fees,
+                splash_dropped,
+                split_q,
+            ) {
+                return exact;
+            }
+            for net_cand in &l3_candidates {
+                if verify_fixed_net_assignment(
+                    n_layers,
+                    &net_cand[..n_layers],
+                    &subsets[..n_layers],
+                    &w_seats,
+                    collected,
+                    &explicit,
+                    rem_fees_u,
+                    if pnet[0].is_some() { 0 } else { splash_dropped },
+                    chip_tolerance,
+                    is_chip_currency,
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        }
         // Enforce discrete integer-quantum feasibility across all raked laminar layers (`1..=MAX_EXACT_LAYERS`)
         // before falling back to interval heuristics for unaligned/branching layouts.
         match verify_raked_laminar_discrete_exact(
             n_layers,
             &eff_g,
+            None,
             subsets,
             &w_seats,
             collected,
@@ -3101,6 +7148,7 @@ pub fn check_joint_payout_feasibility_with_currency(
         if let Some(exact) = verify_multi_layer_raked_laminar(
             n_layers,
             &eff_g,
+            None,
             subsets,
             &w_seats,
             collected,
@@ -3149,7 +7197,7 @@ pub fn check_joint_payout_feasibility_with_currency(
             let class_rk: Vec<Option<u32>> = sorted_cls
                 .iter()
                 .map(|&(_, mask)| {
-                    nlh_showdown_ranks.and_then(|ranks| {
+                    eff_ranks.and_then(|ranks| {
                         let mut s_m = mask;
                         while s_m != 0 {
                             let s = s_m.trailing_zeros() as usize;
@@ -3178,7 +7226,8 @@ pub fn check_joint_payout_feasibility_with_currency(
                 split_q: i128,
                 forced: &[u32; MAX_EXACT_LAYERS],
                 collected: &[Units],
-                nlh_showdown_ranks: Option<&[Option<u32>]>,
+                eff_ranks: Option<&[Option<u32>]>,
+                showdown_ctx: Option<&NlhShowdownContext>,
                 chosen: &mut [u32; MAX_EXACT_LAYERS],
                 check_fn: &dyn Fn(&[u32; MAX_EXACT_LAYERS]) -> bool,
             ) -> bool {
@@ -3204,24 +7253,56 @@ pub fn check_joint_payout_feasibility_with_currency(
                         }
                     }
 
-                    // Showdown ranks inside one tie-block must agree and sit strictly below `prev_block_rk`.
-                    let mut blk_rk: Option<u32> = None;
-                    let mut rk_ok = true;
+                    // Showdown ranks inside one tie-block must agree (including 1-card partial hands)
+                    // and sit strictly below `prev_block_rk`.
+                    let mut blk_mask_all = 0u32;
                     for j in start_ci..=end_ci {
-                        if let Some(rk) = class_rk[j] {
-                            if let Some(prk) = blk_rk {
-                                if prk != rk {
-                                    rk_ok = false;
-                                    break;
+                        blk_mask_all |= sorted_cls[j].1;
+                    }
+                    let blk_rk = if let Some(ranks) = eff_ranks {
+                        let Some(rk_opt) =
+                            resolve_tie_group_rank(blk_mask_all, ranks, showdown_ctx)
+                        else {
+                            break;
+                        };
+                        if let (Some(pr), Some(ctx)) = (prev_block_rk, showdown_ctx) {
+                            if rk_opt.is_none() {
+                                let mut pm = blk_mask_all;
+                                let mut can_lose = true;
+                                while pm != 0 {
+                                    let s = pm.trailing_zeros() as usize;
+                                    pm &= pm - 1;
+                                    if !can_seat_lose_to_rank(ctx, s, pr) {
+                                        can_lose = false;
+                                        break;
+                                    }
                                 }
-                            } else {
-                                blk_rk = Some(rk);
+                                if !can_lose {
+                                    continue;
+                                }
                             }
                         }
-                    }
-                    if !rk_ok {
-                        break;
-                    }
+                        rk_opt
+                    } else {
+                        let mut found: Option<u32> = None;
+                        let mut rk_ok = true;
+                        for j in start_ci..=end_ci {
+                            if let Some(rk) = class_rk[j] {
+                                if let Some(prk) = found {
+                                    if prk != rk {
+                                        rk_ok = false;
+                                        break;
+                                    }
+                                } else {
+                                    found = Some(rk);
+                                }
+                            }
+                        }
+                        if !rk_ok {
+                            break;
+                        }
+                        found
+                    };
                     if let (Some(pr), Some(br)) = (prev_block_rk, blk_rk) {
                         if br >= pr {
                             continue;
@@ -3245,19 +7326,15 @@ pub fn check_joint_payout_feasibility_with_currency(
                             layers_ok = false;
                             break;
                         }
-                        if let (Some(ranks), Some(br)) = (nlh_showdown_ranks, blk_rk) {
-                            let mut em = layers[r].eligible_mask & !sub;
-                            while em != 0 {
-                                let s = em.trailing_zeros() as usize;
-                                em &= em - 1;
-                                if let Some(lrk) = ranks.get(s).copied().flatten() {
-                                    if lrk >= br {
-                                        layers_ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if !layers_ok {
+                        if let Some(ranks) = eff_ranks {
+                            if !layer_winners_beat_losers_with_ranks(
+                                layers[r].eligible_mask,
+                                sub,
+                                blk_rk,
+                                ranks,
+                                showdown_ctx,
+                            ) {
+                                layers_ok = false;
                                 break;
                             }
                         }
@@ -3324,7 +7401,8 @@ pub fn check_joint_payout_feasibility_with_currency(
                         split_q,
                         forced,
                         collected,
-                        nlh_showdown_ranks,
+                        eff_ranks,
+                        showdown_ctx,
                         chosen,
                         check_fn,
                     ) {
@@ -3334,7 +7412,39 @@ pub fn check_joint_payout_feasibility_with_currency(
                 false
             }
 
+            let resolve_net_for_chosen = |chosen_arr: &[u32; MAX_EXACT_LAYERS]| -> Option<Vec<Units>> {
+                let pnet = partial_net_layers?;
+                resolve_feasible_partial_net_layers(
+                    n_layers,
+                    &eff_g[..n_layers],
+                    fees_nn,
+                    splash_bonus as i128,
+                    splash_dropped,
+                    &pnet[..n_layers],
+                    chosen_arr,
+                    &w_seats,
+                    collected,
+                    &explicit,
+                    chip_tolerance,
+                    is_chip_currency,
+                )
+            };
+
+            let hidden_by_rank_cache: std::sync::OnceLock<Vec<(u32, Vec<(u8, u8)>)>> =
+                std::sync::OnceLock::new();
             let mut chosen = [0u32; MAX_EXACT_LAYERS];
+            let check_nested_ok = |subsets: &[u32; MAX_EXACT_LAYERS]| -> bool {
+                check_subsets(subsets)
+                    && verify_global_showdown_card_assignment(
+                        n_layers,
+                        layers,
+                        subsets,
+                        eff_ranks,
+                        showdown_ctx,
+                        &hidden_by_rank_cache,
+                    )
+                    && (partial_net_layers.is_none() || resolve_net_for_chosen(subsets).is_some())
+            };
             if search_nested_blocks(
                 0,
                 None,
@@ -3349,11 +7459,12 @@ pub fn check_joint_payout_feasibility_with_currency(
                 split_q,
                 &forced,
                 collected,
-                nlh_showdown_ranks,
+                eff_ranks,
+                showdown_ctx,
                 &mut chosen,
-                &check_subsets,
+                &check_nested_ok,
             ) {
-                return Ok(false);
+                return Ok((false, resolve_net_for_chosen(&chosen)));
             }
             chosen.fill(0);
             if search_nested_blocks(
@@ -3370,11 +7481,12 @@ pub fn check_joint_payout_feasibility_with_currency(
                 split_q,
                 &forced,
                 collected,
-                nlh_showdown_ranks,
+                eff_ranks,
+                showdown_ctx,
                 &mut chosen,
-                &check_subsets,
+                &check_nested_ok,
             ) {
-                return Ok(true);
+                return Ok((true, resolve_net_for_chosen(&chosen)));
             }
             return Err(1);
         }
@@ -3413,40 +7525,18 @@ pub fn check_joint_payout_feasibility_with_currency(
             }
             if (sub & fc) == fc {
                 let cnt = sub.count_ones();
-                let rank_ok = if let Some(ranks) = nlh_showdown_ranks {
-                    let mut win_rk: Option<u32> = None;
-                    let mut ok = true;
-                    let mut sm = sub;
-                    while sm != 0 {
-                        let s = sm.trailing_zeros() as usize;
-                        sm &= sm - 1;
-                        if let Some(rk) = ranks.get(s).copied().flatten() {
-                            if let Some(prev) = win_rk {
-                                if prev != rk {
-                                    ok = false;
-                                    break;
-                                }
-                            } else {
-                                win_rk = Some(rk);
-                            }
-                        }
+                let rank_ok = if let Some(ranks) = eff_ranks {
+                    if let Some(win_rk) = resolve_tie_group_rank(sub, ranks, showdown_ctx) {
+                        layer_winners_beat_losers_with_ranks(
+                            layers[r].eligible_mask,
+                            sub,
+                            win_rk,
+                            ranks,
+                            showdown_ctx,
+                        )
+                    } else {
+                        false
                     }
-                    if ok {
-                        if let Some(w_rk) = win_rk {
-                            let mut em = layers[r].eligible_mask & !sub;
-                            while em != 0 {
-                                let s = em.trailing_zeros() as usize;
-                                em &= em - 1;
-                                if let Some(rk) = ranks.get(s).copied().flatten() {
-                                    if rk >= w_rk {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ok
                 } else {
                     true
                 };
@@ -3633,9 +7723,41 @@ pub fn check_joint_payout_feasibility_with_currency(
         elig_suffix[r] = elig_suffix[r + 1] | elig_w[r];
     }
 
+    let resolve_net_for_chosen = |chosen_arr: &[u32; MAX_EXACT_LAYERS]| -> Option<Vec<Units>> {
+        let pnet = partial_net_layers?;
+        resolve_feasible_partial_net_layers(
+            n_layers,
+            &eff_g[..n_layers],
+            fees_nn,
+            splash_bonus as i128,
+            splash_dropped,
+            &pnet[..n_layers],
+            chosen_arr,
+            &w_seats,
+            collected,
+            &explicit,
+            chip_tolerance,
+            is_chip_currency,
+        )
+    };
+
+    let hidden_by_rank_cache: std::sync::OnceLock<Vec<(u32, Vec<(u8, u8)>)>> =
+        std::sync::OnceLock::new();
     let mut chosen = [0u32; MAX_EXACT_LAYERS];
     let mut cur_lo = [0i128; 32];
     let mut cur_hi = [0i128; 32];
+    let check_search_ok = |subsets: &[u32; MAX_EXACT_LAYERS]| -> bool {
+        check_subsets(subsets)
+            && verify_global_showdown_card_assignment(
+                n_layers,
+                layers,
+                subsets,
+                eff_ranks,
+                showdown_ctx,
+                &hidden_by_rank_cache,
+            )
+            && (partial_net_layers.is_none() || resolve_net_for_chosen(subsets).is_some())
+    };
     if search_feasible(
         0,
         n_layers,
@@ -3653,9 +7775,9 @@ pub fn check_joint_payout_feasibility_with_currency(
         &mut cur_hi,
         &cands_unsplit,
         &mut chosen,
-        &check_subsets,
+        &check_search_ok,
     ) {
-        return Ok(false);
+        return Ok((false, resolve_net_for_chosen(&chosen)));
     }
     cur_lo.fill(0);
     cur_hi.fill(0);
@@ -3676,9 +7798,9 @@ pub fn check_joint_payout_feasibility_with_currency(
         &mut cur_hi,
         &cands_all,
         &mut chosen,
-        &check_subsets,
+        &check_search_ok,
     ) {
-        return Ok(true);
+        return Ok((true, resolve_net_for_chosen(&chosen)));
     }
 
     Err(1)
@@ -4630,19 +8752,1360 @@ mod tests {
             Ok(false),
             "R7-P1-03 valid declared net 392/298 with matching 392/298 collects must pass"
         );
+            assert!(
+                check_joint_payout_feasibility(
+                    &decl_gross_layers,
+                    &[39_000, 30_000, 0],
+                    &[],
+                    1_000,
+                    0,
+                    100,
+                    Some(bd_ok),
+                    None,
+                )
+                .is_err(),
+                "R7-P1-03 valid declared net 392/298 must reject mismatched 390/300 collects"
+            );
+    }
+
+    #[test]
+    fn r8_p1_domain1_audit_regressions() {
+        // R8-P1-01: all 4 rows of the 400/300 rake-10 table + missing-main + PartialNet resolution
+        let layers2 = [
+            ExactPotLayer { gross_units: 40_000, eligible_mask: 0b111 },
+            ExactPotLayer { gross_units: 30_000, eligible_mask: 0b110 },
+        ];
+        // 1) 405/285 rejected; 2) extra layer 405/250/35 rejected; 3) Side 305 missing Main rejected
+        for (mp, sides, msg) in [
+            (Some(40_500), &[28_500][..], "Main 405 Side 285"),
+            (Some(40_500), &[25_000, 3_500][..], "extra side layer 405/250/35"),
+            (None, &[30_500][..], "missing Main Side 305"),
+        ] {
+            let bd = DeclaredPotBreakdown { main_pot: mp, side_pots: sides };
+            assert!(
+                matches!(
+                    classify_declared_pot_layers(&[40_000i128, 30_000], 1_000, 0, 100, Some(bd)),
+                    ClassifiedDeclaredPots::Invalid(_)
+                ),
+                "R8-P1-01 {msg} must classify Invalid"
+            );
+            assert!(
+                check_joint_payout_feasibility(&layers2, &[39_000, 30_000, 0], &[], 1_000, 0, 100, Some(bd), None).is_err(),
+                "R8-P1-01 {msg} must fail joint feasibility"
+            );
+        }
+        // 4) Main 390, side absent -> resolves Net([390, 300]), rejects 392/298 collects
+        let bd_main_only = DeclaredPotBreakdown { main_pot: Some(39_000), side_pots: &[] };
+        assert_eq!(
+            classify_declared_pot_layers(&[40_000i128, 30_000], 1_000, 0, 100, Some(bd_main_only)),
+            ClassifiedDeclaredPots::Net(vec![39_000, 30_000])
+        );
         assert!(
-            check_joint_payout_feasibility(
-                &decl_gross_layers,
-                &[39_000, 30_000, 0],
+            check_joint_payout_feasibility(&layers2, &[39_200, 29_800, 0], &[], 1_000, 0, 100, Some(bd_main_only), None).is_err(),
+            "R8-P1-01 Main 390 side absent must reject 392/298 collects"
+        );
+        // Reject Main 389 side absent (`rem = 301 > gross_1 = 300`)
+        let bd_main_389 = DeclaredPotBreakdown { main_pot: Some(38_900), side_pots: &[] };
+        assert!(
+            matches!(
+                classify_declared_pot_layers(&[40_000i128, 30_000], 1_000, 0, 100, Some(bd_main_389)),
+                ClassifiedDeclaredPots::Invalid(_)
+            ),
+            "R8-P1-01 Main 389 side absent would push side above gross"
+        );
+        // Valid missing-main Side 295 -> Net([395, 295])
+        let bd_side_only = DeclaredPotBreakdown { main_pot: None, side_pots: &[29_500] };
+        assert_eq!(
+            classify_declared_pot_layers(&[40_000i128, 30_000], 1_000, 0, 100, Some(bd_side_only)),
+            ClassifiedDeclaredPots::Net(vec![39_500, 29_500])
+        );
+        assert_eq!(
+            check_joint_payout_feasibility(&layers2, &[39_500, 29_500, 0], &[], 1_000, 0, 100, Some(bd_side_only), None),
+            Ok(false)
+        );
+        assert!(
+            check_joint_payout_feasibility(&layers2, &[39_000, 30_000, 0], &[], 1_000, 0, 100, Some(bd_side_only), None).is_err()
+        );
+        // Valid 3-layer PartialNet
+        let bd_partial = DeclaredPotBreakdown { main_pot: Some(39_000), side_pots: &[] };
+        let cls_p = classify_declared_pot_layers(&[40_000i128, 30_000, 20_000], 3_000, 0, 100, Some(bd_partial));
+        assert_eq!(cls_p, ClassifiedDeclaredPots::PartialNet(vec![Some(39_000), None, None]));
+        if let ClassifiedDeclaredPots::PartialNet(part) = cls_p {
+            assert_eq!(
+                resolve_partial_declared_net_layers(&[40_000i128, 30_000, 20_000], 3_000, 0, &part),
+                Some(vec![39_000, 28_800, 19_200])
+            );
+        }
+
+        // R8-P1-03: single-layer $4.00 pot, $0.10 rake -> $3.88/$3.89/$3.91 rejected, $3.90/$4.00 accepted
+        for bad_single in [38_800, 38_900, 39_100] {
+            let bd_s = DeclaredPotBreakdown { main_pot: Some(bad_single), side_pots: &[] };
+            assert!(
+                matches!(
+                    classify_declared_pot_layers(&[40_000i128], 1_000, 0, 100, Some(bd_s)),
+                    ClassifiedDeclaredPots::Invalid(_)
+                ),
+                "single-layer {bad_single} off from 39_000 must classify Invalid"
+            );
+        }
+        assert_eq!(
+            classify_declared_pot_layers(
+                &[40_000i128],
+                1_000,
+                0,
+                100,
+                Some(DeclaredPotBreakdown { main_pot: Some(39_000), side_pots: &[] }),
+            ),
+            ClassifiedDeclaredPots::Net(vec![39_000])
+        );
+        assert_eq!(
+            classify_declared_pot_layers(
+                &[40_000i128],
+                1_000,
+                0,
+                100,
+                Some(DeclaredPotBreakdown { main_pot: Some(40_000), side_pots: &[] }),
+            ),
+            ClassifiedDeclaredPots::Gross
+        );
+
+        // R8-P1-04: forced board tie with hidden winner (royal flush & rainbow broadway) vs non-forced board
+        let make_seat = |seat_no: u8, cards: &str| crate::RawSeat {
+            seat_no,
+            player_name: format!("S{seat_no}"),
+            starting_stack: 20_000,
+            bounty: 0,
+            hole_cards: crate::HoleCards::parse_tokens(cards),
+            is_hero: seat_no == 1,
+            is_sitting_out: false,
+            showed_hand: !cards.is_empty(),
+            mucked_hand: false,
+        };
+        let make_b = |s: &str| {
+            let mut b = crate::BoardSet::EMPTY;
+            let cs: Vec<_> = s.split_whitespace().map(|t| crate::Card::parse(t).unwrap()).collect();
+            b.set_board(0, &cs);
+            b
+        };
+        let l_rf = [ExactPotLayer { gross_units: 40_000, eligible_mask: 0b11 }];
+        for board_s in ["As Ks Qs Js Ts", "As Kd Qc Jh Ts"] {
+            let seats = vec![make_seat(1, ""), make_seat(2, "2c 3d")];
+            let ctx = compute_nlh_showdown_context(crate::GameType::Nlh, &seats, &make_b(board_s), false).unwrap();
+            assert!(
+                check_joint_payout_feasibility_with_showdown(
+                    &l_rf,
+                    &[39_000, 0],
+                    &[],
+                    1_000,
+                    0,
+                    100,
+                    false,
+                    None,
+                    Some(&ctx.ranks),
+                    Some(&ctx),
+                )
+                .is_err(),
+                "forced tie on {board_s} must reject sole winner"
+            );
+            assert_eq!(
+                check_joint_payout_feasibility_with_showdown(
+                    &l_rf,
+                    &[19_500, 19_500],
+                    &[],
+                    1_000,
+                    0,
+                    100,
+                    false,
+                    None,
+                    Some(&ctx.ranks),
+                    Some(&ctx),
+                ),
+                Ok(true)
+            );
+        }
+        // Non-forced board: hidden seat beats exposed AcKd -> sole winner allowed
+        let seats_nf = vec![make_seat(1, ""), make_seat(2, "Ac Kd")];
+        let ctx_nf = compute_nlh_showdown_context(crate::GameType::Nlh, &seats_nf, &make_b("2c 7d 9h Js 4s"), false).unwrap();
+        assert_eq!(
+            check_joint_payout_feasibility_with_showdown(
+                &l_rf,
+                &[39_000, 0],
                 &[],
                 1_000,
                 0,
                 100,
-                Some(bd_ok),
+                false,
                 None,
+                Some(&ctx_nf.ranks),
+                Some(&ctx_nf),
+            ),
+            Ok(false)
+        );
+
+        // R8-P1-06: d = 0..=100 sweep on $3.90 forced-tie split + valid $1.955/$1.955 sub-cent split
+        let seats_tie = vec![make_seat(1, "2c 3d"), make_seat(2, "4h 5c")];
+        let ctx_tie = compute_nlh_showdown_context(crate::GameType::Nlh, &seats_tie, &make_b("As Ks Qs Js Ts"), false).unwrap();
+        for d in 0..=100i64 {
+            let res = check_joint_payout_feasibility_with_showdown(
+                &l_rf,
+                &[19_500 + d, 19_500 - d],
+                &[],
+                1_000,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx_tie.ranks),
+                Some(&ctx_tie),
+            );
+            if d == 0 {
+                assert_eq!(res, Ok(true));
+            } else {
+                assert!(res.is_err(), "R8-P1-06 d={d} fractional offset must reject");
+            }
+        }
+        let l_401 = [ExactPotLayer { gross_units: 40_100, eligible_mask: 0b11 }];
+        assert_eq!(
+            check_joint_payout_feasibility_with_showdown(
+                &l_401,
+                &[19_550, 19_550],
+                &[],
+                1_000,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx_tie.ranks),
+                Some(&ctx_tie),
+            ),
+            Ok(true),
+            "valid $1.955/$1.955 sub-cent equal split must pass"
+        );
+
+        // R8-P1-07 & R8-P1-08: fee overflow, duplicate Rake/Splash fee, and HM3 iPoker inline Rake
+        let ovf = parse_summary_pot_line_strict(
+            "Total pot $4.00 | Rake $922337203685477.5807 | Splash fee $0.0002 | Jackpot $922337203685477.5807",
+        );
+        assert!(ovf.first_error().as_deref().is_some_and(|e| e.contains("overflow")));
+        for dup in [
+            "Total pot $4.00 | Rake $2.00 | Rake $0.10",
+            "Total pot $4.00 | Rake $0.10 | Splash fee $2.00 | Splash fee $0.00",
+            "Total pot $4.00 Rake $2.00 Rake $0.10",
+            "Total pot $4.00 Rake $2.00 | Rake $0.10",
+        ] {
+            let sp = parse_summary_pot_line_strict(dup);
+            assert!(sp.first_error().is_some(), "duplicate fee must fail: {dup}");
+        }
+        let hm3_ipk = parse_summary_pot_line_strict("Total pot €5,456.00 Rake €0.00");
+        assert_eq!(hm3_ipk.first_error(), None);
+        assert_eq!(hm3_ipk.total_pot, Some(Ok(54_560_000)));
+        assert_eq!(hm3_ipk.rake, 0);
+    }
+
+    #[test]
+    fn r9_domain1_pot_layer_regressions() {
+        // R9-P1-02: multi-line summary pot + duplicate Total pot / Rake rejection across lines
+        let multi = parse_summary_pot_line_strict(
+            "Total pot $10.00\nMain pot $4.00\nSide pot 1 $5.50\nRake $0.50",
+        );
+        assert_eq!(multi.first_error(), None);
+        assert_eq!(multi.total_pot, Some(Ok(100_000)));
+        assert_eq!(multi.main_pot, Some(40_000));
+        assert_eq!(multi.side_pots, vec![55_000]);
+        assert_eq!(multi.rake, 5_000);
+        for bad in [
+            "Total pot $10.00\nRake $0.50\nTotal pot $10.00",
+            "Total pot $10.00\nRake $0.25\nRake $0.25",
+            "Total pot $10.00\nJackpot $0.50\nJackpot $0.10",
+        ] {
+            let sp = parse_summary_pot_line_strict(bad);
+            assert!(sp.first_error().is_some(), "multi-line duplicate must fail: {bad}");
+        }
+
+        // R9-P1-04: explicit seat-collect floors guide partial net layer resolution
+        let layers_p = [
+            ExactPotLayer { gross_units: 60_000, eligible_mask: 0b111 },
+            ExactPotLayer { gross_units: 140_000, eligible_mask: 0b110 },
+        ];
+        let raw_partial = "Villain collected $135.00 from side pot\n*** SUMMARY ***\nTotal pot $200.00 | Main pot $55.00 | Rake $10.00\n";
+        let seats_p = vec![
+            crate::RawSeat {
+                seat_no: 1,
+                player_name: "Hero".into(),
+                starting_stack: 20_000,
+                bounty: 0,
+                hole_cards: crate::HoleCards::EMPTY,
+                is_hero: true,
+                is_sitting_out: false,
+                showed_hand: false,
+                mucked_hand: false,
+            },
+            crate::RawSeat {
+                seat_no: 2,
+                player_name: "Villain".into(),
+                starting_stack: 90_000,
+                bounty: 0,
+                hole_cards: crate::HoleCards::EMPTY,
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: false,
+                mucked_hand: false,
+            },
+            crate::RawSeat {
+                seat_no: 3,
+                player_name: "Other".into(),
+                starting_stack: 90_000,
+                bounty: 0,
+                hole_cards: crate::HoleCards::EMPTY,
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: false,
+                mucked_hand: false,
+            },
+        ];
+        let expl = extract_explicit_seat_layers_from_raw_text(&seats_p, raw_partial);
+        assert_eq!(expl, vec![(1, 1, 1_350_000)]); // $135.00 = 1_350_000 units
+        let resolved = resolve_partial_declared_net_layers_with_explicit(
+            &[600_000, 1_400_000],
+            100_000,
+            0,
+            &[Some(550_000), None],
+            &expl,
+        )
+        .expect("partial net resolution with explicit side floor");
+        assert_eq!(resolved, vec![550_000, 1_350_000]);
+        let _ = layers_p;
+
+        // R9-P1-05: hidden-hand winner check (`2c 3d` on `As Kd Qs Jc 9d` can never strictly beat any 2-card holding)
+        let mut board_low = crate::BoardSet::EMPTY;
+        board_low.set_board(
+            0,
+            &["As", "Kd", "Qs", "Jc", "9d"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let hidden_vs_23 = vec![
+            crate::RawSeat {
+                seat_no: 1,
+                player_name: "Hidden".into(),
+                starting_stack: 20_000,
+                bounty: 0,
+                hole_cards: crate::HoleCards::EMPTY,
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: false,
+                mucked_hand: false,
+            },
+            crate::RawSeat {
+                seat_no: 2,
+                player_name: "WeakShow".into(),
+                starting_stack: 20_000,
+                bounty: 0,
+                hole_cards: crate::HoleCards::parse_tokens("2c 3d"),
+                is_hero: true,
+                is_sitting_out: false,
+                showed_hand: true,
+                mucked_hand: false,
+            },
+        ];
+        let ctx_low =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &hidden_vs_23, &board_low, false)
+                .unwrap();
+        let single = [ExactPotLayer { gross_units: 40_000, eligible_mask: 0b11 }];
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &single,
+                &[0, 39_000],
+                &[],
+                1_000,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx_low.ranks),
+                Some(&ctx_low),
             )
             .is_err(),
-            "R7-P1-03 valid declared net 392/298 must reject mismatched 390/300 collects"
+            "exposed 2c 3d cannot sole-win over hidden hand on A-K-Q-J-9"
         );
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &single,
+                &[39_000, 0],
+                &[],
+                1_000,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx_low.ranks),
+                Some(&ctx_low),
+            )
+            .is_ok(),
+            "hidden hand can beat exposed 2c 3d on A-K-Q-J-9"
+        );
+
+        // R9-P1-10: strict divisible-split & zero created-money guard in laminar discrete verifier
+        let l_even = [ExactPotLayer { gross_units: 40_000, eligible_mask: 0b11 }];
+        let tie_seats = vec![
+            crate::RawSeat {
+                seat_no: 1,
+                player_name: "T1".into(),
+                starting_stack: 20_000,
+                bounty: 0,
+                hole_cards: crate::HoleCards::parse_tokens("2h 3h"),
+                is_hero: false,
+                is_sitting_out: false,
+                showed_hand: true,
+                mucked_hand: false,
+            },
+            hidden_vs_23[1].clone(),
+        ];
+        let tie_ctx =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &tie_seats, &board_low, false)
+                .unwrap();
+        assert_eq!(
+            check_joint_payout_feasibility_with_showdown(
+                &l_even,
+                &[19_500, 19_500],
+                &[],
+                1_000,
+                0,
+                100,
+                false,
+                None,
+                Some(&tie_ctx.ranks),
+                Some(&tie_ctx),
+            ),
+            Ok(true),
+            "exact even raked split must pass"
+        );
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &l_even,
+                &[19_600, 19_400],
+                &[],
+                1_000,
+                0,
+                100,
+                false,
+                None,
+                Some(&tie_ctx.ranks),
+                Some(&tie_ctx),
+            )
+            .is_err(),
+            "asymmetric $1.96/$1.94 tie split exceeding odd-cent residue must fail"
+        );
+    }
+
+    #[test]
+    fn r10_domain1_pot_layer_regressions() {
+        let mk_seat = |seat_no: u8, name: &str, stack: Units, hole: &str| crate::RawSeat {
+            seat_no,
+            player_name: name.into(),
+            starting_stack: stack,
+            bounty: 0,
+            hole_cards: crate::HoleCards::parse_tokens(hole),
+            is_hero: seat_no == 1,
+            is_sitting_out: false,
+            showed_hand: !hole.is_empty(),
+            mucked_hand: false,
+        };
+
+        // R10-P1-08: 4-seat $4/$3/$2 gross layers with tied Kc Qc & Kd Qd on side-1 must resolve exact
+        // feasible net layers [$3.90, $2.60, $2.00] rather than proportional [$3.90, $2.8162, $1.7838].
+        let mut board_p8 = crate::BoardSet::EMPTY;
+        board_p8.set_board(
+            0,
+            &["As", "Ks", "Qh", "8d", "6c"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let seats_p8 = vec![
+            mk_seat(1, "P1", 10_000, "Ah Ad"),
+            mk_seat(2, "P2", 25_000, "Kc Qc"),
+            mk_seat(3, "P3", 45_000, "Kd Qd"),
+            mk_seat(4, "P4", 10_000, "7d 4c"),
+        ];
+        let layers_p8 = [
+            ExactPotLayer { gross_units: 40_000, eligible_mask: 0b0111 },
+            ExactPotLayer { gross_units: 30_000, eligible_mask: 0b0110 },
+            ExactPotLayer { gross_units: 20_000, eligible_mask: 0b0100 },
+        ];
+        let ctx_p8 =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &seats_p8, &board_p8, false)
+                .unwrap();
+        let bd_p8 = DeclaredPotBreakdown {
+            main_pot: Some(39_000),
+            side_pots: &[],
+        };
+        let (has_split_p8, net_opt_p8) = check_joint_payout_feasibility_and_resolve_net(
+            &layers_p8,
+            &[39_000, 13_000, 33_000, 0],
+            &[(0, 0, 39_000), (1, 1, 13_000)],
+            5_000,
+            0,
+            100,
+            false,
+            Some(bd_p8),
+            Some(&ctx_p8.ranks),
+            Some(&ctx_p8),
+        )
+        .expect("R10-P1-08 3-layer tied partial net must be feasible");
+        assert!(has_split_p8);
+        assert_eq!(net_opt_p8, Some(vec![39_000, 26_000, 20_000]));
+
+        // R10-P1-09: exposed single hole card [Tc] on As Kd Qh Jh 9d guarantees Broadway;
+        // [9s 3c] cannot solo-win OR tie P2=[Tc], while [4c 5c] passes.
+        let mut board_p9 = crate::BoardSet::EMPTY;
+        board_p9.set_board(
+            0,
+            &["As", "Kd", "Qh", "Jh", "9d"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let single_p9 = [ExactPotLayer { gross_units: 40_000, eligible_mask: 0b11 }];
+        let seats_tc = vec![
+            mk_seat(1, "P1", 20_000, "9s 3c"),
+            mk_seat(2, "P2", 20_000, "Tc"),
+        ];
+        let ctx_tc =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &seats_tc, &board_p9, false)
+                .unwrap();
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &single_p9,
+                &[39_000, 0],
+                &[],
+                1_000,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx_tc.ranks),
+                Some(&ctx_tc),
+            )
+            .is_err(),
+            "P1=[9s 3c] cannot sole-win over 1-card P2=[Tc] on A-K-Q-J-9"
+        );
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &single_p9,
+                &[19_500, 19_500],
+                &[],
+                1_000,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx_tc.ranks),
+                Some(&ctx_tc),
+            )
+            .is_err(),
+            "P1=[9s 3c] cannot tie 1-card P2=[Tc] on A-K-Q-J-9"
+        );
+        let seats_45 = vec![
+            mk_seat(1, "P1", 20_000, "9s 3c"),
+            mk_seat(2, "P2", 20_000, "4c 5c"),
+        ];
+        let ctx_45 =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &seats_45, &board_p9, false)
+                .unwrap();
+        assert_eq!(
+            check_joint_payout_feasibility_with_showdown(
+                &single_p9,
+                &[39_000, 0],
+                &[],
+                1_000,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx_45.ranks),
+                Some(&ctx_45),
+            ),
+            Ok(false)
+        );
+
+        // R10-P1-10: fully declared divisible multilayer split ($3.98/$2.98/$1.98) rejects missing
+        // $0.01 ($0.9800) or $0.0001 ($0.9899), and never allows sub-cent drop on integer-cent layer.
+        let mut board_p10 = crate::BoardSet::EMPTY;
+        board_p10.set_board(
+            0,
+            &["2c", "7d", "9h", "Js", "4s"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let seats_p10 = vec![
+            mk_seat(1, "P1", 10_000, "5c 6d"),
+            mk_seat(2, "P2", 20_000, "5d 6c"),
+            mk_seat(3, "P3", 45_000, "As Ks"),
+            mk_seat(4, "P4", 45_000, "Ad Kd"),
+        ];
+        let layers_p10 = [
+            ExactPotLayer { gross_units: 40_000, eligible_mask: 0b1111 },
+            ExactPotLayer { gross_units: 30_000, eligible_mask: 0b1110 },
+            ExactPotLayer { gross_units: 20_000, eligible_mask: 0b1100 },
+        ];
+        let ctx_p10 =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &seats_p10, &board_p10, false)
+                .unwrap();
+        let bd_div = DeclaredPotBreakdown {
+            main_pot: Some(39_800),
+            side_pots: &[29_800, 19_800],
+        };
+        assert_eq!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers_p10,
+                &[0, 0, 44_700, 44_700],
+                &[],
+                600,
+                0,
+                100,
+                false,
+                Some(bd_div),
+                Some(&ctx_p10.ranks),
+                Some(&ctx_p10),
+            ),
+            Ok(true)
+        );
+        for bad_col in [[0, 0, 44_600, 44_700], [0, 0, 44_699, 44_700]] {
+            assert!(
+                check_joint_payout_feasibility_with_showdown(
+                    &layers_p10,
+                    &bad_col,
+                    &[],
+                    600,
+                    0,
+                    100,
+                    false,
+                    Some(bd_div),
+                    Some(&ctx_p10.ranks),
+                    Some(&ctx_p10),
+                )
+                .is_err(),
+                "divisible multilayer split with missing money {bad_col:?} must fail"
+            );
+        }
+        // Sub-cent drop clamp test: indivisible $3.9901 (main) + divisible $2.98 + divisible $1.98 (missing $0.0050 -> infeasible)
+        let bd_sub = DeclaredPotBreakdown {
+            main_pot: Some(39_901),
+            side_pots: &[29_800, 19_800],
+        };
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers_p10,
+                &[0, 0, 44_700, 44_751],
+                &[],
+                499,
+                0,
+                100,
+                false,
+                Some(bd_sub),
+                Some(&ctx_p10.ranks),
+                Some(&ctx_p10),
+            )
+            .is_err(),
+            "sub-cent fractional deficit on integer-cent divisible layer must fail"
+        );
+    }
+
+    #[test]
+    fn r11_domain1_pot_layer_regressions() {
+        let mk_seat = |seat_no: u8, name: &str, stack: Units, cards: &str| crate::RawSeat {
+            seat_no,
+            player_name: name.into(),
+            starting_stack: stack,
+            bounty: 0,
+            hole_cards: crate::HoleCards::parse_tokens(cards),
+            is_hero: seat_no == 1,
+            is_sitting_out: false,
+            showed_hand: !cards.is_empty(),
+            mucked_hand: false,
+        };
+
+        // R11-P1-08: 5-player 4-layer ($5/$4/$3/$2, rake $0.50, Main $4.90 only) across 7 feasible payouts.
+        let mut b8 = crate::BoardSet::EMPTY;
+        b8.set_board(
+            0,
+            &["As", "Ks", "Qh", "8d", "6c"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let seats8 = vec![
+            mk_seat(1, "P1", 10_000, "2s 3s"),
+            mk_seat(2, "P2", 20_000, "Ah Ad"),
+            mk_seat(3, "P3", 30_000, "7d 4c"),
+            mk_seat(4, "P4", 40_000, "Kc Qc"),
+            mk_seat(5, "P5", 40_000, "4d 5d"),
+        ];
+        let layers8 = [
+            ExactPotLayer { gross_units: 50_000, eligible_mask: 0b11111 },
+            ExactPotLayer { gross_units: 40_000, eligible_mask: 0b11110 },
+            ExactPotLayer { gross_units: 30_000, eligible_mask: 0b11100 },
+            ExactPotLayer { gross_units: 20_000, eligible_mask: 0b11000 },
+        ];
+        let ctx8 = compute_nlh_showdown_context(crate::GameType::Nlh, &seats8, &b8, false).unwrap();
+        let bd8 = DeclaredPotBreakdown {
+            main_pot: Some(49_000),
+            side_pots: &[],
+        };
+        let (_, solved_880) = check_joint_payout_feasibility_and_resolve_net(
+            &layers8,
+            &[0, 88_000, 0, 47_000, 0],
+            &[],
+            5_000,
+            0,
+            100,
+            false,
+            Some(bd8),
+            Some(&ctx8.ranks),
+            Some(&ctx8),
+        )
+        .expect("R11-P1-08 4-layer Main-only $8.80/$4.70 must pass");
+        let solved_880_net = solved_880.unwrap();
+        assert_eq!(solved_880_net[0], 49_000);
+        assert_eq!(solved_880_net[1], 39_000);
+        assert_eq!(solved_880_net[2] + solved_880_net[3], 47_000);
+        assert!(solved_880_net
+            .iter()
+            .zip(layers8.iter())
+            .all(|(&n, l)| n >= 0 && n <= l.gross_units && n % 100 == 0));
+
+        for p2_col in [85_000, 86_000, 87_000, 87_667, 88_000, 88_500, 89_000] {
+            let p4_col = 135_000 - p2_col;
+            let res = check_joint_payout_feasibility_and_resolve_net(
+                &layers8,
+                &[0, p2_col, 0, p4_col, 0],
+                &[],
+                5_000,
+                0,
+                100,
+                false,
+                Some(bd8),
+                Some(&ctx8.ranks),
+                Some(&ctx8),
+            )
+            .unwrap_or_else(|e| panic!("Main-only 4-layer failed on P2={p2_col}, P4={p4_col}: {e}"));
+            let vec_net = res.1.unwrap();
+            assert_eq!(vec_net[0], 49_000);
+            assert_eq!(vec_net[0] + vec_net[1], p2_col);
+            assert_eq!(vec_net[2] + vec_net[3], p4_col);
+        }
+
+        // R11-P1-09: Disjoint-card 1-card tie impossibility (Ah 2h 4h 6h 8s: P1 [3h] vs P2 [5h] -> 0 ties)
+        let mut b9 = crate::BoardSet::EMPTY;
+        b9.set_board(
+            0,
+            &["Ah", "2h", "4h", "6h", "8s"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let seats9 = vec![
+            mk_seat(1, "P1", 20_000, "3h"),
+            mk_seat(2, "P2", 20_000, "5h"),
+        ];
+        let layers9 = [ExactPotLayer { gross_units: 40_000, eligible_mask: 0b11 }];
+        let ctx9 = compute_nlh_showdown_context(crate::GameType::Nlh, &seats9, &b9, false).unwrap();
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers9,
+                &[19_500, 19_500],
+                &[],
+                1_000,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx9.ranks),
+                Some(&ctx9),
+            )
+            .is_err(),
+            "R11-P1-09: P1 [3h] vs P2 [5h] on 4-heart board can never tie"
+        );
+
+        // R11-P1-10: Forced-board 1-card winner preserved (`8s 9s Ts Js Qs`, P1 [2c 3c] vs P2 [Ks])
+        let mut b10 = crate::BoardSet::EMPTY;
+        b10.set_board(
+            0,
+            &["8s", "9s", "Ts", "Js", "Qs"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let seats10 = vec![
+            mk_seat(1, "P1", 20_000, "2c 3c"),
+            mk_seat(2, "P2", 20_000, "Ks"),
+        ];
+        let ctx10 = compute_nlh_showdown_context(crate::GameType::Nlh, &seats10, &b10, false).unwrap();
+        assert_eq!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers9,
+                &[0, 39_000],
+                &[],
+                1_000,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx10.ranks),
+                Some(&ctx10),
+            ),
+            Ok(false),
+            "R11-P1-10: P2 [Ks] guarantees K-high straight flush over Q-high SF board"
+        );
+
+        // R11-P1-11: Sweep B ($0.0499..$0.0601 with fixed net layers $3.98/$2.98/$1.98) -> ONLY $0.0600 passes!
+        let mut b11 = crate::BoardSet::EMPTY;
+        b11.set_board(
+            0,
+            &["Ad", "Kd", "Qd", "Jd", "2c"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let seats11 = vec![
+            mk_seat(1, "P1", 10_000, "5c 6h"),
+            mk_seat(2, "P2", 20_000, "7s 8c"),
+            mk_seat(3, "P3", 45_000, "As Ks"),
+            mk_seat(4, "P4", 45_000, "Ah Kh"),
+        ];
+        let layers11 = [
+            ExactPotLayer { gross_units: 40_000, eligible_mask: 0b1111 },
+            ExactPotLayer { gross_units: 30_000, eligible_mask: 0b1110 },
+            ExactPotLayer { gross_units: 20_000, eligible_mask: 0b1100 },
+        ];
+        let ctx11 = compute_nlh_showdown_context(crate::GameType::Nlh, &seats11, &b11, false).unwrap();
+        let bd11 = DeclaredPotBreakdown {
+            main_pot: Some(39_800),
+            side_pots: &[29_800, 19_800],
+        };
+        let mut accepted = Vec::new();
+        for rake in 499..=601 {
+            if check_joint_payout_feasibility_with_showdown(
+                &layers11,
+                &[0, 0, 44_700, 44_700],
+                &[],
+                rake,
+                0,
+                100,
+                false,
+                Some(bd11),
+                Some(&ctx11.ranks),
+                Some(&ctx11),
+            )
+            .is_ok()
+            {
+                accepted.push(rake);
+            }
+        }
+        assert_eq!(accepted, vec![600], "Sweep B must ONLY accept exact rake=600 ($0.0600)");
+    }
+
+    #[test]
+    fn r12_domain1_pot_layer_and_showdown_regressions() {
+        // R12-P1-03: inline `no rake` and colon/trailing `no rake` must set has_explicit_rake = true.
+        let s_inline = parse_summary_pot_line_strict("Total pot $57.00 No rake");
+        assert!(s_inline.first_error().is_none(), "{s_inline:?}");
+        assert!(s_inline.has_explicit_rake, "inline `No rake` must mark explicit rake");
+        assert_eq!(s_inline.rake, 0);
+        assert_eq!(s_inline.total_pot, Some(Ok(570_000)));
+
+        let s_pipe = parse_summary_pot_line_strict("Main pot $57.00 | no rake.");
+        assert!(s_pipe.first_error().is_none(), "{s_pipe:?}");
+        assert!(s_pipe.has_explicit_rake);
+        assert_eq!(s_pipe.rake, 0);
+
+        let s_colon = parse_summary_pot_line_strict("Total pot $57.00 | Rake: $3.00");
+        assert!(s_colon.first_error().is_none(), "{s_colon:?}");
+        assert!(s_colon.has_explicit_rake);
+        assert_eq!(s_colon.rake, 30_000);
+
+        let s_none = parse_summary_pot_line_strict("Total pot $57.00 | Main pot $57.00");
+        assert!(s_none.first_error().is_none(), "{s_none:?}");
+        assert!(!s_none.has_explicit_rake);
+
+        let s_contradict = parse_summary_pot_line_strict("Total pot $57.00 | No rake | Rake $1.00");
+        assert!(s_contradict.fee_error.is_some());
+
+        // R12-P1-06: Unicode NBSP / figure / narrow whitespace must normalize cleanly.
+        let s_nbsp = parse_summary_pot_line_strict(
+            "Main\u{00A0}pot\u{2007}$4.00 | Side\u{202F}pot\u{00A0}1\u{00A0}$2.00 | No\u{00A0}rake",
+        );
+        assert!(s_nbsp.first_error().is_none(), "{s_nbsp:?}");
+        assert_eq!(s_nbsp.main_pot, Some(40_000));
+        assert_eq!(s_nbsp.side_pots, vec![20_000]);
+        assert!(s_nbsp.has_explicit_rake);
+
+        // R12-P1-13: 5-player 4-layer tied side pots with 3 odd cents (water-fill alone fails `$4.30 / $4.27`).
+        let mk_seat = |seat_no: u8, name: &str, stack: crate::Units, cards_s: &str| crate::RawSeat {
+            seat_no,
+            player_name: name.to_string(),
+            starting_stack: stack,
+            bounty: 0,
+            hole_cards: if cards_s.is_empty() {
+                crate::HoleCards::EMPTY
+            } else {
+                crate::HoleCards::parse_tokens(cards_s)
+            },
+            is_hero: false,
+            is_sitting_out: false,
+            showed_hand: !cards_s.is_empty(),
+            mucked_hand: false,
+        };
+        let mut b13 = crate::BoardSet::EMPTY;
+        b13.set_board(
+            0,
+            &["Ah", "Kd", "Qc", "Js", "2h"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let seats13 = vec![
+            mk_seat(1, "P1", 10_000, "Th 9d"),
+            mk_seat(2, "P2", 20_000, "3c 4c"),
+            mk_seat(3, "P3", 30_000, "5c 6c"),
+            mk_seat(4, "P4", 40_000, "Ks Qd"),
+            mk_seat(5, "P5", 40_000, "Kh Qh"),
+        ];
+        let layers13 = [
+            ExactPotLayer { gross_units: 50_000, eligible_mask: 0b11111 },
+            ExactPotLayer { gross_units: 40_000, eligible_mask: 0b11110 },
+            ExactPotLayer { gross_units: 30_000, eligible_mask: 0b11100 },
+            ExactPotLayer { gross_units: 20_000, eligible_mask: 0b11000 },
+        ];
+        let ctx13 = compute_nlh_showdown_context(crate::GameType::Nlh, &seats13, &b13, false).unwrap();
+        let col13 = [49_000, 0, 0, 43_000, 42_700];
+        let bd13_main_only = DeclaredPotBreakdown {
+            main_pot: Some(49_000),
+            side_pots: &[],
+        };
+        check_joint_payout_feasibility_with_showdown(
+            &layers13,
+            &col13,
+            &[],
+            5_300,
+            0,
+            100,
+            false,
+            Some(bd13_main_only),
+            Some(&ctx13.ranks),
+            Some(&ctx13),
+        )
+        .expect("R12-P1-13: Main-only 4-layer tie with 3 odd cents ($4.30 vs $4.27) must pass");
+
+        let bd13_full = DeclaredPotBreakdown {
+            main_pot: Some(49_000),
+            side_pots: &[37_900, 28_900, 18_900],
+        };
+        check_joint_payout_feasibility_with_showdown(
+            &layers13,
+            &col13,
+            &[],
+            5_300,
+            0,
+            100,
+            false,
+            Some(bd13_full),
+            Some(&ctx13.ranks),
+            Some(&ctx13),
+        )
+        .expect("R12-P1-13: Full declared 4-layer breakdown must also pass");
+
+        // All 28 odd-parity combinations for 3 tied side-pot layers (k = 2, P4 vs P5) with Main-only hint:
+        // Wait: 3 layers with (40k,30k,20k) -> feasible parity splits (d0+d1+d2) = 0,1,2,3 cents diff.
+        // Specifically target 85_700 can split as (42_900,42_800) [diff=1], (43_000,42_700) [diff=3], NOT diff=5.
+        for diff_cents in [1i64, 3] {
+            let p4 = (85_700 + diff_cents * 100) / 2;
+            let p5 = 85_700 - p4;
+            let cols = [49_000, 0, 0, p4, p5];
+            check_joint_payout_feasibility_with_showdown(
+                &layers13,
+                &cols,
+                &[],
+                5_300,
+                0,
+                100,
+                false,
+                Some(bd13_main_only),
+                Some(&ctx13.ranks),
+                Some(&ctx13),
+            )
+            .unwrap_or_else(|e| panic!("diff_cents={diff_cents} must pass: {e}"));
+        }
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers13,
+                &[49_000, 0, 0, 43_100, 42_600],
+                &[],
+                5_300,
+                0,
+                100,
+                false,
+                Some(bd13_main_only),
+                Some(&ctx13.ranks),
+                Some(&ctx13),
+            )
+            .is_err(),
+            "3 side layers cannot produce $0.05 odd-chip skew between 2 tied winners"
+        );
+
+        // R12-P1-14: Global hidden-hand pigeonhole — only [As] and [Ks] beat [8s..Qs] SF board, so 2 hidden cannot tie while P1 loses.
+        let mut b14 = crate::BoardSet::EMPTY;
+        b14.set_board(
+            0,
+            &["8s", "9s", "Ts", "Js", "Qs"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let seats14 = vec![
+            mk_seat(1, "P1", 10_000, "2c 3d"),
+            mk_seat(2, "P2", 10_000, ""),
+            mk_seat(3, "P3", 10_000, ""),
+        ];
+        let layers14 = [ExactPotLayer { gross_units: 30_000, eligible_mask: 0b111 }];
+        let ctx14 = compute_nlh_showdown_context(crate::GameType::Nlh, &seats14, &b14, false).unwrap();
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers14,
+                &[0, 15_000, 15_000],
+                &[],
+                0,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx14.ranks),
+                Some(&ctx14),
+            )
+            .is_err(),
+            "R12-P1-14: two hidden hands cannot tie above P1 [2c 3d] on [8s..Qs] board (As > Ks)"
+        );
+        assert_eq!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers14,
+                &[0, 30_000, 0],
+                &[],
+                0,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx14.ranks),
+                Some(&ctx14),
+            ),
+            Ok(false),
+            "R12-P1-14 control: single hidden winner holding [As]/[Ks] IS feasible without split"
+        );
+
+        // R12-P1-15: Two 1-card partial hands competing for the single remaining nut card (`Ac`) cannot both tie beating `[Kc 4h]`.
+        let mut b15 = crate::BoardSet::EMPTY;
+        b15.set_board(
+            0,
+            &["2c", "5c", "7c", "9c", "Jd"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let seats15 = vec![
+            mk_seat(1, "P1", 10_000, "2d"),
+            mk_seat(2, "P2", 10_000, "3d"),
+            mk_seat(3, "P3", 10_000, "Kc 4h"),
+        ];
+        let layers15 = [ExactPotLayer { gross_units: 30_000, eligible_mask: 0b111 }];
+        let ctx15 = compute_nlh_showdown_context(crate::GameType::Nlh, &seats15, &b15, false).unwrap();
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers15,
+                &[15_000, 15_000, 0],
+                &[],
+                0,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx15.ranks),
+                Some(&ctx15),
+            )
+            .is_err(),
+            "R12-P1-15: only ONE Ac exists in deck, so [2d] and [3d] cannot both beat [Kc 4h]"
+        );
+        assert_eq!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers15,
+                &[30_000, 0, 0],
+                &[],
+                0,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx15.ranks),
+                Some(&ctx15),
+            ),
+            Ok(false),
+            "R12-P1-15 control: [2d] alone holding [Ac] beating [Kc 4h] IS feasible without split"
+        );
+
+        // Exact Astra R12 counterexamples for P1-03 (trailing period on `No rake`), P1-13 (all 4 layers tied),
+        // P1-14 (`P3 [4h 5h]` vs two hidden winners), and P1-15 (multi-layer `P1=[2c], P2=[3d], P3=[4h 5h]` on `8s..Qs`).
+        let s_total_dot = parse_summary_pot_line_strict("Total pot $57.00 No rake.");
+        assert!(s_total_dot.has_explicit_rake && s_total_dot.rake == 0 && s_total_dot.first_error().is_none());
+
+        let mut b13_alltie = crate::BoardSet::EMPTY;
+        b13_alltie.set_board(
+            0,
+            &["As", "Kh", "Qh", "7d", "2s"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let seats13_alltie = vec![
+            mk_seat(1, "P1", 10_000, "4s 6c"),
+            mk_seat(2, "P2", 20_000, "Th 2d"),
+            mk_seat(3, "P3", 30_000, "5c 6h"),
+            mk_seat(4, "P4", 40_000, "Kc Qc"),
+            mk_seat(5, "P5", 40_000, "Kd Qd"),
+        ];
+        let ctx13_alltie =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &seats13_alltie, &b13_alltie, false)
+                .unwrap();
+        check_joint_payout_feasibility_with_showdown(
+            &layers13,
+            &[0, 0, 0, 67_500, 67_200],
+            &[],
+            5_300,
+            0,
+            100,
+            false,
+            Some(bd13_main_only),
+            Some(&ctx13_alltie.ranks),
+            Some(&ctx13_alltie),
+        )
+        .expect("R12-P1-13 exact all-4-layer tied P4=$6.75 / P5=$6.72 with Main pot $4.90 only must pass");
+
+        let seats14_exact = vec![
+            mk_seat(1, "P1", 20_000, ""),
+            mk_seat(2, "P2", 20_000, ""),
+            mk_seat(3, "P3", 20_000, "4h 5h"),
+        ];
+        let layers14_exact = [ExactPotLayer { gross_units: 60_000, eligible_mask: 0b111 }];
+        let ctx14_exact =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &seats14_exact, &b14, false).unwrap();
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers14_exact,
+                &[30_000, 30_000, 0],
+                &[],
+                0,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx14_exact.ranks),
+                Some(&ctx14_exact),
+            )
+            .is_err(),
+            "R12-P1-14 exact: two hidden winners beating P3 [4h 5h] on [8s..Qs] (As > Ks) must reject"
+        );
+        assert_eq!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers14_exact,
+                &[20_000, 20_000, 20_000],
+                &[],
+                0,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx14_exact.ranks),
+                Some(&ctx14_exact),
+            ),
+            Ok(true),
+            "R12-P1-14 exact control: 3-way board chop passes"
+        );
+
+        let seats15_exact = vec![
+            mk_seat(1, "P1", 20_000, "2c"),
+            mk_seat(2, "P2", 40_000, "3d"),
+            mk_seat(3, "P3", 40_000, "4h 5h"),
+        ];
+        let layers15_exact = [
+            ExactPotLayer { gross_units: 60_000, eligible_mask: 0b111 },
+            ExactPotLayer { gross_units: 40_000, eligible_mask: 0b110 },
+        ];
+        let ctx15_exact =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &seats15_exact, &b14, false).unwrap();
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers15_exact,
+                &[60_000, 40_000, 0],
+                &[],
+                0,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx15_exact.ranks),
+                Some(&ctx15_exact),
+            )
+            .is_err(),
+            "R12-P1-15 exact: P1=[2c] > P2=[3d] > P3=[4h 5h] on [8s..Qs] is physically impossible"
+        );
+        let seats15_ok = vec![
+            mk_seat(1, "P1", 20_000, "Ks 2c"),
+            mk_seat(2, "P2", 40_000, "3d"),
+            mk_seat(3, "P3", 40_000, "4h 5h"),
+        ];
+        let ctx15_ok =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &seats15_ok, &b14, false).unwrap();
+        assert_eq!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers15_exact,
+                &[60_000, 20_000, 20_000],
+                &[],
+                0,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx15_ok.ranks),
+                Some(&ctx15_ok),
+            ),
+            Ok(true),
+            "R12-P1-15 exact control: P1=[Ks 2c] wins main, P2/P3 chop side"
+        );
+
+        // R13-P1-01: 5 or 6 hidden ace-needing winners against P6 [4h Kh] on [2s 2c 2h 2d 3d] MUST fail closed!
+        let mut b_quad2 = crate::BoardSet::EMPTY;
+        b_quad2.set_board(
+            0,
+            &["2s", "2c", "2h", "2d", "3d"]
+                .iter()
+                .map(|c| crate::Card::parse(c).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let seats_5ace = vec![
+            mk_seat(1, "P1", 50_000, ""),
+            mk_seat(2, "P2", 50_000, ""),
+            mk_seat(3, "P3", 50_000, ""),
+            mk_seat(4, "P4", 50_000, ""),
+            mk_seat(5, "P5", 50_000, ""),
+            mk_seat(6, "P6", 50_000, "4h Kh"),
+        ];
+        let layers_6 = [ExactPotLayer { gross_units: 300_000, eligible_mask: 0b111_111 }];
+        let ctx_5ace =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &seats_5ace, &b_quad2, false).unwrap();
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers_6,
+                &[60_000, 60_000, 60_000, 60_000, 60_000, 0],
+                &[],
+                0,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx_5ace.ranks),
+                Some(&ctx_5ace),
+            )
+            .is_err(),
+            "R13-P1-01: 5 hidden ace winners impossible (only 4 aces exist)"
+        );
+        assert!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers_6,
+                &[50_000, 50_000, 50_000, 50_000, 50_000, 50_000],
+                &[],
+                0,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx_5ace.ranks),
+                Some(&ctx_5ace),
+            )
+            .is_err(),
+            "R13-P1-01: 6-way tie at K-high cannot give 5 hidden players K+x vs exposed Kh"
+        );
+        let layers_4ok = [ExactPotLayer { gross_units: 240_000, eligible_mask: 0b011_111 }];
+        let seats_4ace = vec![
+            mk_seat(1, "P1", 40_000, ""),
+            mk_seat(2, "P2", 40_000, ""),
+            mk_seat(3, "P3", 40_000, ""),
+            mk_seat(4, "P4", 40_000, ""),
+            mk_seat(5, "P5", 40_000, "4h Kh"),
+        ];
+        let ctx_4ace =
+            compute_nlh_showdown_context(crate::GameType::Nlh, &seats_4ace, &b_quad2, false).unwrap();
+        assert_eq!(
+            check_joint_payout_feasibility_with_showdown(
+                &layers_4ok,
+                &[60_000, 60_000, 60_000, 60_000, 0],
+                &[],
+                0,
+                0,
+                100,
+                false,
+                None,
+                Some(&ctx_4ace.ranks),
+                Some(&ctx_4ace),
+            ),
+            Ok(true),
+            "R13-P1-01 control: 4 hidden ace winners IS feasible"
+        );
+
+        // R13-P1-05 & P1-09 unit checks in pot_layers
+        for bad_sum in [
+            "Total pot 6€ | No rake. Rake: 999€",
+            "No rake Jackpot 999€",
+            "Rake $3.00 No rake",
+            "Rake $3.00 Total pot: $999",
+        ] {
+            assert!(
+                parse_summary_pot_line_strict(bad_sum).first_error().is_some(),
+                "R13-P1-05 must reject unpiped contradictory summary: {bad_sum}"
+            );
+        }
+        assert!(parse_collect_side_pot_index("").is_ok());
+        assert!(parse_collect_side_pot_index("-1").is_ok());
+        assert!(parse_collect_side_pot_index(" 2").is_ok());
+        assert!(parse_collect_side_pot_index(" on board 1").is_ok());
+        assert!(parse_collect_side_pot_index("-0").is_err());
+        assert!(parse_collect_side_pot_index("-xyz").is_err());
+        assert!(parse_collect_side_pot_index("-18446744073709551616").is_err());
+
+        // Direct Edmonds blossom checks: odd cycle K_3 (max matching 1) & C_5 + tail (max matching 3 vs greedy 2)
+        let k3 = [(0u8, 1u8), (1, 2), (2, 0)];
+        assert!(edmonds_find_matching(&k3, 0, 1).is_some());
+        assert!(edmonds_find_matching(&k3, 0, 2).is_none());
+        let c5_tail = [(1u8, 2u8), (2, 3), (3, 4), (4, 5), (5, 1), (0, 1), (3, 6)];
+        let m3 = edmonds_find_matching(&c5_tail, 0, 3).expect("blossom C5+tails has size-3 matching");
+        assert_eq!(m3.count_ones(), 6);
+        assert!(edmonds_find_matching(&c5_tail, 0, 4).is_none());
+        // 4 Aces star-like edges with 5-edge demand
+        let aces = [
+            (0u8, 10u8), (0, 11), (0, 12),
+            (1, 10), (1, 11), (1, 12),
+            (2, 10), (2, 11), (2, 12),
+            (3, 10), (3, 11), (3, 12),
+        ];
+        assert_eq!(edmonds_find_matching(&aces, 0, 3).map(|m| m.count_ones()), Some(6));
+        assert!(edmonds_find_matching(&aces, 0, 4).is_none());
+        let aces4 = [
+            (0u8, 10u8), (0, 11), (0, 12), (0, 13),
+            (1, 10), (1, 11), (1, 12), (1, 13),
+            (2, 10), (2, 11), (2, 12), (2, 13),
+            (3, 10), (3, 11), (3, 12), (3, 13),
+        ];
+        assert_eq!(edmonds_find_matching(&aces4, 0, 4).map(|m| m.count_ones()), Some(8));
+        assert!(edmonds_find_matching(&aces4, 0, 5).is_none());
     }
 }
