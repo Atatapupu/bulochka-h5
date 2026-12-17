@@ -1953,6 +1953,9 @@ pub async fn import_hands(
             let mut db = db_arc
                 .write()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            if state_bg.is_shutting_down() {
+                return Err(ApiError::conflict("Импорт прерван при завершении приложения"));
+            }
             let id = db.begin_streaming_upload(&source_str, IngestOptions { store_raw_text })?;
             let prefilter = match db.prepare_dedup_prefilter() {
                 Ok(pf) => pf,
@@ -2019,7 +2022,10 @@ pub async fn import_hands(
 
         let sync_obs = SyncImportObs::new();
         let obs = crate::importer::SummaryCollector::new(&sync_obs);
-        let cancel = Arc::new(AtomicBool::new(false));
+        let job_cancel = Arc::new(AtomicBool::new(false));
+        let state_prog = Arc::clone(&state_bg);
+        let cancel_prog = Arc::clone(&job_cancel);
+        let cancel_chunk = Arc::clone(&job_cancel);
         let bytes_counter = Arc::new(AtomicU64::new(0));
         let tmp_guard = DbImportTmpGuard::for_db(&db_path);
         let stream_res = stream_process_paths_with_dedup_in_dir(
@@ -2027,14 +2033,22 @@ pub async fn import_hands(
             store_raw_text,
             threads,
             Some(tmp_guard.path()),
-            cancel,
+            Arc::clone(&job_cancel),
             bytes_counter,
             None,
             None,
             Some(dedup_handle),
             &obs,
-            |_| {},
+            move |_| {
+                if state_prog.is_shutting_down() {
+                    cancel_prog.store(true, Ordering::Release);
+                }
+            },
             |mut canonical_hands, quarantined, _prog| {
+                if state_bg.is_shutting_down() {
+                    cancel_chunk.store(true, Ordering::Release);
+                    return Err(anyhow::anyhow!("import cancelled during shutdown"));
+                }
                 apply_hero_rename_to_chunk(&mut canonical_hands, rename_hero_to.as_deref());
                 if !known_summaries.is_empty() {
                     crate::importer::enrich_chunk_from_summaries(
@@ -2046,14 +2060,28 @@ pub async fn import_hands(
                     let mut db = db_arc
                         .write()
                         .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+                    if state_bg.is_shutting_down() {
+                        cancel_chunk.store(true, Ordering::Release);
+                        return Err(anyhow::anyhow!("import cancelled during shutdown"));
+                    }
                     db.prepare_upload_chunk(upload_id, canonical_hands, quarantined)?
                 };
                 // Heavy parallel sort + Zstd compression + disk write runs OFF the DB write lock!
                 let built = prepared.build_segment()?;
+                if state_bg.is_shutting_down() {
+                    built.discard();
+                    cancel_chunk.store(true, Ordering::Release);
+                    return Err(anyhow::anyhow!("import cancelled during shutdown"));
+                }
                 let (h_cnt, sig) = {
                     let mut db = db_arc
                         .write()
                         .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+                    if state_bg.is_shutting_down() {
+                        built.discard();
+                        cancel_chunk.store(true, Ordering::Release);
+                        return Err(anyhow::anyhow!("import cancelled during shutdown"));
+                    }
                     db.commit_prepared_chunk(built)?;
                     (db.fast_live_hand_count(), db.db_snapshot_sig())
                 };
@@ -2064,10 +2092,19 @@ pub async fn import_hands(
 
         let collected_sums = obs.take_summaries();
         let (receipt, summaries_imported) = match stream_res {
-            Ok((_, fast_deduped, fast_rooms)) => {
+            Ok((cancelled, fast_deduped, fast_rooms)) => {
                 let mut db = db_arc
                     .write()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                if cancelled || state_bg.is_shutting_down() {
+                    let _ = db.cancel_streaming_upload(upload_id, false);
+                    state_bg.update_cached_db_meta(
+                        &db_path,
+                        db.fast_live_hand_count(),
+                        Some(db.db_snapshot_sig()),
+                    );
+                    return Err(ApiError::conflict("Импорт прерван при завершении приложения"));
+                }
                 let mut post_err: Option<ApiError> = None;
                 if fast_deduped > 0 {
                     if let Err(e) = db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms) {
@@ -2104,7 +2141,8 @@ pub async fn import_hands(
             }
             Err(err) => {
                 if let Ok(mut db) = db_arc.write() {
-                    let _ = db.cancel_streaming_upload(upload_id, true);
+                    let rollback = !state_bg.is_shutting_down();
+                    let _ = db.cancel_streaming_upload(upload_id, rollback);
                     state_bg.update_cached_db_meta(
                         &db_path,
                         db.fast_live_hand_count(),
@@ -2214,6 +2252,12 @@ pub async fn start_import_job(
         store_raw_text,
         initial_size,
     );
+    if state.is_shutting_down() {
+        job.finish("cancelled", initial_size, None);
+        return Err(ApiError::conflict(
+            "Приложение завершает работу — импорт отменён.",
+        ));
+    }
     let job_id = job.job_id.clone();
     let resp_path = clean_source.clone();
 
@@ -2223,25 +2267,32 @@ pub async fn start_import_job(
         let _guard = import_guard;
         job_bg.on_phase("indexing", None);
         let (upload_id, dedup_handle, known_summaries) = match db_arc.write() {
-            Ok(mut db) => match db
-                .begin_streaming_upload(&clean_source, IngestOptions { store_raw_text })
-                .and_then(|id| match db.prepare_dedup_prefilter() {
-                    Ok(pf) => Ok((
-                        id,
-                        Arc::new(pf),
-                        Arc::new(db.get_tournament_summaries_map().unwrap_or_default()),
-                    )),
-                    Err(e) => {
-                        let _ = db.cancel_streaming_upload(id, false);
-                        Err(e)
-                    }
-                }) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    job_bg.finish("error", dir_size_bytes(&db_path), Some(e.to_string()));
+            Ok(mut db) => {
+                if job_bg.cancel.load(Ordering::Acquire) || state_bg.is_shutting_down() {
+                    drop(db);
+                    job_bg.finish("cancelled", initial_size, None);
                     return;
                 }
-            },
+                match db
+                    .begin_streaming_upload(&clean_source, IngestOptions { store_raw_text })
+                    .and_then(|id| match db.prepare_dedup_prefilter() {
+                        Ok(pf) => Ok((
+                            id,
+                            Arc::new(pf),
+                            Arc::new(db.get_tournament_summaries_map().unwrap_or_default()),
+                        )),
+                        Err(e) => {
+                            let _ = db.cancel_streaming_upload(id, false);
+                            Err(e)
+                        }
+                    }) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        job_bg.finish("error", dir_size_bytes(&db_path), Some(e.to_string()));
+                        return;
+                    }
+                }
+            }
             Err(_) => {
                 job_bg.finish("error", dir_size_bytes(&db_path), Some("db lock poisoned".into()));
                 return;
@@ -2249,7 +2300,7 @@ pub async fn start_import_job(
         };
         job_bg.set_upload_id(upload_id);
 
-        if job_bg.cancel.load(Ordering::Relaxed) {
+        if job_bg.cancel.load(Ordering::Acquire) || state_bg.is_shutting_down() {
             if let Ok(mut db) = db_arc.write() {
                 let _ = db.cancel_streaming_upload(upload_id, false);
             }
@@ -2282,6 +2333,9 @@ pub async fn start_import_job(
         let collector = crate::importer::SummaryCollector::new(job_bg.as_ref());
         let collector_ref = &collector;
 
+        let cancel_tx = Arc::clone(&cancel_prod);
+        let cancel_prog = Arc::clone(&cancel_prod);
+        let state_prog = Arc::clone(&state_bg);
         let stream_res: anyhow::Result<(bool, u64, Vec<String>)> = std::thread::scope(|s| {
             let prod = std::thread::Builder::new()
                 .name("pd-import-prod".to_string())
@@ -2298,10 +2352,19 @@ pub async fn start_import_job(
                         Some(fast_deduped_counter),
                         Some(dedup_handle),
                         collector_ref,
-                        |prog| job_file.update_file_progress(prog),
+                        |prog| {
+                            if state_prog.is_shutting_down() {
+                                cancel_prog.store(true, Ordering::Release);
+                            }
+                            job_file.update_file_progress(prog);
+                        },
                         |canonical_hands, quarantined, _prog| {
-                            tx.send((canonical_hands, quarantined))
-                                .map_err(|_| anyhow::anyhow!("import writer stopped early"))?;
+                            if tx.send((canonical_hands, quarantined)).is_err() {
+                                if cancel_tx.load(Ordering::Acquire) {
+                                    return Ok(());
+                                }
+                                return Err(anyhow::anyhow!("import writer stopped early"));
+                            }
                             Ok(())
                         },
                     );
@@ -2313,10 +2376,11 @@ pub async fn start_import_job(
             let mut write_err: Option<anyhow::Error> = None;
             let mut approx_db_bytes = initial_size;
             while let Ok((mut canonical_hands, quarantined)) = rx.recv() {
-                if cancel_cons.load(Ordering::Relaxed) {
+                if cancel_cons.load(Ordering::Acquire) || state_chunk.is_shutting_down() {
+                    cancel_cons.store(true, Ordering::Release);
                     break;
                 }
-                let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
+                let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<bool> {
                     apply_hero_rename_to_chunk(&mut canonical_hands, rename_hero_to.as_deref());
                     if !known_summaries.is_empty() {
                         crate::importer::enrich_chunk_from_summaries(
@@ -2328,14 +2392,25 @@ pub async fn start_import_job(
                         let mut db = db_arc
                             .write()
                             .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+                        if cancel_cons.load(Ordering::Acquire) || state_chunk.is_shutting_down() {
+                            return Ok(false);
+                        }
                         db.prepare_upload_chunk(upload_id, canonical_hands, quarantined)?
                     };
                     // Heavy sort + Zstd compression + disk I/O runs OFF `db_arc.write()`!
                     let built = prepared.build_segment()?;
+                    if cancel_cons.load(Ordering::Acquire) || state_chunk.is_shutting_down() {
+                        built.discard();
+                        return Ok(false);
+                    }
                     let (receipt, h_cnt, sig) = {
                         let mut db = db_arc
                             .write()
                             .map_err(|_| anyhow::anyhow!("db lock poisoned"))?;
+                        if cancel_cons.load(Ordering::Acquire) || state_chunk.is_shutting_down() {
+                            built.discard();
+                            return Ok(false);
+                        }
                         let r = db.commit_prepared_chunk(built)?;
                         (r, db.fast_live_hand_count(), db.db_snapshot_sig())
                     };
@@ -2356,7 +2431,7 @@ pub async fn start_import_job(
                         hands_quarantined: receipt.hands_quarantined,
                         db_size_bytes: approx_db_bytes,
                     });
-                    Ok(())
+                    Ok(true)
                 }))
                 .unwrap_or_else(|payload| {
                     let msg = if let Some(s) = payload.downcast_ref::<&str>() {
@@ -2368,10 +2443,17 @@ pub async fn start_import_job(
                     };
                     Err(anyhow::anyhow!("import writer panic: {msg}"))
                 });
-                if let Err(e) = step {
-                    cancel_cons.store(true, Ordering::Relaxed);
-                    write_err = Some(e);
-                    break;
+                match step {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        cancel_cons.store(true, Ordering::Release);
+                        break;
+                    }
+                    Err(e) => {
+                        cancel_cons.store(true, Ordering::Release);
+                        write_err = Some(e);
+                        break;
+                    }
                 }
             }
             drop(rx);
@@ -2387,8 +2469,13 @@ pub async fn start_import_job(
 
         let collected_sums = collector.take_summaries();
         match stream_res {
-            Ok((false, fast_deduped, fast_rooms)) => {
+            Ok((cancelled, fast_deduped, fast_rooms))
+                if !cancelled
+                    && !job_bg.cancel.load(Ordering::Acquire)
+                    && !state_bg.is_shutting_down() =>
+            {
                 job_bg.on_phase("finishing", None);
+                let mut aborted_by_cancel = false;
                 let fin_res = db_arc
                     .write()
                     .map_err(|_| anyhow::anyhow!("db lock poisoned"))
@@ -2400,6 +2487,27 @@ pub async fn start_import_job(
                             {
                                 post_err.get_or_insert_with(|| anyhow::anyhow!(e));
                             }
+                        }
+                        if job_bg.cancel.load(Ordering::Acquire) || state_bg.is_shutting_down() {
+                            let _ = db.cancel_streaming_upload(upload_id, false);
+                            state_bg.update_cached_db_meta(
+                                &db_path,
+                                db.fast_live_hand_count(),
+                                Some(db.db_snapshot_sig()),
+                            );
+                            aborted_by_cancel = true;
+                            return Ok(pd_storage::UploadReceipt {
+                                upload_id,
+                                segment_id: None,
+                                hands_parsed: 0,
+                                hands_inserted: 0,
+                                hands_deduped: 0,
+                                cards_merged: 0,
+                                hands_quarantined: 0,
+                                first_hand_uid: None,
+                                last_hand_uid: None,
+                                rooms: Vec::new(),
+                            });
                         }
                         if post_err.is_none() {
                             match crate::importer::finalize_import_summaries(
@@ -2436,11 +2544,12 @@ pub async fn start_import_job(
                     .map(|db| db.fast_disk_bytes())
                     .unwrap_or_else(|_| dir_size_bytes(&db_path));
                 match fin_res {
+                    Ok(_) if aborted_by_cancel => job_bg.finish("cancelled", final_bytes, None),
                     Ok(_) => job_bg.finish("done", final_bytes, None),
                     Err(e) => job_bg.finish("error", final_bytes, Some(e.to_string())),
                 }
             }
-            Ok((true, fast_deduped, fast_rooms)) => {
+            Ok((_, fast_deduped, fast_rooms)) => {
                 // Cooperative cancel: finalize committed chunks cleanly without corrupting manifest/meta.
                 let mut final_bytes = initial_size;
                 if let Ok(mut db) = db_arc.write() {
@@ -2850,6 +2959,12 @@ pub async fn start_compact_job(
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??
     };
+
+    if state.is_shutting_down() {
+        return Err(ApiError::conflict(
+            "Приложение завершает работу — компакция отменена.",
+        ));
+    }
 
     let job = state.compact_jobs.create_job(
         clean_db_path.clone(),
@@ -5364,6 +5479,87 @@ Total pot 2 | Rake 0";
         );
         drop(_guard);
         assert!(state2.opening_db_paths.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_v5107 {
+    use super::{import_hands, ImportRequest};
+    use crate::state::{AppState, ServerConfig};
+    use axum::extract::State;
+    use axum::Json;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn sync_import_corrupt_zip_does_not_poison_shutdown_flag() {
+        let dir = std::env::temp_dir().join(format!("pd_sync_zip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let db_dir = dir.join("sync_zip.pddb");
+        let _ = state.open_or_create_db(&db_dir, true, true).unwrap();
+
+        let bad_zip = dir.join("broken.zip");
+        std::fs::write(&bad_zip, b"not-a-valid-zip-payload").unwrap();
+        let _bad_res = import_hands(
+            State(Arc::clone(&state)),
+            Json(ImportRequest {
+                path: bad_zip.display().to_string(),
+                paths: vec![],
+                store_raw_text: true,
+                threads: Some(1),
+                rename_hero_to: None,
+            }),
+        )
+        .await;
+
+        assert!(
+            !state.is_shutting_down(),
+            "corrupt zip sync import must NEVER poison AppState::shutting_down"
+        );
+
+        let good_txt = dir.join("good_hand.txt");
+        let ps_hand = "\
+PokerStars Hand #999000222: Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:00:00 ET\n\
+Table 'UnitTest2' 2-max Seat #1 is the button\n\
+Seat 1: Alpha ($100.00 in chips)\n\
+Seat 2: Bravo ($100.00 in chips)\n\
+Alpha: posts small blind $0.50\n\
+Bravo: posts big blind $1.00\n\
+*** HOLE CARDS ***\n\
+Dealt to Alpha [As Kd]\n\
+Alpha: folds\n\
+Uncalled bet ($0.50) returned to Bravo\n\
+Bravo collected $1.00 from pot\n\
+*** SUMMARY ***\n\
+Total pot $1.00 | Rake $0.00\n\
+Seat 1: Alpha (button) (small blind) folded before Flop\n\
+Seat 2: Bravo (big blind) collected ($1.00)\n";
+        std::fs::write(&good_txt, ps_hand).unwrap();
+
+        let Json(good_resp) = import_hands(
+            State(Arc::clone(&state)),
+            Json(ImportRequest {
+                path: good_txt.display().to_string(),
+                paths: vec![],
+                store_raw_text: true,
+                threads: Some(1),
+                rename_hero_to: None,
+            }),
+        )
+        .await
+        .expect("subsequent sync import in same AppState must succeed");
+        assert_eq!(good_resp.hands_inserted, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

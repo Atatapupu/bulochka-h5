@@ -34,7 +34,7 @@ bytemuck = { version = "1", features = ["derive"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 clap = { version = "4", features = ["derive"] }
 axum = { version = "0.8", features = ["ws", "multipart"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "fs", "process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "fs", "process", "time"] }
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 tracing = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

@@ -7,37 +7,34 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod config;
+mod bridge;
+pub mod config;
 mod icon;
 mod win32;
 mod window_host;
 
 use anyhow::{Context, Result};
-use axum::response::Html;
-use axum::routing::get;
 use clap::Parser;
 use config::{
     load_settings, normalize_zoom_factor, remove_runtime_info, resolve_default_runtime_info_path,
-    resolve_desktop_env, save_last_db_path, save_popout_sizes, save_window_zooms,
-    write_runtime_info, DesktopCli, ResolvedDesktopEnv, RuntimeInfo, SavedWindowSize,
+    resolve_desktop_env, resolve_fallback_dll_path, save_last_db_path, save_popout_sizes,
+    save_window_zooms, write_runtime_info, DesktopCli, ResolvedDesktopEnv, RuntimeInfo,
+    SavedWindowSize,
 };
-use pd_server::{build_router, AppState};
-use window_host::{DesktopCommand, TaoWindowHost};
+use window_host::{DesktopCommand, DesktopWindowHost, TaoWindowHost};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::window::{Theme, Window, WindowBuilder, WindowId};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
 #[cfg(windows)]
@@ -55,24 +52,16 @@ const MIN_WINDOW_HEIGHT: f64 = 640.0;
 /// Warm graphite `#111315` matching PokerDesk / bulochka.gg surface background.
 const GRAPHITE_BG_RGBA: (u8, u8, u8, u8) = (0x11, 0x13, 0x15, 0xff);
 
-/// Owns the in-process Tokio runtime, Axum server task, and `AppState` so closing the native
-/// window deterministically drains HTTP traffic, saves last-opened DB, drops all open `.pddb`
-/// handles, and checkpoints SQLite WAL to disk before process exit.
+/// Owns the dynamically loaded `pokerdesk.dll` server handle so closing the native window
+/// deterministically drains HTTP traffic, saves `last_db_path`, drops `.pddb` handles, and
+/// checkpoints SQLite WAL before process exit.
 struct EmbeddedServer {
-    runtime: tokio::runtime::Runtime,
-    state: Arc<AppState>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    server_task: Option<tokio::task::JoinHandle<()>>,
-    event_proxy: Arc<Mutex<Option<EventLoopProxy<DesktopCommand>>>>,
+    bridge: bridge::BridgeServer,
     bound_addr: SocketAddr,
     api_token: String,
     settings_path: PathBuf,
     runtime_info_path: PathBuf,
 }
-
-/// Preferred stable localhost ports for WebView2 origin stability so `window.localStorage`
-/// (selected alias, popup, page, display toggles) persists cleanly across app restarts.
-const DESKTOP_PREFERRED_PORTS: [u16; 8] = [47895, 47896, 47897, 47898, 47899, 47900, 47901, 47902];
 
 /// Returns `true` when `uri` is an external `http://` or `https://` website (e.g. `https://bulochka.gg/...`)
 /// that should open in the user's default system browser rather than inside WebView2.
@@ -99,18 +88,6 @@ fn is_external_http_url(uri: &str) -> bool {
     !host.is_empty() && host != "127.0.0.1" && host != "localhost" && host != "::1"
 }
 
-/// Peeks `active_segments.len()` from `<db_path>/manifest.json` without opening the database.
-fn peek_manifest_segment_count(db_path: &Path) -> Option<usize> {
-    #[derive(serde::Deserialize)]
-    struct ManifestSegmentsOnly {
-        #[serde(default)]
-        active_segments: Vec<u32>,
-    }
-    let text = std::fs::read_to_string(db_path.join("manifest.json")).ok()?;
-    let parsed: ManifestSegmentsOnly = serde_json::from_str(&text).ok()?;
-    Some(parsed.active_segments.len())
-}
-
 impl EmbeddedServer {
     fn start(env: &ResolvedDesktopEnv) -> Result<Self> {
         Self::start_with_config_path(env, None)
@@ -120,111 +97,27 @@ impl EmbeddedServer {
         env: &ResolvedDesktopEnv,
         config_path: Option<PathBuf>,
     ) -> Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .thread_stack_size(8 * 1024 * 1024)
-            .thread_name("pd-desktop-srv")
-            .enable_all()
-            .build()
-            .context("failed to build Tokio runtime")?;
+        let dll_path = env
+            .server_config
+            .dll_path
+            .clone()
+            .or_else(resolve_fallback_dll_path)
+            .context(
+                "pokerdesk.dll not found next to Bulochka-h5.exe or in workspace target dirs; pass --dll <path>",
+            )?;
 
-        // Open large multi-segment DBs (> 16 segments) asynchronously in the background so the
-        // HTTP server, native window, and WebView2 appear in < 200 ms with live open progress.
-        // Small DBs (<= 16 segments) and new DBs still open synchronously so startup & tests are ready immediately.
-        let mut startup_cfg = env.server_config.clone();
-        let bg_open_db: Option<PathBuf> = startup_cfg.initial_db.as_ref().and_then(|db_path| {
-            let segs = peek_manifest_segment_count(db_path).unwrap_or(0);
-            if segs > 16 {
-                Some(db_path.clone())
-            } else {
-                None
-            }
-        });
-        if bg_open_db.is_some() {
-            startup_cfg.initial_db = None;
-        }
-
-        let state = match config_path {
-            Some(path) => AppState::new_with_config_path(startup_cfg, path),
-            None => AppState::new(startup_cfg),
-        }
-        .context("failed to initialize PokerDesk AppState")?;
-        let api_token = pd_server::generate_api_token();
-        state.set_api_token(Some(api_token.clone()));
-
-        let mut router = build_router(state.clone());
-        if !env.ui_dist_found {
-            router = router.fallback(get(missing_ui_fallback_page));
-        }
-
-        let host = env.server_config.host.clone();
-        let req_port = env.server_config.port;
-        let (listener, bound_addr) = runtime.block_on(async {
-            let listener = if req_port == 0 {
-                let mut bound: Option<TcpListener> = None;
-                for p in DESKTOP_PREFERRED_PORTS {
-                    if let Ok(l) = TcpListener::bind(format!("{host}:{p}")).await {
-                        bound = Some(l);
-                        break;
-                    }
-                }
-                match bound {
-                    Some(l) => l,
-                    None => TcpListener::bind(format!("{host}:0"))
-                        .await
-                        .with_context(|| format!("failed to bind local HTTP server on {host}:0"))?,
-                }
-            } else {
-                let bind_target = format!("{host}:{req_port}");
-                TcpListener::bind(&bind_target)
-                    .await
-                    .with_context(|| format!("failed to bind local HTTP server on {bind_target}"))?
-            };
-            let addr = listener
-                .local_addr()
-                .context("failed to query bound local address")?;
-            Ok::<_, anyhow::Error>((listener, addr))
-        })?;
-        state.set_bound_port(bound_addr.port());
-
-        let event_proxy = Arc::new(Mutex::new(None::<EventLoopProxy<DesktopCommand>>));
-        let proxy_slot = Arc::clone(&event_proxy);
-        let rt_info_bg = env.runtime_info_path.clone();
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let auto_state = state.clone();
-        let server_task = runtime.spawn(async move {
-            pd_server::handlers_auto_import::spawn_auto_import_worker(auto_state);
-            let serve_res = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = shutdown_rx.await;
-                })
-                .await;
-            if !win32::is_shutdown_requested() {
-                remove_runtime_info(&rt_info_bg);
-                let reason = match serve_res {
-                    Ok(()) => "embedded HTTP server exited unexpectedly".to_string(),
-                    Err(err) => format!("embedded HTTP server error: {err}"),
-                };
-                if let Ok(slot) = proxy_slot.lock() {
-                    if let Some(ref proxy) = *slot {
-                        let _ = proxy.send_event(DesktopCommand::ServerStopped { reason });
-                    }
-                }
-            }
-        });
-
+        let bridge = bridge::BridgeServer::start(
+            &dll_path,
+            &env.server_config,
+            env.ui_dist_found,
+            config_path,
+        )?;
+        let bound_addr = bridge.bound_addr;
+        let api_token = bridge.api_token.clone();
         write_runtime_info(&env.runtime_info_path, bound_addr, &env.server_config, &api_token);
 
-        if let Some(db_path) = bg_open_db {
-            state.start_background_open_db(db_path);
-        }
-
         Ok(Self {
-            runtime,
-            state,
-            shutdown_tx: Some(shutdown_tx),
-            server_task: Some(server_task),
-            event_proxy,
+            bridge,
             bound_addr,
             api_token,
             settings_path: env.settings_path.clone(),
@@ -232,113 +125,24 @@ impl EmbeddedServer {
         })
     }
 
-    fn set_event_proxy(&self, proxy: EventLoopProxy<DesktopCommand>) {
-        if let Ok(mut slot) = self.event_proxy.lock() {
-            *slot = Some(proxy);
-        }
+    fn set_host(&mut self, host: Arc<dyn DesktopWindowHost>, proxy: EventLoopProxy<DesktopCommand>) {
+        self.bridge
+            .set_host(host, proxy, self.runtime_info_path.clone());
     }
 
     fn url(&self) -> String {
         format!("http://{}", self.bound_addr)
     }
 
-    /// Gracefully shuts down Axum + Tokio, persists `last_db_path`, closes all open `.pddb`
-    /// handles, and explicitly checkpoints SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) under
-    /// a strict deadline so Restart Manager `WM_ENDSESSION` never stalls.
-    fn shutdown(mut self) {
-        let deadline = Instant::now() + Duration::from_millis(1500);
-
-        // 0. Cooperatively cancel auto-import, studies, import/compact jobs, and background DB open.
-        self.state.signal_shutdown();
-        self.state
-            .cancel_and_join_background_open_db(Duration::from_millis(400));
-
-        // 1. Persist the currently active database path ONLY if a DB is actually active
-        // (closing while a large DB is still opening in background must NOT overwrite `last_db_path`).
-        if let Ok((active_path, _)) = self.state.active_db() {
+    /// Gracefully shuts down the `pokerdesk.dll` server, persists `last_db_path`, checkpoints
+    /// SQLite WAL under a bounded 1500 ms deadline, and deletes ephemeral `runtime.json`.
+    fn shutdown(self) {
+        let active_db = self.bridge.shutdown();
+        if let Some(active_path) = active_db {
             save_last_db_path(&self.settings_path, &active_path);
         }
-
-        // 2. Collect all opened database paths and shared config path before tearing down AppState
-        let config_sqlite_path = self.state.config_path.clone();
-        let opened_db_paths: Vec<PathBuf> = self
-            .state
-            .list_registered_dbs()
-            .map(|(_, list)| list.into_iter().map(|(p, _)| p).collect())
-            .unwrap_or_default();
-
-        // 3. Signal Axum graceful shutdown and wait briefly for in-flight HTTP requests to drain
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(task) = self.server_task.take() {
-            let _ = self
-                .runtime
-                .block_on(async { tokio::time::timeout(Duration::from_millis(400), task).await });
-        }
-
-        // 4. Shut down Tokio worker pool cleanly
-        self.runtime.shutdown_timeout(Duration::from_millis(300));
-
-        // 5. Release every `Database` handle held by `AppState` so SQLite connections close
-        if let Ok(mut mgr) = self.state.db_mgr.write() {
-            mgr.active_path = None;
-            mgr.databases.clear();
-        }
-        drop(self.state);
-
-        // 6. Explicitly checkpoint & truncate SQLite WAL under shared budget
-        for db_dir in opened_db_paths {
-            checkpoint_sqlite_file_bounded(&db_dir.join("meta.sqlite"), deadline);
-        }
-        checkpoint_sqlite_file_bounded(&config_sqlite_path, deadline);
-
-        // 7. Remove ephemeral runtime info file
         remove_runtime_info(&self.runtime_info_path);
     }
-}
-
-fn checkpoint_sqlite_file_bounded(sqlite_path: &Path, deadline: Instant) {
-    if Instant::now() >= deadline || !sqlite_path.is_file() {
-        return;
-    }
-    if let Ok(conn) = rusqlite::Connection::open(sqlite_path) {
-        let _ = conn.busy_timeout(Duration::from_millis(200));
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-    }
-}
-
-async fn missing_ui_fallback_page() -> Html<&'static str> {
-    Html(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>Bulochka-h5</title>
-<style>
-  html, body {
-    margin: 0; height: 100%; background: #111315; color: #efebe4;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-    display: flex; align-items: center; justify-content: center;
-  }
-  .card {
-    max-width: 520px; padding: 28px 32px; border-radius: 12px;
-    background: #1a1d20; border: 1px solid #2b3036;
-  }
-  h1 { margin: 0 0 12px; color: #e8b873; font-size: 20px; }
-  p { margin: 8px 0; line-height: 1.5; color: #c7c1b8; font-size: 14px; }
-  code { background: #111315; padding: 2px 6px; border-radius: 4px; color: #e8b873; }
-</style>
-</head>
-<body>
-  <div class="card">
-    <h1>Bulochka-h5 UI bundle not found</h1>
-    <p>The local Bulochka-h5 backend server is running, but built frontend assets (<code>ui/dist/index.html</code>) were not found next to <code>Bulochka-h5.exe</code>.</p>
-    <p>Run <code>npm run build</code> inside <code>ui/</code> or pass <code>--ui-dir &lt;path&gt;</code>.</p>
-  </div>
-</body>
-</html>"#,
-    )
 }
 
 fn window_hwnd_raw(win: &Window) -> isize {
@@ -880,11 +684,14 @@ fn run() -> Result<()> {
     let mut main_initial_zoom_pending = (initial_main_zoom - 1.0).abs() >= 0.005;
 
     let proxy = event_loop.create_proxy();
-    server.set_event_proxy(proxy.clone());
-    server.state.set_window_host(Arc::new(TaoWindowHost::new(
+    let mut server = server;
+    server.set_host(
+        Arc::new(TaoWindowHost::new(
+            proxy.clone(),
+            Arc::clone(&live_main_zoom_bits),
+        )),
         proxy.clone(),
-        Arc::clone(&live_main_zoom_bits),
-    )));
+    );
     let server_guard = Rc::new(RefCell::new(Some(server)));
     let _server_cleanup = ServerCleanup(Rc::clone(&server_guard));
 
@@ -1664,12 +1471,12 @@ mod tests {
         fs::write(ui_dir.join("index.html"), "<!doctype html><title>PokerDesk</title>").unwrap();
 
         let env = ResolvedDesktopEnv {
-            server_config: pd_server::ServerConfig {
+            server_config: config::ServerConfig {
                 host: "127.0.0.1".into(),
                 port: 0,
                 initial_db: Some(db_path.clone()),
                 ui_dist_dir: Some(ui_dir),
-                default_h2n_config: PathBuf::from(pd_server::DEFAULT_H2N_CONFIG_DIR),
+                default_h2n_config: PathBuf::from(config::DEFAULT_H2N_CONFIG_DIR),
                 dll_path: None,
             },
             webview_data_dir: tmp.join("wv2"),
@@ -1788,12 +1595,12 @@ mod tests {
         fs::write(ui_dir.join("index.html"), "<!doctype html><title>PokerDesk</title>").unwrap();
 
         let env = ResolvedDesktopEnv {
-            server_config: pd_server::ServerConfig {
+            server_config: config::ServerConfig {
                 host: "127.0.0.1".into(),
                 port: 0,
                 initial_db: Some(db_path),
                 ui_dist_dir: Some(ui_dir),
-                default_h2n_config: PathBuf::from(pd_server::DEFAULT_H2N_CONFIG_DIR),
+                default_h2n_config: PathBuf::from(config::DEFAULT_H2N_CONFIG_DIR),
                 dll_path: None,
             },
             webview_data_dir: tmp.join("wv2"),
@@ -1937,5 +1744,31 @@ mod tests {
         assert!(local_storage_dir.join("keep.ldb").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn missing_dll_path_reports_clear_error_without_panicking() {
+        let tmp = std::env::temp_dir().join(format!("pd_desktop_missing_dll_{}", std::process::id()));
+        let env = ResolvedDesktopEnv {
+            server_config: config::ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                initial_db: None,
+                ui_dist_dir: None,
+                default_h2n_config: PathBuf::from(config::DEFAULT_H2N_CONFIG_DIR),
+                dll_path: Some(tmp.join("does_not_exist_pokerdesk.dll")),
+            },
+            webview_data_dir: tmp.join("wv2"),
+            settings_path: tmp.join("settings.json"),
+            runtime_info_path: tmp.join("runtime.json"),
+            ui_dist_found: false,
+            devtools: false,
+        };
+        let err = match EmbeddedServer::start(&env) {
+            Ok(_) => panic!("expected error when --dll points to missing file"),
+            Err(e) => e,
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("does_not_exist_pokerdesk.dll"), "unexpected error: {msg}");
     }
 }

@@ -2,12 +2,23 @@
 //! persistent user settings (`last_db_path`), and runtime status file management.
 
 use clap::Parser;
-use pd_server::{ServerConfig, DEFAULT_H2N_CONFIG_DIR};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+
+pub const DEFAULT_H2N_CONFIG_DIR: &str = r"C:\Program Files\Hand2Note\Config";
+
+#[derive(Clone, Debug)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub initial_db: Option<PathBuf>,
+    pub ui_dist_dir: Option<PathBuf>,
+    pub default_h2n_config: PathBuf,
+    pub dll_path: Option<PathBuf>,
+}
 
 #[cfg(test)]
 mod regress_unc_prefix;
@@ -132,7 +143,13 @@ pub(crate) fn resolve_desktop_env_in_dir(
     let default_h2n_config = resolve_h2n_config(cli.h2n_config.as_deref());
 
     let explicit_db = cli.db.clone().or_else(|| cli.positional_db.clone());
-    let initial_db = resolve_initial_db(explicit_db, exe_dir, &data_dir, &settings_path);
+    let initial_db = resolve_initial_db(
+        explicit_db,
+        exe_dir,
+        &data_dir,
+        &settings_path,
+        dll_path.as_deref(),
+    );
 
     let server_config = ServerConfig {
         host: "127.0.0.1".to_string(),
@@ -222,12 +239,22 @@ pub fn discover_ui_dist(explicit: Option<&Path>, exe_dir: &Path) -> Option<PathB
     None
 }
 
-/// Auto-discovers `pokerdesk.dll` (or platform shared lib) for Python research scripts.
+/// Auto-discovers `pokerdesk.dll` (or platform shared lib).
+/// In release (`strict_release = true`), allows ONLY explicit `--dll` or co-located `exe_dir/pokerdesk.dll`.
 pub fn discover_dll(explicit: Option<&Path>, exe_dir: &Path) -> Option<PathBuf> {
+    discover_dll_with_mode(explicit, exe_dir, cfg!(not(debug_assertions)))
+}
+
+pub(crate) fn discover_dll_with_mode(
+    explicit: Option<&Path>,
+    exe_dir: &Path,
+    strict_release: bool,
+) -> Option<PathBuf> {
     if let Some(p) = explicit {
         if p.is_file() {
             return Some(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
         }
+        return Some(p.to_path_buf());
     }
 
     let lib_names: &[&str] = if cfg!(windows) {
@@ -238,31 +265,66 @@ pub fn discover_dll(explicit: Option<&Path>, exe_dir: &Path) -> Option<PathBuf> 
         &["libpokerdesk.so"]
     };
 
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    // Always prefer co-located DLL next to Bulochka-h5.exe (installed MSI, dist/, root).
     for name in lib_names {
-        candidates.push(exe_dir.join(name));
-        candidates.push(exe_dir.join("target").join("release").join(name));
-        candidates.push(exe_dir.join("target").join("debug").join(name));
+        let local = exe_dir.join(name);
+        if local.is_file() {
+            return Some(local.canonicalize().unwrap_or(local));
+        }
     }
 
+    if strict_release {
+        return None;
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut search_roots: Vec<PathBuf> = Vec::new();
+    if let Some(ctd) = std::env::var_os("CARGO_TARGET_DIR") {
+        let p = PathBuf::from(ctd);
+        if !p.as_os_str().is_empty() {
+            search_roots.push(p);
+        }
+    }
     let mut cur = exe_dir.parent();
-    for _ in 0..4 {
+    for _ in 0..10 {
         if let Some(anc) = cur {
-            for name in lib_names {
-                candidates.push(anc.join(name));
-                candidates.push(anc.join("target").join("release").join(name));
-                candidates.push(anc.join("target").join("debug").join(name));
-            }
+            search_roots.push(anc.to_path_buf());
             cur = anc.parent();
         } else {
             break;
         }
     }
+    if let Ok(cwd) = std::env::current_dir() {
+        search_roots.push(cwd.clone());
+        let mut c_cur = cwd.parent();
+        for _ in 0..3 {
+            if let Some(anc) = c_cur {
+                search_roots.push(anc.to_path_buf());
+                c_cur = anc.parent();
+            } else {
+                break;
+            }
+        }
+    } else {
+        search_roots.push(PathBuf::from("."));
+    }
 
-    for name in lib_names {
-        candidates.push(PathBuf::from(name));
-        candidates.push(PathBuf::from("target/release").join(name));
-        candidates.push(PathBuf::from("target/debug").join(name));
+    for r in &search_roots {
+        for name in lib_names {
+            candidates.push(r.join("debug").join(name));
+            candidates.push(r.join("target").join("debug").join(name));
+            if !r.join("Cargo.toml").is_file() {
+                candidates.push(r.join(name));
+            }
+        }
+    }
+    for r in &search_roots {
+        for name in lib_names {
+            candidates.push(r.join("release").join(name));
+            candidates.push(r.join("target").join("release").join(name));
+            candidates.push(r.join("dist").join(name));
+            candidates.push(r.join(name));
+        }
     }
 
     for c in candidates {
@@ -271,6 +333,15 @@ pub fn discover_dll(explicit: Option<&Path>, exe_dir: &Path) -> Option<PathBuf> 
         }
     }
     None
+}
+
+pub(crate) fn resolve_fallback_dll_path() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    discover_dll(None, &exe_dir)
 }
 
 fn resolve_h2n_config(explicit: Option<&Path>) -> PathBuf {
@@ -362,32 +433,19 @@ pub fn save_window_zooms(
     write_settings_atomic(settings_path, &settings);
 }
 
-fn read_config_sqlite_last_db(data_dir: &Path) -> Option<PathBuf> {
+fn has_env_config_override() -> bool {
+    ["HAND2NOTE5_CONFIG_DIR", "POKERDESK_CONFIG_DIR"]
+        .into_iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.to_string_lossy().trim().is_empty()))
+}
+
+fn read_config_sqlite_last_db(data_dir: &Path, dll_path: Option<&Path>) -> Option<PathBuf> {
     let cfg_path = data_dir.join("config.sqlite");
-    if !cfg_path.is_file() {
+    if !cfg_path.is_file() && !has_env_config_override() {
         return None;
     }
-    let conn = rusqlite::Connection::open_with_flags(
-        &cfg_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
-    let val: Option<String> = conn
-        .query_row(
-            "SELECT value FROM settings WHERE key = 'last_db_path'",
-            [],
-            |r| r.get(0),
-        )
-        .ok();
-    val.and_then(|s| {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        let p = PathBuf::from(trimmed);
-        p.join("manifest.json").is_file().then_some(p)
-    })
+    let dll = dll_path?;
+    crate::bridge::read_last_db(dll, data_dir)
 }
 
 fn resolve_initial_db(
@@ -395,13 +453,14 @@ fn resolve_initial_db(
     exe_dir: &Path,
     data_dir: &Path,
     settings_path: &Path,
+    dll_path: Option<&Path>,
 ) -> PathBuf {
     if let Some(p) = explicit_db {
         return p;
     }
 
     // 1. Live `config.sqlite::last_db_path` (updated immediately on every DB switch, survives reboots/crashes)
-    if let Some(p) = read_config_sqlite_last_db(data_dir) {
+    if let Some(p) = read_config_sqlite_last_db(data_dir, dll_path) {
         return p;
     }
 
@@ -542,6 +601,36 @@ mod tests {
         let reset = load_settings(&settings_path);
         assert_eq!(reset.main_zoom, None);
         assert_eq!(reset.popout_zooms.get("popup").copied(), Some(0.85));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn strict_release_discover_dll_ignores_parent_or_target_dirs() {
+        let tmp = std::env::temp_dir().join(format!("pd_strict_dll_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let exe_dir = tmp.join("sub").join("app");
+        let parent_dll = tmp.join("sub").join("pokerdesk.dll");
+        let target_debug_dll = tmp.join("target").join("debug").join("pokerdesk.dll");
+        fs::create_dir_all(&exe_dir).unwrap();
+        fs::create_dir_all(target_debug_dll.parent().unwrap()).unwrap();
+        fs::write(&parent_dll, b"stale-parent").unwrap();
+        fs::write(&target_debug_dll, b"debug-dll").unwrap();
+
+        // strict_release=true MUST NOT fall back to parent or target/debug
+        assert_eq!(discover_dll_with_mode(None, &exe_dir, true), None);
+
+        // strict_release=false (dev/test mode) discovers ancestor/target DLLs cleanly
+        assert!(discover_dll_with_mode(None, &exe_dir, false).is_some());
+
+        // Co-located DLL next to EXE wins in strict_release mode
+        let local_dll = exe_dir.join("pokerdesk.dll");
+        fs::write(&local_dll, b"local-dll").unwrap();
+        let resolved = discover_dll_with_mode(None, &exe_dir, true).unwrap();
+        assert_eq!(
+            resolved.canonicalize().ok(),
+            local_dll.canonicalize().ok()
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -1063,6 +1063,7 @@ pub struct BuiltChunkWork {
     next_hand_uid: u64,
     next_segment_id: u32,
     segment_id: Option<u32>,
+    segment_dir: Option<PathBuf>,
     reader: Option<SegmentReader>,
     expected_accounting_ext_hash: Option<u64>,
     new_dedup_entries: Vec<DedupEntry>,
@@ -1125,6 +1126,7 @@ impl PreparedChunkWork {
             next_hand_uid: self.next_hand_uid,
             next_segment_id: self.next_segment_id,
             segment_id: self.segment_id,
+            segment_dir: self.segment_dir.take(),
             reader,
             expected_accounting_ext_hash,
             new_dedup_entries: self.new_dedup_entries,
@@ -1136,6 +1138,16 @@ impl PreparedChunkWork {
             quarantined: self.quarantined,
             chunk_rooms: self.chunk_rooms,
         })
+    }
+}
+
+impl BuiltChunkWork {
+    /// Drops opened segment mmap/files before deleting the uncommitted segment directory.
+    pub fn discard(mut self) {
+        drop(self.reader.take());
+        if let Some(dir) = self.segment_dir.take() {
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -4942,6 +4954,7 @@ fn rebuild_canonical_hand_from_stored(
             next_hand_uid,
             next_segment_id,
             segment_id: new_segment_id,
+            segment_dir: _,
             reader: new_reader,
             expected_accounting_ext_hash,
             new_dedup_entries,
@@ -16456,5 +16469,37 @@ mod tests {
         // Verify max_player_id_fast matches actual max player ID.
         let expected_max = db.list_all_player_ids().unwrap().into_iter().max().unwrap_or(0);
         assert_eq!(db.max_player_id_fast(), expected_max);
+    }
+
+    #[test]
+    fn built_chunk_discard_removes_uncommitted_segment_dir() {
+        let tmp = TempDbDir::new("built_chunk_discard");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        let upload_id = db
+            .begin_streaming_upload("discard_test.txt", IngestOptions::default())
+            .unwrap();
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "995001",
+            1_797_301_000,
+            "Alpha",
+            "As Kd",
+            "Bravo",
+            "Qh Qc",
+            "Charlie",
+            "",
+            "raw_hand_995001".to_string(),
+        );
+        let prep = db.prepare_upload_chunk(upload_id, vec![h1], vec![]).unwrap();
+        let built = prep.build_segment().unwrap();
+        let seg_dir = built
+            .segment_dir
+            .clone()
+            .expect("built chunk should hold uncommitted segment_dir");
+        assert!(seg_dir.exists(), "segment dir should exist after build_segment");
+        built.discard();
+        assert!(!seg_dir.exists(), "discard() must remove uncommitted segment dir");
+        assert_eq!(db.segments().len(), 0);
+        assert_eq!(db.fast_live_hand_count(), 0);
     }
 }

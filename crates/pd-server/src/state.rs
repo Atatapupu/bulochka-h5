@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_H2N_CONFIG_DIR: &str = r"C:\Program Files\Hand2Note\Config";
@@ -497,12 +497,17 @@ impl Default for DbManager {
 pub struct ActiveImportGuard {
     set: Arc<Mutex<HashSet<PathBuf>>>,
     path: PathBuf,
+    idle_cv: Option<Arc<Condvar>>,
 }
 
 #[cfg(test)]
 impl ActiveImportGuard {
     pub(crate) fn new(set: Arc<Mutex<HashSet<PathBuf>>>, path: PathBuf) -> Self {
-        Self { set, path }
+        Self {
+            set,
+            path,
+            idle_cv: None,
+        }
     }
 }
 
@@ -510,6 +515,11 @@ impl Drop for ActiveImportGuard {
     fn drop(&mut self) {
         if let Ok(mut g) = self.set.lock() {
             g.remove(&self.path);
+            if g.is_empty() {
+                if let Some(ref cv) = self.idle_cv {
+                    cv.notify_all();
+                }
+            }
         }
     }
 }
@@ -569,6 +579,10 @@ pub struct AppState {
     pub export_jobs: ExportJobManager,
     /// Active import lockout set keyed by canonical DB path (`409 Conflict` on duplicate import).
     pub active_import_dbs: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Notified whenever `active_import_dbs` transitions back to empty on guard drop.
+    pub active_db_writers_idle_cv: Arc<Condvar>,
+    /// Server-wide cooperative shutdown flag checked by manual/auto DB writers and background jobs.
+    pub shutting_down: Arc<AtomicBool>,
     /// Per-DB lockout preventing concurrent Bulochka.gg Vychitka uploads (double-click double-charge guard).
     pub active_bulochka_uploads: Mutex<HashSet<PathBuf>>,
     /// Per-study-set cancellation flags for paced `study_all` /evaluate runners.
@@ -727,6 +741,8 @@ impl AppState {
             compact_jobs: CompactJobManager::new(),
             export_jobs: ExportJobManager::new(),
             active_import_dbs: Arc::new(Mutex::new(HashSet::new())),
+            active_db_writers_idle_cv: Arc::new(Condvar::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             active_bulochka_uploads: Mutex::new(HashSet::new()),
             active_study_cancels: Mutex::new(std::collections::HashMap::new()),
             opening_db: Mutex::new(None),
@@ -903,8 +919,46 @@ impl AppState {
         }
     }
 
-    /// Acquire exclusive import lock for `db_path`, returning `409 Conflict` if an import or delete is already active.
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
+    }
+
+    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutting_down)
+    }
+
+    /// Blocks until `active_import_dbs` drains or `deadline` expires.
+    pub fn wait_active_db_writers_idle_by(&self, deadline: Instant) -> bool {
+        let mut g = self
+            .active_import_dbs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        while !g.is_empty() {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let wait_dur = deadline.saturating_duration_since(now);
+            let (guard, timeout_res) = self
+                .active_db_writers_idle_cv
+                .wait_timeout(g, wait_dur)
+                .unwrap_or_else(|e| e.into_inner());
+            g = guard;
+            if !g.is_empty() && timeout_res.timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Acquire exclusive import lock for `db_path`, returning `409 Conflict` if shutting down,
+    /// deleting, or an import/compaction is already active.
     pub fn try_acquire_import_lock(&self, db_path: &Path) -> ApiResult<ActiveImportGuard> {
+        if self.is_shutting_down() {
+            return Err(ApiError::conflict(
+                "Приложение завершает работу — новая запись в базу отменена.",
+            ));
+        }
         let norm = Self::normalize_db_path(db_path);
         // Lock ordering: `deleting_dbs` -> `active_import_dbs`.
         let del = self
@@ -920,6 +974,11 @@ impl AppState {
             .active_import_dbs
             .lock()
             .map_err(|_| ApiError::internal("import lock poisoned"))?;
+        if self.is_shutting_down() {
+            return Err(ApiError::conflict(
+                "Приложение завершает работу — новая запись в базу отменена.",
+            ));
+        }
         if !g.insert(norm.clone()) {
             return Err(ApiError::conflict(
                 "По этой базе уже выполняется импорт или компакция. Дождитесь завершения или нажмите «Остановить».",
@@ -928,6 +987,7 @@ impl AppState {
         Ok(ActiveImportGuard {
             set: Arc::clone(&self.active_import_dbs),
             path: norm,
+            idle_cv: Some(Arc::clone(&self.active_db_writers_idle_cv)),
         })
     }
 
@@ -1104,6 +1164,7 @@ impl AppState {
             ActiveImportGuard {
                 set: Arc::clone(&self.opening_db_paths),
                 path: norm.clone(),
+                idle_cv: None,
             }
         };
         if !create_if_missing && !norm.join("manifest.json").exists() {
@@ -1258,13 +1319,14 @@ impl AppState {
 
     /// Signals cooperative shutdown across background workers, DB open, studies, imports, and compactions.
     pub fn signal_shutdown(&self) {
-        self.auto_import.shutdown.store(true, Ordering::Relaxed);
+        self.shutting_down.store(true, Ordering::Release);
+        self.auto_import.shutdown.store(true, Ordering::Release);
         self.inactive_db_refresh_cancel
             .store(true, Ordering::Release);
         self.cancel_background_open_db();
         if let Ok(map) = self.active_study_cancels.lock() {
             for flag in map.values() {
-                flag.store(true, Ordering::Relaxed);
+                flag.store(true, Ordering::Release);
             }
         }
         self.import_jobs.cancel_all();
@@ -1272,11 +1334,10 @@ impl AppState {
         self.export_jobs.cancel_all();
     }
 
-    /// Cancels any active background database open and joins its worker thread up to `timeout`.
-    pub fn cancel_and_join_background_open_db(&self, timeout: Duration) {
-        self.cancel_background_open_db();
-        self.inactive_db_refresh_cancel
-            .store(true, Ordering::Release);
+    /// Cancels background DB open, inactive DB metadata refresh, auto-import, and manual DB writers,
+    /// joining/awaiting all of them under a single shared absolute `deadline`.
+    pub fn cancel_and_join_background_workers_by(&self, deadline: Instant) -> bool {
+        self.signal_shutdown();
         if let Ok(mut q) = self.inactive_db_refresh_queue.lock() {
             let drained: Vec<PathBuf> = q.drain(..).collect();
             if !drained.is_empty() {
@@ -1287,34 +1348,57 @@ impl AppState {
                 }
             }
         }
-        let handle = self
-            .opening_db_thread
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
-        if let Some(h) = handle {
-            let deadline = Instant::now() + timeout;
-            while !h.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            if h.is_finished() {
-                let _ = h.join();
-            }
-        }
-        let meta_handle = self
-            .inactive_db_refresh_thread
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
-        if let Some(h) = meta_handle {
-            let deadline = Instant::now() + timeout.min(Duration::from_millis(1500));
-            while !h.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            if h.is_finished() {
-                let _ = h.join();
+        let mut all_done = true;
+        for slot in [&self.opening_db_thread, &self.inactive_db_refresh_thread] {
+            let handle = slot.lock().ok().and_then(|mut g| g.take());
+            if let Some(h) = handle {
+                while !h.is_finished() {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(rem.min(Duration::from_millis(15)));
+                }
+                if h.is_finished() {
+                    let _ = h.join();
+                } else {
+                    all_done = false;
+                }
             }
         }
+        if !self.auto_import.wait_idle_by(deadline) {
+            all_done = false;
+        }
+        if !self.wait_active_db_writers_idle_by(deadline) {
+            all_done = false;
+        }
+        loop {
+            let bulochka_busy = self
+                .active_bulochka_uploads
+                .lock()
+                .map(|g| !g.is_empty())
+                .unwrap_or(false);
+            let delete_busy = self
+                .deleting_dbs
+                .lock()
+                .map(|g| !g.is_empty())
+                .unwrap_or(false);
+            if !bulochka_busy && !delete_busy {
+                break;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                all_done = false;
+                break;
+            }
+            std::thread::sleep(rem.min(Duration::from_millis(15)));
+        }
+        all_done
+    }
+
+    /// Cancels any active background database open and joins its worker thread up to `timeout`.
+    pub fn cancel_and_join_background_open_db(&self, timeout: Duration) {
+        let _ = self.cancel_and_join_background_workers_by(Instant::now() + timeout);
     }
 
     /// Starts opening a large `.pddb` asynchronously on a dedicated OS thread (`h2n5-db-open`),
@@ -1530,6 +1614,7 @@ impl AppState {
             ActiveImportGuard {
                 set: Arc::clone(&self.deleting_dbs),
                 path: norm.clone(),
+                idle_cv: None,
             }
         };
 
@@ -2965,7 +3050,7 @@ impl CompactJobManager {
     pub fn cancel_all(&self) {
         if let Ok(map) = self.jobs.read() {
             for h in map.values() {
-                h.cancel.store(true, Ordering::Relaxed);
+                h.cancel.store(true, Ordering::Release);
             }
         }
     }
@@ -3121,7 +3206,7 @@ impl ExportJobManager {
     pub fn cancel_all(&self) {
         if let Ok(map) = self.jobs.read() {
             for h in map.values() {
-                h.cancel.store(true, Ordering::Relaxed);
+                h.cancel.store(true, Ordering::Release);
             }
         }
     }
@@ -3207,5 +3292,49 @@ fn cleanup_orphaned_deleting_dirs(parent_dirs: &[PathBuf]) {
                 purge_trash_dir_parallel(&entry.path());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_and_join_background_workers_by_waits_for_active_db_writers() {
+        let dir = std::env::temp_dir().join(format!("pd_state_writers_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("writers.pddb");
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+
+        let guard = state.try_acquire_import_lock(&db_path).unwrap();
+        let st_bg = Arc::clone(&state);
+        assert!(
+            !state.cancel_and_join_background_workers_by(Instant::now() + Duration::from_millis(40)),
+            "must return false while an active DB writer guard is still held past deadline"
+        );
+        assert!(
+            state.try_acquire_import_lock(&dir.join("other.pddb")).is_err(),
+            "try_acquire_import_lock must reject new writers after signal_shutdown"
+        );
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            drop(guard);
+        });
+        assert!(
+            st_bg.cancel_and_join_background_workers_by(Instant::now() + Duration::from_millis(500)),
+            "must wake early and return true once active DB writer drops before deadline"
+        );
+        let _ = releaser.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3262,7 +3262,7 @@ impl ImportJobManager {
     pub fn cancel_all(&self) {
         if let Ok(map) = self.jobs.read() {
             for h in map.values() {
-                h.cancel.store(true, Ordering::Relaxed);
+                h.cancel.store(true, Ordering::Release);
             }
         }
     }

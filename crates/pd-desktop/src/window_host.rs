@@ -1,8 +1,43 @@
-//! Desktop commands shared by the app and the main-thread Tao integration test.
-use pd_server::{DesktopWindowHost, OpenHandWindowRequest};
-use std::sync::Arc;
+//! Desktop commands and host trait shared by the thin shell and Tao integration test.
+use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tao::event_loop::EventLoopProxy;
+
+/// Specification for opening a detached floating native Hand Details window (JSON-compatible with `pd-server`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpenHandWindowRequest {
+    pub url_query: String,
+    pub title: String,
+    pub mode: String,
+    pub width: u32,
+    pub height: u32,
+    pub min_width: u32,
+    pub min_height: u32,
+}
+
+/// Native desktop window host callbacks wired into `pokerdesk.dll`.
+pub trait DesktopWindowHost: Send + Sync {
+    fn open_hand_window(&self, req: OpenHandWindowRequest) -> Result<u64, String>;
+    fn set_window_always_on_top(&self, window_id: u64, on_top: bool) -> Result<(), String>;
+    fn resize_window(
+        &self,
+        window_id: u64,
+        width: u32,
+        height: u32,
+        mode: Option<String>,
+        auto_fit: bool,
+    ) -> Result<(), String>;
+    fn get_main_zoom(&self) -> f64 {
+        1.0
+    }
+    fn set_main_zoom(&self, zoom: f64) -> Result<f64, String> {
+        Ok(zoom)
+    }
+    fn request_graceful_exit(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
 
 pub fn normalize_zoom_factor(raw: f64) -> Option<f64> {
     if !raw.is_finite() || raw <= 0.0 {

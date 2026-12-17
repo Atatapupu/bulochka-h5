@@ -3,13 +3,12 @@
 #[allow(dead_code)] // Other window commands are handled by the desktop binary.
 mod window_host;
 
-use pd_server::DesktopWindowHost;
-use std::sync::{Arc, atomic::AtomicU64};
+use std::sync::{atomic::AtomicU64, Arc};
 use std::time::{Duration, Instant};
 use tao::event::Event;
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::run_return::EventLoopExtRunReturn;
-use window_host::{DesktopCommand, TaoWindowHost};
+use window_host::{DesktopCommand, DesktopWindowHost, TaoWindowHost};
 
 fn main() {
     let mut event_loop = EventLoopBuilder::<DesktopCommand>::with_user_event().build();

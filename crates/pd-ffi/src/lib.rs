@@ -7,6 +7,8 @@
 //! returning a handle return `NULL`.
 
 mod ingest;
+#[cfg(feature = "desktop-server")]
+mod desktop_host;
 #[cfg(test)]
 mod regress_player_id;
 

@@ -97,7 +97,7 @@ if (-not $SkipCoreBuild) {
     }
 }
 
-# Sync root Bulochka-h5.exe (warn loudly if locked by an open window, never silently skip!)
+# Sync root Bulochka-h5.exe, pokerdesk.dll, and WebView2Loader.dll (warn loudly if locked by an open window, never silently skip!)
 $rootUpdated = $false
 try {
     Copy-Item "dist\Bulochka-h5.exe" (Join-Path $root "Bulochka-h5.exe") -Force -ErrorAction Stop
@@ -106,6 +106,21 @@ try {
     Write-Warning "Root Bulochka-h5.exe is locked by a running instance (close it to update): $_"
 }
 Write-Host "ROOT_EXE_UPDATED=$rootUpdated"
+
+$rootDllUpdated = $false
+try {
+    Copy-Item "dist\pokerdesk.dll" (Join-Path $root "pokerdesk.dll") -Force -ErrorAction Stop
+    $rootDllUpdated = $true
+} catch {
+    Write-Warning "Root pokerdesk.dll is locked by a running instance (close it to update): $_"
+}
+Write-Host "ROOT_DLL_UPDATED=$rootDllUpdated"
+
+try {
+    Copy-Item "dist\WebView2Loader.dll" (Join-Path $root "WebView2Loader.dll") -Force -ErrorAction Stop
+} catch {
+    Write-Warning "Root WebView2Loader.dll is locked by a running instance (close it to update): $_"
+}
 
 if ($LegacyExe) {
     Write-Host "=== 3. Build pd-pack & UninstallHand2Note5 (v$ver, Legacy EXE) ==="

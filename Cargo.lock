@@ -1687,14 +1687,18 @@ dependencies = [
 name = "pd-ffi"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "pd-antifraud",
  "pd-equity",
  "pd-h2n",
  "pd-model",
  "pd-parsers",
+ "pd-server",
  "pd-stats",
  "pd-storage",
+ "rusqlite",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
