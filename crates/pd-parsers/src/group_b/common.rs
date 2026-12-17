@@ -536,18 +536,31 @@ pub fn deduct_proportionally(entries: &mut [(usize, Units)], deduct_total: Units
         return;
     }
     let ded = (deduct_total as i128).min(gross_sum);
+    let unit_q: i128 = if (ded % 10_000) == 0
+        && entries.iter().all(|(_, a)| *a >= 0 && (*a as i128) % 10_000 == 0)
+    {
+        10_000
+    } else if (ded % 100) == 0
+        && entries.iter().all(|(_, a)| *a >= 0 && (*a as i128) % 100 == 0)
+    {
+        100
+    } else {
+        1
+    };
+    let ded_q = ded / unit_q;
+    let gross_q = gross_sum / unit_q;
     let mut shares: Vec<(usize, i128, i128)> = Vec::with_capacity(entries.len());
     let mut assigned: i128 = 0;
     for (i, &(_, amt)) in entries.iter().enumerate() {
-        let a = amt.max(0) as i128;
-        let num = ded * a;
-        let q = num / gross_sum;
-        let r = num % gross_sum;
+        let a_q = amt.max(0) as i128 / unit_q;
+        let num = ded_q * a_q;
+        let q = num / gross_q;
+        let r = num % gross_q;
         assigned += q;
         shares.push((i, q, r));
     }
-    let mut rem = ded - assigned;
-    // Distribute remaining units to largest remainders (tie-break by largest amount)
+    let mut rem = ded_q - assigned;
+    // Distribute remaining quanta to largest remainders (tie-break by largest amount)
     shares.sort_by(|a, b| {
         b.2.cmp(&a.2)
             .then_with(|| entries[b.0].1.cmp(&entries[a.0].1))
@@ -556,13 +569,14 @@ pub fn deduct_proportionally(entries: &mut [(usize, Units)], deduct_total: Units
         if rem <= 0 {
             break;
         }
-        if s.1 < entries[s.0].1 as i128 {
+        let max_q = entries[s.0].1.max(0) as i128 / unit_q;
+        if s.1 < max_q {
             s.1 += 1;
             rem -= 1;
         }
     }
     for (i, d, _) in shares {
-        entries[i].1 = (entries[i].1 - d as Units).max(0);
+        entries[i].1 = (entries[i].1 - (d * unit_q) as Units).max(0);
     }
 }
 

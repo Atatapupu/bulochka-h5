@@ -15115,7 +15115,7 @@ mod tests {
             "out-of-range CSR count must fail closed: {csr_err:?}"
         );
 
-        // SegmentReader::validate_hand_player_rec rejects player_id=0, duplicate player_id, bad seat_no
+        // SegmentReader::validate_hand_player_rec rejects player_id=0, duplicate seat_idx/seat_no, bad seat_no
         let hand_rec = seg.hands()[0];
         let mut rec0 = clean_rec;
         rec0.player_id = 0;
@@ -15127,6 +15127,125 @@ mod tests {
             seg.validate_hand_player_rec(&hand_rec, 0, &rec0, &mut s_idx, &mut s_no, &mut pids, &mut np),
             Err(StorageError::Corrupt { .. })
         ));
+    }
+
+    #[test]
+    fn v5109_duplicate_player_id_distinct_seats_readable_while_dup_seat_csr_rejected() {
+        let dir = TempDbDir::new("pd_v5109_dup_pid");
+        let hand_dup = make_sample_hand(
+            Room::PokerStars,
+            "9910901",
+            1_797_100_000,
+            "AnonSeat",
+            "As Ks",
+            "AnonSeat",
+            "Qd Qc",
+            "OtherSeat",
+            "",
+            "PokerStars Hand #9910901: Hold'em No Limit ($1/$2)".to_string(),
+        );
+        let hand_norm = make_sample_hand(
+            Room::PokerStars,
+            "9910902",
+            1_797_100_060,
+            "AnonSeat",
+            "Ah Kh",
+            "ThirdSeat",
+            "Jc Jd",
+            "",
+            "",
+            "PokerStars Hand #9910902: Hold'em No Limit ($1/$2)".to_string(),
+        );
+
+        let dup_pid = {
+            let mut db = Database::open_or_create(&dir.0).unwrap();
+            db.ingest_hands("dup.txt", vec![hand_dup, hand_norm], vec![])
+                .unwrap();
+            db.resolve_player_id(Room::PokerStars, "AnonSeat")
+                .unwrap()
+                .unwrap()
+        };
+
+        let ro = Database::open_read_only(&dir.0).unwrap();
+        let stored = ro.get_hand_by_uid(1).unwrap().unwrap();
+        assert_eq!(stored.players.len(), 3);
+        assert_eq!(stored.players[0].player_id, dup_pid);
+        assert_eq!(stored.players[1].player_id, dup_pid);
+        assert_ne!(stored.players[0].seat_idx, stored.players[1].seat_idx);
+
+        let report = ro.verify_restore_integrity().unwrap();
+        assert!(report.ok && report.errors.is_empty(), "{report:?}");
+
+        let seg = &ro.segments()[0];
+        seg.ensure_no_hp_fallback_valid().unwrap();
+        let owned = seg.read_player_hands(dup_pid).unwrap();
+        assert_eq!(owned.len(), 3);
+        assert_eq!(owned[0].hand_local_idx, 0);
+        assert_eq!(owned[1].hand_local_idx, 0);
+        assert_ne!(owned[0].seat_idx, owned[1].seat_idx);
+
+        let eph = seg.read_player_hands_ephemeral(dup_pid).unwrap();
+        assert_eq!(eph.len(), 3);
+
+        let multi_cnt = std::sync::atomic::AtomicUsize::new(0);
+        seg.read_multi_player_hands_ephemeral_cancellable(
+            &[(dup_pid, None, None)],
+            0,
+            false,
+            None,
+            |_, _, _| {
+                multi_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(multi_cnt.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+        let mut visit_cnt = 0usize;
+        seg.try_for_each_player_hand_rec_while(dup_pid, |_| {
+            visit_cnt += 1;
+            Ok(true)
+        })
+        .unwrap();
+        assert_eq!(visit_cnt, 3);
+
+        // Low-level validation allows distinct seats sharing player_id in the same hand,
+        // while rejecting duplicate seat_idx or seat_no in the same hand.
+        let hand_rec = seg.hands()[0];
+        let mut seen_seat_idxs = 0u32;
+        let mut seen_seat_nos = 0u32;
+        let mut seen_pids = [0u64; 32];
+        let mut seen_cnt = 0usize;
+        seg.validate_hand_player_rec(
+            &hand_rec,
+            0,
+            &owned[0],
+            &mut seen_seat_idxs,
+            &mut seen_seat_nos,
+            &mut seen_pids,
+            &mut seen_cnt,
+        )
+        .unwrap();
+        seg.validate_hand_player_rec(
+            &hand_rec,
+            0,
+            &owned[1],
+            &mut seen_seat_idxs,
+            &mut seen_seat_nos,
+            &mut seen_pids,
+            &mut seen_cnt,
+        )
+        .unwrap();
+        let dup_seat_err = seg.validate_hand_player_rec(
+            &hand_rec,
+            0,
+            &owned[0],
+            &mut seen_seat_idxs,
+            &mut seen_seat_nos,
+            &mut seen_pids,
+            &mut seen_cnt,
+        );
+        assert!(matches!(dup_seat_err, Err(StorageError::Corrupt { .. })));
     }
 
     #[test]

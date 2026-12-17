@@ -221,6 +221,7 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let mut total_collected: Units = 0;
     let mut saw_zero_collect = false;
     let mut had_allin = false;
+    let mut live_sb_seat: Option<u8> = None;
 
     let mut events: Vec<RawEvent> = Vec::new();
     let mut boards = BoardSet::EMPTY;
@@ -504,9 +505,16 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                         phantom_blind_posted[sidx] += amt;
                         continue;
                     }
+                    let is_second_seat_dead_sb =
+                        live_sb_seat.is_some_and(|prev| prev != seat_no);
+                    if !is_second_seat_dead_sb {
+                        live_sb_seat.get_or_insert(seat_no);
+                    }
                     let add = amt.min(rem_stacks[sidx]);
                     rem_stacks[sidx] -= add;
-                    street_put[sidx] += add;
+                    if !is_second_seat_dead_sb {
+                        street_put[sidx] += add;
+                    }
                     total_put[sidx] += add;
                     let ai = has_allin_tag(rest) || rem_stacks[sidx] == 0;
                     if ai {
@@ -515,7 +523,11 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                     events.push(RawEvent {
                         actor_seat: seat_no,
                         street: Street::Preflop,
-                        action: ActionKind::PostSb,
+                        action: if is_second_seat_dead_sb {
+                            ActionKind::PostDead
+                        } else {
+                            ActionKind::PostSb
+                        },
                         amount: amt,
                         is_raise_to: false,
                         is_allin_marked: ai,
@@ -655,10 +667,19 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 }
                 continue;
             }
-            if let Some(rest) = act_trim.strip_prefix("posts straddle ") {
+            if let Some((rest, is_explicit_posts)) = act_trim
+                .strip_prefix("posts straddle ")
+                .map(|r| (r, true))
+                .or_else(|| act_trim.strip_prefix("straddle ").map(|r| (r, false)))
+            {
                 if let Some(amt) = parse_leading_units(rest) {
                     seat_active[sidx] = true;
-                    let add = amt.min(rem_stacks[sidx]);
+                    let desired_add = if !is_explicit_posts && street_put[sidx] > 0 {
+                        (amt - street_put[sidx]).max(0)
+                    } else {
+                        amt
+                    };
+                    let add = desired_add.min(rem_stacks[sidx]);
                     rem_stacks[sidx] -= add;
                     street_put[sidx] += add;
                     total_put[sidx] += add;
@@ -667,7 +688,12 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                     if ai {
                         had_allin = true;
                     }
-                    let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostStraddle, amt);
+                    let mut ev = RawEvent::simple(
+                        seat_no,
+                        Street::Preflop,
+                        ActionKind::PostStraddle,
+                        desired_add,
+                    );
                     ev.is_allin_marked = ai;
                     events.push(ev);
                 }

@@ -3776,6 +3776,95 @@ async fn r12_p2_02_upsert_alias_failed_dto_never_persists_global_config() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v5109_legacy_csr_sorted_pid_corruption_aliases_fail_closed() {
+    let tok = "tok_v5109_legacy_csr";
+    let (state, dir, _guard) = new_state("v5109_legacy_csr", tok);
+    let db_p = dir.join("legacy_csr_rb.pddb");
+    let h1 = sample_ps_cash(999_911, "LegCsrT1", "LegHero", "LegVil", "2.50");
+    ingest_raws(&db_p, &state, "legacy_csr.txt", &[&h1]);
+
+    let (hero_pid, vil_pid) = {
+        let (_, arc) = state.active_db().unwrap();
+        let db = arc.read().unwrap();
+        (
+            db.resolve_player_id(Room::PokerStars, "LegHero").unwrap().unwrap(),
+            db.resolve_player_id(Room::PokerStars, "LegVil").unwrap().unwrap(),
+        )
+    };
+    assert!(hero_pid < vil_pid);
+
+    // Switch away to release file handles, strip modern binding hashes to simulate a legacy
+    // segment, then shift CSR `player_id`s while preserving strict ascending order + total count.
+    let sib_p = dir.join("sib_leg.pddb");
+    ingest_raws(
+        &sib_p,
+        &state,
+        "sib_leg.txt",
+        &[&sample_ps_cash(999_912, "SibLeg", "SibL1", "SibL2", "2.50")],
+    );
+
+    let mut seg_dirs: Vec<_> = fs::read_dir(db_p.join("segments"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("hands.bin").is_file())
+        .collect();
+    seg_dirs.sort();
+    let _ = fs::remove_file(seg_dirs[0].join("segment_binding.bin"));
+    let _ = fs::remove_file(seg_dirs[0].join("csr_integrity.bin"));
+    let man_path = db_p.join("manifest.json");
+    let man_txt = fs::read_to_string(&man_path).unwrap();
+    let mut man_val: serde_json::Value = serde_json::from_str(&man_txt).unwrap();
+    if let Some(obj) = man_val.as_object_mut() {
+        obj.remove("segment_bindings");
+    }
+    fs::write(&man_path, serde_json::to_vec_pretty(&man_val).unwrap()).unwrap();
+
+    let idx_path = seg_dirs[0].join("player_csr.idx");
+    let mut bytes = fs::read(&idx_path).unwrap();
+    let hero_le = hero_pid.to_le_bytes();
+    let vil_le = vil_pid.to_le_bytes();
+    let third_le = (vil_pid + 1).to_le_bytes();
+    for chunk in bytes.chunks_exact_mut(24) {
+        if chunk[..8] == hero_le {
+            chunk[..8].copy_from_slice(&vil_le);
+        } else if chunk[..8] == vil_le {
+            chunk[..8].copy_from_slice(&third_le);
+        }
+    }
+    fs::write(&idx_path, bytes).unwrap();
+    let _ = state.open_or_create_db(&db_p, false, true).unwrap();
+
+    let base = spawn_server(state.clone()).await;
+    let client = Client::new();
+    let resp = client
+        .post(format!("{base}/api/aliases"))
+        .header("X-H2N5-Token", tok)
+        .json(&json!({
+            "name": "MustNotPersistLegacyTamper",
+            "members": [{ "player_id": vil_pid, "min_timestamp_utc": 1 }],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        resp.status().is_server_error(),
+        "v5109 legacy segment with sorted-PID CSR mismatch must fail closed with 5xx, got {}",
+        resp.status()
+    );
+    assert!(
+        state
+            .global_config
+            .lock()
+            .unwrap()
+            .list_aliases()
+            .unwrap()
+            .is_empty(),
+        "failed legacy CSR POST /api/aliases must NOT persist alias"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r14_server_alias_migration_and_update_folder_rollback() {
     use pd_server::state::SETTING_LEGACY_ALIASES_MIGRATED_DBS;
 

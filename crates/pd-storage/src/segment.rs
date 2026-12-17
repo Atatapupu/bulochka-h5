@@ -3950,6 +3950,11 @@ impl SegmentReader {
 
     pub fn ensure_csr_valid(&self) -> Result<()> {
         let _ = self.ensure_csr_integrity()?;
+        self.ensure_csr_index_valid()
+    }
+
+    /// Validates `player_csr.idx` structure and `segment_binding.csr_semantic_hash` without hashing `player_hands.zst`.
+    pub fn ensure_csr_index_valid(&self) -> Result<()> {
         let res = self.csr_validated.get_or_init(|| {
             let bytes = self.player_csr_mmap.as_bytes();
             if bytes.len() % std::mem::size_of::<PlayerCsrEntry>() != 0 {
@@ -4776,10 +4781,10 @@ impl SegmentReader {
                     ));
                     return;
                 }
-                if !seen_hands_for_pid.insert(rec.hand_local_idx) {
+                if !seen_hands_for_pid.insert(FastHandDupTracker::key(rec.hand_local_idx, rec.seat_idx)) {
                     fail_msg = Some(format!(
-                        "segment {} duplicate player_id {} in hand {h_i}",
-                        self.header.segment_id, rec.player_id
+                        "segment {} duplicate seat_idx {} for player_id {} in hand {h_i}",
+                        self.header.segment_id, rec.seat_idx, rec.player_id
                     ));
                     return;
                 }
@@ -4960,11 +4965,12 @@ impl SegmentReader {
                     ),
                 });
             }
-            if !seen_hands.insert(rec.hand_local_idx) {
+            if !seen_hands.insert(FastHandDupTracker::key(rec.hand_local_idx, rec.seat_idx)) {
                 return Err(StorageError::Corrupt {
                     path: self.dir.clone(),
                     detail: format!(
-                        "segment {seg_id} duplicate player_id {player_id} in hand {h_i}"
+                        "segment {seg_id} duplicate seat_idx {} for player_id {player_id} in hand {h_i}",
+                        rec.seat_idx
                     ),
                 });
             }
@@ -5121,7 +5127,7 @@ impl SegmentReader {
             let mut per_hand: Vec<(u32, u32, u8)> = vec![(0, 0, 0); hands.len()];
             let mut csr_idx = 0usize;
             let mut csr_rem = csr.first().map_or(0usize, |e| e.count as usize);
-            let mut seen_hands_for_pid: std::collections::HashSet<u32> =
+            let mut seen_hands_for_pid: std::collections::HashSet<(u32, u8)> =
                 std::collections::HashSet::new();
             let mut total_recs = 0usize;
             let mut fail_msg: Option<String> = None;
@@ -5190,10 +5196,10 @@ impl SegmentReader {
                     ));
                     return;
                 }
-                if !seen_hands_for_pid.insert(rec.hand_local_idx) {
+                if !seen_hands_for_pid.insert((rec.hand_local_idx, rec.seat_idx)) {
                     fail_msg = Some(format!(
-                        "segment {} fallback duplicate player_id {} in hand {h_i}",
-                        self.header.segment_id, rec.player_id
+                        "segment {} fallback duplicate seat_idx {} for player_id {} in hand {h_i}",
+                        self.header.segment_id, rec.seat_idx, rec.player_id
                     ));
                     return;
                 }
@@ -6331,11 +6337,12 @@ impl SegmentReader {
                                 ),
                             });
                         }
-                        if !seen_hands.insert(rec.hand_local_idx) {
+                        if !seen_hands.insert(FastHandDupTracker::key(rec.hand_local_idx, rec.seat_idx)) {
                             return Err(StorageError::Corrupt {
                                 path: self.dir.clone(),
                                 detail: format!(
-                                    "segment {seg_id} duplicate player_id {expected_pid} in hand {h_i}"
+                                    "segment {seg_id} duplicate seat_idx {} for player_id {expected_pid} in hand {h_i}",
+                                    rec.seat_idx
                                 ),
                             });
                         }
@@ -6584,11 +6591,12 @@ impl SegmentReader {
                                     ),
                                 });
                             }
-                            if !seen_hands.insert(rec.hand_local_idx) {
+                            if !seen_hands.insert(FastHandDupTracker::key(rec.hand_local_idx, rec.seat_idx)) {
                                 return Err(StorageError::Corrupt {
                                     path: self.dir.clone(),
                                     detail: format!(
-                                        "segment {seg_id} duplicate player_id {expected_pid} in hand {h_i}"
+                                        "segment {seg_id} duplicate seat_idx {} for player_id {expected_pid} in hand {h_i}",
+                                        rec.seat_idx
                                     ),
                                 });
                             }
@@ -8529,12 +8537,17 @@ pub fn max_valid_seat_no(hand: &HandRec) -> u8 {
 }
 
 struct FastHandDupTracker {
-    prev: Option<u32>,
-    seen_ordered: Vec<u32>,
-    fallback: Option<HashSet<u32>>,
+    prev: Option<u64>,
+    seen_ordered: Vec<u64>,
+    fallback: Option<HashSet<u64>>,
 }
 
 impl FastHandDupTracker {
+    #[inline]
+    fn key(hand_local_idx: u32, seat_idx: u8) -> u64 {
+        ((hand_local_idx as u64) << 8) | (seat_idx as u64)
+    }
+
     #[inline]
     fn new() -> Self {
         Self {
@@ -8552,25 +8565,25 @@ impl FastHandDupTracker {
     }
 
     #[inline]
-    fn insert(&mut self, h_i: u32) -> bool {
+    fn insert(&mut self, key: u64) -> bool {
         if let Some(ref mut set) = self.fallback {
-            return set.insert(h_i);
+            return set.insert(key);
         }
         match self.prev {
             None => {
-                self.prev = Some(h_i);
-                self.seen_ordered.push(h_i);
+                self.prev = Some(key);
+                self.seen_ordered.push(key);
                 true
             }
-            Some(p) if h_i > p => {
-                self.prev = Some(h_i);
-                self.seen_ordered.push(h_i);
+            Some(p) if key > p => {
+                self.prev = Some(key);
+                self.seen_ordered.push(key);
                 true
             }
-            Some(p) if h_i == p => false,
+            Some(p) if key == p => false,
             Some(_) => {
-                let mut set: HashSet<u32> = self.seen_ordered.iter().copied().collect();
-                let ok = set.insert(h_i);
+                let mut set: HashSet<u64> = self.seen_ordered.iter().copied().collect();
+                let ok = set.insert(key);
                 self.fallback = Some(set);
                 ok
             }
@@ -8602,15 +8615,6 @@ fn validate_segment_player_rec(
         return Err(StorageError::Corrupt {
             path: seg_dir.to_path_buf(),
             detail: format!("segment {seg_id} player_id=0 in hand {local_idx}"),
-        });
-    }
-    if seen_player_ids[..*seen_player_count].contains(&rec.player_id) {
-        return Err(StorageError::Corrupt {
-            path: seg_dir.to_path_buf(),
-            detail: format!(
-                "segment {seg_id} duplicate player_id {} in hand {local_idx}",
-                rec.player_id
-            ),
         });
     }
     if *seen_player_count >= 32 {

@@ -340,12 +340,23 @@ fn split_dead_and_live_bets(hand: &CanonicalHand) -> PotPostSplit {
 fn parse_declared_pots_checked_for_hand(
     hand: &CanonicalHand,
 ) -> std::result::Result<Option<(Option<Units>, Vec<Units>)>, EvMethod> {
+    let hand_room = pd_model::Room::from_u8(hand.hand_rec.room_id);
+    if hand_room == pd_model::Room::ClubGG {
+        return Ok(
+            pd_model::pot_layers::parse_clubgg_declared_pots_from_raw_text(&hand.raw_text)
+                .filter(|s| s.main_pot.is_some() || !s.side_pots.is_empty())
+                .map(|s| (s.main_pot, s.side_pots)),
+        );
+    }
+    if hand_room == pd_model::Room::Winamax && hand.accounting.total_returned > 0 {
+        return Ok(None);
+    }
     let Some(sp) = pd_model::pot_layers::parse_declared_pots_from_raw_text(&hand.raw_text) else {
         return Ok(None);
     };
     if sp.first_error().is_some()
         && !pd_model::pot_layers::is_recovered_coinpoker_negative_rake(
-            pd_model::Room::from_u8(hand.hand_rec.room_id),
+            hand_room,
             hand.accounting.splash_dropped_units,
             hand.accounting.rake_units,
             &sp,
@@ -618,16 +629,22 @@ fn select_side_pot_layers(
                         .map(|cp| cp.total_collected.max(0))
                         .collect();
                     let gross_sum_i: i128 = eff_g.iter().sum();
-                    let expl =
+                    let hand_room = pd_model::Room::from_u8(hand.hand_rec.room_id);
+                    let mut expl = if hand_room == pd_model::Room::Winamax
+                        && hand.accounting.total_returned > 0
+                    {
+                        Vec::new()
+                    } else {
                         pd_model::pot_layers::extract_explicit_seat_layers_from_raw_text_normalized(
                             &seats_raw,
                             &hand.raw_text,
-                            pd_model::Room::from_u8(hand.hand_rec.room_id),
+                            hand_room,
                             acct_fees_i.clamp(0, i64::MAX as i128) as Units,
                             gross_sum_i,
                             tol,
                             &collected,
-                        );
+                        )
+                    };
                     let exact_layers: Vec<pd_model::pot_layers::ExactPotLayer> = selected
                         .iter()
                         .map(|l| {
@@ -643,6 +660,30 @@ fn select_side_pot_layers(
                             }
                         })
                         .collect();
+                    if hand_room == pd_model::Room::Winamax && !expl.is_empty() {
+                        let mut sum_by_seat = vec![0i128; collected.len()];
+                        for &(sidx, _, amt) in &expl {
+                            if let Some(slot) = sum_by_seat.get_mut(sidx) {
+                                *slot += amt.max(0) as i128;
+                            }
+                        }
+                        let seat_overflow = sum_by_seat
+                            .iter()
+                            .enumerate()
+                            .any(|(s, &es)| es > collected[s].max(0) as i128);
+                        let collapsed_tag = expl.iter().any(|&(s, r, amt)| {
+                            if r >= exact_layers.len() {
+                                return true;
+                            }
+                            let layer_eff_gross = exact_layers[r].gross_units.max(0) as i128
+                                + if r == 0 { splash_drop as i128 } else { 0 };
+                            (amt as i128) > layer_eff_gross
+                                || (s < 32 && (exact_layers[r].eligible_mask & (1u32 << s)) == 0)
+                        });
+                        if seat_overflow || collapsed_tag {
+                            expl.clear();
+                        }
+                    }
                     let mut boards = pd_model::BoardSet::EMPTY;
                     for bidx in 0..3 {
                         let bl = (hand.hand_rec.board_lens[bidx] as usize).min(5);

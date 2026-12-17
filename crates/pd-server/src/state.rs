@@ -650,6 +650,8 @@ pub struct AppState {
     pub bulochka_http: reqwest::Client,
     /// Cached latest account summary from `bulochka.gg` (`hands_left`, `credits_balance`, `limits`).
     pub bulochka_account_cache: Mutex<Option<crate::handlers_bulochka::BulochkaAccountDto>>,
+    /// Timestamp of the last live `fetch_remote_account` fill so idle sessions auto-refresh after TTL.
+    pub bulochka_account_cached_at: Mutex<Option<Instant>>,
     /// Global database-independent Bulochka Vychitka cabinet store (`bulochka_cabinet.sqlite`).
     pub bulochka_cabinet: Mutex<BulochkaCabinetStore>,
     /// One-time guard ensuring known `.pddb` DBs' legacy study sets & `/evaluate` cache migrated globally.
@@ -791,6 +793,7 @@ impl AppState {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             bulochka_account_cache: Mutex::new(None),
+            bulochka_account_cached_at: Mutex::new(None),
             bulochka_cabinet: Mutex::new(cabinet_store),
             legacy_study_dbs_migrated: AtomicBool::new(false),
             legacy_study_migrate_mu: Mutex::new(()),

@@ -811,15 +811,19 @@ fn build_ipoker_hand(
     if game.has_bb && game.bb <= 0 {
         return Err(QuarantineReason::InvalidBigBlind);
     }
-    if !game.has_bb && game.bb <= 0 {
+    if !game.has_bb && (game.bb <= 0 || (game.sb > 0 && game.bb < game.sb)) {
         // Sometimes cash/Twister XML omits <bigblind> and only has blinds inside actions:
         // recover from type=2 (BB), type=1 (SB -> BB = 2*SB), or type=15 (ante -> HU short-stack fallback).
+        // If type=2 was posted short all-in (< SB, or [SB, 2*SB) all-in), prefer 2*SB from SB.
         // Never overwrite explicit <smallblind> when game.has_sb is true (R14-P1-05).
         let mut max_ante: i64 = 0;
+        let mut type2_bb: i64 = 0;
+        let mut type2_player: Option<&str> = None;
         for r in &game.rounds {
             for a in &r.actions {
-                if a.action_type == 2 && a.sum > game.bb {
-                    game.bb = a.sum;
+                if a.action_type == 2 && a.sum > type2_bb {
+                    type2_bb = a.sum;
+                    type2_player = Some(a.player.as_str());
                 }
                 if !game.has_sb && a.action_type == 1 && a.sum > game.sb {
                     game.sb = a.sum;
@@ -829,8 +833,24 @@ fn build_ipoker_hand(
                 }
             }
         }
-        if game.bb <= 0 && game.sb > 0 {
+        let type2_bb_allin = type2_player.is_some_and(|pl| {
+            let poster_ante: i64 = game
+                .rounds
+                .iter()
+                .flat_map(|r| r.actions.iter())
+                .filter(|a| a.action_type == 15 && a.player == pl)
+                .map(|a| a.sum.max(0))
+                .sum();
+            game.players
+                .iter()
+                .any(|p| p.name == pl && p.chips > 0 && type2_bb.saturating_add(poster_ante) >= p.chips)
+        });
+        let type2_is_short_allin =
+            type2_bb > 0 && game.sb > 0 && type2_bb < game.sb.saturating_mul(2) && type2_bb_allin;
+        if game.sb > 0 && (type2_bb <= 0 || type2_bb < game.sb || type2_is_short_allin) {
             game.bb = game.sb.saturating_mul(2);
+        } else if type2_bb > 0 {
+            game.bb = type2_bb;
         }
         if game.bb <= 0 && max_ante > 0 {
             if !game.has_sb {
@@ -1227,8 +1247,17 @@ fn build_ipoker_hand(
                     events.push(RawEvent::simple(sno, current_street, ActionKind::Check, 0));
                 }
                 3 => {
-                    // Call (R14-P1-07: reject zero-cost call, call with nothing owed, under-call, and over-call)
-                    let to_call = (max_bet - street_put[idx]).max(0);
+                    // Call (R14-P1-07: reject zero-cost call, call with nothing owed, under-call, and over-call).
+                    // Note: when BB is posted short all-in (< game.bb) preflop, real iPoker XML writes
+                    // callers' full big-blind call `sum = game.bb` rather than the capped short BB sum.
+                    let has_short_bb = current_street == Street::Preflop
+                        && bb_posts.iter().any(|&(amt, ai)| ai && amt < game.bb);
+                    let eff_max_bet = if has_short_bb {
+                        max_bet.max(game.bb)
+                    } else {
+                        max_bet
+                    };
+                    let to_call = (eff_max_bet - street_put[idx]).max(0);
                     if to_call <= 0 {
                         return Err(QuarantineReason::ParseError(format!(
                             "iPoker XML call action invalid for player `{}` with zero to call",
@@ -1248,7 +1277,8 @@ fn build_ipoker_hand(
                         )));
                     }
                     let expected_call = to_call.min(stacks[idx]);
-                    if a.sum != expected_call {
+                    let raw_max_call = ((max_bet - street_put[idx]).max(0)).min(stacks[idx]);
+                    if a.sum != expected_call && !(has_short_bb && raw_max_call > 0 && a.sum == raw_max_call) {
                         return Err(QuarantineReason::ParseError(format!(
                             "iPoker XML call sum ({}) does not match expected call ({expected_call}) for player `{}`",
                             a.sum, seats[idx].player_name
@@ -1259,6 +1289,9 @@ fn build_ipoker_hand(
                     stacks[idx] -= add;
                     put[idx] += add;
                     street_put[idx] += add;
+                    if street_put[idx] > max_bet {
+                        max_bet = street_put[idx];
+                    }
                     events.push(RawEvent {
                         actor_seat: sno,
                         street: current_street,
@@ -1533,11 +1566,19 @@ fn build_ipoker_hand(
             }
         }
     }
-    // Reconcile declared player `bet` attributes against action-derived contributions (R13-P1-07)
+    // Reconcile declared player `bet` attributes against action-derived contributions (R13-P1-07).
+    // Real iPoker client XML often excludes posted antes from `<player bet="..."/>` both on uncalled
+    // preflop steals and on all-ins, so accept both gross-with-ante and live-excluding-ante forms.
     for (i, p) in game.players.iter().enumerate() {
         if let Some(declared_bet) = p.bet {
             let net_put = put[i].saturating_sub(uncalled_by_seat[i]);
-            if declared_bet != put[i] && declared_bet != net_put {
+            let put_no_ante = put[i].saturating_sub(ante_by_seat[i]);
+            let net_no_ante = net_put.saturating_sub(ante_by_seat[i]);
+            if declared_bet != put[i]
+                && declared_bet != net_put
+                && declared_bet != put_no_ante
+                && declared_bet != net_no_ante
+            {
                 return Err(QuarantineReason::ParseError(format!(
                     "iPoker XML player `{}` bet ({declared_bet}) does not match action contributions (put={}, net={net_put})",
                     p.name, put[i]
@@ -2294,6 +2335,7 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         nlh_ctx.as_ref(),
         false,
         true,
+        false,
     )?;
 
     let seats: Vec<RawSeat> = seats

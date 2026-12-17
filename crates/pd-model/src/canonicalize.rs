@@ -725,6 +725,14 @@ pub fn canonicalize_and_verify(
                 if invested_street[idx] > current_bet {
                     current_bet = invested_street[idx];
                 }
+                if current_street == Street::Preflop
+                    && ev.action == ActionKind::PostBb
+                    && stacks[idx] == 0
+                    && invested_street[idx] < raw.bb_units
+                    && raw.bb_units > current_bet
+                {
+                    current_bet = raw.bb_units;
+                }
                 if ev.action == ActionKind::PostStraddle {
                     pf_bits[idx] |= pf_flags::POSTED_STRADDLE;
                 }
@@ -1318,24 +1326,32 @@ pub fn canonicalize_and_verify(
         });
     }
 
-    let summary_opt = if is_single_board_non_cashout
-        && !exact_layers.is_empty()
-        && !raw.raw_text.is_empty()
-    {
-        let parsed_sp = crate::pot_layers::parse_declared_pots_from_raw_text(&raw.raw_text);
-        if let Some(ref sp) = parsed_sp {
-            if let Some(err_msg) = sp.first_error() {
-                if !crate::pot_layers::is_recovered_coinpoker_negative_rake(
-                    raw.room,
-                    raw.splash_dropped_units,
-                    raw.rake_units,
-                    sp,
-                ) {
-                    return Err(QuarantineReason::ParseError(err_msg));
+    let summary_opt = if is_single_board_non_cashout && !exact_layers.is_empty() && !raw.raw_text.is_empty() {
+        if raw.room == crate::Room::ClubGG {
+            crate::pot_layers::parse_clubgg_declared_pots_from_raw_text(&raw.raw_text).filter(|sp| {
+                let sum_decl: i128 = (sp.main_pot.unwrap_or(0) as i128)
+                    + sp.side_pots.iter().map(|&x| x as i128).sum::<i128>();
+                let expected_net: i128 =
+                    exact_layers.iter().map(|l| l.gross_units as i128).sum::<i128>() - fees_total_i;
+                1 + sp.side_pots.len() == exact_layers.len()
+                    && (sum_decl - expected_net).abs() <= effective_chip_tol as i128
+            })
+        } else {
+            let parsed_sp = crate::pot_layers::parse_declared_pots_from_raw_text(&raw.raw_text);
+            if let Some(ref sp) = parsed_sp {
+                if let Some(err_msg) = sp.first_error() {
+                    if !crate::pot_layers::is_recovered_coinpoker_negative_rake(
+                        raw.room,
+                        raw.splash_dropped_units,
+                        raw.rake_units,
+                        sp,
+                    ) {
+                        return Err(QuarantineReason::ParseError(err_msg));
+                    }
                 }
             }
+            parsed_sp
         }
-        parsed_sp
     } else {
         None
     };
@@ -1376,34 +1392,75 @@ pub fn canonicalize_and_verify(
         }
     }
 
-    let declared_bd_opt = summary_opt.as_ref().and_then(|sp| {
-        if sp.main_pot.is_some() || !sp.side_pots.is_empty() {
-            Some(crate::pot_layers::DeclaredPotBreakdown {
-                main_pot: sp.main_pot,
-                side_pots: &sp.side_pots,
-            })
-        } else {
-            None
-        }
-    });
-
     let mut explicit_seat_layer = if is_single_board_non_cashout && !exact_layers.is_empty() {
         crate::pot_layers::try_extract_all_single_board_collects_from_raw_text(
             &raw.seats,
             &raw.raw_text,
         )
         .map_err(QuarantineReason::ParseError)?;
-        crate::pot_layers::extract_explicit_seat_layers_from_raw_text_normalized(
-            &raw.seats,
-            &raw.raw_text,
-            raw.room,
-            fees_total,
-            (total_put_in as i128) - (total_returned as i128),
-            chip_tolerance,
-            &collected_total,
-        )
+        if raw.room == crate::Room::Winamax && total_returned > 0 {
+            // Winamax omits "Uncalled bet returned" and writes uncalled returns (or split main +
+            // uncalled combined) as `collected X from side pot K`, so raw-text layer tags disagree
+            // with `exact_layers` after synthetic `UncalledReturn` deduction.
+            Vec::new()
+        } else {
+            crate::pot_layers::extract_explicit_seat_layers_from_raw_text_normalized(
+                &raw.seats,
+                &raw.raw_text,
+                raw.room,
+                fees_total,
+                (total_put_in as i128) - (total_returned as i128),
+                chip_tolerance,
+                &collected_total,
+            )
+        }
     } else {
         Vec::new()
+    };
+    let winamax_collapsed_layer_tags = raw.room == crate::Room::Winamax
+        && !explicit_seat_layer.is_empty()
+        && ({
+            let mut sum_by_seat = vec![0i128; collected_total.len()];
+            for &(sidx, _, amt) in &explicit_seat_layer {
+                if let Some(slot) = sum_by_seat.get_mut(sidx) {
+                    *slot += amt.max(0) as i128;
+                }
+            }
+            sum_by_seat
+                .iter()
+                .enumerate()
+                .any(|(s, &es)| es > collected_total[s].max(0) as i128)
+        } || explicit_seat_layer.iter().any(|&(s, r, amt)| {
+            if r >= exact_layers.len() {
+                return true;
+            }
+            let layer_eff_gross = exact_layers[r].gross_units.max(0) as i128
+                + if r == 0 {
+                    raw.splash_dropped_units.max(0) as i128
+                } else {
+                    0
+                };
+            (amt as i128) > layer_eff_gross
+                || (s < 32 && (exact_layers[r].eligible_mask & (1u32 << s)) == 0)
+        }));
+    if winamax_collapsed_layer_tags {
+        explicit_seat_layer.clear();
+    }
+    let winamax_synthetic_uncalled =
+        raw.room == crate::Room::Winamax && (total_returned > 0 || winamax_collapsed_layer_tags);
+    let declared_bd_opt = if winamax_synthetic_uncalled {
+        None
+    } else {
+        summary_opt.as_ref().and_then(|sp| {
+            if sp.main_pot.is_some() || !sp.side_pots.is_empty() {
+                Some(crate::pot_layers::DeclaredPotBreakdown {
+                    main_pot: sp.main_pot,
+                    side_pots: &sp.side_pots,
+                })
+            } else {
+                None
+            }
+        })
     };
     if raw.room == crate::Room::GGPoker
         && raw.format.is_tournament()
@@ -1434,24 +1491,43 @@ pub fn canonicalize_and_verify(
                 &raw.boards,
                 false,
             );
-            let (_, partial_resolved) =
-                crate::pot_layers::check_joint_payout_feasibility_and_resolve_net(
-                    &exact_layers,
-                    &collected_total,
-                    &explicit_seat_layer,
-                    fees_total,
-                    raw.splash_dropped_units,
-                    chip_tolerance,
-                    raw.currency == crate::Currency::Chips,
-                    declared_bd_opt,
-                    nlh_ctx.as_ref().map(|c| c.ranks.as_slice()),
-                    nlh_ctx.as_ref(),
-                )
-                .map_err(|excess| QuarantineReason::ChipImbalance {
-                    imbalance_units: excess,
-                    bb_units: raw.bb_units,
-                })?;
-            resolved_partial_net = partial_resolved;
+            match crate::pot_layers::check_joint_payout_feasibility_and_resolve_net(
+                &exact_layers,
+                &collected_total,
+                &explicit_seat_layer,
+                fees_total,
+                raw.splash_dropped_units,
+                chip_tolerance,
+                raw.currency == crate::Currency::Chips,
+                declared_bd_opt,
+                nlh_ctx.as_ref().map(|c| c.ranks.as_slice()),
+                nlh_ctx.as_ref(),
+            ) {
+                Ok((_, partial_resolved)) => {
+                    resolved_partial_net = partial_resolved;
+                }
+                Err(excess) => {
+                    if !(raw.room == crate::Room::Wpn
+                        && excess == 1
+                        && fees_total == 0
+                        && raw.splash_dropped_units == 0
+                        && exact_layers.len() == 1
+                        && winners_count >= 3
+                        && crate::pot_layers::is_wpn_single_pot_full_rem_split(
+                            &exact_layers[0],
+                            &collected_total,
+                            &explicit_seat_layer,
+                            winners_count,
+                            nlh_ctx.as_ref().map(|c| c.ranks.as_slice()),
+                        ))
+                    {
+                        return Err(QuarantineReason::ChipImbalance {
+                            imbalance_units: excess,
+                            bb_units: raw.bb_units,
+                        });
+                    }
+                }
+            }
         } else {
             let layer_tol = if allow_rounding { effective_chip_tol } else { 0 };
             if let Err(excess) = crate::pot_layers::check_payout_allocation_feasible(

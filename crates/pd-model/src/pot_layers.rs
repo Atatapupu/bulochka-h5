@@ -288,10 +288,15 @@ fn scan_side_pots_in_fragment(
             break;
         };
 
-        // Case 1: `Side pot-N ...` or `Side pot(N) ...`
-        if after.starts_with('-') || after.starts_with('(') {
-            let delim_open = after.as_bytes()[0];
-            let rest_delim = &after[1..];
+        // Case 1: `Side pot-N ...`, `Side pot(N) ...`, or `Side pot (N) ...` (e.g. WPN `Side pot (1) 23600`).
+        // Keep hyphen index tight (no space before `-`) so malformed `Side pot -100` still hits Case 2.
+        let after_ws = after.trim_start();
+        let has_paren_idx = after_ws.starts_with('(');
+        let has_hyphen_idx = after.starts_with('-');
+        if has_paren_idx || has_hyphen_idx {
+            let src = if has_paren_idx { after_ws } else { after };
+            let delim_open = src.as_bytes()[0];
+            let rest_delim = &src[1..];
             let digit_len = rest_delim
                 .bytes()
                 .take_while(|b| b.is_ascii_digit())
@@ -785,6 +790,96 @@ pub fn parse_summary_pot_line_strict(line: &str) -> SummaryPotLine {
     out.has_explicit_rake = saw_rake;
 
     out
+}
+
+fn extract_clubgg_kv_units(line: &str, key: &str) -> Option<Units> {
+    let pos = line.find(key)?;
+    let after = line[pos + key.len()..].trim_start();
+    let tok = after
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '|' || c == ')')
+        .next()?;
+    parse_units(tok)
+}
+
+/// Parses ClubGG `Pot Idx N - Pot:<gross> Rake:<r> [Bad Beat Jackpot fee:<b>]` summary lines
+/// into net declared pot layers (`gross - rake - bbj`) for single-board multi-pot All-in EV.
+pub fn parse_clubgg_declared_pots_from_raw_text(raw_text: &str) -> Option<SummaryPotLine> {
+    if raw_text.is_empty() {
+        return None;
+    }
+    let mut in_summary = false;
+    let mut pots: BTreeMap<u8, (Units, Units, Units)> = BTreeMap::new();
+    for raw_line in raw_text.lines() {
+        let l = raw_line.trim();
+        if l.starts_with("*** SUMMARY ***") {
+            in_summary = true;
+            continue;
+        }
+        if !in_summary || l.is_empty() {
+            continue;
+        }
+        if l.contains("#1 Board")
+            || l.contains("#2 Board")
+            || l.contains("RIT-1")
+            || l.contains("RIT-2")
+            || l.contains("RIT-3")
+        {
+            return None;
+        }
+        if let Some(after_idx) = l.strip_prefix("Pot Idx ") {
+            let pidx = after_idx
+                .split_whitespace()
+                .next()
+                .and_then(|t| t.parse::<u8>().ok())?;
+            let gross = extract_clubgg_kv_units(l, "Pot:")
+                .or_else(|| extract_clubgg_kv_units(l, "Pot "))?;
+            let rake = extract_clubgg_kv_units(l, "Rake:")
+                .or_else(|| extract_clubgg_kv_units(l, "Rake "))
+                .unwrap_or(0);
+            let bbj = extract_clubgg_kv_units(l, "Bad Beat Jackpot fee:")
+                .or_else(|| extract_clubgg_kv_units(l, "Bad Beat Jackpot fee "))
+                .unwrap_or(0);
+            if gross <= 0 || rake < 0 || bbj < 0 {
+                return None;
+            }
+            if pots.insert(pidx, (gross, rake, bbj)).is_some() {
+                return None;
+            }
+        }
+    }
+    if pots.len() < 2 {
+        return None;
+    }
+    let mut nets = Vec::with_capacity(pots.len());
+    let mut sum_gross: i128 = 0;
+    let mut sum_rake: i128 = 0;
+    let mut sum_bbj: i128 = 0;
+    for (expected_idx, (&k, &(gross, rake, bbj))) in pots.iter().enumerate() {
+        if k as usize != expected_idx {
+            return None;
+        }
+        let net = (gross as i128) - (rake as i128) - (bbj as i128);
+        if net < 0 {
+            return None;
+        }
+        sum_gross += gross as i128;
+        sum_rake += rake as i128;
+        sum_bbj += bbj as i128;
+        nets.push(net as Units);
+    }
+    Some(SummaryPotLine {
+        total_pot: Some(Ok(sum_gross.clamp(0, i64::MAX as i128) as Units)),
+        main_pot: Some(nets[0]),
+        main_pot_error: None,
+        side_pots: nets[1..].to_vec(),
+        side_pots_error: None,
+        fee_error: None,
+        negative_rake_error: None,
+        has_explicit_rake: sum_rake > 0,
+        rake: sum_rake.clamp(0, i64::MAX as i128) as Units,
+        splash_fee: 0,
+        jackpot: sum_bbj.clamp(0, i64::MAX as i128) as Units,
+    })
 }
 
 /// Finds all monetary lines under `*** SUMMARY ***` in raw text and parses them together strictly.
@@ -1380,7 +1475,11 @@ pub fn has_capped_individual_short_ante(
                     .filter(|&&j| j < n && ante_in[j] + live_in[j] > ante_in[i])
                     .count()
                     >= 2
-                    || alive.iter().any(|&j| j < n && live_in[j] > 0))
+                    || alive.iter().any(|&j| j < n && live_in[j] > 0)
+                    || ((0..n).filter(|&j| ante_in[j] > ante_in[i]).count() >= 2
+                        && alive
+                            .iter()
+                            .any(|&j| j < n && ante_in[j] + live_in[j] > ante_in[i])))
         })
 }
 
@@ -7804,6 +7903,118 @@ pub fn check_joint_payout_feasibility_and_resolve_net(
     }
 
     Err(1)
+}
+
+/// Narrow allowance for WPN MTT 3+way single-pot splits where WPN awards all `(pot % k)` odd
+/// chips to a single tied winner (`pot = 137600 -> 45866 / 45866 / 45868`), preserving exact
+/// conservation, eligibility, explicit layer bounds, and NLH showdown rank equality.
+pub fn is_wpn_single_pot_full_rem_split(
+    layer: &ExactPotLayer,
+    collected_total: &[Units],
+    explicit_seat_layer: &[(usize, usize, Units)],
+    winners_count: usize,
+    nlh_ranks: Option<&[Option<u32>]>,
+) -> bool {
+    let gross = layer.gross_units;
+    if gross <= 0 || winners_count < 3 {
+        return false;
+    }
+    let mut sum: i128 = 0;
+    let mut win_mask: u32 = 0;
+    let mut actual_winners: usize = 0;
+    for (s, &c) in collected_total.iter().enumerate() {
+        if c < 0 {
+            return false;
+        }
+        if c > 0 {
+            if s >= 32 || (layer.eligible_mask & (1u32 << s)) == 0 {
+                return false;
+            }
+            win_mask |= 1u32 << s;
+            actual_winners += 1;
+            sum += c as i128;
+        }
+    }
+    if actual_winners != winners_count || sum != gross as i128 {
+        return false;
+    }
+    if !explicit_seat_layer.is_empty() {
+        let mut exp_sum = vec![0i128; collected_total.len()];
+        for &(s, r, amt) in explicit_seat_layer {
+            if r != 0 || amt < 0 {
+                return false;
+            }
+            let Some(slot) = exp_sum.get_mut(s) else {
+                return false;
+            };
+            *slot += amt as i128;
+        }
+        for (s, &es) in exp_sum.iter().enumerate() {
+            if es > 0 && es != collected_total[s] as i128 {
+                return false;
+            }
+        }
+    }
+    if let Some(ranks) = nlh_ranks {
+        let mut w_rk: Option<u32> = None;
+        for (s, &c) in collected_total.iter().enumerate() {
+            if c > 0 {
+                if let Some(rk) = ranks.get(s).copied().flatten() {
+                    if let Some(prev) = w_rk {
+                        if rk != prev {
+                            return false;
+                        }
+                    } else {
+                        w_rk = Some(rk);
+                    }
+                }
+            }
+        }
+        if let Some(best_rk) = w_rk {
+            let mut losers = layer.eligible_mask & !win_mask;
+            while losers != 0 {
+                let s = losers.trailing_zeros() as usize;
+                losers &= losers - 1;
+                if let Some(lrk) = ranks.get(s).copied().flatten() {
+                    if lrk >= best_rk {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    let q: i128 = if gross % 10_000 == 0
+        && collected_total.iter().all(|&c| c == 0 || c % 10_000 == 0)
+    {
+        10_000
+    } else if gross % 100 == 0 && collected_total.iter().all(|&c| c == 0 || c % 100 == 0) {
+        100
+    } else {
+        1
+    };
+    let k = winners_count as i128;
+    let total_q = (gross as i128) / q;
+    let base = (total_q / k) * q;
+    let rem = (total_q % k) * q;
+    if rem <= 0 {
+        return false;
+    }
+    let mut base_cnt = 0usize;
+    let mut rem_cnt = 0usize;
+    for &c in collected_total {
+        if c <= 0 {
+            continue;
+        }
+        let ci = c as i128;
+        if ci == base {
+            base_cnt += 1;
+        } else if ci == base + rem {
+            rem_cnt += 1;
+        } else {
+            return false;
+        }
+    }
+    base_cnt == winners_count - 1 && rem_cnt == 1
 }
 
 #[cfg(test)]

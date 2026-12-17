@@ -2302,6 +2302,8 @@ export interface BulochkaAskModelDto {
   label: string;
   label_ru: string | null;
   label_en: string | null;
+  model?: string | null;
+  model_label?: string | null;
   credits: number;
   efforts: string[];
 }

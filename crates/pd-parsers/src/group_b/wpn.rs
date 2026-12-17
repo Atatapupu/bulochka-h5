@@ -118,7 +118,7 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let currency = detect_currency(header, is_tournament);
 
     // Blinds: MTT has `Level 12 (3500.00/7000.00)- 2022/...`, Cash has `- $2.00/$4.00 - 2025/...`
-    let (sb_units, bb_units, mut ante_units) = if let Some(b) = parse_blinds_paren(header) {
+    let (mut sb_units, mut bb_units, mut ante_units) = if let Some(b) = parse_blinds_paren(header) {
         b
     } else {
         parse_wpn_cash_blinds(header).ok_or(QuarantineReason::InvalidBigBlind)?
@@ -282,6 +282,11 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         .iter()
         .find(|s| s.player_name.starts_with("__EMPTY_SEAT_"))
         .map(|s| s.seat_no);
+    let mut parse_street_put: Vec<Units> = vec![0; seats.len()];
+    let mut parse_folded: Vec<bool> = vec![false; seats.len()];
+    let mut merged_side_sweeps: Vec<(usize, Units)> = Vec::new();
+    let mut merged_side_collects: Vec<(u8, Units)> = Vec::new();
+    let mut cur_orig_seen_parse: usize = 0;
 
     for &raw_line in &lines[body_start..] {
         let line = raw_line.trim();
@@ -409,11 +414,13 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 let cards = parse_cards_in_brackets(line);
                 street_prog.apply_street_board(0, Street::Flop, &cards, &mut boards)?;
                 current_street = Street::Flop;
+                parse_street_put.fill(0);
             } else if line.starts_with("*** FIRST TURN ***") || line.starts_with("*** TURN 1 ***") {
                 is_rit = true;
                 let cards = parse_cards_in_brackets(line);
                 street_prog.apply_street_board(0, Street::Turn, &cards, &mut boards)?;
                 current_street = Street::Turn;
+                parse_street_put.fill(0);
             } else if line.starts_with("*** SECOND TURN ***") || line.starts_with("*** TURN 2 ***") {
                 is_rit = true;
                 let cards = parse_cards_in_brackets(line);
@@ -422,11 +429,13 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 let cards = parse_cards_in_brackets(line);
                 street_prog.apply_street_board(0, Street::Turn, &cards, &mut boards)?;
                 current_street = Street::Turn;
+                parse_street_put.fill(0);
             } else if line.starts_with("*** FIRST RIVER ***") || line.starts_with("*** RIVER 1 ***") {
                 is_rit = true;
                 let cards = parse_cards_in_brackets(line);
                 street_prog.apply_street_board(0, Street::River, &cards, &mut boards)?;
                 current_street = Street::River;
+                parse_street_put.fill(0);
             } else if line.starts_with("*** SECOND RIVER ***") || line.starts_with("*** RIVER 2 ***") {
                 is_rit = true;
                 let cards = parse_cards_in_brackets(line);
@@ -435,6 +444,7 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 let cards = parse_cards_in_brackets(line);
                 street_prog.apply_street_board(0, Street::River, &cards, &mut boards)?;
                 current_street = Street::River;
+                parse_street_put.fill(0);
             }
             continue;
         }
@@ -467,6 +477,53 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                     if let Some(sno) = sno_opt {
                         if let Some(sidx) = seats.iter().position(|s| s.seat_no == sno) {
                             seat_had_activity[sidx] = true;
+                            let p_put = parse_street_put[sidx];
+                            let max_all_other = parse_street_put
+                                .iter()
+                                .enumerate()
+                                .filter(|&(j, _)| j != sidx)
+                                .map(|(_, &v)| v)
+                                .max()
+                                .unwrap_or(0);
+                            let max_alive_other = parse_street_put
+                                .iter()
+                                .enumerate()
+                                .filter(|&(j, _)| j != sidx && !parse_folded[j])
+                                .map(|(_, &v)| v)
+                                .max()
+                                .unwrap_or(0);
+                            let true_uncalled = (p_put - max_all_other).max(0);
+                            let side_sweep = amt - true_uncalled;
+                            let folded_excess: Units = parse_street_put
+                                .iter()
+                                .enumerate()
+                                .filter(|&(j, _)| j != sidx && parse_folded[j])
+                                .map(|(_, &v)| (v - max_alive_other).max(0))
+                                .sum();
+                            let p_matched_above_alive =
+                                (p_put.min(max_all_other) - max_alive_other).max(0);
+                            if p_put > 0
+                                && seats[sidx].starting_stack > 0
+                                && side_sweep > 0
+                                && folded_excess > 0
+                                && p_matched_above_alive > 0
+                                && side_sweep == folded_excess + p_matched_above_alive
+                            {
+                                // WPN sweeps uncontested folded side-pot chips into `Uncalled bet (X)`
+                                // when an opponent folds between an all-in and a covering raiser.
+                                if true_uncalled > 0 {
+                                    events.push(RawEvent::simple(
+                                        sno,
+                                        current_street,
+                                        ActionKind::UncalledReturn,
+                                        true_uncalled,
+                                    ));
+                                    cur_orig_seen_parse += 1;
+                                }
+                                merged_side_sweeps.push((cur_orig_seen_parse, side_sweep));
+                                merged_side_collects.push((sno, side_sweep));
+                                continue;
+                            }
                         }
                         events.push(RawEvent::simple(
                             sno,
@@ -474,6 +531,7 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                             ActionKind::UncalledReturn,
                             amt,
                         ));
+                        cur_orig_seen_parse += 1;
                     }
                 }
             }
@@ -518,6 +576,30 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 seat_had_activity[sidx] = true;
                 if matches!(current_street, Street::Flop | Street::Turn | Street::River) {
                     saw_flop_seats.insert(sno);
+                }
+                for ev in &ev_list {
+                    cur_orig_seen_parse += 1;
+                    match ev.action {
+                        ActionKind::Fold => parse_folded[sidx] = true,
+                        ActionKind::PostSb
+                        | ActionKind::PostBb
+                        | ActionKind::PostStraddle
+                        | ActionKind::PostAutoAllin
+                        | ActionKind::Call
+                        | ActionKind::Bet => {
+                            parse_street_put[sidx] =
+                                parse_street_put[sidx].saturating_add(ev.amount.max(0));
+                        }
+                        ActionKind::Raise | ActionKind::AllIn => {
+                            let add = if ev.is_raise_to {
+                                (ev.amount - parse_street_put[sidx]).max(0)
+                            } else {
+                                ev.amount.max(0)
+                            };
+                            parse_street_put[sidx] = parse_street_put[sidx].saturating_add(add);
+                        }
+                        _ => {}
+                    }
                 }
             }
             events.extend(ev_list);
@@ -570,12 +652,66 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
             }
         }
     }
+    for &(sno, amt) in &merged_side_collects {
+        if amt > 0 {
+            raw_collect_buckets.push(CollectPotBucket::Untagged);
+            let mut ev = RawEvent::simple(sno, Street::Showdown, ActionKind::Collect, amt);
+            ev.synthesized = true;
+            events.push(ev);
+        }
+    }
+    let merged_sweep_total: Units = merged_side_collects.iter().map(|&(_, a)| a).sum();
 
     // Mark blind/ante posts that exhausted a seat's known starting stack when no later decision occurred
     // (must run BEFORE `synthesize_wpn_omitted_folds` so all-in-on-post shortstacks are never folded!)
     mark_wpn_allin_on_posts(&seats, &mut events);
 
-    // Synthesize omitted passive preflop folds in clockwise acting order (`synthesized = true`)
+    // Recover MTT blind level when the hand header prints the previous level while full non-all-in
+    // SB/BB posts already use the new level (`6000/12000` header vs actual `7000/14000` posts).
+    if is_tournament {
+        let mut sb_post: Option<Units> = None;
+        let mut bb_post: Option<Units> = None;
+        let mut sb_conflict = false;
+        let mut bb_conflict = false;
+        for ev in &events {
+            if ev.street != Street::Preflop || ev.is_allin_marked || ev.amount <= 0 {
+                continue;
+            }
+            let start_st = seats
+                .iter()
+                .find(|s| s.seat_no == ev.actor_seat)
+                .map_or(0, |s| s.starting_stack);
+            if start_st > 0 && ev.amount >= start_st {
+                continue;
+            }
+            match ev.action {
+                ActionKind::PostSb => match sb_post {
+                    None => sb_post = Some(ev.amount),
+                    Some(prev) if prev != ev.amount => sb_conflict = true,
+                    _ => {}
+                },
+                ActionKind::PostBb => match bb_post {
+                    None => bb_post = Some(ev.amount),
+                    Some(prev) if prev != ev.amount => bb_conflict = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if !sb_conflict && !bb_conflict {
+            if let (Some(psb), Some(pbb)) = (sb_post, bb_post) {
+                if psb > 0
+                    && pbb > psb
+                    && pbb <= psb.saturating_mul(4)
+                    && (psb, pbb) != (sb_units, bb_units)
+                {
+                    sb_units = psb;
+                    bb_units = pbb;
+                }
+            }
+        }
+    }
+
     synthesize_wpn_omitted_folds(&seats, button_seat, &saw_flop_seats, &mut events);
 
     // Repair mined negative / slightly clipped stacks (e.g. KingsHands `$-1.99` or `$0.49` posting `$0.50`)
@@ -675,7 +811,7 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         }
         let mut net_by_seat: HashMap<u8, i128> = HashMap::new();
         for ev in &events {
-            if ev.action == ActionKind::Collect && ev.amount > 0 {
+            if ev.action == ActionKind::Collect && ev.amount > 0 && !ev.synthesized {
                 *net_by_seat.entry(ev.actor_seat).or_insert(0) += ev.amount as i128;
             }
         }
@@ -697,6 +833,7 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         &seats,
         &events,
         &pot_snapshots,
+        &merged_side_sweeps,
         inferred_uncalled_idx,
         rake_units,
         total_fees_extra_i as Units,
@@ -732,8 +869,20 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         &boards,
         is_rit || boards.lens[1] > 0,
     );
+    let mut eff_summary_pot = summary_pot.clone();
+    if merged_sweep_total > 0 {
+        if let Some(Ok(rep)) = eff_summary_pot.total_pot {
+            let expected_no_sweep = (total_put_in - total_returned - merged_sweep_total) as i128;
+            if (rep as i128 - expected_no_sweep).abs() <= chip_tolerance as i128
+                || (rep as i128 - (expected_no_sweep - rake_units as i128)).abs()
+                    <= chip_tolerance as i128
+            {
+                eff_summary_pot.total_pot = None;
+            }
+        }
+    }
     validate_reported_pot_and_buckets_with_options(
-        &summary_pot,
+        &eff_summary_pot,
         &exact_layers,
         &collected_by_seat,
         total_put_in - total_returned,
@@ -751,6 +900,7 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         nlh_ctx.as_ref().map(|c| c.ranks.as_slice()),
         nlh_ctx.as_ref(),
         false,
+        true,
         true,
     )?;
 
@@ -1600,8 +1750,12 @@ fn parse_single_wpn_side_pot_line(line: &str) -> Option<(Option<u8>, Units)> {
     let after = first_seg
         .get("side pot".len()..)
         .filter(|_| first_seg.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("side pot")))?;
-    if let Some(delim) = after.chars().next().filter(|c| *c == '-' || *c == '(') {
-        let rest_delim = &after[1..];
+    let after_ws = after.trim_start();
+    let paren_src = after_ws.starts_with('(').then_some(after_ws);
+    let hyphen_src = after.starts_with('-').then_some(after);
+    if let Some(src) = paren_src.or(hyphen_src) {
+        let delim = src.as_bytes()[0] as char;
+        let rest_delim = &src[1..];
         let digits: String = rest_delim.chars().take_while(|c| c.is_ascii_digit()).collect();
         let idx = digits.parse::<u8>().ok().filter(|&n| n > 0)?;
         let mut rem = &rest_delim[digits.len()..];
@@ -1760,6 +1914,7 @@ fn validate_wpn_pot_snapshots(
     seats: &[RawSeat],
     events: &[RawEvent],
     snapshots: &[WpnPotSnapshot],
+    merged_side_sweeps: &[(usize, Units)],
     inferred_uncalled_idx: Option<usize>,
     final_rake_units: Units,
     final_extra_fees_units: Units,
@@ -1801,7 +1956,12 @@ fn validate_wpn_pot_snapshots(
                       ret_s: &[Units],
                       f_mask: u32|
      -> Result<(), QuarantineReason> {
-        let gross = put_v - ret_v;
+        let sweep_at_snap: i128 = merged_side_sweeps
+            .iter()
+            .filter(|&&(ev_pos, _)| ev_pos <= snap.orig_ev_count)
+            .map(|&(_, a)| a as i128)
+            .sum();
+        let gross = (put_v - ret_v - sweep_at_snap).max(0);
         if snap.rake_sum > (final_rake_units.max(0) as i128) + tol
             || snap.jackpot_sum > (final_extra_fees_units.max(0) as i128) + tol
             || (gross == 0 && (snap.rake_sum > 0 || snap.jackpot_sum > 0))

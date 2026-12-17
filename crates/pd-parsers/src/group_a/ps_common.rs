@@ -1389,6 +1389,7 @@ pub fn validate_reported_pot_and_buckets_with_showdown(
         showdown_ctx,
         allow_gg_single_layer_side_split,
         false,
+        false,
     )
 }
 
@@ -1413,6 +1414,7 @@ pub fn validate_reported_pot_and_buckets_with_options(
     showdown_ctx: Option<&NlhShowdownContext>,
     allow_gg_single_layer_side_split: bool,
     allow_net_reported_total: bool,
+    allow_wpn_full_rem_split: bool,
 ) -> Result<(), pd_model::QuarantineReason> {
     if let Some(err_msg) = summary_pot.first_error() {
         return Err(pd_model::QuarantineReason::ParseError(err_msg));
@@ -1624,7 +1626,8 @@ pub fn validate_reported_pot_and_buckets_with_options(
         let eff_ranks = showdown_ctx
             .map(|c| c.ranks.as_slice())
             .or(nlh_showdown_ranks);
-        joint_split = check_joint_payout_feasibility_with_showdown(
+        let winners_count = collected_per_seat.iter().filter(|&&c| c > 0).count();
+        joint_split = match check_joint_payout_feasibility_with_showdown(
             exact_layers,
             collected_per_seat,
             &explicit_seat_layer,
@@ -1638,11 +1641,32 @@ pub fn validate_reported_pot_and_buckets_with_options(
             }),
             eff_ranks,
             showdown_ctx,
-        )
-        .map_err(|excess| pd_model::QuarantineReason::ChipImbalance {
-            imbalance_units: excess,
-            bb_units,
-        })?;
+        ) {
+            Ok(split) => split,
+            Err(excess) => {
+                if allow_wpn_full_rem_split
+                    && excess == 1
+                    && fees == 0
+                    && splash_dropped_units == 0
+                    && exact_layers.len() == 1
+                    && winners_count >= 3
+                    && pd_model::pot_layers::is_wpn_single_pot_full_rem_split(
+                        &exact_layers[0],
+                        collected_per_seat,
+                        &explicit_seat_layer,
+                        winners_count,
+                        eff_ranks,
+                    )
+                {
+                    true
+                } else {
+                    return Err(pd_model::QuarantineReason::ChipImbalance {
+                        imbalance_units: excess,
+                        bb_units,
+                    });
+                }
+            }
+        };
     }
 
     let has_same_pot_split = has_explicit_same_pot_split || joint_split;

@@ -157,10 +157,10 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         // 2. Summary section
         if in_summary {
             if let Some((idx, cards_part)) = parse_888_shows_line(line, &seats)? {
+                seat_active_in_hand[idx] = true;
                 let hc = HoleCards::parse_tokens(cards_part);
                 if !hc.is_empty() {
                     merge_hole_cards_checked(&mut seats[idx].hole_cards, hc, game_type)?;
-                    seat_active_in_hand[idx] = true;
                     summary_shows.push((idx, hc));
                 }
                 continue;
@@ -1479,7 +1479,16 @@ fn parse_888_shows_line<'a>(
         }
         card_count += 1;
     }
-    if card_count == 0 || card_count > 6 {
+    if card_count == 0 {
+        // Real 888 Cash outputs `shows [ ,  ]` when showdown cards are hidden.
+        if inside.contains(',') && inside.bytes().all(|b| b == b',' || b.is_ascii_whitespace()) {
+            return Ok(Some((idx, "")));
+        }
+        return Err(QuarantineReason::ParseError(format!(
+            "888: invalid shows card count ({card_count}) in `{line}`"
+        )));
+    }
+    if card_count > 6 {
         return Err(QuarantineReason::ParseError(format!(
             "888: invalid shows card count ({card_count}) in `{line}`"
         )));

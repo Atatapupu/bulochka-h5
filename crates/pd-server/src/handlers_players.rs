@@ -888,6 +888,27 @@ fn member_hands_in_db(
     Ok(db.try_player_hand_count(pid)?)
 }
 
+fn alias_full_period_bounds(
+    db_opt: Option<&Database>,
+    has_summary_rows: bool,
+) -> Option<(i64, i64)> {
+    let db = db_opt?;
+    if !has_summary_rows || db.is_summary_dirty() || !db.tombstoned_uploads().is_empty() {
+        return None;
+    }
+    let mut first = i64::MAX;
+    let mut last = i64::MIN;
+    for seg in db.segments() {
+        let hdr = seg.header();
+        if hdr.n_hands == 0 {
+            continue;
+        }
+        first = first.min(hdr.min_timestamp_utc);
+        last = last.max(hdr.max_timestamp_utc);
+    }
+    (first <= last).then_some((first, last))
+}
+
 fn prewarm_alias_member_caches(
     db: &Database,
     pairs: &[(u8, String)],
@@ -897,13 +918,14 @@ fn prewarm_alias_member_caches(
     hands_cache: &mut HashMap<u64, u64>,
 ) -> ApiResult<()> {
     let mut missing_pairs: Vec<(u8, String)> = Vec::new();
+    let mut seen_missing: HashSet<(u8, String)> = HashSet::new();
     for (rid, raw_name) in pairs {
         let trimmed = raw_name.trim();
         if trimmed.is_empty() {
             continue;
         }
         let key = (*rid, trimmed.to_ascii_lowercase());
-        if !pid_cache.contains_key(&key) {
+        if !pid_cache.contains_key(&key) && seen_missing.insert(key) {
             missing_pairs.push((*rid, trimmed.to_string()));
         }
     }
@@ -929,6 +951,8 @@ fn prewarm_alias_member_caches(
                 need_pids.push(pid);
             }
         }
+        need_pids.sort_unstable();
+        need_pids.dedup();
         if !need_pids.is_empty() {
             let summaries = db.get_player_summaries_batch(&need_pids)?;
             for pid in need_pids {
@@ -990,13 +1014,61 @@ fn member_hands_in_db_cached(
     Ok(h)
 }
 
+fn ensure_alias_full_period_csr_index(
+    db: &Database,
+    csr_checked: &mut bool,
+) -> ApiResult<()> {
+    if *csr_checked {
+        return Ok(());
+    }
+    for seg in db.segments() {
+        if seg.header().n_hands == 0 {
+            continue;
+        }
+        seg.ensure_csr_index_valid()?;
+    }
+    *csr_checked = true;
+    Ok(())
+}
+
+fn verify_legacy_full_period_csr_pids(
+    db: &Database,
+    pids: &mut Vec<u64>,
+) -> ApiResult<()> {
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.is_empty() {
+        return Ok(());
+    }
+    for seg in db.segments() {
+        if seg.header().n_hands == 0 {
+            continue;
+        }
+        seg.ensure_csr_index_valid()?;
+        let has_csr_hash = seg.segment_binding().is_some() || seg.ensure_csr_integrity()?;
+        if has_csr_hash {
+            continue;
+        }
+        let mut blk_cache = HashMap::new();
+        for &pid in pids.iter() {
+            let _ = seg.checked_player_csr_entry_with_cache(pid, &mut blk_cache)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn alias_record_to_dto_cached(
     db_opt: Option<&Database>,
     rec: AliasRecord,
     has_summary_rows: bool,
     allow_scan_fallback: bool,
+    full_period_bounds: Option<(i64, i64)>,
     pid_cache: &mut HashMap<(u8, String), Option<u64>>,
     hands_cache: &mut HashMap<u64, u64>,
+    window_hands_cache: &mut HashMap<(u64, Option<i64>, Option<i64>), u64>,
+    csr_checked: &mut bool,
+    legacy_verify_pids: &mut Vec<u64>,
 ) -> ApiResult<AliasDto> {
     let arr = crate::state::parse_alias_members_array(&rec.name, &rec.members_json)?;
     let mut members = Vec::new();
@@ -1107,8 +1179,42 @@ fn alias_record_to_dto_cached(
                                 pname.get_or_insert(n);
                             }
                         }
-                        let h = if min_ts.is_some() || max_ts.is_some() {
-                            db.count_player_hands_in_time_window(p, min_ts, max_ts)?
+                        let mut lo = min_ts.unwrap_or(i64::MIN);
+                        let mut hi = max_ts.unwrap_or(i64::MAX);
+                        let mut push_range = lo <= hi;
+                        let h = if lo > hi {
+                            0
+                        } else if full_period_bounds
+                            .is_some_and(|(first, last)| lo <= first && hi >= last)
+                        {
+                            if min_ts.is_some() || max_ts.is_some() {
+                                ensure_alias_full_period_csr_index(db, csr_checked)?;
+                                legacy_verify_pids.push(p);
+                            }
+                            lo = i64::MIN;
+                            hi = i64::MAX;
+                            member_hands_in_db_cached(
+                                db,
+                                p,
+                                has_summary_rows,
+                                allow_scan_fallback,
+                                hands_cache,
+                            )?
+                        } else if full_period_bounds
+                            .is_some_and(|(first, last)| hi < first || lo > last)
+                        {
+                            push_range = false;
+                            0
+                        } else if min_ts.is_some() || max_ts.is_some() {
+                            let wkey = (p, min_ts, max_ts);
+                            if let Some(&cached) = window_hands_cache.get(&wkey) {
+                                cached
+                            } else {
+                                let counted =
+                                    db.count_player_hands_in_time_window(p, min_ts, max_ts)?;
+                                window_hands_cache.insert(wkey, counted);
+                                counted
+                            }
                         } else {
                             member_hands_in_db_cached(
                                 db,
@@ -1121,9 +1227,7 @@ fn alias_record_to_dto_cached(
                         if seen_pids.insert(p) {
                             matched_members += 1;
                         }
-                        let lo = min_ts.unwrap_or(i64::MIN);
-                        let hi = max_ts.unwrap_or(i64::MAX);
-                        if lo <= hi {
+                        if push_range {
                             member_ranges_by_pid.entry(p).or_default().push((lo, hi));
                         }
                         (Some(p), Some(h))
@@ -1163,7 +1267,17 @@ fn alias_record_to_dto_cached(
                 }
                 merged.push((lo, hi));
             }
-            let pid_unique = if merged.len() == 1 && merged[0] == (i64::MIN, i64::MAX) {
+            let pid_unique = if merged.is_empty() {
+                0
+            } else if merged.len() == 1
+                && (merged[0] == (i64::MIN, i64::MAX)
+                    || full_period_bounds
+                        .is_some_and(|(first, last)| merged[0].0 <= first && merged[0].1 >= last))
+            {
+                if merged[0] != (i64::MIN, i64::MAX) {
+                    ensure_alias_full_period_csr_index(db, csr_checked)?;
+                    legacy_verify_pids.push(pid);
+                }
                 member_hands_in_db_cached(
                     db,
                     pid,
@@ -1171,13 +1285,25 @@ fn alias_record_to_dto_cached(
                     allow_scan_fallback,
                     hands_cache,
                 )?
+            } else if merged.len() == 1 {
+                let (lo, hi) = merged[0];
+                let lo_opt = (lo != i64::MIN).then_some(lo);
+                let hi_opt = (hi != i64::MAX).then_some(hi);
+                let wkey = (pid, lo_opt, hi_opt);
+                if let Some(&cached) = window_hands_cache.get(&wkey) {
+                    cached
+                } else {
+                    let counted = db.count_player_hands_in_time_window(pid, lo_opt, hi_opt)?;
+                    window_hands_cache.insert(wkey, counted);
+                    counted
+                }
             } else {
                 let win_opts: Vec<(Option<i64>, Option<i64>)> = merged
                     .into_iter()
                     .map(|(lo, hi)| {
                         (
-                            if lo == i64::MIN { None } else { Some(lo) },
-                            if hi == i64::MAX { None } else { Some(hi) },
+                            (lo != i64::MIN).then_some(lo),
+                            (hi != i64::MAX).then_some(hi),
                         )
                     })
                     .collect();
@@ -1244,8 +1370,12 @@ pub async fn list_aliases(
         };
         let db_opt = db_guard.as_deref();
         let (has_summary_rows, allow_scan_fallback) = alias_summary_flags(db_opt)?;
+        let full_period_bounds = alias_full_period_bounds(db_opt, has_summary_rows);
         let mut pid_cache: HashMap<(u8, String), Option<u64>> = HashMap::new();
         let mut hands_cache: HashMap<u64, u64> = HashMap::new();
+        let mut window_hands_cache: HashMap<(u64, Option<i64>, Option<i64>), u64> = HashMap::new();
+        let mut csr_checked = false;
+        let mut legacy_verify_pids: Vec<u64> = Vec::new();
         if let Some(db) = db_opt {
             let (pairs, extra_pids) = collect_alias_record_pairs(&recs);
             prewarm_alias_member_caches(
@@ -1265,11 +1395,22 @@ pub async fn list_aliases(
                     r,
                     has_summary_rows,
                     allow_scan_fallback,
+                    full_period_bounds,
                     &mut pid_cache,
                     &mut hands_cache,
+                    &mut window_hands_cache,
+                    &mut csr_checked,
+                    &mut legacy_verify_pids,
                 )
             })
             .collect::<ApiResult<Vec<_>>>()?;
+        if let Some(db) = db_opt {
+            legacy_verify_pids.sort_unstable();
+            legacy_verify_pids.dedup();
+            if legacy_verify_pids.len() <= 256 {
+                verify_legacy_full_period_csr_pids(db, &mut legacy_verify_pids)?;
+            }
+        }
         // Sort aliases by total hands descending (same order as Players list!)
         out.sort_by(|a, b| {
             b.total_hands
@@ -1395,14 +1536,25 @@ pub async fn upsert_alias(
             folder: req.folder.clone().unwrap_or_default(),
             created_at: 0,
         };
+        let full_period_bounds = alias_full_period_bounds(db_opt, has_summary_rows);
+        let mut window_hands_cache: HashMap<(u64, Option<i64>, Option<i64>), u64> = HashMap::new();
+        let mut csr_checked = false;
+        let mut legacy_verify_pids: Vec<u64> = Vec::new();
         let mut dto = alias_record_to_dto_cached(
             db_opt,
             preview_rec,
             has_summary_rows,
             allow_scan_fallback,
+            full_period_bounds,
             &mut pid_cache,
             &mut hands_cache,
+            &mut window_hands_cache,
+            &mut csr_checked,
+            &mut legacy_verify_pids,
         )?;
+        if let Some(db) = db_opt {
+            verify_legacy_full_period_csr_pids(db, &mut legacy_verify_pids)?;
+        }
         drop(db_guard);
 
         let rec = {
@@ -1858,6 +2010,9 @@ pub async fn import_h2n_aliases(
             };
             let db_opt = db_guard.as_deref();
             let (has_summary_rows, allow_scan_fallback) = alias_summary_flags(db_opt)?;
+            let full_period_bounds = alias_full_period_bounds(db_opt, has_summary_rows);
+            let mut window_hands_cache: HashMap<(u64, Option<i64>, Option<i64>), u64> =
+                HashMap::new();
             if let Some(db) = db_opt {
                 let mut pairs: Vec<(u8, String)> = Vec::new();
                 for al in &consolidated {
@@ -1889,6 +2044,8 @@ pub async fn import_h2n_aliases(
             let mut total_member_links = 0usize;
             let mut batch_items: Vec<(String, String, Option<String>)> = Vec::new();
             let mut preview_dtos: Vec<AliasDto> = Vec::new();
+            let mut csr_checked = false;
+            let mut legacy_verify_pids: Vec<u64> = Vec::new();
             for al in &consolidated {
                 let name = al.name.trim();
                 if name.is_empty() {
@@ -1938,10 +2095,17 @@ pub async fn import_h2n_aliases(
                     preview,
                     has_summary_rows,
                     allow_scan_fallback,
+                    full_period_bounds,
                     &mut pid_cache,
                     &mut hands_cache,
+                    &mut window_hands_cache,
+                    &mut csr_checked,
+                    &mut legacy_verify_pids,
                 )?);
                 batch_items.push((name.to_string(), members_json, None));
+            }
+            if let Some(db) = db_opt {
+                verify_legacy_full_period_csr_pids(db, &mut legacy_verify_pids)?;
             }
             (batch_items, preview_dtos, skipped, total_member_links)
         };
@@ -4373,6 +4537,160 @@ mod tests {
             serde_json::to_value(&padded_g).unwrap(),
             "CSR cohort path (<= 256) must match > 256 fallback path bit-for-bit"
         );
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5109_alias_full_period_out_of_range_and_dynamic_bounds_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5109_alias_fastpath_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+
+        let mk = |hid: &str, dt: &str| {
+            let raw = format!(
+                "PokerStars Hand #{hid}: Hold'em No Limit ($0.50/$1.00 USD) - {dt} UTC\n\
+                 Table 'T_Alias' 6-max Seat #1 is the button\n\
+                 Seat 1: AliasHero ($100.00 in chips)\n\
+                 Seat 2: AliasVillain ($100.00 in chips)\n\
+                 AliasHero: posts small blind $0.50\n\
+                 AliasVillain: posts big blind $1.00\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to AliasHero [As Ks]\n\
+                 AliasHero: folds\n\
+                 Uncalled bet ($0.50) returned to AliasVillain\n\
+                 AliasVillain collected $1.00 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $1.00 | Rake $0.00"
+            );
+            let mut ch = canonicalize_and_verify(parse_hand_auto(&raw).unwrap(), 1, 1).unwrap();
+            enrich_hand(&mut ch);
+            ch
+        };
+
+        // Segment 1: 2 hands at t1, t2; Segment 2: 2 hands at t3, t4.
+        let h1 = mk("910901", "2026/12/01 10:00:00");
+        let h2 = mk("910902", "2026/12/01 10:05:00");
+        let h3 = mk("910903", "2026/12/02 10:00:00");
+        let h4 = mk("910904", "2026/12/02 10:10:00");
+        let (t1, t2, t3, t4) = (
+            h1.hand_rec.timestamp_utc,
+            h2.hand_rec.timestamp_utc,
+            h3.hand_rec.timestamp_utc,
+            h4.hand_rec.timestamp_utc,
+        );
+        db.ingest_hands("seg1.txt", vec![h1, h2], vec![]).unwrap();
+        db.ingest_hands("seg2.txt", vec![h3, h4], vec![]).unwrap();
+        assert_eq!(db.segments().len(), 2);
+
+        let pid = db
+            .resolve_player_id(Room::PokerStars, "AliasHero")
+            .unwrap()
+            .unwrap();
+
+        let eval_members = |db: &Database, ranges: &[(Option<i64>, Option<i64>)]| -> ApiResult<AliasDto> {
+            let (has_summary_rows, allow_scan_fallback) = alias_summary_flags(Some(db))?;
+            let full_period_bounds = alias_full_period_bounds(Some(db), has_summary_rows);
+            let mut pid_cache = HashMap::new();
+            let mut hands_cache = HashMap::new();
+            let mut window_cache = HashMap::new();
+            let mut csr_checked = false;
+            let mut legacy_verify_pids = Vec::new();
+            let members_val: Vec<serde_json::Value> = ranges
+                .iter()
+                .map(|&(lo, hi)| {
+                    serde_json::json!({
+                        "room_id": Room::PokerStars as u8,
+                        "room": "PokerStars",
+                        "name": "AliasHero",
+                        "min_timestamp_utc": lo,
+                        "max_timestamp_utc": hi,
+                    })
+                })
+                .collect();
+            let rec = AliasRecord {
+                alias_id: 1,
+                name: "TestAlias".into(),
+                members_json: serde_json::to_string(&members_val).unwrap(),
+                folder: String::new(),
+                created_at: 0,
+            };
+            let dto = alias_record_to_dto_cached(
+                Some(db),
+                rec,
+                has_summary_rows,
+                allow_scan_fallback,
+                full_period_bounds,
+                &mut pid_cache,
+                &mut hands_cache,
+                &mut window_cache,
+                &mut csr_checked,
+                &mut legacy_verify_pids,
+            )?;
+            verify_legacy_full_period_csr_pids(db, &mut legacy_verify_pids)?;
+            Ok(dto)
+        };
+
+        // 1) Exact full-period, wider, and one-sided bounds match exact scan AND preserve original timestamps.
+        for &(lo, hi) in &[
+            (Some(t1), Some(t4)),
+            (Some(t1 - 10), Some(t4 + 10)),
+            (Some(t1), None),
+            (None, Some(t4)),
+        ] {
+            let dto = eval_members(&db, &[(lo, hi)]).unwrap();
+            let expected = db.count_player_hands_in_time_window(pid, lo, hi).unwrap();
+            assert_eq!(expected, 4);
+            assert_eq!(dto.total_hands, expected);
+            assert_eq!(dto.members[0].hands, Some(expected));
+            assert_eq!(dto.members[0].min_timestamp_utc, lo);
+            assert_eq!(dto.members[0].max_timestamp_utc, hi);
+        }
+
+        // 2) Out-of-range and inverted intervals return 0 while preserving original dates.
+        for &(lo, hi) in &[
+            (Some(t4 + 1), Some(t4 + 100)),
+            (Some(t1 - 100), Some(t1 - 1)),
+            (Some(t4), Some(t1)),
+        ] {
+            let dto = eval_members(&db, &[(lo, hi)]).unwrap();
+            assert_eq!(dto.total_hands, 0);
+            assert_eq!(dto.members[0].hands, Some(0));
+            assert_eq!(dto.members[0].min_timestamp_utc, lo);
+            assert_eq!(dto.members[0].max_timestamp_utc, hi);
+        }
+
+        // 3) Partial window [t1, t2] and adjacent full-cover union [t1, t2] + [t2 + 1, t4].
+        let partial_dto = eval_members(&db, &[(Some(t1), Some(t2))]).unwrap();
+        assert_eq!(partial_dto.total_hands, 2);
+        assert_eq!(partial_dto.members[0].min_timestamp_utc, Some(t1));
+        assert_eq!(partial_dto.members[0].max_timestamp_utc, Some(t2));
+
+        let adjacent_dto =
+            eval_members(&db, &[(Some(t1), Some(t2)), (Some(t2 + 1), Some(t4))]).unwrap();
+        assert_eq!(adjacent_dto.total_hands, 4);
+
+        // 4) After importing a 3rd segment at t5 > t4, [t1, t4] is no longer full period!
+        let h5 = mk("910905", "2026/12/03 10:00:00");
+        let t5 = h5.hand_rec.timestamp_utc;
+        assert!(t5 > t4 && t3 > t2);
+        let rc3 = db.ingest_hands("seg3.txt", vec![h5], vec![]).unwrap();
+        let bounded_old = eval_members(&db, &[(Some(t1), Some(t4))]).unwrap();
+        assert_eq!(bounded_old.total_hands, 4, "must exclude t5 after new import");
+        let bounded_new = eval_members(&db, &[(Some(t1), Some(t5))]).unwrap();
+        assert_eq!(bounded_new.total_hands, 5);
+
+        // 5) After rollback_upload creates tombstones, alias_full_period_bounds returns None and excludes tombstoned upload.
+        assert!(db.rollback_upload(rc3.upload_id).unwrap());
+        assert!(!db.tombstoned_uploads().is_empty());
+        assert!(alias_full_period_bounds(Some(&db), true).is_none());
+        let post_rb = eval_members(&db, &[(Some(t1), Some(t5))]).unwrap();
+        assert_eq!(post_rb.total_hands, 4);
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);

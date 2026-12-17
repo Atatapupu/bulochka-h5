@@ -3051,4 +3051,170 @@ mod tests {
         }
         let _ = u;
     }
+
+    #[test]
+    fn v5109_clubgg_pot_idx_net_layers_allin_ev() {
+        let u = units_from_f64(1.0); // 10_000 units = $1.00
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(0, &parse_cards("Kh 4c Jd 5h 7s"));
+        let raw_txt = "*** SUMMARY ***\n\
+                       Total pot:210.40 Rake:5.00 Pot Count:2 Bad Beat Jackpot fee:0.25\n\
+                       Pot Idx 0 - Pot:96.80 Rake:2.31 Bad Beat Jackpot fee:0.25\n\
+                       Pot Idx 1 - Pot:113.60 Rake:2.69\n";
+        let mk_fold_seat = |seat_no: u8, name: &str| RawSeat {
+            seat_no,
+            player_name: name.into(),
+            starting_stack: 100 * u,
+            bounty: 0,
+            hole_cards: HoleCards::EMPTY,
+            is_hero: false,
+            is_sitting_out: false,
+            showed_hand: false,
+            mucked_hand: false,
+        };
+        let rto = |actor_seat: u8, amount: pd_model::Units| RawEvent {
+            actor_seat,
+            street: Street::Preflop,
+            action: ActionKind::Raise,
+            amount,
+            is_raise_to: true,
+            is_allin_marked: false,
+            board_idx: 0,
+            time_ms: 0,
+            synthesized: false,
+        };
+        let raw = RawParsedHand {
+            room: Room::ClubGG,
+            room_hand_id: "9300002".into(),
+            tournament_id: None,
+            table_name: "TestPLO5".into(),
+            game_type: GameType::Plo5,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 4,
+            timestamp_utc: 1_797_200_600,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 2_000,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Usd,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 50_000,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 2_500,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(2_104_000),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "CgP1".into(),
+                    starting_stack: 3_145_500,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ad 8s 7d 3c"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                mk_fold_seat(2, "CgP2"),
+                mk_fold_seat(3, "CgP3"),
+                RawSeat {
+                    seat_no: 4,
+                    player_name: "CgP4".into(),
+                    starting_stack: 319_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Jc 9h 8d 5s 5c"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                mk_fold_seat(5, "CgP5"),
+                RawSeat {
+                    seat_no: 6,
+                    player_name: "CgP6".into(),
+                    starting_stack: 887_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Ah Ac Qs 6d 2h"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(5, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(6, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(4, Street::Preflop, ActionKind::PostAnte, 2_000),
+                RawEvent::simple(5, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(6, Street::Preflop, ActionKind::PostBb, 10_000),
+                rto(1, 47_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Call, 47_000),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                rto(6, 205_000),
+                rto(1, 679_000),
+                RawEvent {
+                    actor_seat: 4,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: 270_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 6,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: 680_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 206_000),
+                // Nets match ClubGG Pot Idx 0 ($94.24) and Pot Idx 1 ($110.91 = 55.46 + 55.45)
+                RawEvent::simple(4, Street::Showdown, ActionKind::Collect, 942_400),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 554_500),
+                RawEvent::simple(6, Street::Showdown, ActionKind::Collect, 554_600),
+            ],
+            boards: bs,
+            raw_text: raw_txt.into(),
+        };
+        let mut h_raw = canonicalize_and_verify(raw, 930_002, 1).expect("canonicalize ClubGG PLO5");
+        assert_eq!(h_raw.accounting.declared_net_layers, vec![942_400, 1_109_100]);
+
+        let mut h_reopen = h_raw.clone();
+        h_reopen.accounting.declared_net_layers.clear();
+        for p in &mut h_reopen.players {
+            p.rec.ev_net_units = 0;
+        }
+
+        let r_raw = compute_allin_ev(&mut h_raw);
+        let r_reopen = compute_allin_ev(&mut h_reopen);
+        assert!(r_raw.applied && r_reopen.applied);
+        let layer_nets: Vec<i64> = r_raw.layers.iter().map(|l| l.net_units.round() as i64).collect();
+        assert_eq!(layer_nets, vec![942_400, 1_109_100]);
+        assert_eq!(r_raw.layers, r_reopen.layers);
+        for (i, (pr, po)) in h_raw.players.iter().zip(h_reopen.players.iter()).enumerate() {
+            assert_eq!(pr.rec.ev_net_units, po.rec.ev_net_units, "seat {i} EV mismatch");
+        }
+    }
 }

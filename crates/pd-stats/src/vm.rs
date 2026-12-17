@@ -7336,6 +7336,15 @@ fn replay_events_core<S: ReplaySink>(
                     cur_bet = ev.total_street_bet;
                     full_level = cur_bet;
                 }
+                if st_u8 == 0
+                    && act == ActionKind::PostBb
+                    && ((ev.flags & ev_flags::STRICT_ALLIN) != 0 || seat_stack[s] == 0)
+                    && ev.total_street_bet < hand.bb_units
+                    && hand.bb_units > cur_bet
+                {
+                    cur_bet = hand.bb_units;
+                    full_level = cur_bet;
+                }
             }
             if act == ActionKind::PostStraddle {
                 straddle_seats_mask |= 1u16 << s;

@@ -474,6 +474,10 @@ pub struct BulochkaAskModelDto {
     pub label_ru: Option<String>,
     #[serde(default)]
     pub label_en: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub model_label: Option<String>,
     pub credits: u32,
     #[serde(default)]
     pub efforts: Vec<String>,
@@ -509,14 +513,18 @@ pub(crate) fn default_ask_models() -> Vec<BulochkaAskModelDto> {
             label: "Gemini 4 Neon".into(),
             label_ru: Some("Неоновая".into()),
             label_en: Some("Gemini 4 Neon".into()),
+            model: None,
+            model_label: None,
             credits: 1,
             efforts: vec!["low".into(), "medium".into(), "high".into()],
         },
         BulochkaAskModelDto {
             id: "astra".into(),
-            label: "GPT-6.2 Astra".into(),
+            label: "GPT-6.3 Astra".into(),
             label_ru: Some("Космобулка".into()),
-            label_en: Some("GPT-6.2 Astra".into()),
+            label_en: Some("GPT-6.3 Astra".into()),
+            model: None,
+            model_label: None,
             credits: 1,
             efforts: vec!["medium".into(), "high".into(), "xhigh".into()],
         },
@@ -525,6 +533,8 @@ pub(crate) fn default_ask_models() -> Vec<BulochkaAskModelDto> {
             label: "GPT-6.2 SOL".into(),
             label_ru: Some("Солнечная".into()),
             label_en: Some("GPT-6.2 SOL".into()),
+            model: None,
+            model_label: None,
             credits: 1,
             efforts: vec!["medium".into(), "high".into(), "xhigh".into()],
         },
@@ -533,6 +543,8 @@ pub(crate) fn default_ask_models() -> Vec<BulochkaAskModelDto> {
             label: "Kimi K3.1 Pro".into(),
             label_ru: Some("Кимчи".into()),
             label_en: Some("Kimi K3.1 Pro".into()),
+            model: None,
+            model_label: None,
             credits: 1,
             efforts: vec!["high".into()],
         },
@@ -541,6 +553,8 @@ pub(crate) fn default_ask_models() -> Vec<BulochkaAskModelDto> {
             label: "Claude Opus 5.5".into(),
             label_ru: Some("Венская".into()),
             label_en: Some("Claude Opus 5.5".into()),
+            model: None,
+            model_label: None,
             credits: 2,
             efforts: vec!["medium".into(), "high".into(), "xhigh".into()],
         },
@@ -549,6 +563,8 @@ pub(crate) fn default_ask_models() -> Vec<BulochkaAskModelDto> {
             label: "Claude Fable 5.2".into(),
             label_ru: Some("Фаберже".into()),
             label_en: Some("Claude Fable 5.2".into()),
+            model: None,
+            model_label: None,
             credits: 3,
             efforts: vec!["medium".into(), "high".into(), "xhigh".into()],
         },
@@ -557,6 +573,8 @@ pub(crate) fn default_ask_models() -> Vec<BulochkaAskModelDto> {
             label: "DeepSeek Flash".into(),
             label_ru: Some("Китайская".into()),
             label_en: Some("DeepSeek Flash".into()),
+            model: None,
+            model_label: None,
             credits: 1,
             efforts: vec!["high".into(), "max".into()],
         },
@@ -2982,12 +3000,21 @@ pub async fn get_status(
     let mut remote_error = None;
 
     if let Some(ref key) = local.api_key {
-        let should_refresh = q.refresh.unwrap_or(false);
+        let cache_ttl_expired = state
+            .bulochka_account_cached_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(900));
+        let should_refresh = q.refresh.unwrap_or(false) || cache_ttl_expired;
         if should_refresh {
             match fetch_remote_account(&state.bulochka_http, &local.base_url, key).await {
                 Ok(acc) => {
                     if let Ok(mut cache) = state.bulochka_account_cache.lock() {
                         *cache = Some(acc.clone());
+                    }
+                    if let Ok(mut ts) = state.bulochka_account_cached_at.lock() {
+                        *ts = Some(std::time::Instant::now());
                     }
                     account = Some(acc);
                 }
@@ -3078,6 +3105,9 @@ pub async fn connect_key(
     if let Ok(mut cache) = state.bulochka_account_cache.lock() {
         *cache = Some(acc.clone());
     }
+    if let Ok(mut ts) = state.bulochka_account_cached_at.lock() {
+        *ts = Some(std::time::Instant::now());
+    }
 
     let local = read_local_config(&state)?;
     Ok(Json(BulochkaStatusDto {
@@ -3152,6 +3182,9 @@ pub async fn disconnect_key(
     }
     if let Ok(mut cache) = state.bulochka_account_cache.lock() {
         *cache = None;
+    }
+    if let Ok(mut ts) = state.bulochka_account_cached_at.lock() {
+        *ts = None;
     }
     get_status(State(state), Query(StatusQuery { refresh: Some(false) })).await
 }
@@ -3264,6 +3297,9 @@ pub async fn start_browser_connect(
                                 {
                                     if let Ok(mut cache) = st_cl.bulochka_account_cache.lock() {
                                         *cache = Some(acc);
+                                    }
+                                    if let Ok(mut ts) = st_cl.bulochka_account_cached_at.lock() {
+                                        *ts = Some(std::time::Instant::now());
                                     }
                                 }
                                 ok = true;
@@ -13756,7 +13792,15 @@ async fn get_cached_or_fetch_account(
 ) -> Option<BulochkaAccountDto> {
     if let Ok(c) = state.bulochka_account_cache.lock() {
         if let Some(ref acc) = *c {
-            return Some(acc.clone());
+            let expired = state
+                .bulochka_account_cached_at
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(900));
+            if !expired {
+                return Some(acc.clone());
+            }
         }
     }
     let key = api_key?;
@@ -13764,9 +13808,16 @@ async fn get_cached_or_fetch_account(
         if let Ok(mut c) = state.bulochka_account_cache.lock() {
             *c = Some(acc.clone());
         }
+        if let Ok(mut ts) = state.bulochka_account_cached_at.lock() {
+            *ts = Some(std::time::Instant::now());
+        }
         return Some(acc);
     }
-    None
+    state
+        .bulochka_account_cache
+        .lock()
+        .ok()
+        .and_then(|c| c.clone())
 }
 
 fn pick_best_global_hand_eval_row(
@@ -24133,6 +24184,64 @@ P1: Bob collected $1.50 from pot
 *** SUMMARY ***
 Total pot $1.50 | Rake $0.00";
         assert!(!raw_ps_cash_body_compatible_with_vychitka(colon_comma_raw, Room::PokerStars, "HeroMix"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v5109_cosmobulka_gpt63_default_and_account_cache_ttl() {
+        let models = default_ask_models();
+        let astra = models
+            .iter()
+            .find(|m| m.id == "astra")
+            .expect("astra model must exist in default_ask_models");
+        assert_eq!(astra.label, "GPT-6.3 Astra");
+        assert_eq!(astra.label_ru.as_deref(), Some("Космобулка"));
+        assert_eq!(astra.label_en.as_deref(), Some("GPT-6.3 Astra"));
+        assert!(models.iter().all(|m| !m.label.contains("GPT-6.2 Astra")));
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5109_ttl_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = crate::state::AppState::new_with_config_path(
+            crate::state::ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                initial_db: None,
+                ui_dist_dir: None,
+                ..Default::default()
+            },
+            dir.join("config.sqlite"),
+        )
+        .unwrap();
+
+        *state.bulochka_account_cache.lock().unwrap() = Some(BulochkaAccountDto {
+            hands_left: Some(777),
+            hands_held: 0,
+            eval_left: None,
+            credits_balance: Some(42),
+            credits_held: 0,
+            coach_mode: false,
+            plan: None,
+            trial: None,
+            ask_models: default_ask_models(),
+            limits: BulochkaLimitsDto::default(),
+            supports_me_endpoint: true,
+        });
+
+        // Pre-seeded cache without timestamp (cached_at == None) must stay warm for offline tests.
+        let cached = get_cached_or_fetch_account(&state, "http://127.0.0.1:9", None).await;
+        assert_eq!(cached.as_ref().and_then(|a| a.hands_left), Some(777));
+
+        // Cache timestamp older than 900s must expire cleanly and attempt refresh (returning None without api_key).
+        *state.bulochka_account_cached_at.lock().unwrap() =
+            Some(std::time::Instant::now() - Duration::from_secs(901));
+        let expired = get_cached_or_fetch_account(&state, "http://127.0.0.1:9", None).await;
+        assert!(expired.is_none(), "stale (>900s) cache entry must expire");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

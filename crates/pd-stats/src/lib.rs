@@ -8618,4 +8618,91 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn v5109_short_bb_allin_preflop_tocall_uses_nominal_bb() {
+        let u = UNIT_SCALE;
+        let mk_seat = |seat_no: u8, name: &str, starting_stack: i64| RawSeat {
+            seat_no,
+            player_name: name.into(),
+            starting_stack,
+            bounty: 0,
+            is_hero: false,
+            is_sitting_out: false,
+            hole_cards: HoleCards::EMPTY,
+            showed_hand: false,
+            mucked_hand: false,
+        };
+        let raw = RawParsedHand {
+            room: Room::IPoker,
+            room_hand_id: "910102".into(),
+            tournament_id: None,
+            table_name: "IpShortBb".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 5,
+            button_seat: 1,
+            timestamp_utc: 1_797_200_700,
+            sb_units: 50 * u / 100,
+            bb_units: 100 * u / 100,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Usd,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(339 * u / 100),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                mk_seat(1, "IpBtn", 20 * u),
+                mk_seat(2, "IpSB", 20 * u),
+                mk_seat(3, "IpShortBB", 39 * u / 100),
+                mk_seat(4, "IpUTG", 20 * u),
+                mk_seat(5, "IpCO", 20 * u),
+            ],
+            events: vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 50 * u / 100),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 39 * u / 100),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Call, 100 * u / 100),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 100 * u / 100),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 50 * u / 100),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 339 * u / 100),
+            ],
+            boards: BoardSet::EMPTY,
+            raw_text: "short bb vm test".into(),
+        };
+        let ch = canonicalize_and_verify(raw, 910_102, 1).expect("canonicalize short bb");
+        assert_eq!(ch.hand_rec.bb_units, u);
+
+        let mut scratch = crate::vm::HandScratch::new();
+        for (name, expected_to_call) in [
+            ("IpUTG", u),
+            ("IpCO", u),
+            ("IpBtn", u),
+            ("IpSB", 50 * u / 100),
+        ] {
+            let seat = ch.players.iter().find(|p| p.player_name == name).unwrap();
+            scratch.replay(&ch.hand_rec, &seat.rec, &ch.events);
+            assert_eq!(
+                scratch.decisions.len(),
+                1,
+                "{name} must record 1 preflop decision"
+            );
+            assert_eq!(
+                scratch.decisions[0].to_call, expected_to_call,
+                "{name} preflop to_call mismatch"
+            );
+        }
+    }
 }
