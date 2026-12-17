@@ -1095,9 +1095,10 @@ mod tests {
             let c_data = CString::new(tmp.to_string_lossy().as_ref()).unwrap();
             let last_res = unsafe { take_json(pd_desktop_read_last_db_json(c_data.as_ptr())) };
             assert_eq!(last_res["ok"], true);
+            let got = last_res["path"].as_str().map(PathBuf::from);
             assert_eq!(
-                last_res["path"].as_str().map(PathBuf::from).as_deref(),
-                Some(db_path.as_path()),
+                got.as_deref().and_then(|p| p.canonicalize().ok()),
+                db_path.canonicalize().ok(),
                 "expected persisted db_path from config.sqlite: {last_res}"
             );
 
