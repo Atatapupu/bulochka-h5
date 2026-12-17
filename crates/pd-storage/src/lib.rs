@@ -3240,9 +3240,46 @@ impl Database {
         Ok(())
     }
 
-    /// Reads `PlayerHandRec` for `members` in `seg`, bypassing peer decompression when the
-    /// segment is cryptographically verified (`PDCSR003` + room tags) or already cached, and
-    /// otherwise running two-pass streaming peer + room parity verification once per `(seg, pid)`.
+    fn check_member_rooms_in_segment(
+        &self,
+        seg: &SegmentReader,
+        lookup: &PlayerRoomsLookup,
+        pids: &[u64],
+        query_csr_on_mismatch: bool,
+    ) -> Result<()> {
+        let hdr = seg.header();
+        let seg_id = hdr.segment_id;
+        if hdr.n_hands > 0 && hdr.room_mask == 0 {
+            return Err(StorageError::Corrupt {
+                path: self.root.clone(),
+                detail: format!(
+                    "segment {seg_id} header has room_mask=0 with {} hands",
+                    hdr.n_hands
+                ),
+            });
+        }
+        for &pid in pids {
+            let room_bad = lookup.get(pid).is_none_or(|rid| {
+                rid >= 32 || (hdr.room_mask & (1u32 << (rid as u32))) == 0
+            });
+            if room_bad
+                && (!query_csr_on_mismatch || seg.checked_player_csr_entry_fast(pid)?.is_some())
+            {
+                return Err(StorageError::Corrupt {
+                    path: self.root.clone(),
+                    detail: format!(
+                        "segment {seg_id} unknown or cross-room player_id {pid} for room_mask 0x{:x}",
+                        hdr.room_mask
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Fast target-scoped read of `PlayerHandRec` for `members` in `seg`.
+    /// Checks target member rooms and per-record invariants inline without hashing payloads,
+    /// walking unrelated CSR entries, opening `hand_players.idx`, or decompressing peers.
     pub fn read_multi_player_hands_checked<F>(
         &self,
         seg: &SegmentReader,
@@ -3259,64 +3296,44 @@ impl Database {
         if members.is_empty() {
             return Ok(Vec::new());
         }
-        if seg.has_full_zst_integrity()? && seg.all_csr_have_room_tags() {
-            self.validate_segment_csr_rooms(seg)?;
-            return seg.read_multi_player_hands_ephemeral_cancellable(
-                members,
-                req_pf_flags,
-                parallel_blocks,
-                cancel,
-                accept,
-            );
-        }
-        let full_ok = self
-            .validated_full_room_segs
-            .read()
-            .is_ok_and(|g| g.contains(&seg_id));
-        let pid_shard = &self.validated_pid_hands[(seg_id as usize) & 15];
-        let pids_ok = !full_ok
-            && pid_shard
-                .read()
-                .is_ok_and(|g| members.iter().all(|&(pid, _, _)| g.contains(&(seg_id, pid))));
-        if full_ok || pids_ok {
-            return seg.read_multi_player_hands_ephemeral_cancellable(
-                members,
-                req_pf_flags,
-                parallel_blocks,
-                cancel,
-                accept,
-            );
-        }
-
-        self.validate_segment_csr_rooms(seg)?;
-        let lookup = self.player_rooms_lookup()?;
         let hdr = seg.header();
+        let lookup = self.player_rooms_lookup()?;
+        let multi_room = hdr.room_mask.count_ones() > 1;
         let single_room =
             (hdr.room_mask.count_ones() == 1).then(|| hdr.room_mask.trailing_zeros() as u8);
-        let out = seg.read_multi_player_hands_with_peer_room_check(
+        let pids: Vec<u64> = members.iter().map(|&(pid, _, _)| pid).collect();
+        self.check_member_rooms_in_segment(seg, lookup, &pids, true)?;
+        let hands = seg.hands();
+        let corrupt_room = AtomicBool::new(false);
+        let out = seg.read_multi_player_hands_ephemeral_cancellable(
             members,
             req_pf_flags,
             parallel_blocks,
             cancel,
-            |pid, hand_rid| {
+            |rec, min_ts, max_ts| {
+                let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                    corrupt_room.store(true, Ordering::Relaxed);
+                    return false;
+                };
                 if let Some(sr) = single_room {
-                    hand_rid == sr
-                } else {
-                    lookup.get(pid) == Some(hand_rid)
+                    if hand.room_id != sr {
+                        corrupt_room.store(true, Ordering::Relaxed);
+                        return false;
+                    }
+                } else if multi_room && lookup.get(rec.player_id) != Some(hand.room_id) {
+                    corrupt_room.store(true, Ordering::Relaxed);
+                    return false;
                 }
+                accept(rec, min_ts, max_ts)
             },
-            accept,
         )?;
-        if let Ok(mut guard) = pid_shard.write() {
-            if guard.len() >= 4_096 {
-                guard.clear();
-            }
-            for &(pid, _, _) in members {
-                guard.insert((seg_id, pid));
-            }
-        }
-        for &(pid, _, _) in members {
-            seg.mark_legacy_peer_pid_validated(pid);
+        if corrupt_room.load(Ordering::Relaxed) {
+            return Err(StorageError::Corrupt {
+                path: seg.dir().to_path_buf(),
+                detail: format!(
+                    "segment {seg_id} cross-room or unknown player_id encountered during scan"
+                ),
+            });
         }
         Ok(out)
     }
@@ -5905,7 +5922,6 @@ fn rebuild_canonical_hand_from_stored(
             if recs.is_empty() {
                 continue;
             }
-            seg.ensure_events_binding_valid()?;
             if recs.len() > 1 {
                 recs.sort_unstable_by_key(|r| r.hand_local_idx);
             }
@@ -6246,11 +6262,24 @@ fn rebuild_canonical_hand_from_stored(
         total
     }
 
-    /// Fallible variant of [`Database::player_hand_count`] that checks CSR and compacted player blocks.
+    /// Fallible variant of [`Database::player_hand_count`] that validates the target player's
+    /// CSR lookup without full-file payload hashing or peer decompression.
     pub fn try_player_hand_count(&self, player_id: u64) -> Result<u64> {
+        self.try_player_hand_count_cancellable(player_id, &|| false)
+    }
+
+    /// Cancellable variant of [`Database::try_player_hand_count`] for hot UI/replayer paths.
+    pub fn try_player_hand_count_cancellable(
+        &self,
+        player_id: u64,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64> {
         let has_tombstones = !self.tombstoned_uploads.is_empty();
         let mut total = 0u64;
-        for seg in &self.segments {
+        for (seg_idx, seg) in self.segments.iter().enumerate() {
+            if (seg_idx & 63) == 0 && is_cancelled() {
+                return Err(StorageError::Cancelled);
+            }
             let hdr = seg.header();
             if has_tombstones
                 && hdr.upload_id != 0
@@ -6258,7 +6287,7 @@ fn rebuild_canonical_hand_from_stored(
             {
                 continue;
             }
-            let Some(entry) = seg.checked_player_csr_entry(player_id)? else {
+            let Some(entry) = seg.checked_player_csr_entry_fast(player_id)? else {
                 continue;
             };
             if entry.count == 0 {
@@ -6267,12 +6296,15 @@ fn rebuild_canonical_hand_from_stored(
             if !has_tombstones || hdr.upload_id != 0 {
                 total += entry.count as u64;
             } else {
-                seg.try_for_each_player_hand_rec_while(player_id, |r| {
-                    if !self.tombstoned_uploads.contains(&r.upload_id) {
-                        total += 1;
-                    }
-                    Ok(true)
-                })?;
+                let recs = self.read_multi_player_hands_checked(
+                    seg,
+                    &[(player_id, None, None)],
+                    0,
+                    false,
+                    None,
+                    |r, _, _| !self.tombstoned_uploads.contains(&r.upload_id),
+                )?;
+                total += recs.len() as u64;
             }
         }
         Ok(total)
@@ -6294,6 +6326,7 @@ fn rebuild_canonical_hand_from_stored(
             }
         }
         let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let lookup = self.player_rooms_lookup()?;
         let mut total = 0u64;
         for seg in &self.segments {
             let hdr = seg.header();
@@ -6313,7 +6346,7 @@ fn rebuild_canonical_hand_from_stored(
                     continue;
                 }
             }
-            let Some(entry) = seg.checked_player_csr_entry(player_id)? else {
+            let Some(entry) = seg.checked_player_csr_entry_fast(player_id)? else {
                 continue;
             };
             if entry.count == 0 {
@@ -6322,7 +6355,7 @@ fn rebuild_canonical_hand_from_stored(
             let fully_in_window = min_ts.is_none_or(|lo| hdr.min_timestamp_utc >= lo)
                 && max_ts.is_none_or(|hi| hdr.max_timestamp_utc <= hi);
             if fully_in_window && (!has_tombstones || hdr.upload_id != 0) {
-                self.validate_segment_csr_rooms(seg)?;
+                self.check_member_rooms_in_segment(seg, lookup, &[player_id], false)?;
                 total += entry.count as u64;
                 continue;
             }
@@ -6388,6 +6421,7 @@ fn rebuild_canonical_hand_from_stored(
             valid_windows.iter().filter_map(|&(_, hi)| hi).max()
         };
         let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let lookup = self.player_rooms_lookup()?;
         let mut total = 0u64;
         for seg in &self.segments {
             let hdr = seg.header();
@@ -6403,7 +6437,7 @@ fn rebuild_canonical_hand_from_stored(
             }) {
                 continue;
             }
-            let Some(entry) = seg.checked_player_csr_entry(player_id)? else {
+            let Some(entry) = seg.checked_player_csr_entry_fast(player_id)? else {
                 continue;
             };
             if entry.count == 0 {
@@ -6414,7 +6448,7 @@ fn rebuild_canonical_hand_from_stored(
                     && hi.is_none_or(|v| hdr.max_timestamp_utc <= v)
             });
             if fully_in_some_window && (!has_tombstones || hdr.upload_id != 0) {
-                self.validate_segment_csr_rooms(seg)?;
+                self.check_member_rooms_in_segment(seg, lookup, &[player_id], false)?;
                 total += entry.count as u64;
                 continue;
             }
@@ -9629,6 +9663,10 @@ fn rebuild_canonical_hand_from_stored(
                 errors.push(format!("segment {seg_id}: {e}"));
                 continue;
             }
+            if let Err(e) = seg.ensure_events_binding_valid() {
+                errors.push(format!("segment {seg_id}: {e}"));
+                continue;
+            }
             if has_full_payload_binding {
                 match seg.compute_actual_player_hands_logical_hash() {
                     Ok(actual_ph) => {
@@ -11484,17 +11522,17 @@ mod tests {
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-    struct TempDbDir(PathBuf);
+    pub(crate) struct TempDbDir(pub(crate) PathBuf);
 
     impl TempDbDir {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
             let dir = std::env::temp_dir().join(format!("pddb_test_{label}_{pid}_{n}.pddb"));
             let _ = fs::remove_dir_all(&dir);
             Self(dir)
         }
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.0
         }
     }
@@ -11505,7 +11543,7 @@ mod tests {
         }
     }
 
-    fn make_sample_hand(
+    pub(crate) fn make_sample_hand(
         room: Room,
         hand_id: &str,
         ts: i64,
@@ -15374,8 +15412,8 @@ mod tests {
             assert!(matches!(err_visit, Err(StorageError::Corrupt { .. })), "{tag} visit: {err_visit:?}");
         }
 
-        // Б2.2: corrupt seat_idx dup, seat_idx OOB, bad hand_local_idx, and seat_no=7 on PS 6-max
-        let mutate_bravo_rec = |tag: &str, f: &dyn Fn(&mut PlayerHandRec), remove_hp_idx: bool| {
+        // Б2.2: corrupt seat_idx dup (cross-peer via hand_players / verify_restore_integrity), seat_idx OOB, bad hand_local_idx, and seat_no=7 on PS 6-max
+        let mutate_bravo_rec = |tag: &str, f: &dyn Fn(&mut PlayerHandRec), remove_hp_idx: bool, peer_only_dup: bool| {
             let d = TempDbDir::new(&format!("pd_v5100_rec_{tag}"));
             copy_dir_rec(&orig.0, &d.0);
             let seg_dir = d.0.join("segments").join(segment_dir_name(1));
@@ -15387,10 +15425,23 @@ mod tests {
                 let _ = fs::remove_file(seg_dir.join("hand_players.idx"));
             }
             let seg = SegmentReader::open(&seg_dir).unwrap();
-            assert!(
-                matches!(seg.read_player_hands_ephemeral(bravo_pid), Err(StorageError::Corrupt { .. })),
-                "{tag} read_player_hands_ephemeral must reject"
-            );
+            if peer_only_dup {
+                // Deep peer duplicate check lives in verify_restore_integrity / point lookup / legacy hp visitor, not fast hot scan.
+                let ro = Database::open_read_only(&d.0).unwrap();
+                assert!(
+                    matches!(ro.get_hand_by_uid(h1_uid), Err(StorageError::Corrupt { .. })),
+                    "{tag} get_hand_by_uid must reject"
+                );
+                assert!(
+                    !ro.verify_restore_integrity().unwrap().ok,
+                    "{tag} verify_restore_integrity must reject"
+                );
+            } else {
+                assert!(
+                    matches!(seg.read_player_hands_ephemeral(bravo_pid), Err(StorageError::Corrupt { .. })),
+                    "{tag} read_player_hands_ephemeral must reject"
+                );
+            }
             assert!(
                 matches!(seg.try_for_each_player_hand_rec_while(bravo_pid, |_| Ok(true)), Err(StorageError::Corrupt { .. })),
                 "{tag} try_for_each_player_hand_rec_while must reject"
@@ -15402,14 +15453,14 @@ mod tests {
                 );
             }
         };
-        mutate_bravo_rec("seat_idx_dup", &|r| r.seat_idx = 0, false);
-        mutate_bravo_rec("seat_idx_oob", &|r| r.seat_idx = 9, false);
-        mutate_bravo_rec("bad_local_idx", &|r| r.hand_local_idx = 99, false);
-        mutate_bravo_rec("seat_no_0", &|r| r.seat_no = 0, false);
-        mutate_bravo_rec("seat_no_11", &|r| r.seat_no = 11, false);
-        mutate_bravo_rec("seat_no_31", &|r| r.seat_no = 31, false);
-        mutate_bravo_rec("missing_hp_bad_seat", &|r| r.seat_no = 11, true);
-        mutate_bravo_rec("missing_hp_bad_idx", &|r| r.hand_local_idx = 99, true);
+        mutate_bravo_rec("seat_idx_dup", &|r| r.seat_idx = 0, false, true);
+        mutate_bravo_rec("seat_idx_oob", &|r| r.seat_idx = 9, false, false);
+        mutate_bravo_rec("bad_local_idx", &|r| r.hand_local_idx = 99, false, false);
+        mutate_bravo_rec("seat_no_0", &|r| r.seat_no = 0, false, false);
+        mutate_bravo_rec("seat_no_11", &|r| r.seat_no = 11, false, false);
+        mutate_bravo_rec("seat_no_31", &|r| r.seat_no = 31, false, false);
+        mutate_bravo_rec("missing_hp_bad_seat", &|r| r.seat_no = 11, true, false);
+        mutate_bravo_rec("missing_hp_bad_idx", &|r| r.hand_local_idx = 99, true, false);
 
         // Clean missing hand_players.idx must still pass without error
         let clean_no_hp = TempDbDir::new("pd_v5100_clean_no_hp");

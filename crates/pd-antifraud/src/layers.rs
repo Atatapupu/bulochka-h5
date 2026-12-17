@@ -1383,19 +1383,8 @@ where
     let max_ev = opts.max_evidence_hands;
     let cand_id_set: HashSet<u64> = candidates.iter().map(|(p, _)| p.player_id).collect();
     let batch_stats = if stat_ids.is_empty() || candidates.is_empty() {
-        let tombstoned = db.tombstoned_uploads();
-        let has_tombstones = !tombstoned.is_empty();
-        for seg in db.segments() {
-            if is_cancelled() {
-                return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
-            }
-            let hdr = seg.header();
-            if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
-                continue;
-            }
-            if query.segment_may_match(hdr, &Subject::AllPlayers) {
-                db.validate_segment_csr_rooms(seg)?;
-            }
+        if is_cancelled() {
+            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
         }
         HashMap::new()
     } else {

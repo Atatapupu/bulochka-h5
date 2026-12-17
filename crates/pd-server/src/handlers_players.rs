@@ -146,9 +146,6 @@ pub fn aggregate_all_player_quick_stats_cancellable(
         if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
             continue;
         }
-        if let Err(err) = seg.ensure_events_binding_valid() {
-            return Err(err.into());
-        }
         let mut scan_err: Option<pd_storage::StorageError> = None;
         let hands = seg.hands();
         if let Err(err) = seg.for_each_player_block_serial_cancellable(Some(cancel), |blk| {
@@ -274,7 +271,7 @@ fn collect_csr_hit_segments(
         let Some(seg) = segments.get(seg_idx) else {
             continue;
         };
-        if let Some(entry) = seg.checked_player_csr_entry(player_id)? {
+        if let Some(entry) = seg.checked_player_csr_entry_for_scan(player_id)? {
             if entry.count > 0 {
                 hits.push(seg_idx);
                 hands_cap = hands_cap.saturating_add(entry.count as usize);
@@ -400,7 +397,17 @@ pub fn quick_stats_for_player_game_cancellable(
         (true, false) => true,
         (false, true) => false,
         (false, false) => {
-            let hands = db.try_player_hand_count(player_id)?;
+            let hands = if let Some(sum) = summary_opt {
+                sum.hands
+            } else {
+                db.try_player_hand_count_cancellable(player_id, is_cancelled)
+                    .map_err(|e| match e {
+                        pd_storage::StorageError::Cancelled => {
+                            ApiError::cancelled("hand detail cancelled by client")
+                        }
+                        other => ApiError::from(other),
+                    })?
+            };
             return Ok(ReplayerQuickStats {
                 stats: PlayerQuickStats {
                     hands,

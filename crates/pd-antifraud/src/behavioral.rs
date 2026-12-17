@@ -458,7 +458,6 @@ pub fn detect_coseat_cancellable(
                             }
                         }
                     } else {
-                        db.validate_segment_all_player_rooms_and_recs(seg)?;
                         let local_cancel = std::sync::atomic::AtomicBool::new(false);
                         let scan_res = seg.for_each_player_block_serial_cancellable(
                             Some(&local_cancel),
@@ -780,7 +779,6 @@ pub fn detect_coseat_cancellable(
                                         }
                                     }
                                 } else {
-                                    db.validate_segment_all_player_rooms_and_recs(seg)?;
                                     let local_cancel = std::sync::atomic::AtomicBool::new(false);
                                     let mut opp_entries: Vec<(u64, u32)> = Vec::new();
                                     let scan_res = seg.for_each_player_block_serial_cancellable(
@@ -1529,9 +1527,6 @@ pub fn detect_chipdump_softplay_cancellable(
                     return Ok(acc);
                 }
                 let is_v2 = seg.is_v2();
-                if !is_v2 {
-                    seg.ensure_events_binding_valid()?;
-                }
 
                 // 1-vs-DB CSR fast path: scan ONLY segments & hands where `target_id` is seated.
                 if let Some(tid) = target_id {
@@ -2096,9 +2091,6 @@ pub fn detect_chipdump_softplay_cancellable(
                             return Ok(bp);
                         }
                         let is_v2 = seg.is_v2();
-                        if !is_v2 {
-                            seg.ensure_events_binding_valid()?;
-                        }
                         let mut cur_ev_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
                         let mut opp_recs: Vec<(u32, u8)> = Vec::new();
                         for &opp in &qualifying_opps {

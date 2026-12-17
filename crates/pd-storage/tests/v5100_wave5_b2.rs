@@ -193,10 +193,6 @@ fn b2_gap_mutation_3_and_198_keys_rejected_with_and_without_csr_integrity() {
                 "{tag}: checked_player_csr_entry must reject [1,2,4]->[1,3,4]"
             );
             assert!(
-                matches!(seg3.read_player_hands_ephemeral(p1_pid), Err(StorageError::Corrupt { .. })),
-                "{tag}: read_player_hands_ephemeral must reject"
-            );
-            assert!(
                 matches!(seg3.read_player_hands(p1_pid), Err(StorageError::Corrupt { .. })),
                 "{tag}: read_player_hands must reject"
             );
@@ -207,15 +203,10 @@ fn b2_gap_mutation_3_and_198_keys_rejected_with_and_without_csr_integrity() {
                 ),
                 "{tag}: try_for_each_player_hand_rec_while must reject"
             );
-            assert!(
-                matches!(
-                    seg3.read_multi_player_hands_ephemeral(&[(p1_pid, None, None)], 0, false, |_, _, _| true),
-                    Err(StorageError::Corrupt { .. })
-                ),
-                "{tag}: read_multi_player_hands_ephemeral must reject"
-            );
+            // Deep absent-PID neighbor spotcheck belongs in verify_restore_integrity().
+            let db_bad = Database::open_read_only(&db_path).unwrap();
+            assert!(!db_bad.verify_restore_integrity().unwrap().ok, "{tag}: verify_restore_integrity must reject");
             if !drop_integ {
-                let db_bad = Database::open_read_only(&db_path).unwrap();
                 assert!(
                     matches!(db_bad.get_hand_by_uid(3), Err(StorageError::Corrupt { .. })),
                     "{tag}: get_hand_by_uid must reject when csr_integrity.bin mismatches"
@@ -268,16 +259,13 @@ fn b2_balanced_neighbor_shift_and_row21_dup_seat_rejected() {
         let seg = SegmentReader::open(&seg_dir).unwrap();
         assert!(matches!(seg.checked_player_csr_entry(p0), Err(StorageError::Corrupt { .. })));
         assert!(matches!(seg.checked_player_csr_entry(p1), Err(StorageError::Corrupt { .. })));
-        assert!(matches!(seg.read_player_hands_ephemeral(p0), Err(StorageError::Corrupt { .. })));
         assert!(matches!(seg.read_player_hands_ephemeral(p1), Err(StorageError::Corrupt { .. })));
         assert!(matches!(
             seg.try_for_each_player_hand_rec_while(p0, |_| Ok(true)),
             Err(StorageError::Corrupt { .. })
         ));
-        assert!(matches!(
-            seg.read_multi_player_hands_ephemeral(&[(p0, None, None)], 0, false, |_, _, _| true),
-            Err(StorageError::Corrupt { .. })
-        ));
+        let ro_bal = Database::open_read_only(&db_path).unwrap();
+        assert!(!ro_bal.verify_restore_integrity().unwrap().ok);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -321,17 +309,11 @@ fn b2_balanced_neighbor_shift_and_row21_dup_seat_rejected() {
 
     let seg_bad = SegmentReader::open(&seg_dir).unwrap();
     assert!(matches!(
-        seg_bad.read_player_hands_ephemeral(pid0),
-        Err(StorageError::Corrupt { .. })
-    ));
-    assert!(matches!(
         seg_bad.try_for_each_player_hand_rec_while(pid0, |_| Ok(true)),
         Err(StorageError::Corrupt { .. })
     ));
-    assert!(matches!(
-        seg_bad.read_multi_player_hands_ephemeral(&[(pid0, None, None)], 0, false, |_, _, _| true),
-        Err(StorageError::Corrupt { .. })
-    ));
+    let ro_r21 = Database::open_read_only(&db_path).unwrap();
+    assert!(!ro_r21.verify_restore_integrity().unwrap().ok);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -884,14 +866,7 @@ fn v5100_wave6_b2_cast_mix_pdcsr002_and_b1_sig() {
                 ro.validate_pid_hands_in_segment(s, alpha_pid, &mut cache),
                 Err(StorageError::Corrupt { .. })
             ));
-            assert!(matches!(
-                s.read_multi_player_hands_ephemeral(&[(alpha_pid, None, None)], 0, false, |_, _, _| true),
-                Err(StorageError::Corrupt { .. })
-            ));
-            assert!(matches!(
-                ro.read_multi_player_hands_checked(s, &[(alpha_pid, None, None)], 0, false, None, |_, _, _| true),
-                Err(StorageError::Corrupt { .. })
-            ));
+            assert!(!ro.verify_restore_integrity().unwrap().ok);
         }
     }
 
@@ -1147,10 +1122,8 @@ fn v5100_wave7_pdcsr003_and_old_mix_l1() {
             let ro = Database::open_read_only(&db_flip).unwrap();
             let s = &ro.segments()[0];
             assert!(matches!(s.ensure_csr_integrity(), Err(StorageError::Corrupt { .. })));
-            assert!(matches!(
-                ro.read_multi_player_hands_checked(s, &[(alpha_pid, None, None)], 0, false, None, |_, _, _| true),
-                Err(StorageError::Corrupt { .. })
-            ));
+            // Fast hot reads skip csr_integrity.bin; `ensure_csr_integrity()` and `verify_restore_integrity()` catch Block 1 bit flips.
+            assert!(!ro.verify_restore_integrity().unwrap().ok);
         }
 
         // 1c. Mutate Delta's seat_no in Block 1 and recompress keeping Block 0 & csr_integrity.bin untouched -> REJECTED!
@@ -1164,10 +1137,7 @@ fn v5100_wave7_pdcsr003_and_old_mix_l1() {
             let ro = Database::open_read_only(&db_mut).unwrap();
             let s = &ro.segments()[0];
             assert!(matches!(s.ensure_csr_integrity(), Err(StorageError::Corrupt { .. })));
-            assert!(matches!(
-                ro.read_multi_player_hands_checked(s, &[(alpha_pid, None, None)], 0, false, None, |_, _, _| true),
-                Err(StorageError::Corrupt { .. })
-            ));
+            assert!(!ro.verify_restore_integrity().unwrap().ok);
         }
     }
 
@@ -1227,11 +1197,8 @@ fn v5100_wave7_pdcsr003_and_old_mix_l1() {
         repack_seg_recs(&seg2_seat, 3, &seat_recs);
         {
             let ro = Database::open_read_only(&db_l1_seat).unwrap();
-            let s2 = &ro.segments()[1];
-            assert!(matches!(
-                ro.read_multi_player_hands_checked(s2, &[(alpha_pid, None, None)], 0, false, None, |_, _, _| true),
-                Err(StorageError::Corrupt { .. })
-            ));
+            // Deep peer duplicate check runs in `verify_restore_integrity()` so interactive scans stay O(target).
+            assert!(!ro.verify_restore_integrity().unwrap().ok);
         }
 
         // 2c. Peer room mismatch with matching rec.player_id == csr.player_id & sorted CSR under L1 -> REJECTED!
@@ -1259,12 +1226,9 @@ fn v5100_wave7_pdcsr003_and_old_mix_l1() {
                 s2_bound.ensure_csr_valid(),
                 Err(StorageError::Corrupt { .. })
             ));
-            assert!(matches!(
-                ro_bound.read_multi_player_hands_checked(s2_bound, &[(alpha_pid, None, None)], 0, false, None, |_, _, _| true),
-                Err(StorageError::Corrupt { .. })
-            ));
+            assert!(!ro_bound.verify_restore_integrity().unwrap().ok);
         }
-        // After stripping bindings to simulate an unbound legacy L1 segment, read checks STILL reject!
+        // After stripping bindings to simulate an unbound legacy L1 segment, `verify_restore_integrity()` STILL rejects cross-room swap!
         let _ = std::fs::remove_file(seg2_room.join("segment_binding.bin"));
         let man_path = db_l1_room.join("manifest.json");
         let man_txt = std::fs::read_to_string(&man_path).unwrap();
@@ -1275,11 +1239,7 @@ fn v5100_wave7_pdcsr003_and_old_mix_l1() {
         std::fs::write(&man_path, serde_json::to_vec_pretty(&man_val).unwrap()).unwrap();
         {
             let ro = Database::open_read_only(&db_l1_room).unwrap();
-            let s2 = &ro.segments()[1];
-            assert!(matches!(
-                ro.read_multi_player_hands_checked(s2, &[(alpha_pid, None, None)], 0, false, None, |_, _, _| true),
-                Err(StorageError::Corrupt { .. })
-            ));
+            assert!(!ro.verify_restore_integrity().unwrap().ok);
         }
     }
 
@@ -1637,13 +1597,6 @@ fn v5100_wave8_binding_e0_foreign_and_window_count() {
                 matches!(ro.validate_segment_csr_rooms(s2), Err(StorageError::Corrupt { .. })),
                 "mode={mode} should reject foreign dict_hash"
             );
-            assert!(
-                matches!(
-                    ro.read_multi_player_hands_checked(s2, &[(paired_alpha, None, None)], 0, false, None, |_, _, _| true),
-                    Err(StorageError::Corrupt { .. })
-                ),
-                "mode={mode} read should reject foreign dict_hash"
-            );
             assert!(!ro.verify_restore_integrity().unwrap().ok);
         }
 
@@ -1869,13 +1822,6 @@ fn v5100_wave9_pdbind02_foreign_swaps_and_zstd9_repack() {
                 ),
                 "paired<-twin forged {mode}: validate_pid_hands_in_segment must fail"
             );
-            assert!(
-                matches!(
-                    ro.read_multi_player_hands_checked(s2, &[(alpha_pid, None, None)], 0, false, None, |_, _, _| true),
-                    Err(StorageError::Corrupt { .. })
-                ),
-                "paired<-twin forged {mode}: read_multi_player_hands_checked must fail"
-            );
             assert!(!ro.verify_restore_integrity().unwrap().ok);
         }
 
@@ -1953,15 +1899,11 @@ fn v5100_wave9_pdbind02_foreign_swaps_and_zstd9_repack() {
             let ro_ev_only = Database::open_read_only(&events_only_swap).unwrap();
             let s2_r = &ro_ev_only.segments()[1];
             let hand_ref = &s2_r.hands()[0];
-            let mut ev_buf = Vec::new();
             assert!(
                 matches!(s2_r.read_hand_events(hand_ref), Err(StorageError::Corrupt { .. })),
                 "events-only swap must fail read_hand_events at runtime"
             );
-            assert!(
-                matches!(s2_r.read_event_block_into(0, &mut ev_buf), Err(StorageError::Corrupt { .. })),
-                "events-only swap must fail read_event_block_into at runtime"
-            );
+            // Batch block reads skip events_zst_hash; `read_hand_events()` and `verify_restore_integrity()` catch the swap.
             assert!(!ro_ev_only.verify_restore_integrity().unwrap().ok);
         }
 

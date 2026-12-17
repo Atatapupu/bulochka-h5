@@ -2564,7 +2564,6 @@ fn compute_pot_report_inner(
                     }
                 }
                 if !seg_members.is_empty() {
-                    db.validate_segment_csr_rooms(seg)?;
                     seg_groups.push((seg_idx as u32, seg, seg_members));
                 }
             }
@@ -3212,7 +3211,6 @@ fn compute_pot_report_inner(
                             if pot_poll_cancel(&cancel_flag, cancel) {
                                 return Err(crate::error::StatsError::Cancelled);
                             }
-                            db.validate_segment_all_player_rooms_and_recs(seg)?;
                             let hands = seg.hands();
                             let is_v2 = seg.is_v2();
                             let mut cur_blk: Option<(usize, u64, usize)> = None;
@@ -3323,9 +3321,6 @@ fn compute_pot_report_inner(
                                 pending.clear();
                             };
 
-                            if !is_v2 {
-                                seg.ensure_events_binding_valid()?;
-                            }
                             seg.for_each_player_block_into_cancellable(Some(&cancel_flag), &mut blk_buf, |blk| {
                                 if flush_err.is_some() {
                                     return;
@@ -4192,12 +4187,11 @@ fn compute_mtt_entries_with_tombstones(
                     continue;
                 }
             }
-            if seg.checked_player_csr_entry(pid)?.is_some() {
+            if seg.checked_player_csr_entry_for_scan(pid)?.is_some() {
                 seg_members.push((pid, collect_lo, collect_hi));
             }
         }
         if !seg_members.is_empty() {
-            db.validate_segment_csr_rooms(seg)?;
             seg_groups.push((seg, seg_members));
         }
     }
@@ -4557,12 +4551,11 @@ fn collect_stage_base_stacks(
                         continue;
                     }
                 }
-                if seg.checked_player_csr_entry(pid)?.is_some() {
+                if seg.checked_player_csr_entry_for_scan(pid)?.is_some() {
                     seg_members.push((pid, collect_lo, collect_hi));
                 }
             }
             if !seg_members.is_empty() {
-                db.validate_segment_csr_rooms(seg)?;
                 seg_groups.push((seg, seg_members));
             }
         }
@@ -4746,7 +4739,6 @@ fn collect_stage_base_stacks(
                         if pot_poll_cancel(&cancel_flag, cancel) {
                             return Err(crate::error::StatsError::Cancelled);
                         }
-                        db.validate_segment_all_player_rooms_and_recs(seg)?;
                         let hands = seg.hands();
                         let mut loop_err: Option<crate::error::StatsError> = None;
                         seg.for_each_player_block_into_cancellable(Some(&cancel_flag), &mut blk_buf, |blk| {
@@ -5853,12 +5845,11 @@ where
                             continue;
                         }
                     }
-                    if seg.checked_player_csr_entry(m.player_id)?.is_some() {
+                    if seg.checked_player_csr_entry_for_scan(m.player_id)?.is_some() {
                         seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
                     }
                 }
                 if !seg_members.is_empty() {
-                    db.validate_segment_csr_rooms(seg)?;
                     seg_groups.push((seg_idx as u32, seg, seg_members));
                 }
             }
@@ -6121,7 +6112,6 @@ where
                             if pot_poll_cancel(&cancel_flag, cancel) {
                                 return Err(crate::error::StatsError::Cancelled);
                             }
-                            db.validate_segment_all_player_rooms_and_recs(seg)?;
                             let hands = seg.hands();
                             let is_v2 = seg.is_v2();
                             let mut cur_blk: Option<(usize, u64, usize)> = None;
@@ -6234,9 +6224,6 @@ where
                                 pending.clear();
                             };
 
-                            if !is_v2 {
-                                seg.ensure_events_binding_valid()?;
-                            }
                             seg.for_each_player_block_into_cancellable(Some(&cancel_flag), &mut blk_buf, |blk| {
                                 if flush_err.is_some() {
                                     return;
@@ -6628,7 +6615,6 @@ pub fn collect_tournament_hands_with_tail(
             continue;
         }
         if large_matcher.is_some() {
-            db.validate_segment_all_player_rooms_and_recs(seg)?;
             seg_groups.push((seg, Vec::new()));
         } else {
             let mut seg_members = Vec::new();
@@ -6643,12 +6629,11 @@ pub fn collect_tournament_hands_with_tail(
                         continue;
                     }
                 }
-                if seg.checked_player_csr_entry(m.player_id)?.is_some() {
+                if seg.checked_player_csr_entry_for_scan(m.player_id)?.is_some() {
                     seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
                 }
             }
             if !seg_members.is_empty() {
-                db.validate_segment_csr_rooms(seg)?;
                 seg_groups.push((seg, seg_members));
             }
         }
@@ -9485,7 +9470,7 @@ mod tests {
 
         // 1. Single-segment PS+GG mix peer swap rejects both Player and AllPlayers in H1 & L0
         let mix_db = dir.join("mix_pot.pddb");
-        let (alpha_pid, bravo_pid) = {
+        let (_alpha_pid, bravo_pid) = {
             let mut db = Database::open_or_create(&mix_db).unwrap();
             let mut hands = Vec::new();
             for i in 0..8u64 {
@@ -9527,13 +9512,14 @@ mod tests {
                 std::fs::remove_file(s.join("hand_players.idx")).unwrap();
             }
             let ro = Database::open_read_only(&mix_db).unwrap();
+            // Deep peer room tamper belongs in `verify_restore_integrity()`, while querying the tampered player directly fails on hot path.
             assert!(
-                compute_pot_report_with_index(&ro, &Subject::player(alpha_pid), "Alpha", &PotReportSpec::default(), None).is_err(),
-                "pot player must reject mix peer (l0={l0})"
+                compute_pot_report_with_index(&ro, &Subject::player(bravo_pid), "Bravo", &PotReportSpec::default(), None).is_err(),
+                "pot tampered player must reject cross-room record (l0={l0})"
             );
             assert!(
-                compute_pot_report_with_index(&ro, &Subject::AllPlayers, "All", &PotReportSpec::default(), None).is_err(),
-                "pot all must reject mix peer (l0={l0})"
+                !ro.verify_restore_integrity().unwrap().ok,
+                "verify_restore_integrity must reject mix peer (l0={l0})"
             );
         }
 
@@ -9602,13 +9588,10 @@ mod tests {
                 std::fs::remove_file(s_dup.join("csr_integrity.bin")).unwrap();
             }
             let ro = Database::open_read_only(&dup_db).unwrap();
+            // Deep cross-peer seat_no duplicate belongs in `verify_restore_integrity()` so interactive Player/All scans stay O(target).
             assert!(
-                compute_pot_report_with_index(&ro, &Subject::player(ap_dup), "Alpha", &PotReportSpec::default(), None).is_err(),
-                "pot player must reject 2049-hand last-block dupe (l1={l1})"
-            );
-            assert!(
-                compute_pot_report_with_index(&ro, &Subject::AllPlayers, "All", &PotReportSpec::default(), None).is_err(),
-                "pot all must reject 2049-hand last-block dupe (l1={l1})"
+                !ro.verify_restore_integrity().unwrap().ok,
+                "verify_restore_integrity must reject 2049-hand last-block dupe (l1={l1})"
             );
         }
 

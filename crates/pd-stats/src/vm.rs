@@ -113,7 +113,6 @@ pub fn stats_pool() -> &'static rayon::ThreadPool {
 
 #[inline]
 pub(crate) fn match_segment_members(
-    db: &Database,
     seg: &SegmentReader,
     members: &[AliasMember],
     global_filter: &CompiledFilter,
@@ -146,7 +145,6 @@ pub(crate) fn match_segment_members(
     if seg_members.is_empty() {
         Ok(None)
     } else {
-        db.validate_segment_csr_rooms(seg)?;
         Ok(Some(seg_members))
     }
 }
@@ -167,7 +165,6 @@ pub(crate) fn collect_seg_groups_from_slice<'a>(
                     .par_iter()
                     .map(|seg| {
                         Ok(match_segment_members(
-                            db,
                             seg,
                             members,
                             global_filter,
@@ -189,7 +186,7 @@ pub(crate) fn collect_seg_groups_from_slice<'a>(
         let mut out = Vec::new();
         for seg in segments {
             if let Some(m) =
-                match_segment_members(db, seg, members, global_filter, has_tombstones, tombstoned)?
+                match_segment_members(seg, members, global_filter, has_tombstones, tombstoned)?
             {
                 out.push((seg, m));
             }
@@ -215,7 +212,6 @@ pub(crate) fn collect_seg_groups_from_refs<'a>(
                     .copied()
                     .map(|seg| {
                         Ok(match_segment_members(
-                            db,
                             seg,
                             members,
                             global_filter,
@@ -237,7 +233,7 @@ pub(crate) fn collect_seg_groups_from_refs<'a>(
         let mut out = Vec::new();
         for &seg in seg_refs {
             if let Some(m) =
-                match_segment_members(db, seg, members, global_filter, has_tombstones, tombstoned)?
+                match_segment_members(seg, members, global_filter, has_tombstones, tombstoned)?
             {
                 out.push((seg, m));
             }
@@ -10915,14 +10911,6 @@ where
     if live_segs.is_empty() {
         return Ok(vec![StatAccumulator::default(); n_stats]);
     }
-    stats_pool().install(|| {
-        live_segs
-            .par_iter()
-            .try_for_each(|&seg| -> Result<()> {
-                db.validate_segment_all_player_rooms_and_recs(seg)?;
-                Ok(())
-            })
-    })?;
 
     let replay_opts = batch.replay_opts_for_filter(global_filter);
     let pre_pos_mask: u16 =
@@ -12092,7 +12080,6 @@ where
             }
         } else {
             // Legacy segment without `hand_players.idx`: bounded-RAM sequential fallback.
-            seg.ensure_events_binding_valid()?;
             let mut scratch = HandScratch::new();
             let mut fired = vec![0u32; n_stats];
             let mut line_cache = vec![0u32; n_lines];
@@ -12550,6 +12537,9 @@ impl StatEngine {
                                                     return Err(StatsError::Cancelled);
                                                 }
                                                 let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
+                                                if let Some(last) = recs[rs..re].last() {
+                                                    cursor = cursor.with_max_block(seg.event_block_for_hand_idx(last.hand_local_idx));
+                                                }
                                                 for (idx_in_range, &raw_rec) in recs[rs..re].iter().enumerate() {
                                                     if (idx_in_range & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
                                                         return Err(StatsError::Cancelled);
@@ -13118,11 +13108,11 @@ impl StatEngine {
                 if !global_filter.segment_may_match(hdr) {
                     continue;
                 }
-                db.validate_segment_all_player_rooms_and_recs(seg)?;
                 if query.is_unfiltered_for_summary()
                     && !has_tombstones
                     && (!apply_overlays || !query.only_with_hole_cards)
                 {
+                    seg.ensure_csr_index_valid()?;
                     for e in seg.player_csr() {
                         if e.count > 0 && eligible_set.is_none_or(|s| s.contains(&e.player_id)) {
                             per_player_accs.entry(e.player_id).or_insert_with(Vec::new);
@@ -13200,8 +13190,6 @@ impl StatEngine {
                 if !global_filter.segment_may_match(hdr) {
                     continue;
                 }
-                db.validate_segment_all_player_rooms_and_recs(seg)?;
-                seg.ensure_events_binding_valid()?;
 
                 if let Some((hp_offsets, hp_positions)) = seg.checked_hand_players_index()? {
                     let hands = seg.hands();
@@ -13516,7 +13504,6 @@ impl StatEngine {
                             .or_insert(src_vec);
                     }
                 } else {
-                    seg.ensure_events_binding_valid()?;
                     let mut scratch = HandScratch::new();
                     let mut fired = vec![0u32; n_stats];
                     let mut line_cache = vec![0u32; n_lines];

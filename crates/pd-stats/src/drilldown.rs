@@ -1067,6 +1067,9 @@ where
                                             return Err(StatsError::Cancelled);
                                         }
                                         let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
+                                        if let Some(last) = recs[rs..re].last() {
+                                            cursor = cursor.with_max_block(seg.event_block_for_hand_idx(last.hand_local_idx));
+                                        }
                                         for (idx_r, &raw_rec) in recs[rs..re].iter().enumerate() {
                                             if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
                                                 return Err(StatsError::Cancelled);
@@ -1345,9 +1348,6 @@ where
                 if !global_filter.segment_may_match(hdr) {
                     continue;
                 }
-                seg.ensure_csr_integrity()?;
-                seg.ensure_legacy_csr_endpoints_valid()?;
-                db.validate_segment_all_player_rooms_and_recs(seg)?;
                 let seg_cut = if exact_top_k { cutoff_ts } else { None };
                 if let Some(cut) = seg_cut {
                     if hdr.max_timestamp_utc < cut {
@@ -1503,7 +1503,6 @@ where
                     }
                     entries.extend(seg_entries);
                 } else {
-                    seg.ensure_events_binding_valid()?;
                     let mut scratch = HandScratch::new();
                     let players_len = seg.read_all_player_hands_into_cancellable(
                         Some(&cancel_flag),
@@ -2041,9 +2040,6 @@ where
                 if !global_filter.segment_may_match(hdr) {
                     continue;
                 }
-                seg.ensure_csr_integrity()?;
-                seg.ensure_legacy_csr_endpoints_valid()?;
-                db.validate_segment_all_player_rooms_and_recs(seg)?;
                 let hands = seg.hands();
                 let n_blocks = seg.event_block_count();
                 if let Some((hp_offsets, hp_positions)) = seg.checked_hand_players_index()? {
@@ -2162,7 +2158,6 @@ fn collect_seg_member_sample_recs(
     if seg_members.is_empty() {
         return Ok(None);
     }
-    db.validate_segment_csr_rooms(seg)?;
     let hands = seg.hands();
     let corrupt_found = AtomicBool::new(false);
     let mut recs = db.read_multi_player_hands_checked(

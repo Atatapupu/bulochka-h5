@@ -2629,14 +2629,6 @@ where
     if live_segs.is_empty() {
         return Ok(DistState::new(req, dd_cap));
     }
-    stats_pool().install(|| {
-        live_segs.par_iter().try_for_each(|&seg| -> Result<()> {
-            seg.ensure_csr_integrity()?;
-            seg.ensure_legacy_csr_endpoints_valid()?;
-            db.validate_segment_all_player_rooms_and_recs(seg)?;
-            Ok(())
-        })
-    })?;
 
     let replay_opts = batch.replay_opts_for_filter(global_filter);
     let is_selective = (req_pf_flags != 0
@@ -3431,7 +3423,6 @@ where
             };
             st.merge(&seg_st, req.max_sample_hands);
         } else {
-            seg.ensure_events_binding_valid()?;
             let mut scratch = HandScratch::new();
             let players_len = seg.read_all_player_hands_into_cancellable(
                 Some(cancel_flag),
@@ -3708,6 +3699,9 @@ where
                                             return Err(StatsError::Cancelled);
                                         }
                                         let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
+                                        if let Some(last) = recs[rs..re].last() {
+                                            cursor = cursor.with_max_block(seg.event_block_for_hand_idx(last.hand_local_idx));
+                                        }
                                         for (idx_r, &raw_rec) in recs[rs..re].iter().enumerate() {
                                             if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
                                                 return Err(StatsError::Cancelled);

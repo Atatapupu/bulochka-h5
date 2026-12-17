@@ -69,13 +69,20 @@ impl PlayerEventCache {
 }
 
 /// A forward block cursor for explicit player scans. The caller reuses the
-/// decompression buffer across segments. A cache hit never touches the file.
+/// decompression buffer across segments, and consecutive nearby misses trigger
+/// bounded 64-block superchunk reads so USB/NVMe latency collapses without
+/// polluting permanent memory caches.
 pub struct EventCursor<'a> {
     seg: &'a SegmentReader,
     cache: Option<(&'a PlayerEventCache, u64)>,
     buf: &'a mut Vec<EventV2Rec>,
     block: Option<(usize, u64, usize)>,
     hit: Option<Arc<[EventV2Rec]>>,
+    last_miss_block: Option<usize>,
+    max_block: Option<usize>,
+    nearby_streak: u8,
+    superchunk: Option<(usize, usize, u64, usize)>,
+    comp_buf: Vec<u8>,
 }
 
 impl<'a> EventCursor<'a> {
@@ -90,13 +97,25 @@ impl<'a> EventCursor<'a> {
             buf,
             block: None,
             hit: None,
+            last_miss_block: None,
+            max_block: None,
+            nearby_streak: 0,
+            superchunk: None,
+            comp_buf: Vec::new(),
         }
+    }
+
+    /// Bounds adaptive sequential superchunk prefetch to `max_block` (inclusive),
+    /// preventing parallel range workers from re-reading neighbor slices.
+    #[inline]
+    pub fn with_max_block(mut self, max_block: usize) -> Self {
+        self.max_block = Some(max_block);
+        self
     }
 
     #[inline]
     pub fn read(&mut self, idx: u32, cancelled: impl FnOnce() -> bool) -> Result<&[EventV2Rec]> {
         let seg = self.seg;
-        seg.ensure_events_binding_valid()?;
         let hand = seg
             .hands()
             .get(idx as usize)
@@ -124,9 +143,61 @@ impl<'a> EventCursor<'a> {
             if cancelled() {
                 return Err(StorageError::Cancelled);
             }
-            self.block = seg
-                .read_event_block_into(block, self.buf)?
-                .map(|(_, _, first, len)| (block, first, len));
+            let mut handled_by_sc = false;
+            if let Some((sc_start, sc_end, sc_base, sc_len)) = self.superchunk {
+                if block >= sc_start && block < sc_end {
+                    self.block = seg
+                        .decompress_event_block_from_superchunk(
+                            block,
+                            sc_base,
+                            &self.comp_buf[..sc_len],
+                            self.buf,
+                        )?
+                        .map(|(_, _, first, len)| (block, first, len));
+                    self.last_miss_block = Some(block);
+                    handled_by_sc = true;
+                }
+            }
+            if !handled_by_sc {
+                if self
+                    .last_miss_block
+                    .is_some_and(|prev| block > prev && block - prev <= 2)
+                {
+                    self.nearby_streak = self.nearby_streak.saturating_add(1);
+                } else {
+                    self.nearby_streak = 0;
+                }
+                self.last_miss_block = Some(block);
+                let max_sc_blocks = self
+                    .max_block
+                    .filter(|&mb| mb >= block)
+                    .map_or(64, |mb| (mb - block + 1).min(64));
+                let mut loaded_sc = false;
+                if self.nearby_streak >= 2 && max_sc_blocks > 1 {
+                    if let Some((sc_end, sc_base, sc_len)) =
+                        seg.read_event_superchunk_raw(block, max_sc_blocks, &mut self.comp_buf)?
+                    {
+                        if sc_end > block {
+                            self.superchunk = Some((block, sc_end, sc_base, sc_len));
+                            self.block = seg
+                                .decompress_event_block_from_superchunk(
+                                    block,
+                                    sc_base,
+                                    &self.comp_buf[..sc_len],
+                                    self.buf,
+                                )?
+                                .map(|(_, _, first, len)| (block, first, len));
+                            loaded_sc = true;
+                        }
+                    }
+                }
+                if !loaded_sc {
+                    self.superchunk = None;
+                    self.block = seg
+                        .read_event_block_into(block, self.buf)?
+                        .map(|(_, _, first, len)| (block, first, len));
+                }
+            }
         }
         let events = self
             .block
@@ -171,5 +242,86 @@ mod tests {
         assert_eq!(lane.player_id, 2);
         assert_eq!(lane.hands.len(), 1);
         assert!(!lane.hands.contains_key(&(9, 0)));
+    }
+
+    #[test]
+    fn adaptive_superchunk_reads_match_single_block_reads() {
+        let dir = crate::tests::TempDbDir::new("pd_cursor_superchunk");
+        let hands_in: Vec<_> = (1..=512u32)
+            .map(|i| {
+                crate::tests::make_sample_hand(
+                    pd_model::Room::PokerStars,
+                    &format!("8800{i:04}"),
+                    1_797_200_000 + i64::from(i),
+                    "Hero",
+                    "As Ks",
+                    "Villain",
+                    "Qh Qd",
+                    "Other",
+                    "",
+                    format!("PokerStars Hand #8800{i:04}: Hold'em No Limit ($1/$2)"),
+                )
+            })
+            .collect();
+        {
+            let mut db = crate::Database::open_or_create(dir.path()).unwrap();
+            db.ingest_hands("cursor_test.txt", hands_in, vec![])
+                .unwrap();
+        }
+        let db = crate::Database::open_read_only(dir.path()).unwrap();
+        let seg = &db.segments()[0];
+        let hands = seg.hands();
+        assert!(seg.event_block_count() >= 6);
+
+        // 1. Sparse strides (>= 3 blocks apart) stay on single-block path and match ground truth.
+        let mut ev_buf = Vec::new();
+        {
+            let mut sparse = EventCursor::new(seg, &mut ev_buf, None);
+            for h_idx in [0u32, 192, 384] {
+                let got = sparse.read(h_idx, || false).unwrap();
+                let exp = seg.read_hand_events(&hands[h_idx as usize]).unwrap();
+                assert_eq!(
+                    bytemuck::cast_slice::<EventV2Rec, u8>(got),
+                    bytemuck::cast_slice::<EventV2Rec, u8>(exp.as_slice()),
+                    "sparse mismatch at hand {h_idx}"
+                );
+                assert!(sparse.superchunk.is_none());
+            }
+        }
+
+        // 2. Dense forward blocks trigger adaptive superchunk prefetch and match single-block reads.
+        let cache = PlayerEventCache::default();
+        let mut dense = EventCursor::new(seg, &mut ev_buf, Some((&cache, 1)));
+        let dense_idxs = [0u32, 64, 128, 192, 195, 256, 320, 384, 448, 511];
+        for h_idx in dense_idxs {
+            let got = dense.read(h_idx, || false).unwrap();
+            let exp = seg.read_hand_events(&hands[h_idx as usize]).unwrap();
+            assert_eq!(
+                bytemuck::cast_slice::<EventV2Rec, u8>(got),
+                bytemuck::cast_slice::<EventV2Rec, u8>(exp.as_slice()),
+                "dense mismatch at hand {h_idx}"
+            );
+        }
+        assert!(
+            dense.superchunk.is_some(),
+            "dense forward reads must engage adaptive superchunk prefetch"
+        );
+
+        // 3. `with_max_block` clamps superchunk span to the worker slice end block.
+        let max_blk = 4usize;
+        let mut bounded = EventCursor::new(seg, &mut ev_buf, None).with_max_block(max_blk);
+        for h_idx in [0u32, 64, 128, 192, 256] {
+            let got = bounded.read(h_idx, || false).unwrap();
+            let exp = seg.read_hand_events(&hands[h_idx as usize]).unwrap();
+            assert_eq!(
+                bytemuck::cast_slice::<EventV2Rec, u8>(got),
+                bytemuck::cast_slice::<EventV2Rec, u8>(exp.as_slice()),
+                "bounded mismatch at hand {h_idx}"
+            );
+        }
+        let sc = bounded
+            .superchunk
+            .expect("bounded dense reads should still engage superchunk before max_blk");
+        assert!(sc.1 <= max_blk + 1, "superchunk end {} exceeded max_blk+1 ({})", sc.1, max_blk + 1);
     }
 }

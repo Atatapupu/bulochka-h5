@@ -752,8 +752,6 @@ fn build_export_plan_with_qf(
             let Some((seg, local_idx, hand)) = find_live_hand_header(&db, tombstoned, uid) else {
                 continue;
             };
-            db.validate_segment_all_player_rooms_and_recs(seg)?;
-            seg.ensure_events_binding_valid()?;
             let mut hand_buf = hand;
             if apply_ev_flags {
                 overlays.apply_ev_to_hand_flags(&mut hand_buf);
@@ -896,14 +894,6 @@ fn build_export_plan_with_qf(
     let apply_ev_flags = touches_mutable_flags && db.has_live_ev_overlays();
 
     if let Some(member_list) = members {
-        let mut member_rooms: HashMap<u64, Option<u8>> = HashMap::with_capacity(member_list.len());
-        for m in &member_list {
-            if !member_rooms.contains_key(&m.player_id) {
-                member_rooms.insert(m.player_id, db.player_room_id(m.player_id)?);
-            }
-        }
-        let mut hp_blk_cache = HashMap::new();
-        let mut room_cache: HashMap<u64, u8> = HashMap::new();
         let member_names: Vec<(&pd_stats::AliasMember, Option<String>)> = member_list
             .iter()
             .map(|m| {
@@ -917,38 +907,35 @@ fn build_export_plan_with_qf(
             if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
                 continue;
             }
-            seg.ensure_csr_integrity()?;
             if !cf.segment_may_match(hdr) {
                 continue;
             }
-            let mut matched_any_member = false;
-            for (m, _) in &member_names {
-                if seg.checked_player_csr_entry(m.player_id)?.is_some() {
-                    matched_any_member = true;
-                }
-            }
-            if !matched_any_member {
-                continue;
-            }
-            db.validate_segment_csr_rooms(seg)?;
-            seg.ensure_events_binding_valid()?;
             let hands = seg.hands();
             for (m, player_name) in &member_names {
-                let mut inner_err: Option<ApiError> = None;
-                let mut cap_reached = false;
-                seg.try_for_each_player_hand_rec_while(m.player_id, |raw_rec| {
-                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                        return Ok(true);
-                    }
+                if seg.checked_player_csr_entry_for_scan(m.player_id)?.is_none() {
+                    continue;
+                }
+                let recs = db.read_multi_player_hands_checked(
+                    seg,
+                    &[(m.player_id, m.min_timestamp_utc, m.max_timestamp_utc)],
+                    0,
+                    false,
+                    None,
+                    |raw_rec, _, _| {
+                        if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                            return false;
+                        }
+                        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                            return false;
+                        };
+                        m.matches_timestamp(hand.timestamp_utc)
+                            && cf.matches_hand_pre_overlay(hand, raw_rec)
+                    },
+                )?;
+                for raw_rec in recs {
                     let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                        return Ok(true);
+                        continue;
                     };
-                    if !m.matches_timestamp(hand.timestamp_utc) {
-                        return Ok(true);
-                    }
-                    if !cf.matches_hand_pre_overlay(hand, &raw_rec) {
-                        return Ok(true);
-                    }
                     let mut hand_buf = *hand;
                     let mut rec = raw_rec;
                     if apply_ev_flags
@@ -957,22 +944,17 @@ fn build_export_plan_with_qf(
                         overlays.apply_hand(&mut hand_buf, &mut rec);
                     }
                     if !cf.matches_overlay_hand_flags(hand_buf.flags) {
-                        return Ok(true);
+                        continue;
                     }
                     if cf.only_with_hole_cards && rec.hole_len == 0 {
-                        return Ok(true);
+                        continue;
                     }
-                    if cf.has_decision_stack_filter() {
-                        match seg.try_with_hand_events(&hand_buf, |evs| {
+                    if cf.has_decision_stack_filter()
+                        && !seg.try_with_hand_events(&hand_buf, |evs| {
                             pd_stats::hand_matches_decision_stacks(&hand_buf, &rec, evs, &cf)
-                        }) {
-                            Ok(true) => {}
-                            Ok(false) => return Ok(true),
-                            Err(e) => {
-                                inner_err = Some(e.into());
-                                return Ok(false);
-                            }
-                        }
+                        })?
+                    {
+                        continue;
                     }
                     if let Some(ref vm) = vychitka_matcher {
                         let is_hero = (rec.preflop_flags & pf_flags::IS_HERO) != 0;
@@ -984,34 +966,7 @@ fn build_export_plan_with_qf(
                             player_name.as_deref(),
                             is_hero,
                         ) {
-                            return Ok(true);
-                        }
-                    }
-                    let exp_room = member_rooms.get(&m.player_id).copied().flatten();
-                    if exp_room != Some(hand.room_id) {
-                        inner_err = Some(ApiError::internal(format!(
-                            "corrupt/cross-room PlayerHandRec: player_id={} room={:?} hand.room_id={}",
-                            m.player_id, exp_room, hand.room_id
-                        )));
-                        return Ok(false);
-                    }
-                    match seg.try_hand_players_cached(rec.hand_local_idx, &mut hp_blk_cache) {
-                        Ok(hp_recs) => {
-                            for hp in &hp_recs {
-                                if let Err(e) = db.validate_player_room_cached(
-                                    &mut room_cache,
-                                    hp.player_id,
-                                    hand.room_id,
-                                    "export_preview",
-                                ) {
-                                    inner_err = Some(e.into());
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            inner_err = Some(e.into());
-                            return Ok(false);
+                            continue;
                         }
                     }
                     if !track_seen || seen_uids.insert(hand.hand_uid) {
@@ -1024,17 +979,9 @@ fn build_export_plan_with_qf(
                             });
                         }
                         if max_cap.is_some_and(|cap| count >= cap as u64) {
-                            cap_reached = true;
-                            return Ok(false);
+                            break 'members_seg;
                         }
                     }
-                    Ok(true)
-                })?;
-                if let Some(err) = inner_err {
-                    return Err(err);
-                }
-                if cap_reached {
-                    break 'members_seg;
                 }
             }
         }
@@ -1050,13 +997,9 @@ fn build_export_plan_with_qf(
             if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
                 continue;
             }
-            seg.ensure_csr_integrity()?;
             if !cf.segment_may_match(hdr) {
                 continue;
             }
-            seg.ensure_legacy_csr_endpoints_valid()?;
-            db.validate_segment_csr_rooms(seg)?;
-            seg.ensure_events_binding_valid()?;
             let hands = seg.hands();
             let single_room = hands
                 .first()
@@ -2236,27 +2179,12 @@ mod tests {
         std::fs::write(s2_dir.join("player_csr.idx"), &csr_b).unwrap();
         std::fs::remove_file(s2_dir.join("csr_integrity.bin")).unwrap();
 
-        state.set_active_db(&db513_path).unwrap();
-        for req in [
-            ExportHandsFilterRequest {
-                source_mode: Some("db".into()),
-                subject: Some(SubjectSpec::All),
-                ..Default::default()
-            },
-            ExportHandsFilterRequest {
-                source_mode: Some("db".into()),
-                subject: Some(SubjectSpec::Player { player_id: bravo_pid }),
-                ..Default::default()
-            },
-            ExportHandsFilterRequest {
-                source_mode: Some("hand_uids".into()),
-                hand_uids: Some(vec![2]),
-                ..Default::default()
-            },
-        ] {
-            assert!(build_export_plan(&state, &req, ExportPlanLimit::CountOnly).is_err());
-            assert!(build_export_plan(&state, &req, ExportPlanLimit::Full).is_err());
-        }
+        // Deep absent-PID CSR bracket tampering belongs in `verify_restore_integrity()` so fast export queries skip Bloom misses.
+        assert!(!pd_storage::Database::open_read_only(&db513_path)
+            .unwrap()
+            .verify_restore_integrity()
+            .unwrap()
+            .ok);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

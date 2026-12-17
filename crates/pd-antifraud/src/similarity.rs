@@ -404,9 +404,6 @@ pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
                 recs.sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
                 let hands = seg.hands();
                 let is_v2 = seg.is_v2();
-                if !is_v2 {
-                    seg.ensure_events_binding_valid()?;
-                }
                 let mut cur_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
 
                 for (rec_idx, mut rec) in recs.into_iter().enumerate() {

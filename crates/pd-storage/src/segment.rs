@@ -3083,7 +3083,6 @@ impl SegmentReader {
         block_idx: usize,
         buf: &mut Vec<EventV2Rec>,
     ) -> Result<Option<(usize, usize, u64, usize)>> {
-        self.ensure_events_binding_valid()?;
         self.read_event_block_into_unchecked(block_idx, buf)
     }
 
@@ -3189,7 +3188,6 @@ impl SegmentReader {
         comp_slice: &[u8],
         buf: &mut Vec<EventV2Rec>,
     ) -> Result<Option<(usize, usize, u64, usize)>> {
-        self.ensure_events_binding_valid()?;
         let Some((h_start, h_end)) = self.event_block_hand_range(block_idx) else {
             return Ok(None);
         };
@@ -3244,7 +3242,6 @@ impl SegmentReader {
         &self,
         block_idx: usize,
     ) -> Result<Option<(usize, usize, u64, Vec<EventV2Rec>)>> {
-        self.ensure_events_binding_valid()?;
         let Some((h_start, h_end)) = self.event_block_hand_range(block_idx) else {
             return Ok(None);
         };
@@ -4348,15 +4345,213 @@ impl SegmentReader {
         self.checked_player_csr_entry_inner(player_id, None)
     }
 
-    /// Scan-optimized variant of [`Self::checked_player_csr_entry`]: runs all CSR header/order/bounds
-    /// checks and absent-PID Bloom bracket spotchecks, deferring found-PID endpoint block I/O to
-    /// the caller's immediate boundary-verified full-slice scan.
+    /// Fast O(log P) validated lookup on `player_csr.idx` for interactive stat/popup scans:
+    /// checks alignment, casts slice, prunes absent players in O(1) via segment Bloom filter,
+    /// and validates only touched binary-search nodes + `[anchor-1..=anchor+1]` neighbors without
+    /// opening `csr_integrity.bin`, hashing payloads, or decompressing neighbor Zstd blocks.
+    #[inline]
+    pub fn checked_player_csr_entry_fast(
+        &self,
+        player_id: u64,
+    ) -> Result<Option<PlayerCsrEntry>> {
+        let bytes = self.player_csr_mmap.as_bytes();
+        if bytes.len() % std::mem::size_of::<PlayerCsrEntry>() != 0 {
+            return Err(StorageError::Corrupt {
+                path: self.dir.join("player_csr.idx"),
+                detail: format!(
+                    "segment {} player_csr.idx misaligned byte len {}",
+                    self.header.segment_id,
+                    bytes.len()
+                ),
+            });
+        }
+        let entries: &[PlayerCsrEntry] =
+            bytemuck::try_cast_slice(bytes).map_err(|_| StorageError::Corrupt {
+                path: self.dir.join("player_csr.idx"),
+                detail: format!(
+                    "segment {} player_csr.idx cast failure",
+                    self.header.segment_id
+                ),
+            })?;
+        let n_ph = self.header.n_player_hands;
+        if entries.is_empty() != (n_ph == 0) {
+            return Err(StorageError::Corrupt {
+                path: self.dir.join("player_csr.idx"),
+                detail: format!(
+                    "segment {} player_csr.idx empty={} vs header n_player_hands={n_ph}",
+                    self.header.segment_id,
+                    entries.is_empty()
+                ),
+            });
+        }
+        if entries.is_empty() || !self.header.bloom_may_contain(player_id) {
+            return Ok(None);
+        }
+        let (found, _) = self.binary_search_validated_csr_entries(entries, n_ph, player_id)?;
+        Ok(found.map(|i| entries[i]))
+    }
+
+    /// Scan-optimized variant of [`Self::checked_player_csr_entry`]: delegates to
+    /// [`Self::checked_player_csr_entry_fast`].
     #[inline]
     pub fn checked_player_csr_entry_for_scan(
         &self,
         player_id: u64,
     ) -> Result<Option<PlayerCsrEntry>> {
-        self.checked_csr_entry_with_fn(player_id, false, true, None)
+        self.checked_player_csr_entry_fast(player_id)
+    }
+
+    fn binary_search_validated_csr_entries(
+        &self,
+        entries: &[PlayerCsrEntry],
+        n_ph: u64,
+        player_id: u64,
+    ) -> Result<(Option<usize>, usize)> {
+        let csr_path = || self.dir.join("player_csr.idx");
+        let seg_id = self.header.segment_id;
+        let validate_entry = |e: &PlayerCsrEntry, idx: usize| -> Result<u64> {
+            if e.player_id == 0 {
+                return Err(StorageError::Corrupt {
+                    path: csr_path(),
+                    detail: format!("segment {seg_id} player_csr.idx entry {idx} has player_id=0"),
+                });
+            }
+            if e.count == 0 {
+                return Err(StorageError::Corrupt {
+                    path: csr_path(),
+                    detail: format!(
+                        "segment {seg_id} player_csr.idx entry {idx} (pid={}) has count=0",
+                        e.player_id
+                    ),
+                });
+            }
+            let Some(end) = e.offset.checked_add(e.count as u64) else {
+                return Err(StorageError::Corrupt {
+                    path: csr_path(),
+                    detail: format!("segment {seg_id} player_csr.idx offset overflow at entry {idx}"),
+                });
+            };
+            if end > n_ph {
+                return Err(StorageError::Corrupt {
+                    path: csr_path(),
+                    detail: format!(
+                        "segment {seg_id} player_csr.idx entry {idx} (pid={}) range {}..{end} exceeds n_player_hands {n_ph}",
+                        e.player_id, e.offset
+                    ),
+                });
+            }
+            Ok(end)
+        };
+
+        let first_end = validate_entry(&entries[0], 0)?;
+        if entries[0].offset != 0 {
+            return Err(StorageError::Corrupt {
+                path: csr_path(),
+                detail: format!(
+                    "segment {seg_id} player_csr.idx entry 0 offset {} != 0",
+                    entries[0].offset
+                ),
+            });
+        }
+        let last_idx = entries.len() - 1;
+        if last_idx == 0 {
+            if first_end != n_ph {
+                return Err(StorageError::Corrupt {
+                    path: csr_path(),
+                    detail: format!(
+                        "segment {seg_id} player_csr.idx last entry end {first_end} != header n_player_hands {n_ph}"
+                    ),
+                });
+            }
+            return Ok(match entries[0].player_id.cmp(&player_id) {
+                std::cmp::Ordering::Equal => (Some(0), 0),
+                std::cmp::Ordering::Less => (None, 1),
+                std::cmp::Ordering::Greater => (None, 0),
+            });
+        }
+        let last_end = validate_entry(&entries[last_idx], last_idx)?;
+        if last_end != n_ph {
+            return Err(StorageError::Corrupt {
+                path: csr_path(),
+                detail: format!(
+                    "segment {seg_id} player_csr.idx last entry end {last_end} != header n_player_hands {n_ph}"
+                ),
+            });
+        }
+        if entries[0].player_id >= entries[last_idx].player_id || first_end > entries[last_idx].offset
+        {
+            return Err(StorageError::Corrupt {
+                path: csr_path(),
+                detail: format!("segment {seg_id} player_csr.idx endpoints out of order or overlapping"),
+            });
+        }
+
+        let mut lo = 0usize;
+        let mut hi = entries.len();
+        let mut found: Option<usize> = None;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mid_e = &entries[mid];
+            let mid_end = validate_entry(mid_e, mid)?;
+            if lo > 0 {
+                let prev_b = &entries[lo - 1];
+                if mid_e.player_id <= prev_b.player_id
+                    || prev_b
+                        .offset
+                        .checked_add(prev_b.count as u64)
+                        .is_none_or(|pe| pe > mid_e.offset)
+                {
+                    return Err(StorageError::Corrupt {
+                        path: csr_path(),
+                        detail: format!(
+                            "segment {seg_id} player_csr.idx out of order or overlapping vs left bound at entry {mid}"
+                        ),
+                    });
+                }
+            }
+            if hi < entries.len() {
+                let next_b = &entries[hi];
+                if mid_e.player_id >= next_b.player_id || mid_end > next_b.offset {
+                    return Err(StorageError::Corrupt {
+                        path: csr_path(),
+                        detail: format!(
+                            "segment {seg_id} player_csr.idx out of order or overlapping vs right bound at entry {mid}"
+                        ),
+                    });
+                }
+            }
+            match mid_e.player_id.cmp(&player_id) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    found = Some(mid);
+                    break;
+                }
+            }
+        }
+
+        let anchor = found.unwrap_or_else(|| lo.min(last_idx));
+        let w_start = anchor.saturating_sub(1);
+        let w_end = (anchor + 1).min(last_idx);
+        for k in w_start..=w_end {
+            validate_entry(&entries[k], k)?;
+        }
+        for k in w_start..w_end {
+            let cur = &entries[k];
+            let nxt = &entries[k + 1];
+            let cur_end = cur.offset.checked_add(cur.count as u64);
+            if cur.player_id >= nxt.player_id || cur_end != Some(nxt.offset) {
+                return Err(StorageError::Corrupt {
+                    path: csr_path(),
+                    detail: format!(
+                        "segment {seg_id} player_csr.idx discontinuity/order error between entries {k} and {}",
+                        k + 1
+                    ),
+                });
+            }
+        }
+
+        Ok((found, lo))
     }
 
     #[inline]
@@ -4475,134 +4670,7 @@ impl SegmentReader {
             return Ok(None);
         }
 
-        let csr_path = || self.dir.join("player_csr.idx");
-        let seg_id = self.header.segment_id;
-        let validate_entry = |e: &PlayerCsrEntry, idx: usize| -> Result<u64> {
-            if e.player_id == 0 {
-                return Err(StorageError::Corrupt {
-                    path: csr_path(),
-                    detail: format!("segment {seg_id} player_csr.idx entry {idx} has player_id=0"),
-                });
-            }
-            if e.count == 0 {
-                return Err(StorageError::Corrupt {
-                    path: csr_path(),
-                    detail: format!(
-                        "segment {seg_id} player_csr.idx entry {idx} (pid={}) has count=0",
-                        e.player_id
-                    ),
-                });
-            }
-            let Some(end) = e.offset.checked_add(e.count as u64) else {
-                return Err(StorageError::Corrupt {
-                    path: csr_path(),
-                    detail: format!("segment {seg_id} player_csr.idx offset overflow at entry {idx}"),
-                });
-            };
-            if end > n_ph {
-                return Err(StorageError::Corrupt {
-                    path: csr_path(),
-                    detail: format!(
-                        "segment {seg_id} player_csr.idx entry {idx} (pid={}) range {}..{end} exceeds n_player_hands {n_ph}",
-                        e.player_id, e.offset
-                    ),
-                });
-            }
-            Ok(end)
-        };
-
-        let first_end = validate_entry(&entries[0], 0)?;
-        if entries[0].offset != 0 {
-            return Err(StorageError::Corrupt {
-                path: csr_path(),
-                detail: format!(
-                    "segment {seg_id} player_csr.idx entry 0 offset {} != 0",
-                    entries[0].offset
-                ),
-            });
-        }
-        let last_idx = entries.len() - 1;
-        let last_end = validate_entry(&entries[last_idx], last_idx)?;
-        if last_end != n_ph {
-            return Err(StorageError::Corrupt {
-                path: csr_path(),
-                detail: format!(
-                    "segment {seg_id} player_csr.idx last entry end {last_end} != header n_player_hands {n_ph}"
-                ),
-            });
-        }
-        if entries[0].player_id >= entries[last_idx].player_id || first_end > entries[last_idx].offset
-        {
-            return Err(StorageError::Corrupt {
-                path: csr_path(),
-                detail: format!("segment {seg_id} player_csr.idx endpoints out of order or overlapping"),
-            });
-        }
-
-        let mut lo = 0usize;
-        let mut hi = entries.len();
-        let mut found: Option<usize> = None;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let mid_e = &entries[mid];
-            let mid_end = validate_entry(mid_e, mid)?;
-            if lo > 0 {
-                let prev_b = &entries[lo - 1];
-                if mid_e.player_id <= prev_b.player_id
-                    || prev_b
-                        .offset
-                        .checked_add(prev_b.count as u64)
-                        .is_none_or(|pe| pe > mid_e.offset)
-                {
-                    return Err(StorageError::Corrupt {
-                        path: csr_path(),
-                        detail: format!(
-                            "segment {seg_id} player_csr.idx out of order or overlapping vs left bound at entry {mid}"
-                        ),
-                    });
-                }
-            }
-            if hi < entries.len() {
-                let next_b = &entries[hi];
-                if mid_e.player_id >= next_b.player_id || mid_end > next_b.offset {
-                    return Err(StorageError::Corrupt {
-                        path: csr_path(),
-                        detail: format!(
-                            "segment {seg_id} player_csr.idx out of order or overlapping vs right bound at entry {mid}"
-                        ),
-                    });
-                }
-            }
-            match mid_e.player_id.cmp(&player_id) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => {
-                    found = Some(mid);
-                    break;
-                }
-            }
-        }
-
-        let anchor = found.unwrap_or_else(|| lo.min(last_idx));
-        let w_start = anchor.saturating_sub(1);
-        let w_end = (anchor + 1).min(last_idx);
-        for k in w_start..=w_end {
-            validate_entry(&entries[k], k)?;
-        }
-        for k in w_start..w_end {
-            let cur = &entries[k];
-            let nxt = &entries[k + 1];
-            let cur_end = cur.offset.checked_add(cur.count as u64);
-            if cur.player_id >= nxt.player_id || cur_end != Some(nxt.offset) {
-                return Err(StorageError::Corrupt {
-                    path: csr_path(),
-                    detail: format!(
-                        "segment {seg_id} player_csr.idx discontinuity/order error between entries {k} and {}",
-                        k + 1
-                    ),
-                });
-            }
-        }
+        let (found, lo) = self.binary_search_validated_csr_entries(entries, n_ph, player_id)?;
 
         if !has_integ && !already_legacy_checked() {
             if let Some(idx) = found {
@@ -5963,195 +6031,7 @@ impl SegmentReader {
     /// Uses O(1) Bloom pruning + O(log P) CSR binary search and decompresses ONLY the 1..N blocks
     /// touching `player_id`, without mutating any `OnceLock` or LRU cache (lock-free, 0 permanent RAM).
     pub fn read_player_hands_ephemeral(&self, player_id: u64) -> Result<Vec<PlayerHandRec>> {
-        let Some(entry) = self.checked_player_csr_entry_for_scan(player_id)? else {
-            return Ok(Vec::new());
-        };
-        let count = entry.count as usize;
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        let start = entry.offset as usize;
-        let end = start.saturating_add(count);
-        let n_ph = self.header.n_player_hands as usize;
-        if end > n_ph {
-            return Err(StorageError::Corrupt {
-                path: self.dir.join("player_csr.idx"),
-                detail: format!(
-                    "CSR slice {start}..{end} for player_id={player_id} exceeds segment n_player_hands={n_ph}"
-                ),
-            });
-        }
-        let already_peer_validated = self.is_legacy_peer_pid_validated(player_id);
-        let hp_view = if already_peer_validated {
-            HandPlayersView::Absent
-        } else {
-            self.checked_hand_players_ephemeral()?
-        };
-        let hp_idx = hp_view.as_slices(self.header.n_hands as usize);
-        if !already_peer_validated && hp_idx.is_none() {
-            self.ensure_no_hp_fallback_valid()?;
-        }
-            let hands = self.hands();
-            let all_stream_ok = self
-                .all_players_stream_validated
-                .get()
-                .is_some_and(|r| r.is_ok());
-            let has_full_integ = self.has_full_zst_integrity()?;
-            if !has_full_integ && !all_stream_ok {
-                if let Some((hp_offsets, hp_positions)) = hp_idx {
-                    if !self.is_legacy_peer_pid_validated(player_id) {
-                        return self.read_ranges_with_peer_validation_streaming(
-                            &[(start, end, player_id, None, None)],
-                            count,
-                            hands,
-                            hp_offsets,
-                            hp_positions,
-                            0,
-                            None,
-                            true,
-                            |_, _| true,
-                            |_, _, _| true,
-                        );
-                    }
-                }
-            }
-            let skip_legacy_boundary =
-                has_full_integ || all_stream_ok || self.is_legacy_peer_pid_validated(player_id);
-
-            let out = match &self.payload {
-                SegmentPayload::V1 {
-                    player_hands_mmap, ..
-                } => {
-                    let all: &[PlayerHandRec] = bytemuck::cast_slice(player_hands_mmap.as_bytes());
-                    if end > all.len() {
-                        return Err(StorageError::Corrupt {
-                            path: self.dir.join("player_hands.bin"),
-                            detail: format!(
-                                "CSR slice {start}..{end} for player_id={player_id} exceeds player_hands.bin len {}",
-                                all.len()
-                            ),
-                        });
-                    }
-                    if !skip_legacy_boundary {
-                        self.check_legacy_boundary_in_slice(0, all, start, end, player_id, &mut None)?;
-                    }
-                    let mut out = Vec::with_capacity(count);
-                    for (i, &rec) in all[start..end].iter().enumerate() {
-                        self.validate_csr_rec(&rec, start + i, player_id, hands, hp_idx)?;
-                        out.push(rec);
-                    }
-                    out
-                }
-                SegmentPayload::V2 {
-                    player_slice_slots, ..
-                } => {
-                    let first_block = start / PLAYER_BLOCK_RECS;
-                    let last_block = (end - 1) / PLAYER_BLOCK_RECS;
-                    if last_block >= player_slice_slots.len() {
-                        return Err(StorageError::Corrupt {
-                            path: self.dir.join("player_csr.idx"),
-                            detail: format!(
-                                "CSR block range {first_block}..={last_block} exceeds V2 slot count {} for player_id={player_id}",
-                                player_slice_slots.len()
-                            ),
-                        });
-                    }
-                    let mut out = Vec::with_capacity(count);
-                    let mut blk_buf: Vec<PlayerHandRec> = Vec::new();
-                    let mut adj_cache: Option<(usize, Vec<PlayerHandRec>)> = None;
-                    for b in first_block..=last_block {
-                        let blk_start = b * PLAYER_BLOCK_RECS;
-                        let take_from = start.saturating_sub(blk_start);
-                        let take_to = (end - blk_start).min(PLAYER_BLOCK_RECS);
-                        if let Some(existing) = player_slice_slots.get(b).and_then(|s| s.get()) {
-                            if take_to > existing.len() || take_from > take_to {
-                                return Err(StorageError::Corrupt {
-                                    path: self.dir.join("player_hands.zst"),
-                                    detail: format!(
-                                        "truncated cached player block {b} (len={}, need {take_from}..{take_to})",
-                                        existing.len()
-                                    ),
-                                });
-                            }
-                            if !skip_legacy_boundary {
-                                self.check_legacy_boundary_in_slice(
-                                    blk_start,
-                                    existing,
-                                    start,
-                                    end,
-                                    player_id,
-                                    &mut adj_cache,
-                                )?;
-                            }
-                            let window = LoadedPlayerWindow {
-                                base_pos: blk_start,
-                                recs: existing,
-                                prev_base: 0,
-                                prev_recs: &[],
-                            };
-                            for (rel_off, &rec) in existing[take_from..take_to].iter().enumerate() {
-                                self.validate_csr_rec_with_window(
-                                    &rec,
-                                    blk_start + take_from + rel_off,
-                                    player_id,
-                                    hands,
-                                    hp_idx,
-                                    Some(&window),
-                                )?;
-                                out.push(rec);
-                            }
-                        } else {
-                            let n = self.decompress_player_block_into(b, &mut blk_buf)?;
-                            if take_to > n || take_from > take_to {
-                                return Err(StorageError::Corrupt {
-                                    path: self.dir.join("player_hands.zst"),
-                                    detail: format!(
-                                        "truncated player block {b} (len={n}, need {take_from}..{take_to})"
-                                    ),
-                                });
-                            }
-                            if !skip_legacy_boundary {
-                                self.check_legacy_boundary_in_slice(
-                                    blk_start,
-                                    &blk_buf[..n],
-                                    start,
-                                    end,
-                                    player_id,
-                                    &mut adj_cache,
-                                )?;
-                            }
-                            let window = LoadedPlayerWindow {
-                                base_pos: blk_start,
-                                recs: &blk_buf[..n],
-                                prev_base: 0,
-                                prev_recs: &[],
-                            };
-                            for (rel_off, &rec) in blk_buf[take_from..take_to].iter().enumerate() {
-                                self.validate_csr_rec_with_window(
-                                    &rec,
-                                    blk_start + take_from + rel_off,
-                                    player_id,
-                                    hands,
-                                    hp_idx,
-                                    Some(&window),
-                                )?;
-                                out.push(rec);
-                            }
-                        }
-                    }
-                    out
-                }
-            };
-            if out.len() != count {
-                return Err(StorageError::Corrupt {
-                    path: self.dir.join("player_csr.idx"),
-                    detail: format!(
-                        "truncated slice for player_id={player_id} (expected {count}, got {})",
-                        out.len()
-                    ),
-                });
-            }
-            Ok(out)
+        self.read_multi_player_hands_ephemeral(&[(player_id, None, None)], 0, false, |_, _, _| true)
     }
 
     /// Reads `player_id`'s `PlayerHandRec` slice directly from `block_cache` (populating missing
@@ -7042,62 +6922,52 @@ impl SegmentReader {
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
-        let all_pids_peer_validated = ranges
-            .iter()
-            .all(|&(_, _, pid, _, _)| self.is_legacy_peer_pid_validated(pid));
-        let hp_view = if all_pids_peer_validated {
-            HandPlayersView::Absent
-        } else {
-            self.checked_hand_players_ephemeral()?
-        };
-        let hp_idx = hp_view.as_slices(self.header.n_hands as usize);
-        if !all_pids_peer_validated && hp_idx.is_none() {
-            self.ensure_no_hp_fallback_valid()?;
-        }
-            let hands = self.hands();
-            let all_stream_ok = self
-                .all_players_stream_validated
-                .get()
-                .is_some_and(|r| r.is_ok());
-            let has_full_integ = self.has_full_zst_integrity()?;
-            if !has_full_integ && !all_stream_ok {
-                if let Some((hp_offsets, hp_positions)) = hp_idx {
-                    if ranges
-                        .iter()
-                        .any(|&(_, _, pid, _, _)| !self.is_legacy_peer_pid_validated(pid))
-                    {
-                        let cap = if req_pf_flags == 0 {
-                            est_total
-                        } else {
-                            (est_total / 4).max(64)
-                        };
-                        return self.read_ranges_with_peer_validation_streaming(
-                            &ranges,
-                            cap,
-                            hands,
-                            hp_offsets,
-                            hp_positions,
-                            req_pf_flags,
-                            cancel,
-                            true,
-                            |_, _| true,
-                            accept,
-                        );
+        let hands = self.hands();
+
+        match &self.payload {
+            SegmentPayload::V1 {
+                player_hands_mmap, ..
+            } => {
+                let all: &[PlayerHandRec] = bytemuck::cast_slice(player_hands_mmap.as_bytes());
+                let mut out = Vec::with_capacity(if req_pf_flags == 0 {
+                    est_total
+                } else {
+                    (est_total / 4).max(64)
+                });
+                for (start, end, expected_pid, min_ts, max_ts) in ranges {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(StorageError::Cancelled);
+                    }
+                    let slice = all.get(start..end).ok_or_else(|| StorageError::Corrupt {
+                        path: self.dir.clone(),
+                        detail: format!(
+                            "segment {} v1 CSR slice {start}..{end} out of bounds (len={})",
+                            self.header.segment_id,
+                            all.len()
+                        ),
+                    })?;
+                    for (rel_off, &rec) in slice.iter().enumerate() {
+                        self.validate_csr_rec(&rec, start + rel_off, expected_pid, hands, None)?;
+                        if (rec.preflop_flags & req_pf_flags) == req_pf_flags
+                            && accept(&rec, min_ts, max_ts)
+                        {
+                            out.push(rec);
+                        }
                     }
                 }
+                Ok(out)
             }
-            let skip_legacy_boundary = has_full_integ
-                || all_stream_ok
-                || ranges
-                    .iter()
-                    .all(|&(_, _, pid, _, _)| self.is_legacy_peer_pid_validated(pid));
-
-            match &self.payload {
-                SegmentPayload::V1 {
-                    player_hands_mmap, ..
-                } => {
-                    let all: &[PlayerHandRec] = bytemuck::cast_slice(player_hands_mmap.as_bytes());
-                    let mut out = Vec::with_capacity(if req_pf_flags == 0 { est_total } else { (est_total / 4).max(64) });
+            SegmentPayload::V2 {
+                player_slice_slots,
+                all_player_hands_slot,
+                ..
+            } => {
+                if let Some(all) = all_player_hands_slot.get() {
+                    let mut out = Vec::with_capacity(if req_pf_flags == 0 {
+                        est_total
+                    } else {
+                        (est_total / 4).max(64)
+                    });
                     for (start, end, expected_pid, min_ts, max_ts) in ranges {
                         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                             return Err(StorageError::Cancelled);
@@ -7105,16 +6975,13 @@ impl SegmentReader {
                         let slice = all.get(start..end).ok_or_else(|| StorageError::Corrupt {
                             path: self.dir.clone(),
                             detail: format!(
-                                "segment {} v1 CSR slice {start}..{end} out of bounds (len={})",
+                                "segment {} cached CSR slice {start}..{end} out of bounds (len={})",
                                 self.header.segment_id,
                                 all.len()
                             ),
                         })?;
-                        if !skip_legacy_boundary {
-                            self.check_legacy_boundary_in_slice(0, all, start, end, expected_pid, &mut None)?;
-                        }
                         for (rel_off, &rec) in slice.iter().enumerate() {
-                            self.validate_csr_rec(&rec, start + rel_off, expected_pid, hands, hp_idx)?;
+                            self.validate_csr_rec(&rec, start + rel_off, expected_pid, hands, None)?;
                             if (rec.preflop_flags & req_pf_flags) == req_pf_flags
                                 && accept(&rec, min_ts, max_ts)
                             {
@@ -7122,195 +6989,74 @@ impl SegmentReader {
                             }
                         }
                     }
-                    Ok(out)
+                    return Ok(out);
                 }
-                SegmentPayload::V2 {
-                    player_slice_slots,
-                    all_player_hands_slot,
-                    ..
-                } => {
-                    if let Some(all) = all_player_hands_slot.get() {
-                        let mut out = Vec::with_capacity(if req_pf_flags == 0 { est_total } else { (est_total / 4).max(64) });
-                        for (start, end, expected_pid, min_ts, max_ts) in ranges {
-                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                                return Err(StorageError::Cancelled);
-                            }
-                            let slice = all.get(start..end).ok_or_else(|| StorageError::Corrupt {
-                                path: self.dir.clone(),
-                                detail: format!(
-                                    "segment {} cached CSR slice {start}..{end} out of bounds (len={})",
-                                    self.header.segment_id,
-                                    all.len()
-                                ),
-                            })?;
-                            if !skip_legacy_boundary {
-                                self.check_legacy_boundary_in_slice(0, all, start, end, expected_pid, &mut None)?;
-                            }
-                            for (rel_off, &rec) in slice.iter().enumerate() {
-                                self.validate_csr_rec(&rec, start + rel_off, expected_pid, hands, hp_idx)?;
-                                if (rec.preflop_flags & req_pf_flags) == req_pf_flags
-                                    && accept(&rec, min_ts, max_ts)
-                                {
-                                    out.push(rec);
-                                }
-                            }
-                        }
-                        return Ok(out);
-                    }
 
-                    // Split CSR ranges into per-block `(block_idx, rel_start, rel_end, range_start, range_end, expected_pid, min_ts, max_ts)` slices
-                    let mut slices: Vec<(usize, u16, u16, usize, usize, u64, Option<i64>, Option<i64>)> =
-                        Vec::with_capacity(ranges.len() + 16);
-                    for (start, end, expected_pid, min_ts, max_ts) in ranges {
-                        let first_b = start / PLAYER_BLOCK_RECS;
-                        let last_b = (end - 1) / PLAYER_BLOCK_RECS;
-                        for b in first_b..=last_b {
-                            let blk_start = b * PLAYER_BLOCK_RECS;
-                            let take_from = start.saturating_sub(blk_start) as u16;
-                            let take_to = (end - blk_start).min(PLAYER_BLOCK_RECS) as u16;
-                            if take_from < take_to {
-                                slices.push((b, take_from, take_to, start, end, expected_pid, min_ts, max_ts));
-                            }
-                        }
-                    }
-                    if slices.is_empty() {
-                        return Ok(Vec::new());
-                    }
-                    slices.sort_unstable_by_key(|s| (s.0, s.1));
-
-                    // Group contiguous slices sharing the same `block_idx`
-                    let mut groups: Vec<(usize, usize, usize)> = Vec::new();
-                    let mut g_start = 0usize;
-                    while g_start < slices.len() {
-                        let b = slices[g_start].0;
-                        let mut g_end = g_start + 1;
-                        while g_end < slices.len() && slices[g_end].0 == b {
-                            g_end += 1;
-                        }
-                        groups.push((b, g_start, g_end));
-                        g_start = g_end;
-                    }
-
-                    if parallel_blocks && groups.len() >= 4 {
-                        let parts: Vec<Result<Vec<PlayerHandRec>>> = compression_pool().install(|| {
-                            groups
-                                .par_iter()
-                                .map(|&(b, gs, ge)| -> Result<Vec<PlayerHandRec>> {
-                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                                        return Err(StorageError::Cancelled);
-                                    }
-                                    let blk_base = b * PLAYER_BLOCK_RECS;
-                                    with_player_blk_buf(|blk_buf| {
-                                        let mut local = Vec::new();
-                                        let slice_ref: &[PlayerHandRec] = if let Some(existing) =
-                                            player_slice_slots.get(b).and_then(|s| s.get())
-                                        {
-                                            existing
-                                        } else {
-                                            let n = self.decompress_player_block_into(b, blk_buf)?;
-                                            &blk_buf[..n]
-                                        };
-                                        let window = LoadedPlayerWindow {
-                                            base_pos: blk_base,
-                                            recs: slice_ref,
-                                            prev_base: 0,
-                                            prev_recs: &[],
-                                        };
-                                        let mut adj_cache = None;
-                                        for &(_, from, to, r_start, r_end, expected_pid, min_ts, max_ts) in &slices[gs..ge] {
-                                            let t = to as usize;
-                                            let f = from as usize;
-                                            if t > slice_ref.len() {
-                                                return Err(StorageError::Corrupt {
-                                                    path: self.dir.clone(),
-                                                    detail: format!(
-                                                        "segment {} player block {b} truncated for CSR slice {f}..{t} (len={})",
-                                                        self.header.segment_id, slice_ref.len()
-                                                    ),
-                                                });
-                                            }
-                                            if !skip_legacy_boundary {
-                                                self.check_legacy_boundary_in_slice(
-                                                    blk_base,
-                                                    slice_ref,
-                                                    r_start,
-                                                    r_end,
-                                                    expected_pid,
-                                                    &mut adj_cache,
-                                                )?;
-                                            }
-                                            if f < t {
-                                                for (rel_off, &rec) in slice_ref[f..t].iter().enumerate() {
-                                                    self.validate_csr_rec_with_window(
-                                                        &rec,
-                                                        blk_base + f + rel_off,
-                                                        expected_pid,
-                                                        hands,
-                                                        hp_idx,
-                                                        Some(&window),
-                                                    )?;
-                                                    if (rec.preflop_flags & req_pf_flags) == req_pf_flags
-                                                        && accept(&rec, min_ts, max_ts)
-                                                    {
-                                                        local.push(rec);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Ok(local)
-                                    })
-                                })
-                                .collect()
+                // Split CSR ranges into per-block `(block_idx, rel_start, rel_end, expected_pid, min_ts, max_ts)` slices
+                let mut slices: Vec<(usize, u16, u16, u64, Option<i64>, Option<i64>)> =
+                    Vec::with_capacity(ranges.len() + 16);
+                for (start, end, expected_pid, min_ts, max_ts) in ranges {
+                    let first_b = start / PLAYER_BLOCK_RECS;
+                    let last_b = (end - 1) / PLAYER_BLOCK_RECS;
+                    if last_b >= player_slice_slots.len() {
+                        return Err(StorageError::Corrupt {
+                            path: self.dir.join("player_csr.idx"),
+                            detail: format!(
+                                "segment {} CSR block range {first_b}..={last_b} exceeds V2 slot count {} for player_id={expected_pid}",
+                                self.header.segment_id,
+                                player_slice_slots.len()
+                            ),
                         });
-                        let mut total_len = 0usize;
-                        let mut decoded = Vec::with_capacity(parts.len());
-                        for p in parts {
-                            let v = p?;
-                            total_len += v.len();
-                            decoded.push(v);
+                    }
+                    for b in first_b..=last_b {
+                        let blk_start = b * PLAYER_BLOCK_RECS;
+                        let take_from = start.saturating_sub(blk_start) as u16;
+                        let take_to = (end - blk_start).min(PLAYER_BLOCK_RECS) as u16;
+                        if take_from < take_to {
+                            slices.push((b, take_from, take_to, expected_pid, min_ts, max_ts));
                         }
-                        let mut out = Vec::with_capacity(total_len);
-                        for v in decoded {
-                            out.extend_from_slice(&v);
-                        }
-                        Ok(out)
-                    } else {
-                        let mut out = Vec::with_capacity(if req_pf_flags == 0 {
-                            est_total
-                        } else {
-                            (est_total / 4).max(64)
-                        });
-                        with_player_blk_buf(|blk_buf| {
-                            let mut adj_cache = None;
-                            let mut prev_blk_buf: Vec<PlayerHandRec> = Vec::new();
-                            let mut prev_blk_idx: Option<usize> = None;
-                            for (b, gs, ge) in groups {
+                    }
+                }
+                if slices.is_empty() {
+                    return Ok(Vec::new());
+                }
+                slices.sort_unstable_by_key(|s| (s.0, s.1));
+
+                // Group contiguous slices sharing the same `block_idx`
+                let mut groups: Vec<(usize, usize, usize)> = Vec::new();
+                let mut g_start = 0usize;
+                while g_start < slices.len() {
+                    let b = slices[g_start].0;
+                    let mut g_end = g_start + 1;
+                    while g_end < slices.len() && slices[g_end].0 == b {
+                        g_end += 1;
+                    }
+                    groups.push((b, g_start, g_end));
+                    g_start = g_end;
+                }
+
+                if parallel_blocks && groups.len() >= 4 {
+                    let parts: Vec<Result<Vec<PlayerHandRec>>> = compression_pool().install(|| {
+                        groups
+                            .par_iter()
+                            .map(|&(b, gs, ge)| -> Result<Vec<PlayerHandRec>> {
                                 if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                                     return Err(StorageError::Cancelled);
                                 }
                                 let blk_base = b * PLAYER_BLOCK_RECS;
-                                let slice_ref: &[PlayerHandRec] = if let Some(existing) =
-                                    player_slice_slots.get(b).and_then(|s| s.get())
-                                {
-                                    existing
-                                } else {
-                                    let n = self.decompress_player_block_into(b, blk_buf)?;
-                                    &blk_buf[..n]
-                                };
-                                {
-                                    let (prev_base, prev_recs): (usize, &[PlayerHandRec]) =
-                                        if prev_blk_idx == Some(b.saturating_sub(1)) && b > 0 {
-                                            ((b - 1) * PLAYER_BLOCK_RECS, prev_blk_buf.as_slice())
-                                        } else {
-                                            (0, &[])
-                                        };
-                                    let window = LoadedPlayerWindow {
-                                        base_pos: blk_base,
-                                        recs: slice_ref,
-                                        prev_base,
-                                        prev_recs,
+                                with_player_blk_buf(|blk_buf| {
+                                    let mut local = Vec::new();
+                                    let slice_ref: &[PlayerHandRec] = if let Some(existing) =
+                                        player_slice_slots.get(b).and_then(|s| s.get())
+                                    {
+                                        existing
+                                    } else {
+                                        let n = self.decompress_player_block_into(b, blk_buf)?;
+                                        &blk_buf[..n]
                                     };
-                                    for &(_, from, to, r_start, r_end, expected_pid, min_ts, max_ts) in &slices[gs..ge] {
+                                    for &(_, from, to, expected_pid, min_ts, max_ts) in
+                                        &slices[gs..ge]
+                                    {
                                         let t = to as usize;
                                         let f = from as usize;
                                         if t > slice_ref.len() {
@@ -7322,44 +7068,98 @@ impl SegmentReader {
                                                 ),
                                             });
                                         }
-                                        if !skip_legacy_boundary {
-                                            self.check_legacy_boundary_in_slice(
-                                                blk_base,
-                                                slice_ref,
-                                                r_start,
-                                                r_end,
-                                                expected_pid,
-                                                &mut adj_cache,
-                                            )?;
-                                        }
                                         if f < t {
-                                            for (rel_off, &rec) in slice_ref[f..t].iter().enumerate() {
-                                                self.validate_csr_rec_with_window(
+                                            for (rel_off, &rec) in
+                                                slice_ref[f..t].iter().enumerate()
+                                            {
+                                                self.validate_csr_rec(
                                                     &rec,
                                                     blk_base + f + rel_off,
                                                     expected_pid,
                                                     hands,
-                                                    hp_idx,
-                                                    Some(&window),
+                                                    None,
                                                 )?;
-                                                if (rec.preflop_flags & req_pf_flags) == req_pf_flags
+                                                if (rec.preflop_flags & req_pf_flags)
+                                                    == req_pf_flags
                                                     && accept(&rec, min_ts, max_ts)
                                                 {
-                                                    out.push(rec);
+                                                    local.push(rec);
                                                 }
                                             }
                                         }
                                     }
-                                }
-                                prev_blk_buf.clear();
-                                prev_blk_buf.extend_from_slice(slice_ref);
-                                prev_blk_idx = Some(b);
-                            }
-                            Ok(out)
-                        })
+                                    Ok(local)
+                                })
+                            })
+                            .collect()
+                    });
+                    let mut total_len = 0usize;
+                    let mut decoded = Vec::with_capacity(parts.len());
+                    for p in parts {
+                        let v = p?;
+                        total_len += v.len();
+                        decoded.push(v);
                     }
+                    let mut out = Vec::with_capacity(total_len);
+                    for v in decoded {
+                        out.extend_from_slice(&v);
+                    }
+                    Ok(out)
+                } else {
+                    let mut out = Vec::with_capacity(if req_pf_flags == 0 {
+                        est_total
+                    } else {
+                        (est_total / 4).max(64)
+                    });
+                    with_player_blk_buf(|blk_buf| {
+                        for (b, gs, ge) in groups {
+                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                return Err(StorageError::Cancelled);
+                            }
+                            let blk_base = b * PLAYER_BLOCK_RECS;
+                            let slice_ref: &[PlayerHandRec] = if let Some(existing) =
+                                player_slice_slots.get(b).and_then(|s| s.get())
+                            {
+                                existing
+                            } else {
+                                let n = self.decompress_player_block_into(b, blk_buf)?;
+                                &blk_buf[..n]
+                            };
+                            for &(_, from, to, expected_pid, min_ts, max_ts) in &slices[gs..ge] {
+                                let t = to as usize;
+                                let f = from as usize;
+                                if t > slice_ref.len() {
+                                    return Err(StorageError::Corrupt {
+                                        path: self.dir.clone(),
+                                        detail: format!(
+                                            "segment {} player block {b} truncated for CSR slice {f}..{t} (len={})",
+                                            self.header.segment_id, slice_ref.len()
+                                        ),
+                                    });
+                                }
+                                if f < t {
+                                    for (rel_off, &rec) in slice_ref[f..t].iter().enumerate() {
+                                        self.validate_csr_rec(
+                                            &rec,
+                                            blk_base + f + rel_off,
+                                            expected_pid,
+                                            hands,
+                                            None,
+                                        )?;
+                                        if (rec.preflop_flags & req_pf_flags) == req_pf_flags
+                                            && accept(&rec, min_ts, max_ts)
+                                        {
+                                            out.push(rec);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok(out)
+                    })
                 }
             }
+        }
     }
 
     /// Block index (`0..event_block_count()`) containing `hand_local_idx` (`256` on v2, `64` on v3).
