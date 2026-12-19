@@ -29,6 +29,8 @@ import { api, ApiError } from '../api/client';
 import type {
   BulochkaStatusDto,
   FilterSpec,
+  HandBookmarkDto,
+  HandBookmarkFolderDto,
   OpenHandFn,
   ResearchFolderScope,
   ResearchPresetCodeResponse,
@@ -95,6 +97,14 @@ interface ResearchViewProps {
   onOpenGraph?: () => void;
   onOpenStarterSpinPopup?: () => Promise<void> | void;
   onOpenHand: OpenHandFn;
+  starredMap?: Map<number, HandBookmarkDto>;
+  starredFolders?: HandBookmarkFolderDto[];
+  onToggleStar?: (handUid: number, targetPlayerId?: number | null) => Promise<void> | void;
+  onAssignStarFolder?: (
+    handUid: number,
+    folderId: number | null,
+    targetPlayerId?: number | null
+  ) => Promise<void> | void;
   onPresetsChanged?: () => void;
   onSubjectsChanged?: () => Promise<void>;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
@@ -171,6 +181,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   onOpenGraph,
   onOpenStarterSpinPopup,
   onOpenHand,
+  starredMap,
+  starredFolders = [],
+  onToggleStar,
+  onAssignStarFolder,
   onPresetsChanged,
   onSubjectsChanged,
   onNotify,
@@ -1337,6 +1351,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             onOpenExport={onOpenExport}
             onOpenStudySet={onOpenStudySet}
             onOpenHand={onOpenHand}
+            starredMap={starredMap}
+            starredFolders={starredFolders}
+            onToggleStar={onToggleStar}
+            onAssignStarFolder={onAssignStarFolder}
             onSavedRun={handleChildSavedRun}
             onSavedPreset={() => {
               void loadScriptPresets();

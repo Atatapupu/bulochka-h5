@@ -28,6 +28,8 @@ import type {
   BulochkaStatusDto,
   EvaluatedCellDto,
   FilterSpec,
+  HandBookmarkDto,
+  HandBookmarkFolderDto,
   OpenHandFn,
   PopupCellLayout,
   PopupConflictPolicy,
@@ -91,6 +93,14 @@ interface PopupsViewProps {
   onOpenSettings?: () => void;
   onOpenDatabase?: () => void;
   onOpenHand: OpenHandFn;
+  starredMap?: Map<number, HandBookmarkDto>;
+  starredFolders?: HandBookmarkFolderDto[];
+  onToggleStar?: (handUid: number, targetPlayerId?: number | null) => Promise<void> | void;
+  onAssignStarFolder?: (
+    handUid: number,
+    folderId: number | null,
+    targetPlayerId?: number | null
+  ) => Promise<void> | void;
   onActivePopupChanged?: (popupId: number | null) => void;
   onActivePageChanged?: (pageId: string | null) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
@@ -1515,6 +1525,10 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   onOpenSettings,
   onOpenDatabase,
   onOpenHand,
+  starredMap,
+  starredFolders = [],
+  onToggleStar,
+  onAssignStarFolder,
   onActivePopupChanged,
   onActivePageChanged,
   onNotify,
@@ -3789,6 +3803,10 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                 onNotify={onNotify}
                 onClose={() => setInspected(null)}
                 onOpenHand={onOpenHand}
+                starredMap={starredMap}
+                starredFolders={starredFolders}
+                onToggleStar={onToggleStar}
+                onAssignStarFolder={onAssignStarFolder}
               />
             </div>
           </>

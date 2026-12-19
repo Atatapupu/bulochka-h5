@@ -4,8 +4,9 @@ use crate::handlers_bulochka::{
     sync_single_upload_inner, sync_vychitka_cabinet, SyncCabinetRequest, UPLOAD_SCOPE_STATE_KEY,
 };
 use crate::handlers_hands::{
-    create_starred_folder, list_starred_folders, list_starred_hand_ids, list_starred_hands,
-    upsert_starred_hand, CreateStarredFolderRequest, StarredHandsQuery, UpsertStarredHandRequest,
+    create_starred_folder, delete_starred_hand, list_starred_folders, list_starred_hand_ids,
+    list_starred_hands, upsert_starred_hand, CreateStarredFolderRequest, DeleteStarredHandQuery,
+    StarredHandsQuery, UpsertStarredHandRequest,
 };
 use crate::importer::{
     finalize_import_summaries, stream_process_paths_with_dedup_in_dir, ImportJobManager,
@@ -700,6 +701,7 @@ async fn v5080_uiv101_bookmark_rollback_stale_exclusion_and_reimport_rebind() {
         Json(CreateStarredFolderRequest {
             name: "River Spots".into(),
             color: None,
+            expected_db_uuid: None,
         }),
     )
     .await
@@ -713,6 +715,7 @@ async fn v5080_uiv101_bookmark_rollback_stale_exclusion_and_reimport_rebind() {
             target_player_id: None,
             note: Some("River bluff check".into()),
             folder_id: Some(Some(fid)),
+            expected_db_uuid: None,
         }),
     )
     .await
@@ -919,4 +922,101 @@ You finished in 1st place and won $150.00.
         );
     }
     assert_eq!(*snaps.last().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn v5111_detached_bookmark_expected_db_uuid_rejects_stale_db_with_409() {
+    let (_g, dir) = temp_test_dir("v5111_bookmark_db_uuid");
+    let db_a_dir = dir.join("db_a.pddb");
+    let db_b_dir = dir.join("db_b.pddb");
+
+    let uuid_a = {
+        let mut db_a = Database::open_or_create(&db_a_dir).unwrap();
+        let h = parse_hand_auto(&mk_ps_mtt_hand_text(9101, "AlphaHero", 1, "As Ah")).unwrap();
+        db_a.ingest_hands("a.txt", vec![canonicalize_and_verify(h, 1, 1).unwrap()], vec![])
+            .unwrap();
+        db_a.db_uuid().to_string()
+    };
+    let (uuid_b, uid_b) = {
+        let mut db_b = Database::open_or_create(&db_b_dir).unwrap();
+        let h = parse_hand_auto(&mk_ps_mtt_hand_text(9201, "BetaHero", 2, "Kc Kd")).unwrap();
+        let r = db_b
+            .ingest_hands("b.txt", vec![canonicalize_and_verify(h, 1, 1).unwrap()], vec![])
+            .unwrap();
+        let uid = r.first_hand_uid.unwrap();
+        db_b.upsert_hand_bookmark(uid, None, Some("Keep DB B note"), None)
+            .unwrap();
+        (db_b.db_uuid().to_string(), uid)
+    };
+    assert_ne!(uuid_a, uuid_b);
+
+    let state = new_state(&dir, Some(&db_b_dir));
+
+    // Stale window still pointing at DB A attempts to delete DB B's bookmark for same hand_uid -> 409 Conflict!
+    let del_err = delete_starred_hand(
+        State(state.clone()),
+        AxumPath(uid_b),
+        Query(DeleteStarredHandQuery {
+            expected_db_uuid: Some(uuid_a.clone()),
+        }),
+    )
+    .await
+    .err()
+    .expect("stale expected_db_uuid on delete must fail");
+    assert_eq!(del_err.status, axum::http::StatusCode::CONFLICT);
+
+    // Stale window attempts to overwrite DB B's bookmark -> 409 Conflict!
+    let put_err = upsert_starred_hand(
+        State(state.clone()),
+        AxumPath(uid_b),
+        Json(UpsertStarredHandRequest {
+            target_player_id: None,
+            note: Some("Clobbered from A".into()),
+            folder_id: None,
+            expected_db_uuid: Some(uuid_a.clone()),
+        }),
+    )
+    .await
+    .err()
+    .expect("stale expected_db_uuid on upsert must fail");
+    assert_eq!(put_err.status, axum::http::StatusCode::CONFLICT);
+
+    // Stale window attempts to create a folder in DB B -> 409 Conflict and 0 orphan folders!
+    let folder_err = create_starred_folder(
+        State(state.clone()),
+        Json(CreateStarredFolderRequest {
+            name: "Orphan From A".into(),
+            color: None,
+            expected_db_uuid: Some(uuid_a),
+        }),
+    )
+    .await
+    .err()
+    .expect("stale expected_db_uuid on create_starred_folder must fail");
+    assert_eq!(folder_err.status, axum::http::StatusCode::CONFLICT);
+
+    // DB B's bookmark, note, and folder list must remain completely intact
+    {
+        let db_arc = state.active_db().unwrap().1;
+        let db_r = db_arc.read().unwrap();
+        let saved = db_r.get_hand_bookmark(uid_b).unwrap().unwrap();
+        assert_eq!(saved.note, "Keep DB B note");
+    }
+    let Json(folders_after_reject) = list_starred_folders(State(state.clone())).await.unwrap();
+    assert!(
+        folders_after_reject.folders.is_empty(),
+        "rejected create_starred_folder must leave zero folders in DB B"
+    );
+
+    // Matching expected_db_uuid succeeds cleanly
+    let Json(ok_del) = delete_starred_hand(
+        State(state),
+        AxumPath(uid_b),
+        Query(DeleteStarredHandQuery {
+            expected_db_uuid: Some(uuid_b),
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(ok_del.removed);
 }

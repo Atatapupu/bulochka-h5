@@ -860,7 +860,12 @@ export const api = {
 
   upsertStarredHand: (
     handUid: number,
-    payload: { target_player_id?: number | null; note?: string | null; folder_id?: number | null }
+    payload: {
+      target_player_id?: number | null;
+      note?: string | null;
+      folder_id?: number | null;
+      expected_db_uuid?: string | null;
+    }
   ) =>
     requestJson<StarredHandUpsertResponse>(`/api/hands/${handUid}/star`, {
       method: 'PUT',
@@ -870,10 +875,14 @@ export const api = {
   listStarredFolders: (signal?: AbortSignal) =>
     requestJson<StarredFoldersListResponse>('/api/hands/starred/folders', { signal }),
 
-  createStarredFolder: (name: string, color?: string) =>
+  createStarredFolder: (name: string, color?: string, expectedDbUuid?: string | null) =>
     requestJson<StarredFolderMutationResponse>('/api/hands/starred/folders', {
       method: 'POST',
-      body: JSON.stringify({ name, color: color ?? '' }),
+      body: JSON.stringify({
+        name,
+        color: color ?? '',
+        ...(expectedDbUuid?.trim() ? { expected_db_uuid: expectedDbUuid.trim() } : {}),
+      }),
     }),
 
   renameStarredFolder: (folderId: number, name: string, color?: string) =>
@@ -893,10 +902,15 @@ export const api = {
       body: JSON.stringify({ hand_uids: handUids, folder_id: folderId }),
     }),
 
-  deleteStarredHand: (handUid: number) =>
-    requestJson<{ removed: boolean; total_starred: number }>(`/api/hands/${handUid}/star`, {
-      method: 'DELETE',
-    }),
+  deleteStarredHand: (handUid: number, expectedDbUuid?: string | null) =>
+    requestJson<{ removed: boolean; total_starred: number }>(
+      `/api/hands/${handUid}/star${buildQuery({
+        expected_db_uuid: expectedDbUuid?.trim() || undefined,
+      })}`,
+      {
+        method: 'DELETE',
+      }
+    ),
 
   clearStarredHands: () =>
     requestJson<{ removed: number; total_starred: number }>('/api/hands/starred', {

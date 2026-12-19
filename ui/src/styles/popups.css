@@ -2113,10 +2113,17 @@
   white-space: nowrap;
 }
 
+.hstrip-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: 3px;
+}
+
+.hstrip-star-btn,
 .hstrip-popout-btn {
   width: 24px;
   height: 26px;
-  margin-right: 3px;
   padding: 0;
   border: 1px solid transparent;
   border-radius: 5px;
@@ -2124,16 +2131,32 @@
   color: var(--faint);
   display: grid;
   place-items: center;
-  opacity: 0.4;
   cursor: pointer;
   transition: opacity 0.1s, background 0.1s, color 0.1s, border-color 0.1s;
 }
 
+.hstrip-star-btn {
+  opacity: 0;
+}
+
+.hstrip-popout-btn {
+  opacity: 0.4;
+}
+
+.hstrip-row-wrap:hover .hstrip-star-btn,
+.hstrip-row-wrap:focus-within .hstrip-star-btn,
+.hstrip-star-btn:focus-visible,
 .hstrip-row-wrap:hover .hstrip-popout-btn,
 .hstrip-popout-btn:focus-visible {
   opacity: 1;
 }
 
+.hstrip-star-btn.is-starred {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.hstrip-star-btn:hover,
 .hstrip-popout-btn:hover {
   background: var(--panel-3);
   border-color: var(--line-3);

@@ -1913,7 +1913,61 @@ impl AppState {
         if should_cancel_other_open {
             self.cancel_background_open_db();
         }
-        self.open_or_create_db(&norm, false, true)
+
+        // Expose live segment progress on `/api/health` while opening an uncached DB from disk.
+        let same_in_flight = self
+            .opening_db_paths
+            .lock()
+            .ok()
+            .is_some_and(|g| g.iter().any(|p| Self::same_db_path(p, &norm)));
+
+        struct OpeningDbGuard<'a> {
+            state: &'a AppState,
+            progress: Arc<pd_storage::DbOpenProgress>,
+        }
+        impl Drop for OpeningDbGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.state.opening_db.lock() {
+                    if g.as_ref()
+                        .is_some_and(|st| Arc::ptr_eq(&st.progress, &self.progress))
+                    {
+                        *g = None;
+                    }
+                }
+            }
+        }
+
+        let mut progress_opt: Option<Arc<pd_storage::DbOpenProgress>> = None;
+        let _opening_guard = if !same_in_flight && norm.join("manifest.json").is_file() {
+            let progress = Arc::new(pd_storage::DbOpenProgress::default());
+            if let Ok(raw) = std::fs::read_to_string(norm.join("manifest.json")) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(n) = v
+                        .get("active_segments")
+                        .and_then(|s| s.as_array())
+                        .map(|a| a.len())
+                    {
+                        progress.segments_total.store(n, Ordering::Relaxed);
+                    }
+                }
+            }
+            if let Ok(mut g) = self.opening_db.lock() {
+                *g = Some(OpeningDbStatus {
+                    path: norm.clone(),
+                    progress: Arc::clone(&progress),
+                    error: None,
+                });
+            }
+            progress_opt = Some(Arc::clone(&progress));
+            Some(OpeningDbGuard {
+                state: self,
+                progress,
+            })
+        } else {
+            None
+        };
+
+        self.open_or_create_db_with_progress(&norm, false, true, progress_opt)
     }
 
     /// Drops idle inactive `.pddb` handles from `db_mgr` when switching active DBs so
@@ -3338,6 +3392,45 @@ mod tests {
             "must wake early and return true once active DB writer drops before deadline"
         );
         let _ = releaser.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_active_db_clears_opening_db_on_success_and_error() {
+        let dir = std::env::temp_dir().join(format!("pd_state_open_prog_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db_a = dir.join("a.pddb");
+        let db_b = dir.join("b.pddb");
+        let db_missing = dir.join("missing.pddb");
+        {
+            let _ = pd_storage::Database::open_or_create(&db_b).unwrap();
+        }
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: Some(db_a.clone()),
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+
+        let (switched_path, _) = state.set_active_db(&db_b).unwrap();
+        assert!(AppState::same_db_path(&switched_path, &db_b));
+        assert!(
+            state.opening_db.lock().unwrap().is_none(),
+            "opening_db must be cleared after successful set_active_db"
+        );
+
+        let err_res = state.set_active_db(&db_missing);
+        assert!(err_res.is_err());
+        assert!(
+            state.opening_db.lock().unwrap().is_none(),
+            "opening_db must be cleared after failed set_active_db"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

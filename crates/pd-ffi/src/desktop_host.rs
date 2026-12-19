@@ -595,6 +595,30 @@ pub extern "C" fn pd_desktop_app_version() -> *const c_char {
     concat!(env!("H2N5_APP_VERSION"), "\0").as_ptr() as *const c_char
 }
 
+fn path_is_default_main_db(candidate: &Path, data_dir: Option<&Path>) -> bool {
+    let Some(dir) = data_dir else {
+        return false;
+    };
+    let default_main = dir.join("databases").join("main.pddb");
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('/', "\\");
+        let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else {
+            s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+        };
+        stripped.trim_end_matches('\\').to_string()
+    };
+    #[cfg(windows)]
+    {
+        norm(candidate).eq_ignore_ascii_case(&norm(&default_main))
+    }
+    #[cfg(not(windows))]
+    {
+        norm(candidate) == norm(&default_main)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_desktop_read_last_db_json(data_dir_utf8: *const c_char) -> *mut c_char {
     ffi_guard_json("pd_desktop_read_last_db_json", || {
@@ -606,6 +630,10 @@ pub extern "C" fn pd_desktop_read_last_db_json(data_dir_utf8: *const c_char) -> 
         if !cfg_path.is_file() {
             return ok_value(serde_json::json!({ "ok": true, "path": null }));
         }
+        let data_dir_for_default = cfg_path
+            .parent()
+            .map(Path::to_path_buf)
+            .or_else(|| dir_opt.map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from));
         let resolved: Option<String> = (|| {
             let conn = rusqlite::Connection::open_with_flags(
                 &cfg_path,
@@ -621,7 +649,7 @@ pub extern "C" fn pd_desktop_read_last_db_json(data_dir_utf8: *const c_char) -> 
                     |r| r.get(0),
                 )
                 .ok();
-            val.and_then(|s| {
+            if let Some(found) = val.and_then(|s| {
                 let trimmed = s.trim();
                 if trimmed.is_empty() {
                     return None;
@@ -630,7 +658,57 @@ pub extern "C" fn pd_desktop_read_last_db_json(data_dir_utf8: *const c_char) -> 
                 p.join("manifest.json")
                     .is_file()
                     .then(|| trimmed.to_string())
-            })
+            }) {
+                return Some(found);
+            }
+
+            // Fallback when `last_db_path` points to a missing/deleted `.pddb`: recover the
+            // most recent existing DB from `recent_dbs`, strictly preferring non-empty DBs
+            // (custom non-empty -> default non-empty -> custom empty -> default empty).
+            let recent_raw: Option<String> = conn
+                .query_row(
+                    "SELECT value FROM settings WHERE key = 'recent_dbs'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok();
+            let recent: Vec<String> = recent_raw
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .unwrap_or_default();
+            let existing: Vec<String> = recent
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && Path::new(s).join("manifest.json").is_file())
+                .collect();
+            let mut non_default_non_empty: Option<String> = None;
+            let mut default_non_empty: Option<String> = None;
+            let mut non_default_empty: Option<String> = None;
+            let mut default_empty: Option<String> = None;
+            for s in existing {
+                let p = Path::new(s.as_str());
+                let is_default = path_is_default_main_db(p, data_dir_for_default.as_deref());
+                let is_non_empty = peek_manifest_segment_count(p).unwrap_or(0) > 0;
+                match (is_default, is_non_empty) {
+                    (false, true) if non_default_non_empty.is_none() => {
+                        non_default_non_empty = Some(s);
+                    }
+                    (true, true) if default_non_empty.is_none() => {
+                        default_non_empty = Some(s);
+                    }
+                    (false, false) if non_default_empty.is_none() => {
+                        non_default_empty = Some(s);
+                    }
+                    (true, false) if default_empty.is_none() => {
+                        default_empty = Some(s);
+                    }
+                    _ => {}
+                }
+            }
+            non_default_non_empty
+                .or(default_non_empty)
+                .or(non_default_empty)
+                .or(default_empty)
         })();
         ok_value(serde_json::json!({ "ok": true, "path": resolved }))
     })
@@ -1250,6 +1328,102 @@ mod tests {
         );
 
         drop(writer_guard);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_read_last_db_recovers_recent_live_db_when_last_db_missing() {
+        let _env_guard = ENV_CFG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "pd_ffi_recent_fallback_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let data_dir = tmp.join("data");
+        let empty_main = data_dir.join("databases").join("main.pddb");
+        let empty_custom = tmp.join("empty_custom.pddb");
+        let deleted_tmp = tmp.join("deleted_smoke.pddb");
+        let live_real = tmp.join("2026.pddb");
+
+        std::fs::create_dir_all(&empty_main).unwrap();
+        std::fs::create_dir_all(&empty_custom).unwrap();
+        std::fs::create_dir_all(&live_real).unwrap();
+        std::fs::write(
+            empty_main.join("manifest.json"),
+            r#"{"active_segments":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            empty_custom.join("manifest.json"),
+            r#"{"active_segments":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            live_real.join("manifest.json"),
+            r#"{"active_segments":[1,2]}"#,
+        )
+        .unwrap();
+
+        let mut store =
+            pd_storage::GlobalConfigStore::open_or_create(&data_dir.join("config.sqlite")).unwrap();
+        store
+            .set_setting(
+                pd_storage::SETTING_LAST_DB_PATH,
+                &deleted_tmp.to_string_lossy(),
+            )
+            .unwrap();
+        store
+            .set_setting(
+                pd_storage::SETTING_RECENT_DBS,
+                &serde_json::json!([
+                    deleted_tmp.to_string_lossy(),
+                    empty_main.to_string_lossy(),
+                    empty_custom.to_string_lossy(),
+                    live_real.to_string_lossy(),
+                ])
+                .to_string(),
+            )
+            .unwrap();
+        drop(store);
+
+        struct ClearEnv {
+            prev_h2n: Option<std::ffi::OsString>,
+            prev_pd: Option<std::ffi::OsString>,
+        }
+        impl Drop for ClearEnv {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev_h2n {
+                        Some(v) => std::env::set_var("HAND2NOTE5_CONFIG_DIR", v),
+                        None => std::env::remove_var("HAND2NOTE5_CONFIG_DIR"),
+                    }
+                    match &self.prev_pd {
+                        Some(v) => std::env::set_var("POKERDESK_CONFIG_DIR", v),
+                        None => std::env::remove_var("POKERDESK_CONFIG_DIR"),
+                    }
+                }
+            }
+        }
+        let _restore = ClearEnv {
+            prev_h2n: std::env::var_os("HAND2NOTE5_CONFIG_DIR"),
+            prev_pd: std::env::var_os("POKERDESK_CONFIG_DIR"),
+        };
+        unsafe {
+            std::env::remove_var("HAND2NOTE5_CONFIG_DIR");
+            std::env::remove_var("POKERDESK_CONFIG_DIR");
+        }
+
+        let c_dir = CString::new(data_dir.to_string_lossy().as_ref()).unwrap();
+        let res = unsafe { take_json(pd_desktop_read_last_db_json(c_dir.as_ptr())) };
+        assert_eq!(res["ok"], true, "{res}");
+        let got = res["path"].as_str().map(PathBuf::from);
+        assert_eq!(
+            got.as_deref().and_then(|p| p.canonicalize().ok()),
+            live_real.canonicalize().ok(),
+            "must skip missing last_db_path and empty default main.pddb in favor of live 2026.pddb: {res}"
+        );
+
+        drop(_restore);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

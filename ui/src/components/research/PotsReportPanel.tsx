@@ -19,6 +19,7 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Trash2,
   X,
 } from 'lucide-react';
@@ -32,6 +33,8 @@ import type {
   FilterSpec,
   FlopPlayersFilter,
   GameFormat,
+  HandBookmarkDto,
+  HandBookmarkFolderDto,
   HandListPager,
   HandPreviewItemDto,
   HandStrengthStreet,
@@ -60,6 +63,8 @@ import { SpotAnalysisModal } from '../bulochka/SpotAnalysisModal';
 import { AnchoredPopover } from '../AnchoredPopover';
 import { CardRow } from '../CardTile';
 import { DateRangeControl } from '../DateRangeControl';
+import { detachHandToWindow } from '../hand/DetachedHandWindow';
+import { HandRowContextMenu, type HandRowContextMenuState } from '../hand/HandRowContextMenu';
 import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
 import { ResearchFolderTree, type FolderTreeItem } from './ResearchFolderTree';
@@ -340,6 +345,14 @@ interface PotsReportPanelProps {
   onOpenExport?: (preset: ExportModalPreset) => void;
   onOpenStudySet?: (setId: string, mode: StudySetMode) => void;
   onOpenHand: OpenHandFn;
+  starredMap?: Map<number, HandBookmarkDto>;
+  starredFolders?: HandBookmarkFolderDto[];
+  onToggleStar?: (handUid: number, targetPlayerId?: number | null) => Promise<void> | void;
+  onAssignStarFolder?: (
+    handUid: number,
+    folderId: number | null,
+    targetPlayerId?: number | null
+  ) => Promise<void> | void;
   onSavedRun?: (runId: number) => void;
   onSavedPreset?: () => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
@@ -435,7 +448,13 @@ function nsdBb100(row: PotBucketRow): number | null {
   return row.hands > 0 ? (row.nsd_bb * 100) / row.hands : null;
 }
 
-function topHandToPreview(h: PotTopHand, subjectLabel: string): HandPreviewItemDto {
+function topHandToPreview(
+  h: PotTopHand,
+  subjectLabel: string,
+  fallbackTargetPlayerId?: number | null,
+  aliasId?: number | null
+): HandPreviewItemDto {
+  const pid = h.player_id && h.player_id > 0 ? h.player_id : fallbackTargetPlayerId ?? null;
   return {
     hand_uid: h.hand_uid,
     position: h.position,
@@ -445,6 +464,8 @@ function topHandToPreview(h: PotTopHand, subjectLabel: string): HandPreviewItemD
     pot_bb: h.pot_bb,
     net_bb: h.net_bb,
     timestamp_utc: h.timestamp_utc,
+    target_player_id: pid,
+    alias_id: aliasId ?? null,
   };
 }
 
@@ -475,6 +496,10 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   onOpenExport,
   onOpenStudySet,
   onOpenHand,
+  starredMap,
+  starredFolders = [],
+  onToggleStar,
+  onAssignStarFolder,
   onSavedRun,
   onSavedPreset,
   onNotify,
@@ -648,6 +673,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     return {};
   });
   const [colsMenuOpen, setColsMenuOpen] = useState(false);
+  const [ctxMenu, setCtxMenu] = useState<HandRowContextMenuState | null>(null);
   const colsMenuRef = useRef<HTMLDivElement | null>(null);
   const colWidthsRef = useRef(colWidths);
   colWidthsRef.current = colWidths;
@@ -1765,7 +1791,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       }
       const subjLbl = row.player_name?.trim() || result?.subject_label || effectiveSubjectLabel;
       const allUids = res.hands.map((h) => h.hand_uid);
-      const previews = res.hands.map((h) => topHandToPreview(h, subjLbl));
+      const previews = res.hands.map((h) =>
+        topHandToPreview(h, subjLbl, pid ?? targetPlayerId, targetAliasId)
+      );
       const startUid =
         mode === 'late'
           ? allUids.includes(row.late_hand_uid)
@@ -1860,11 +1888,16 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     void fetchHandsPage(req, activeDrill, nextSort, 0, false);
   };
 
+  const resolveRowTargetPid = (h: PotTopHand): number | null =>
+    h.player_id && h.player_id > 0 ? h.player_id : targetPlayerId ?? null;
+
   const handleOpenHandWithPager = (clickedHand: PotTopHand) => {
     const reqBase = lastAppliedReqRef.current ?? buildRequestPayload();
     const subjLbl = result?.subject_label ?? effectiveSubjectLabel;
     const allUids = handsItems.map((h) => h.hand_uid);
-    const previews = handsItems.map((h) => topHandToPreview(h, subjLbl));
+    const previews = handsItems.map((h) =>
+      topHandToPreview(h, subjLbl, targetPlayerId, targetAliasId)
+    );
     const pager: HandListPager = {
       baseOffset: 0,
       nextOffset: handsRawOffset,
@@ -1882,7 +1915,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         });
         return {
           uids: page.items.map((x) => x.hand_uid),
-          previews: page.items.map((x) => topHandToPreview(x, subjLbl)),
+          previews: page.items.map((x) =>
+            topHandToPreview(x, subjLbl, targetPlayerId, targetAliasId)
+          ),
           fetchedRawCount: page.items.length,
           totalCount: page.total_count,
           totalIsLowerBound: false,
@@ -1890,7 +1925,14 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         };
       },
     };
-    onOpenHand(clickedHand.hand_uid, allUids, previews, targetPlayerId, pager, targetAliasId);
+    onOpenHand(
+      clickedHand.hand_uid,
+      allUids,
+      previews,
+      resolveRowTargetPid(clickedHand),
+      pager,
+      targetAliasId
+    );
   };
 
   const openSaveModal = (mode: 'run' | 'preset') => {
@@ -4850,6 +4892,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     <div className="pots-table-wrap">
                       <table className="pots-table pots-hands-table">
                         <colgroup>
+                          {onToggleStar ? <col style={{ width: '26px' }} /> : null}
                           {activeCols.map((col) => {
                             const baseW =
                               col.id === 'cards' && isPloList && colWidths[col.id] == null
@@ -4862,6 +4905,15 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                         </colgroup>
                         <thead>
                           <tr>
+                            {onToggleStar ? (
+                              <th
+                                className="pots-star-th"
+                                data-testid="pots-star-th"
+                                title={tr('Избранные раздачи (★)', 'Starred hands (★)')}
+                              >
+                                <Star size={11} />
+                              </th>
+                            ) : null}
                             {activeCols.map((col) => {
                               const pair = col.sortPair;
                               const isDesc = pair != null && handsSort === pair[0];
@@ -4902,12 +4954,44 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                           </tr>
                         </thead>
                         <tbody>
-                          {handsItems.map((h) => (
+                          {handsItems.map((h) => {
+                            const isStarred = Boolean(starredMap?.has(h.hand_uid));
+                            return (
                             <tr
                               key={potHandKey(h)}
                               className="pots-row-click"
                               onClick={() => handleOpenHandWithPager(h)}
+                              onContextMenu={(e) => {
+                                e.preventDefault();
+                                setCtxMenu({
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                  handUid: h.hand_uid,
+                                  targetPlayerId: resolveRowTargetPid(h),
+                                });
+                              }}
                             >
+                              {onToggleStar ? (
+                                <td className="pots-star-td">
+                                  <button
+                                    type="button"
+                                    className={`pots-star-btn ${isStarred ? 'is-starred' : ''}`}
+                                    data-testid={`pots-star-btn-${h.hand_uid}`}
+                                    aria-pressed={isStarred}
+                                    title={
+                                      isStarred
+                                        ? tr('Убрать из избранного ★', 'Remove bookmark ★')
+                                        : tr('Отметить раздачу ★', 'Bookmark hand ★')
+                                    }
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void onToggleStar(h.hand_uid, resolveRowTargetPid(h));
+                                    }}
+                                  >
+                                    <Star size={13} fill={isStarred ? 'currentColor' : 'none'} />
+                                  </button>
+                                </td>
+                              ) : null}
                               {activeCols.map((col) => {
                                 switch (col.id) {
                                   case 'date':
@@ -5047,7 +5131,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                                 }
                               })}
                             </tr>
-                          ))}
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>
@@ -5084,6 +5169,31 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         ) : null}
         </div>
       </div>
+
+      <HandRowContextMenu
+        menu={ctxMenu}
+        onClose={() => setCtxMenu(null)}
+        starredMap={starredMap}
+        starredFolders={starredFolders}
+        onToggleStar={onToggleStar}
+        onAssignStarFolder={onAssignStarFolder}
+        onPopout={
+          ctxMenu
+            ? () =>
+                void detachHandToWindow({
+                  handUid: ctxMenu.handUid,
+                  targetPlayerId: ctxMenu.targetPlayerId ?? null,
+                  aliasId: targetAliasId,
+                  handList: handsItems.map((h) => h.hand_uid),
+                  handTargets: handsItems.map((h) => resolveRowTargetPid(h)),
+                  handAliases: targetAliasId != null ? handsItems.map(() => targetAliasId) : [],
+                  mode: 'plain',
+                  dbPath: dbIdentity ?? null,
+                  onNotify,
+                })
+            : undefined
+        }
+      />
 
       {/* Save Report / Save Template Modal */}
       <Modal

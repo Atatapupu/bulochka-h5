@@ -38,6 +38,7 @@ import type {
 } from './api/types';
 import { registerEscapeHandler } from './utils/escapeStack';
 import { initAppZoom, subscribeAppZoom } from './utils/appZoom';
+import { notifyBookmarksChanged, subscribeBookmarksChanged } from './utils/bookmarkSync';
 import { DateRangeControl } from './components/DateRangeControl';
 import { ExportHandsModal } from './components/hand/ExportHandsModal';
 import { HandViewerModal } from './components/hand/HandViewerModal';
@@ -257,6 +258,8 @@ export const App: React.FC = () => {
   const [databases, setDatabases] = useState<DatabaseInfo[]>([]);
   const [activeDbPath, setActiveDbPath] = useState<string | null>(null);
   const [dbSwitching, setDbSwitching] = useState(false);
+  const dbSwitchingRef = useRef(false);
+  dbSwitchingRef.current = dbSwitching;
   const [dbLoaded, setDbLoaded] = useState(false);
   const [dbLoadError, setDbLoadError] = useState<string | null>(null);
   const [serverOffline, setServerOffline] = useState(false);
@@ -266,6 +269,10 @@ export const App: React.FC = () => {
     total: number;
     error: string | null;
   } | null>(null);
+  const openingDbPathRef = useRef<string | null>(null);
+  openingDbPathRef.current = openingDb?.path ?? null;
+  const activeDbUuidRef = useRef<string | null>(null);
+  const [openingElapsedSec, setOpeningElapsedSec] = useState(0);
   const [autoImportEnabled, setAutoImportEnabled] = useState<boolean>(false);
   const [catalog, setCatalog] = useState<StatCatalogItem[]>([]);
   const [numericFields, setNumericFields] = useState<string[]>([]);
@@ -582,11 +589,20 @@ export const App: React.FC = () => {
 
   const activateDatabaseFlow = useCallback(
     async (path: string) => {
-      if (!path || path === activeDbPathRef.current) return;
+      const normReq = normalizeDbKeyPath(path);
+      if (
+        !normReq ||
+        (activeDbPathRef.current && normalizeDbKeyPath(activeDbPathRef.current) === normReq) ||
+        (openingDbPathRef.current && normalizeDbKeyPath(openingDbPathRef.current) === normReq)
+      ) {
+        return;
+      }
       const seq = ++activateDbSeqRef.current;
+      let preserveOpeningPoll = false;
+      dbSwitchingRef.current = true;
       setDbSwitching(true);
+      setOpeningDb({ path, done: 0, total: 0, error: null });
       try {
-        setOpeningDb(null);
         setSubjectReady(false);
         setRoomFilter('');
         setBuyinMinUsd('');
@@ -601,13 +617,33 @@ export const App: React.FC = () => {
         setBrStages([]);
         const info = await api.activateDatabase(path);
         if (activateDbSeqRef.current !== seq) return;
+        activeDbUuidRef.current = info?.db_uuid ?? activeDbUuidRef.current;
         await refreshDatabases();
         if (activateDbSeqRef.current !== seq) return;
         const dbName = info?.name || fileBasename(path).replace(/\.pddb$/i, '');
         notify('good', trRef.current(`Активна база «${dbName}»`, `Active database: "${dbName}"`));
       } catch (err: unknown) {
         if (activateDbSeqRef.current !== seq) return;
-        setSubjectReady(true);
+        if (err instanceof ApiError && err.status === 409) {
+          try {
+            const h = await api.health();
+            if (activateDbSeqRef.current !== seq) return;
+            if (h.opening_db_path && !h.opening_db_error) {
+              preserveOpeningPoll = true;
+              setOpeningDb({
+                path: h.opening_db_path,
+                done: h.opening_segments_done ?? 0,
+                total: h.opening_segments_total ?? 0,
+                error: null,
+              });
+            }
+          } catch {
+            // ignore secondary health check failure
+          }
+        }
+        if (!preserveOpeningPoll) {
+          setSubjectReady(true);
+        }
         notify(
           'bad',
           err instanceof Error
@@ -616,7 +652,11 @@ export const App: React.FC = () => {
         );
       } finally {
         if (activateDbSeqRef.current === seq) {
+          dbSwitchingRef.current = false;
           setDbSwitching(false);
+          if (!preserveOpeningPoll) {
+            setOpeningDb(null);
+          }
         }
       }
     },
@@ -1030,8 +1070,21 @@ export const App: React.FC = () => {
 
   useEffect(() => initAppZoom(), []);
 
-  // Live progress poll while the backend is opening a large DB in the background
+  // Live progress poll while the backend is opening a large DB in the background or switching active DB
   const openingDbPathActive = Boolean(openingDb?.path && !openingDb?.error);
+  useEffect(() => {
+    if (!openingDbPathActive) {
+      setOpeningElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setOpeningElapsedSec(0);
+    const tick = window.setInterval(() => {
+      setOpeningElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [openingDbPathActive, openingDb?.path]);
+
   useEffect(() => {
     if (!openingDbPathActive) return;
     let cancelled = false;
@@ -1058,7 +1111,7 @@ export const App: React.FC = () => {
             total: h.opening_segments_total ?? 0,
             error: null,
           });
-        } else {
+        } else if (!dbSwitchingRef.current) {
           setOpeningDb(null);
           await refreshDatabases();
         }
@@ -1075,9 +1128,11 @@ export const App: React.FC = () => {
         }
       }
     };
+    const initId = window.setTimeout(() => void pollHealth(), 80);
     const id = window.setInterval(() => void pollHealth(), 400);
     return () => {
       cancelled = true;
+      window.clearTimeout(initId);
       window.clearInterval(id);
     };
   }, [openingDbPathActive, notify, refreshDatabases]);
@@ -1234,6 +1289,7 @@ export const App: React.FC = () => {
     () => databases.find((d) => d.is_active) ?? null,
     [databases]
   );
+  activeDbUuidRef.current = activeDb?.db_uuid ?? activeDbUuidRef.current;
 
   const prevDbSnapshotSigRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1907,9 +1963,19 @@ export const App: React.FC = () => {
               prev.pager.totalIsLowerBound === false ? false : Boolean(finalPage.totalIsLowerBound);
             const nextUid =
               navigateToFirstNew && uniqueNewUids.length > 0 ? uniqueNewUids[0] : prev.uid;
+            const nextPreview =
+              navigateToFirstNew && uniqueNewUids.length > 0
+                ? mergedPreviews.find((p) => p.hand_uid === nextUid)
+                : undefined;
             return {
               ...prev,
               uid: nextUid,
+              ...(nextPreview && nextPreview.target_player_id !== undefined
+                ? { targetPlayerId: nextPreview.target_player_id ?? null }
+                : {}),
+              ...(nextPreview && nextPreview.alias_id !== undefined
+                ? { aliasId: nextPreview.alias_id ?? null }
+                : {}),
               list: uniqueNewUids.length > 0 ? [...prev.list, ...uniqueNewUids] : prev.list,
               previews: mergedPreviews.length > 0 ? mergedPreviews : prev.previews,
               pager: {
@@ -2050,17 +2116,79 @@ export const App: React.FC = () => {
     starredSeqRef.current += 1;
     setStarredMap(new Map());
     setStarredFolders([]);
+    setViewerHand(null);
     void refreshStarredIds();
   }, [refreshStarredIds, dbIdentity]);
+
+  useEffect(
+    () =>
+      subscribeBookmarksChanged(() => {
+        setStarredRev((r) => r + 1);
+        void refreshStarredIds();
+      }),
+    [refreshStarredIds]
+  );
 
   const starredMapRef = useRef(starredMap);
   starredMapRef.current = starredMap;
   const starredFoldersRef = useRef(starredFolders);
   starredFoldersRef.current = starredFolders;
 
-  const handleToggleStar = useCallback(
-    async (handUid: number, targetPid?: number | null) => {
+  const handleUnstarHand = useCallback(
+    async (handUid: number) => {
       if (!activeDbPath) return;
+      const existing = starredMapRef.current.get(handUid);
+      setStarredMap((prev) => {
+        if (!prev.has(handUid)) return prev;
+        const next = new Map(prev);
+        next.delete(handUid);
+        return next;
+      });
+      try {
+        const res = await api.deleteStarredHand(handUid, activeDbUuidRef.current);
+        setStarredRev((r) => r + 1);
+        notifyBookmarksChanged(activeDbPath);
+        void refreshStarredIds();
+        notify(
+          'info',
+          trRef.current(
+            `Раздача #${handUid} снята с избранного (осталось ${fmtInt(res.total_starred)})`,
+            `Removed hand #${handUid} from starred (${fmtInt(res.total_starred)} left)`
+          )
+        );
+      } catch (err: unknown) {
+        if (existing) {
+          setStarredMap((prev) => {
+            const next = new Map(prev);
+            next.set(handUid, existing);
+            return next;
+          });
+        }
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось снять отметку с раздачи', 'Failed to remove star')
+        );
+      }
+    },
+    [activeDbPath, notify, refreshStarredIds]
+  );
+
+  const handleToggleStar = useCallback(
+    async (handUid: number, targetPid?: number | null, overrideDbUuid?: string | null) => {
+      if (!activeDbPath) return;
+      if (overrideDbUuid && activeDbUuidRef.current && overrideDbUuid !== activeDbUuidRef.current) {
+        notify(
+          'bad',
+          trRef.current(
+            'Активная база данных была переключена — закройте и откройте раздачу заново',
+            'Active database changed — reopen hand before bookmarking'
+          )
+        );
+        return;
+      }
+      const expectedDbUuid = overrideDbUuid ?? activeDbUuidRef.current;
       const existing = starredMapRef.current.get(handUid);
       const wasStarred = Boolean(existing);
       if (wasStarred) {
@@ -2070,8 +2198,9 @@ export const App: React.FC = () => {
           return next;
         });
         try {
-          const res = await api.deleteStarredHand(handUid);
+          const res = await api.deleteStarredHand(handUid, expectedDbUuid);
           setStarredRev((r) => r + 1);
+          notifyBookmarksChanged(activeDbPath);
           void refreshStarredIds();
           notify(
             'info',
@@ -2116,6 +2245,7 @@ export const App: React.FC = () => {
       try {
         const res = await api.upsertStarredHand(handUid, {
           target_player_id: targetPid ?? null,
+          expected_db_uuid: expectedDbUuid,
         });
         setStarredMap((prev) => {
           const next = new Map(prev);
@@ -2123,6 +2253,7 @@ export const App: React.FC = () => {
           return next;
         });
         setStarredRev((r) => r + 1);
+        notifyBookmarksChanged(activeDbPath);
         void refreshStarredIds();
         notify(
           'good',
@@ -2149,13 +2280,17 @@ export const App: React.FC = () => {
   );
 
   const handleUpdateStarNote = useCallback(
-    async (handUid: number, note: string) => {
+    async (handUid: number, note: string, overrideDbUuid?: string | null) => {
       if (!activeDbPath) return;
+      if (overrideDbUuid && activeDbUuidRef.current && overrideDbUuid !== activeDbUuidRef.current) {
+        return;
+      }
       const existing = starredMapRef.current.get(handUid);
       try {
         const res = await api.upsertStarredHand(handUid, {
           target_player_id: existing?.target_player_id ?? null,
           note,
+          expected_db_uuid: overrideDbUuid ?? activeDbUuidRef.current,
         });
         setStarredMap((prev) => {
           const next = new Map(prev);
@@ -2163,6 +2298,7 @@ export const App: React.FC = () => {
           return next;
         });
         setStarredRev((r) => r + 1);
+        notifyBookmarksChanged(activeDbPath);
         notify(
           'good',
           trRef.current(
@@ -2183,13 +2319,22 @@ export const App: React.FC = () => {
   );
 
   const handleAssignStarFolder = useCallback(
-    async (handUid: number, folderId: number | null) => {
+    async (
+      handUid: number,
+      folderId: number | null,
+      targetPid?: number | null,
+      overrideDbUuid?: string | null
+    ) => {
       if (!activeDbPath) return;
+      if (overrideDbUuid && activeDbUuidRef.current && overrideDbUuid !== activeDbUuidRef.current) {
+        return;
+      }
       const existing = starredMapRef.current.get(handUid);
       try {
         const res = await api.upsertStarredHand(handUid, {
-          target_player_id: existing?.target_player_id ?? null,
+          target_player_id: existing?.target_player_id ?? targetPid ?? null,
           folder_id: folderId,
+          expected_db_uuid: overrideDbUuid ?? activeDbUuidRef.current,
         });
         setStarredMap((prev) => {
           const next = new Map(prev);
@@ -2197,6 +2342,7 @@ export const App: React.FC = () => {
           return next;
         });
         setStarredRev((r) => r + 1);
+        notifyBookmarksChanged(activeDbPath);
         void refreshStarredIds();
         const folderLabel =
           folderId == null
@@ -2224,18 +2370,27 @@ export const App: React.FC = () => {
   );
 
   const handleCreateStarFolder = useCallback(
-    async (name: string, assignHandUid?: number | null): Promise<HandBookmarkFolderDto | null> => {
+    async (
+      name: string,
+      assignHandUid?: number | null,
+      overrideDbUuid?: string | null
+    ): Promise<HandBookmarkFolderDto | null> => {
       if (!activeDbPath) return null;
+      if (overrideDbUuid && activeDbUuidRef.current && overrideDbUuid !== activeDbUuidRef.current) {
+        return null;
+      }
+      const expectedDbUuid = overrideDbUuid ?? activeDbUuidRef.current;
       const trimmed = name.trim();
       if (!trimmed) return null;
       try {
-        const createdRes = await api.createStarredFolder(trimmed);
+        const createdRes = await api.createStarredFolder(trimmed, undefined, expectedDbUuid);
         setStarredFolders(createdRes.folders);
         if (assignHandUid != null) {
           const existing = starredMapRef.current.get(assignHandUid);
           const up = await api.upsertStarredHand(assignHandUid, {
             target_player_id: existing?.target_player_id ?? null,
             folder_id: createdRes.folder.folder_id,
+            expected_db_uuid: expectedDbUuid,
           });
           setStarredMap((prev) => {
             const next = new Map(prev);
@@ -2244,6 +2399,7 @@ export const App: React.FC = () => {
           });
         }
         setStarredRev((r) => r + 1);
+        notifyBookmarksChanged(activeDbPath);
         void refreshStarredIds();
         notify(
           'good',
@@ -2277,6 +2433,7 @@ export const App: React.FC = () => {
       const res = await api.clearStarredHands();
       setStarredMap(new Map());
       setStarredRev((r) => r + 1);
+      notifyBookmarksChanged(activeDbPath);
       void refreshStarredIds();
       notify(
         'info',
@@ -3107,10 +3264,11 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Live thin progress bar when opening a large database in the background */}
+      {/* Live thin progress bar when opening a large database in the background or switching active DB */}
       {openingDb?.path ? (
         <div
           className="pd-active-filters"
+          data-testid="db-opening-bar"
           role="status"
           style={{
             justifyContent: 'space-between',
@@ -3124,10 +3282,10 @@ export const App: React.FC = () => {
               {tr(
                 `Открываем ${fileBasename(openingDb.path).replace(/\.pddb$/i, '')}${
                   openingDb.total > 0 ? ` (${openingDb.done} / ${openingDb.total} сегм.)` : ''
-                }…`,
+                }${openingElapsedSec > 0 ? ` · ${openingElapsedSec} с` : ''}…`,
                 `Opening ${fileBasename(openingDb.path).replace(/\.pddb$/i, '')}${
                   openingDb.total > 0 ? ` (${openingDb.done} / ${openingDb.total} segs)` : ''
-                }…`
+                }${openingElapsedSec > 0 ? ` · ${openingElapsedSec}s` : ''}…`
               )}
             </span>
             <div className="imp-progress-bar" style={{ maxWidth: 220, height: 5 }}>
@@ -3141,13 +3299,15 @@ export const App: React.FC = () => {
               />
             </div>
           </div>
-          <button
-            type="button"
-            className="pd-btn xs"
-            onClick={() => setNav('database')}
-          >
-            {tr('Выбрать другую базу', 'Choose another DB')}
-          </button>
+          {!dbSwitching ? (
+            <button
+              type="button"
+              className="pd-btn xs"
+              onClick={() => setNav('database')}
+            >
+              {tr('Выбрать другую базу', 'Choose another DB')}
+            </button>
+          ) : null}
         </div>
       ) : openingDb?.error ? (
         <div
@@ -3280,6 +3440,10 @@ export const App: React.FC = () => {
               onOpenSettings={() => setSettingsOpen(true)}
               onOpenDatabase={() => setNav('database')}
               onOpenHand={openHand}
+              starredMap={starredMap}
+              starredFolders={starredFolders}
+              onToggleStar={handleToggleStar}
+              onAssignStarFolder={handleAssignStarFolder}
               onNotify={notify}
             />
           </ErrorBoundary>
@@ -3333,6 +3497,10 @@ export const App: React.FC = () => {
               onOpenGraph={() => setGraphOpen(true)}
               onOpenStarterSpinPopup={handleOpenStarterSpinPopup}
               onOpenHand={openHand}
+              starredMap={starredMap}
+              starredFolders={starredFolders}
+              onToggleStar={handleToggleStar}
+              onAssignStarFolder={handleAssignStarFolder}
               onPresetsChanged={() => setPresetsRev((r) => r + 1)}
               onSubjectsChanged={refreshSubjects}
               onNotify={notify}
@@ -3465,9 +3633,10 @@ export const App: React.FC = () => {
         onAssignStarFolder={handleAssignStarFolder}
         onFoldersChanged={() => {
           setStarredRev((r) => r + 1);
+          notifyBookmarksChanged(activeDbPath);
           void refreshStarredIds();
         }}
-        onUnstar={(uid) => handleToggleStar(uid)}
+        onUnstar={handleUnstarHand}
         onClearAll={handleClearAllStars}
         onSendToVychitka={(uids, spotLbl) => {
           setStarredModalOpen(false);
@@ -3505,6 +3674,7 @@ export const App: React.FC = () => {
       <HandViewerModal
         handUid={viewerHand?.uid ?? null}
         activeDbPath={activeDbPath}
+        expectedDbUuid={activeDb?.db_uuid ?? null}
         targetPlayerId={viewerHand?.targetPlayerId !== undefined ? viewerHand.targetPlayerId : targetPlayerId}
         aliasId={
           viewerHand?.aliasId !== undefined

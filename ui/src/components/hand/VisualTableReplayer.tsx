@@ -40,6 +40,7 @@ import { CardRow, CardTile } from '../CardTile';
 import { registerEscapeHandler } from '../../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
 import { PlainHandCard } from './PlainHandCard';
+import { computeReplayerPotOdds } from './replayerPotOdds';
 import {
   buildReplayNavStops,
   findNavStopIndex,
@@ -556,6 +557,10 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
   })();
 
   const curStep = snapshot.curStep;
+  const potOdds = useMemo(
+    () => computeReplayerPotOdds(hand, snapshot.clampedIdx),
+    [hand, snapshot.clampedIdx]
+  );
 
   return (
     <div className="tbl-wrap">
@@ -693,10 +698,33 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                 : '--'}
             </b>
           </span>
-          <span className="tbl-metric">
-            {tr('% банка:', '% pot:')}{' '}
-            <b>{curStep && curStep.pot_pct != null ? fmtPct(curStep.pot_pct, 0) : '--'}</b>
-          </span>
+          {curStep && curStep.pot_pct != null ? (
+            <span className="tbl-metric">
+              {tr('% банка:', '% pot:')} <b>{fmtPct(curStep.pot_pct, 0)}</b>
+            </span>
+          ) : null}
+          {potOdds ? (
+            <span
+              className="tbl-metric is-odds"
+              data-testid="tbl-pot-odds"
+              title={(() => {
+                const posLbl = potOdds.actorPosition
+                  ? formatPositionLabel(potOdds.actorPosition)
+                  : '';
+                const posPart = posLbl ? ` (${posLbl})` : '';
+                const ratioStr = `${potOdds.ratioToOne.toFixed(1)}:1`;
+                const callStr = fmtAmt(potOdds.toCall, potOdds.toCallBb);
+                const potStr = fmtAmt(potOdds.finalPot, potOdds.finalPotBb);
+                return tr(
+                  `Шансы банка${posPart}: ${fmtPct(potOdds.reqEquityPct, 1)} (${ratioStr}) · колл ${callStr} в банк ${potStr}`,
+                  `Pot odds${posPart}: ${fmtPct(potOdds.reqEquityPct, 1)} (${ratioStr}) · call ${callStr} into ${potStr} pot`
+                );
+              })()}
+            >
+              {tr('Шансы:', 'Odds:')}{' '}
+              <b>{fmtPct(potOdds.reqEquityPct, potOdds.reqEquityPct < 10 ? 1 : 0)}</b>
+            </span>
+          ) : null}
           {curStep && curStep.time_ms > 0 ? (
             <span className="tbl-metric">
               {tr('Время:', 'Time:')} <b>{(curStep.time_ms / 1000).toFixed(1)} {tr('с', 's')}</b>

@@ -1745,6 +1745,14 @@ pub struct UpsertStarredHandRequest {
     pub note: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub folder_id: Option<Option<i64>>,
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+pub struct DeleteStarredHandQuery {
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1765,6 +1773,8 @@ pub struct CreateStarredFolderRequest {
     pub name: String,
     #[serde(default)]
     pub color: Option<String>,
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1955,6 +1965,17 @@ pub async fn list_starred_hands(
     Ok(Json(resp))
 }
 
+fn check_expected_db_uuid(db: &pd_storage::Database, expected: Option<&str>) -> ApiResult<()> {
+    if let Some(exp) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        if exp != db.db_uuid() {
+            return Err(ApiError::conflict(
+                "Активная база данных изменилась — обновите окно перед изменением избранного.",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn upsert_starred_hand(
     State(state): State<Arc<AppState>>,
     AxumPath(uid): AxumPath<u64>,
@@ -1964,11 +1985,13 @@ pub async fn upsert_starred_hand(
     let note_norm = req.note.as_deref().map(normalize_star_note);
     let target_pid = req.target_player_id;
     let folder_id = req.folder_id;
+    let expected_db_uuid = req.expected_db_uuid;
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<StarredHandUpsertResponse> {
         let mut db = db_arc
             .write()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        check_expected_db_uuid(&db, expected_db_uuid.as_deref())?;
         if db.get_hand_by_uid(uid)?.is_none() {
             return Err(ApiError::not_found(format!("hand #{uid} not found")));
         }
@@ -2017,6 +2040,7 @@ pub async fn create_starred_folder(
     let (_p, db_arc) = state.active_db()?;
     let name = req.name.trim().to_string();
     let color = req.color.unwrap_or_default();
+    let expected_db_uuid = req.expected_db_uuid;
     if name.is_empty() {
         return Err(ApiError::bad_request("Имя папки не может быть пустым"));
     }
@@ -2024,6 +2048,7 @@ pub async fn create_starred_folder(
         let mut db = db_arc
             .write()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        check_expected_db_uuid(&db, expected_db_uuid.as_deref())?;
         let created = db
             .create_hand_bookmark_folder(&name, &color)
             .map_err(map_folder_storage_err)?;
@@ -2138,12 +2163,15 @@ pub async fn move_starred_hands(
 pub async fn delete_starred_hand(
     State(state): State<Arc<AppState>>,
     AxumPath(uid): AxumPath<u64>,
+    Query(q): Query<DeleteStarredHandQuery>,
 ) -> ApiResult<Json<DeleteStarredHandResponse>> {
     let (_p, db_arc) = state.active_db()?;
+    let expected_db_uuid = q.expected_db_uuid;
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<DeleteStarredHandResponse> {
         let mut db = db_arc
             .write()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        check_expected_db_uuid(&db, expected_db_uuid.as_deref())?;
         let removed = db.delete_hand_bookmark(uid)?;
         let total_starred = db
             .list_hand_bookmarks()?

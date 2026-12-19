@@ -4130,6 +4130,47 @@
   padding: 4px 8px;
 }
 
+.pots-hands-table thead th.pots-star-th {
+  padding: 4px 0;
+  text-align: center;
+}
+
+.pots-hands-table tbody td.pots-star-td {
+  padding: 2px 0;
+  text-align: center;
+}
+
+.pots-star-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--faint);
+  display: inline-grid;
+  place-items: center;
+  opacity: 0;
+  cursor: pointer;
+  transition: opacity 0.1s, background 0.1s, color 0.1s;
+}
+
+.pots-row-click:hover .pots-star-btn,
+.pots-row-click:focus-within .pots-star-btn,
+.pots-star-btn:focus-visible {
+  opacity: 0.9;
+}
+
+.pots-star-btn.is-starred {
+  opacity: 1;
+  color: var(--accent);
+}
+
+.pots-star-btn:hover {
+  background: var(--panel-3);
+  color: var(--accent);
+}
+
 .pots-row-click {
   cursor: pointer;
   transition: background 100ms ease;
