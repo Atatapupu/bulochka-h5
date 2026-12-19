@@ -3418,7 +3418,13 @@ mod tests {
         let state = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
 
         let (switched_path, _) = state.set_active_db(&db_b).unwrap();
-        assert!(AppState::same_db_path(&switched_path, &db_b));
+        let expected_b = AppState::normalize_db_path(&db_b);
+        assert!(
+            AppState::same_db_path(&switched_path, &expected_b),
+            "expected switched_path={} to match normalized db_b={}",
+            switched_path.display(),
+            expected_b.display()
+        );
         assert!(
             state.opening_db.lock().unwrap().is_none(),
             "opening_db must be cleared after successful set_active_db"
