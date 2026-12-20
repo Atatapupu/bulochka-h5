@@ -39,8 +39,14 @@ fn main() {
         return;
     }
 
-    // Reserve an 8 MiB main-thread stack on Windows (MinGW defaults to 2 MiB) for deep archive/UI work.
-    println!("cargo:rustc-link-arg-bin=Bulochka-h5=-Wl,--stack,8388608");
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+
+    // Reserve an 8 MiB main-thread stack on Windows (default is 1–2 MiB) for deep archive/UI work.
+    if target_env == "msvc" {
+        println!("cargo:rustc-link-arg-bin=Bulochka-h5=/STACK:8388608");
+    } else {
+        println!("cargo:rustc-link-arg-bin=Bulochka-h5=-Wl,--stack,8388608");
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
     let ico_path = out_dir.join("hand2note5.ico");
@@ -85,31 +91,62 @@ END
     );
     fs::write(&rc_path, rc_text).expect("write hand2note5.rc");
 
-    let status = Command::new("windres")
-        .current_dir(&out_dir)
-        .args(["-O", "coff", "-i", "hand2note5.rc", "-o", "hand2note5_res.o"])
-        .status();
-
     let is_release = env::var("PROFILE").as_deref() == Ok("release");
-    match status {
-        Ok(s) if s.success() => {
-            println!("cargo:rustc-link-arg-bin=Bulochka-h5={}", res_path.display());
+    if target_env == "msvc" {
+        let msvc_res_path = out_dir.join("hand2note5.res");
+        let status = Command::new("rc.exe")
+            .current_dir(&out_dir)
+            .args(["/nologo", "/fo", "hand2note5.res", "hand2note5.rc"])
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                println!(
+                    "cargo:rustc-link-arg-bin=Bulochka-h5={}",
+                    msvc_res_path.display()
+                );
+            }
+            Ok(s) if is_release => {
+                panic!("rc.exe failed with {s} in release build — cannot ship icon-less/versionless Bulochka-h5.exe");
+            }
+            Err(e) if is_release => {
+                panic!("rc.exe unavailable ({e}) in release build — ensure Windows SDK rc.exe is in PATH");
+            }
+            Ok(s) => {
+                println!(
+                    "cargo:warning=rc.exe exited with {s}; skipping embedded PE icon/versioninfo"
+                );
+            }
+            Err(e) => {
+                println!(
+                    "cargo:warning=rc.exe not available ({e}); skipping embedded PE icon/versioninfo"
+                );
+            }
         }
-        Ok(s) if is_release => {
-            panic!("windres failed with {s} in release build — cannot ship icon-less/versionless Bulochka-h5.exe");
-        }
-        Err(e) if is_release => {
-            panic!("windres unavailable ({e}) in release build — ensure MinGW windres is in PATH");
-        }
-        Ok(s) => {
-            println!(
-                "cargo:warning=windres exited with {s}; skipping embedded PE icon/versioninfo"
-            );
-        }
-        Err(e) => {
-            println!(
-                "cargo:warning=windres not available ({e}); skipping embedded PE icon/versioninfo"
-            );
+    } else {
+        let status = Command::new("windres")
+            .current_dir(&out_dir)
+            .args(["-O", "coff", "-i", "hand2note5.rc", "-o", "hand2note5_res.o"])
+            .status();
+        match status {
+            Ok(s) if s.success() => {
+                println!("cargo:rustc-link-arg-bin=Bulochka-h5={}", res_path.display());
+            }
+            Ok(s) if is_release => {
+                panic!("windres failed with {s} in release build — cannot ship icon-less/versionless Bulochka-h5.exe");
+            }
+            Err(e) if is_release => {
+                panic!("windres unavailable ({e}) in release build — ensure MinGW windres is in PATH");
+            }
+            Ok(s) => {
+                println!(
+                    "cargo:warning=windres exited with {s}; skipping embedded PE icon/versioninfo"
+                );
+            }
+            Err(e) => {
+                println!(
+                    "cargo:warning=windres not available ({e}); skipping embedded PE icon/versioninfo"
+                );
+            }
         }
     }
 }

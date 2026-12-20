@@ -2944,7 +2944,20 @@ pub fn stream_hands_and_summaries_from_zip_reader_in_dir<
         if entry.is_dir() {
             continue;
         }
-        let raw_name = entry.name().to_owned();
+        let raw_name = match entry.name() {
+            Ok(name) => name.into_owned(),
+            Err(e) => {
+                let io_err = io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format_archive_open_err(&format!("zip entry {i} name decode failed"), &e),
+                );
+                let label = inner_prefix
+                    .map(|p| format!("{p}::entry#{i}"))
+                    .unwrap_or_else(|| format!("entry#{i}"));
+                on_entry_err(&label, &io_err);
+                continue;
+            }
+        };
         if is_skippable_entry_name(&raw_name) {
             continue;
         }

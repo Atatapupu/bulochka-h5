@@ -22,11 +22,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Rust (x86_64-pc-windows-gnu)
+      - name: Setup Rust (x86_64-pc-windows-gnu & x86_64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable-x86_64-pc-windows-gnu
-          targets: x86_64-pc-windows-gnu
+          targets: x86_64-pc-windows-gnu, x86_64-pc-windows-msvc
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
@@ -89,7 +89,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -j 4 -p pd-stats tests::benchmark_100k_hands_single_player_under_50ms -- --exact --nocapture --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -j 4 --manifest-path crates/pd-desktop/Cargo.toml
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $msvcCmd = "call `"$vcvars`" >nul && cargo test -j 4 --target x86_64-pc-windows-msvc --manifest-path crates/pd-desktop/Cargo.toml"
+          cmd /c $msvcCmd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
           cargo test -j 4 --manifest-path crates/pd-installer/Cargo.toml
@@ -112,11 +117,11 @@ jobs:
           cache: 'npm'
           cache-dependency-path: ui/package-lock.json
 
-      - name: Setup Rust (x86_64-pc-windows-gnu)
+      - name: Setup Rust (x86_64-pc-windows-gnu & x86_64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable-x86_64-pc-windows-gnu
-          targets: x86_64-pc-windows-gnu
+          targets: x86_64-pc-windows-gnu, x86_64-pc-windows-msvc
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
@@ -194,8 +199,25 @@ jobs:
           $env:CARGO_TARGET_DIR = $sharedTarget
           cargo build --release -j 4 -p pd-ffi -p pd-cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release -j 4 --manifest-path crates/pd-desktop/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
+          if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $prevRustflags = $env:CARGO_ENCODED_RUSTFLAGS
+          $prevStrip = $env:CARGO_PROFILE_RELEASE_STRIP
+          try {
+            $sep = [char]0x1F
+            $env:CARGO_ENCODED_RUSTFLAGS = if ($prevRustflags) { "$prevRustflags$sep-C${sep}target-feature=+crt-static" } else { "-C${sep}target-feature=+crt-static" }
+            $env:CARGO_PROFILE_RELEASE_STRIP = "none"
+            $msvcCmd = "call `"$vcvars`" >nul && cargo build --release -j 4 --target x86_64-pc-windows-msvc --manifest-path crates/pd-desktop/Cargo.toml"
+            cmd /c $msvcCmd
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            $env:CARGO_ENCODED_RUSTFLAGS = $prevRustflags
+            $env:CARGO_PROFILE_RELEASE_STRIP = $prevStrip
+          }
+
           Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
           cargo build --release -j 4 --manifest-path crates/pd-installer/Cargo.toml --bin pd-pack --bin pd-sign
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -203,8 +225,12 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\pokerdesk.dll dist\pokerdesk.dll -Force
           Copy-Item target\release\pokerdesk.exe dist\pokerdesk.exe -Force
-          Copy-Item target\release\Bulochka-h5.exe "dist\Bulochka-h5.exe" -Force
-          $wv2Dll = Get-ChildItem -Path "target\release\build" -Recurse -Filter "WebView2Loader.dll" |
+          Copy-Item target\x86_64-pc-windows-msvc\release\Bulochka-h5.exe "dist\Bulochka-h5.exe" -Force
+          $builtVer = (Get-Item "dist\Bulochka-h5.exe").VersionInfo.ProductVersion
+          if ($builtVer -ne $ver) {
+            throw "Version mismatch: dist\Bulochka-h5.exe ProductVersion='$builtVer' != expected '$ver'"
+          }
+          $wv2Dll = Get-ChildItem -Path "target\x86_64-pc-windows-msvc\release\build" -Recurse -Filter "WebView2Loader.dll" |
             Where-Object { $_.FullName -match '\\out\\x64\\WebView2Loader\.dll$' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1

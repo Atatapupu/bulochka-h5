@@ -3776,7 +3776,7 @@ Seat 3: DecoyThree (big blind) folded before Flop
                         let mut saw_gg_native_entry = false;
                         for idx in 0..archive.len() {
                             let mut entry = archive.by_index(idx).unwrap();
-                            let ename = entry.name().to_string();
+                            let ename = entry.name().unwrap().to_string();
                             let mut text = String::new();
                             std::io::Read::read_to_string(&mut entry, &mut text).unwrap();
                             for line in text.lines() {

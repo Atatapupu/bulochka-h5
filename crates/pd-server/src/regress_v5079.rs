@@ -252,7 +252,7 @@ async fn v5079_alias_export_filters_dates_buyins_rooms_and_streams_zip_anonymize
     let mut names = HashSet::new();
     for i in 0..za.len() {
         let mut entry = za.by_index(i).unwrap();
-        names.insert(entry.name().to_string());
+        names.insert(entry.name().unwrap().to_string());
         entry.read_to_string(&mut combined).unwrap();
     }
     assert!(names.contains("2026-01-01.txt"));
@@ -283,7 +283,7 @@ async fn v5079_alias_export_filters_dates_buyins_rooms_and_streams_zip_anonymize
     let bytes = to_bytes(dl_resp.into_body(), 4 * 1024 * 1024).await.unwrap();
     let mut za_dl = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_ref())).unwrap();
     assert_eq!(za_dl.len(), 1);
-    assert_eq!(za_dl.by_index(0).unwrap().name(), "hands_001.txt");
+    assert_eq!(za_dl.by_index(0).unwrap().name().unwrap(), "hands_001.txt");
 }
 
 #[tokio::test]

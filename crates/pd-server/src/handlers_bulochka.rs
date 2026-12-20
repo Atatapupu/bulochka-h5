@@ -23175,7 +23175,7 @@ PpOpp balance $97.50, bet $2.50, lost $2.50";
         }
         let mut zr = zip::ZipArchive::new(std::io::Cursor::new(&chunks[0].zip_bytes)).unwrap();
         let mut names: Vec<String> = (0..zr.len())
-            .map(|i| zr.by_index(i).unwrap().name().to_string())
+            .map(|i| zr.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         names.sort();
         assert_eq!(
@@ -23201,7 +23201,7 @@ PpOpp balance $97.50, bet $2.50, lost $2.50";
                 let mut f = zr.by_index(i).unwrap();
                 let mut buf = Vec::new();
                 std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
-                std::fs::write(dump.join(f.name()), buf).unwrap();
+                std::fs::write(dump.join(&*f.name().unwrap()), buf).unwrap();
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -23491,7 +23491,7 @@ Total pot $2.00 | Rake $0";
         assert_eq!(chunks.len(), 1);
         let mut zr = zip::ZipArchive::new(std::io::Cursor::new(&chunks[0].zip_bytes)).unwrap();
         let mut names: Vec<String> = (0..zr.len())
-            .map(|i| zr.by_index(i).unwrap().name().to_string())
+            .map(|i| zr.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         names.sort();
         assert_eq!(
@@ -23514,7 +23514,7 @@ Total pot $2.00 | Rake $0";
                 let mut f = zr.by_index(i).unwrap();
                 let mut buf = Vec::new();
                 std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
-                std::fs::write(dump.join(f.name()), buf).unwrap();
+                std::fs::write(dump.join(&*f.name().unwrap()), buf).unwrap();
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -23741,7 +23741,7 @@ Total pot ₮2.00 | Rake ₮0.00";
         assert_eq!(chunks.len(), 1);
         let mut zr = zip::ZipArchive::new(std::io::Cursor::new(&chunks[0].zip_bytes)).unwrap();
         let mut names: Vec<String> = (0..zr.len())
-            .map(|i| zr.by_index(i).unwrap().name().to_string())
+            .map(|i| zr.by_index(i).unwrap().name().unwrap().to_string())
             .collect();
         names.sort();
         assert_eq!(
@@ -23764,7 +23764,7 @@ Total pot ₮2.00 | Rake ₮0.00";
                 let mut f = zr.by_index(i).unwrap();
                 let mut buf = Vec::new();
                 std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
-                std::fs::write(dump.join(f.name()), buf).unwrap();
+                std::fs::write(dump.join(&*f.name().unwrap()), buf).unwrap();
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
@@ -24051,7 +24051,7 @@ Total pot ₮2.00 | Rake ₮0.00";
                 let mut f = zr.by_index(i).unwrap();
                 let mut buf = Vec::new();
                 std::io::Read::read_to_end(&mut f, &mut buf).unwrap();
-                std::fs::write(dump.join(f.name()), buf).unwrap();
+                std::fs::write(dump.join(&*f.name().unwrap()), buf).unwrap();
             }
         }
         let _ = std::fs::remove_dir_all(&dir);

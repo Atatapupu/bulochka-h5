@@ -419,7 +419,7 @@ Total pot 100 | Rake 0
                 let mut hands = Vec::new();
                 for i in 0..z.len().min(10) {
                     let mut e = z.by_index(i).unwrap();
-                    if !e.name().ends_with(".txt") {
+                    if !e.name().unwrap().ends_with(".txt") {
                         continue;
                     }
                     let mut s = String::new();
@@ -515,7 +515,7 @@ Total pot 100 | Rake 0
                 let mut files_checked = 0usize;
                 for i in 0..archive.len() {
                     let mut entry = archive.by_index(i).unwrap();
-                    if !entry.name().ends_with(".xml") || entry.size() < 200 {
+                    if !entry.name().unwrap().ends_with(".xml") || entry.size() < 200 {
                         continue;
                     }
                     let mut xml = String::new();
@@ -530,7 +530,7 @@ Total pot 100 | Rake 0
                             Err(e) => {
                                 bad += 1;
                                 if errs.len() < 10 {
-                                    errs.push(format!("{} game #{gidx}: {e}", entry.name()));
+                                    errs.push(format!("{} game #{gidx}: {e}", entry.name().unwrap()));
                                 }
                             }
                         }
@@ -605,7 +605,7 @@ Total pot 100 | Rake 0
                 let mut hands = Vec::new();
                 for i in 0..z.len().min(5) {
                     let mut e = z.by_index(i).unwrap();
-                    if !e.name().ends_with(".txt") {
+                    if !e.name().unwrap().ends_with(".txt") {
                         continue;
                     }
                     let mut s = String::new();
@@ -801,7 +801,7 @@ Total pot 100 | Rake 0
                 let mut hands = Vec::new();
                 for i in 0..z.len() {
                     let mut e = z.by_index(i).unwrap();
-                    if !e.name().ends_with(".txt") || e.size() < 200 {
+                    if !e.name().unwrap().ends_with(".txt") || e.size() < 200 {
                         continue;
                     }
                     let mut s = String::new();
@@ -929,7 +929,7 @@ Total pot 100 | Rake 0
                 let mut bad = 0usize;
                 for i in 0..z.len() {
                     let entry = z.by_index(i).unwrap();
-                    if !entry.name().ends_with(".xml") || entry.size() < 200 {
+                    if !entry.name().unwrap().ends_with(".xml") || entry.size() < 200 {
                         continue;
                     }
                     crate::archive::split_hands_stream(entry, |raw_hand| {

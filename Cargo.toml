@@ -26,7 +26,7 @@ rayon = "1"
 memmap2 = "0.9"
 zstd = "0.13"
 rusqlite = { version = "0.34", features = ["bundled"] }
-zip = { version = "2", default-features = false, features = ["deflate", "deflate64"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2", "deflate64"] }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate", "ppmd", "zstd"] }
 flate2 = "1"
 tempfile = "3"
@@ -39,7 +39,7 @@ tower-http = { version = "0.6", features = ["cors", "fs"] }
 tracing = "0.1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 quick-xml = "0.37"
-rust_xlsxwriter = "0.84"
+rust_xlsxwriter = "0.106"
 encoding_rs = "0.8"
 memchr = "2"
 aes = "0.8"
