@@ -223,78 +223,83 @@ jobs:
           if ($info.ProductName -ne 'Bulochka-h5' -or $info.ProductVersion -ne $ver -or $info.FileVersion -ne "$ver.0") {
             throw "Expected Bulochka-h5 $ver. Found $($info.ProductName) $($info.ProductVersion), file $($info.FileVersion)"
           }
-          @'
-import struct
-data = open(r"dist\Bulochka-h5.exe", "rb").read()
-e_lfanew = struct.unpack_from("<I", data, 0x3c)[0]
-n_sec = struct.unpack_from("<H", data, e_lfanew + 6)[0]
-opt_sz = struct.unpack_from("<H", data, e_lfanew + 20)[0]
-opt_off = e_lfanew + 24
-sec_off = opt_off + opt_sz
-secs = []
-for i in range(n_sec):
-    vsize, va, rsize, roff = struct.unpack_from("<IIII", data, sec_off + i * 40 + 8)
-    secs.append((va, vsize, roff, rsize))
-def rva_to_off(rva):
-    for va, vsize, roff, rsize in secs:
-        if va <= rva < va + max(vsize, rsize):
-            return roff + (rva - va)
-    return None
-def read_cstr(off):
-    end = data.index(b"\x00", off)
-    return data[off:end].decode("latin1", errors="replace")
-imp_rva, _ = struct.unpack_from("<II", data, opt_off + 120)
-all_imps = {}
-if imp_rva:
-    off = rva_to_off(imp_rva)
-    while True:
-        orig_first, _, _, name_rva, first = struct.unpack_from("<IIIII", data, off)
-        if orig_first == 0 and name_rva == 0:
-            break
-        dll = read_cstr(rva_to_off(name_rva)).lower()
-        toff = rva_to_off(orig_first or first)
-        funcs = []
-        while True:
-            val = struct.unpack_from("<Q", data, toff)[0]
-            if val == 0:
-                break
-            funcs.append(f"ord:{val & 0xffff}" if val & (1 << 63) else read_cstr(rva_to_off(val) + 2))
-            toff += 8
-        all_imps.setdefault(dll, []).extend(funcs)
-        off += 20
-rsrc_rva, _ = struct.unpack_from("<II", data, opt_off + 128)
-res_types = []
-if rsrc_rva:
-    roff = rva_to_off(rsrc_rva)
-    n_named, n_id = struct.unpack_from("<HH", data, roff + 12)
-    for i in range(n_named + n_id):
-        name_or_id, _ = struct.unpack_from("<II", data, roff + 16 + i * 8)
-        if not (name_or_id & 0x80000000):
-            res_types.append(name_or_id)
-pd_imps = all_imps.get("pokerdesk.dll", [])
-assert len(pd_imps) == 8, f"Expected 8 pokerdesk.dll imports, got {pd_imps}"
-assert "webview2loader.dll" in all_imps, "Missing webview2loader.dll import"
-assert "ws2_32.dll" not in all_imps, "Unexpected ws2_32.dll import"
-banned = [
-    "LoadLibraryExW",
-    "OpenProcess",
-    "QueryFullProcessImageNameW",
-    "IsDebuggerPresent",
-    "UnhandledExceptionFilter",
-    "RegOpenKeyExW",
-    "RegQueryValueExW",
-    "OutputDebugStringA",
-    "OutputDebugStringW",
-]
-for sym in banned:
-    hits = [d for d, fs in all_imps.items() if sym in fs]
-    assert not hits, f"Unexpected banned import {sym} from {hits}"
-assert 24 in res_types, f"Missing RT_MANIFEST (type 24); res_types={res_types}"
-assert b"asInvoker" in data, "Missing asInvoker manifest marker"
-print(f"PE_VERIFY_OK bytes={len(data)} pokerdesk_imports={len(pd_imps)} res_types={res_types}")
-'@ | python -
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Verify GNU launcher PE imports and manifest
+        shell: python
+        run: |
+          import struct
+          data = open(r"dist\Bulochka-h5.exe", "rb").read()
+          e_lfanew = struct.unpack_from("<I", data, 0x3c)[0]
+          n_sec = struct.unpack_from("<H", data, e_lfanew + 6)[0]
+          opt_sz = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+          opt_off = e_lfanew + 24
+          sec_off = opt_off + opt_sz
+          secs = []
+          for i in range(n_sec):
+              vsize, va, rsize, roff = struct.unpack_from("<IIII", data, sec_off + i * 40 + 8)
+              secs.append((va, vsize, roff, rsize))
+          def rva_to_off(rva):
+              for va, vsize, roff, rsize in secs:
+                  if va <= rva < va + max(vsize, rsize):
+                      return roff + (rva - va)
+              return None
+          def read_cstr(off):
+              end = data.index(b"\x00", off)
+              return data[off:end].decode("latin1", errors="replace")
+          imp_rva, _ = struct.unpack_from("<II", data, opt_off + 120)
+          all_imps = {}
+          if imp_rva:
+              off = rva_to_off(imp_rva)
+              while True:
+                  orig_first, _, _, name_rva, first = struct.unpack_from("<IIIII", data, off)
+                  if orig_first == 0 and name_rva == 0:
+                      break
+                  dll = read_cstr(rva_to_off(name_rva)).lower()
+                  toff = rva_to_off(orig_first or first)
+                  funcs = []
+                  while True:
+                      val = struct.unpack_from("<Q", data, toff)[0]
+                      if val == 0:
+                          break
+                      funcs.append(f"ord:{val & 0xffff}" if val & (1 << 63) else read_cstr(rva_to_off(val) + 2))
+                      toff += 8
+                  all_imps.setdefault(dll, []).extend(funcs)
+                  off += 20
+          rsrc_rva, _ = struct.unpack_from("<II", data, opt_off + 128)
+          res_types = []
+          if rsrc_rva:
+              roff = rva_to_off(rsrc_rva)
+              n_named, n_id = struct.unpack_from("<HH", data, roff + 12)
+              for i in range(n_named + n_id):
+                  name_or_id, _ = struct.unpack_from("<II", data, roff + 16 + i * 8)
+                  if not (name_or_id & 0x80000000):
+                      res_types.append(name_or_id)
+          pd_imps = all_imps.get("pokerdesk.dll", [])
+          assert len(pd_imps) == 8, f"Expected 8 pokerdesk.dll imports, got {pd_imps}"
+          assert "webview2loader.dll" in all_imps, "Missing webview2loader.dll import"
+          assert "ws2_32.dll" not in all_imps, "Unexpected ws2_32.dll import"
+          banned = [
+              "LoadLibraryExW",
+              "OpenProcess",
+              "QueryFullProcessImageNameW",
+              "IsDebuggerPresent",
+              "UnhandledExceptionFilter",
+              "RegOpenKeyExW",
+              "RegQueryValueExW",
+              "OutputDebugStringA",
+              "OutputDebugStringW",
+          ]
+          for sym in banned:
+              hits = [d for d, fs in all_imps.items() if sym in fs]
+              assert not hits, f"Unexpected banned import {sym} from {hits}"
+          assert 24 in res_types, f"Missing RT_MANIFEST (type 24); res_types={res_types}"
+          assert b"asInvoker" in data, "Missing asInvoker manifest marker"
+          print(f"PE_VERIFY_OK bytes={len(data)} pokerdesk_imports={len(pd_imps)} res_types={res_types}")
+
+      - name: Stage and build MSI & SHA256SUMS
+        shell: pwsh
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim()
           $root = (Get-Location).Path
           $stageDir = Join-Path $root "crates\pd-installer\msi_stage"
           $icoOut = Join-Path $root "crates\pd-installer\hand2note5.ico"
