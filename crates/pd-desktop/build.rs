@@ -77,9 +77,20 @@ fn main() {
     let ico_bytes = build_ico(&[16, 32, 48, 64, 128]);
     fs::write(&ico_path, ico_bytes).expect("write hand2note5.ico");
 
-    // On MSVC embed our full application manifest (WinLibs GNU already links default-manifest.o,
-    // so adding resource 1 24 there triggers `.rsrc merge failure: multiple non-default manifests`).
-    let manifest_rc_line = if msvc {
+    // On MSVC and on GNU toolchains without default-manifest.o (such as GitHub Actions windows-latest),
+    // embed our full application manifest. Local WinLibs GNU already links default-manifest.o, so
+    // adding resource 1 24 there triggers `.rsrc merge failure: multiple non-default manifests`.
+    let gnu_has_default_manifest = !msvc
+        && Command::new("gcc")
+            .arg("-print-file-name=default-manifest.o")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| PathBuf::from(s.trim()).is_file())
+            .unwrap_or(false);
+    let embed_manifest = msvc || !gnu_has_default_manifest;
+    let manifest_rc_line = if embed_manifest {
         let manifest = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

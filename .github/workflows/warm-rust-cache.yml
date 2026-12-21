@@ -29,11 +29,11 @@ jobs:
           cache: 'npm'
           cache-dependency-path: ui/package-lock.json
 
-      - name: Setup Rust (x86_64-pc-windows-gnu & x86_64-pc-windows-msvc)
+      - name: Setup Rust (x86_64-pc-windows-gnu)
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable-x86_64-pc-windows-gnu
-          targets: x86_64-pc-windows-gnu, x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-gnu
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
@@ -62,6 +62,7 @@ jobs:
           }
           gcc --version
           windres --version
+          dlltool --version
 
       - name: Configure reproducible path remapping
         shell: pwsh
@@ -106,26 +107,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release -j 4 -p pd-ffi -p pd-cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
-          if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
-          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
-          $msvcTestCmd = "call `"$vcvars`" >nul && cargo test --no-run -j 4 --target x86_64-pc-windows-msvc --manifest-path crates/pd-desktop/Cargo.toml"
-          cmd /c $msvcTestCmd
+          cargo build --release -j 4 --manifest-path crates/pd-desktop/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $prevRustflags = $env:CARGO_ENCODED_RUSTFLAGS
-          $prevStrip = $env:CARGO_PROFILE_RELEASE_STRIP
-          try {
-            $sep = [char]0x1F
-            $env:CARGO_ENCODED_RUSTFLAGS = if ($prevRustflags) { "$prevRustflags$sep-C${sep}target-feature=+crt-static" } else { "-C${sep}target-feature=+crt-static" }
-            $env:CARGO_PROFILE_RELEASE_STRIP = "none"
-            $msvcRelCmd = "call `"$vcvars`" >nul && cargo build --release -j 4 --target x86_64-pc-windows-msvc --manifest-path crates/pd-desktop/Cargo.toml"
-            cmd /c $msvcRelCmd
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            $env:CARGO_ENCODED_RUSTFLAGS = $prevRustflags
-            $env:CARGO_PROFILE_RELEASE_STRIP = $prevStrip
-          }
           Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
           cargo test --no-run -j 4 --manifest-path crates/pd-installer/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

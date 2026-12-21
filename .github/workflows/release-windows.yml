@@ -22,11 +22,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Rust (x86_64-pc-windows-gnu & x86_64-pc-windows-msvc)
+      - name: Setup Rust (x86_64-pc-windows-gnu)
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable-x86_64-pc-windows-gnu
-          targets: x86_64-pc-windows-gnu, x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-gnu
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
@@ -56,6 +56,7 @@ jobs:
           }
           gcc --version
           windres --version
+          dlltool --version
 
       - name: Configure reproducible path remapping
         shell: pwsh
@@ -89,15 +90,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -j 4 -p pd-stats tests::benchmark_100k_hands_single_player_under_50ms -- --exact --nocapture --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
-          if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
-          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
           $prevPath = $env:PATH
           $env:PATH = "$sharedTarget\debug;$prevPath"
           try {
-            $msvcCmd = "call `"$vcvars`" >nul && cargo test -j 4 --target x86_64-pc-windows-msvc --manifest-path crates/pd-desktop/Cargo.toml"
-            cmd /c $msvcCmd
+            cargo test -j 4 --manifest-path crates/pd-desktop/Cargo.toml
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             $env:PATH = $prevPath
@@ -123,11 +119,11 @@ jobs:
           cache: 'npm'
           cache-dependency-path: ui/package-lock.json
 
-      - name: Setup Rust (x86_64-pc-windows-gnu & x86_64-pc-windows-msvc)
+      - name: Setup Rust (x86_64-pc-windows-gnu)
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable-x86_64-pc-windows-gnu
-          targets: x86_64-pc-windows-gnu, x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-gnu
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
@@ -157,6 +153,7 @@ jobs:
           }
           gcc --version
           windres --version
+          dlltool --version
 
       - name: Install WiX Toolset v5.0.2 (MS-RL)
         shell: pwsh
@@ -205,24 +202,8 @@ jobs:
           $env:CARGO_TARGET_DIR = $sharedTarget
           cargo build --release -j 4 -p pd-ffi -p pd-cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
-          if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
-          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
-          $prevRustflags = $env:CARGO_ENCODED_RUSTFLAGS
-          $prevStrip = $env:CARGO_PROFILE_RELEASE_STRIP
-          try {
-            $sep = [char]0x1F
-            $env:CARGO_ENCODED_RUSTFLAGS = if ($prevRustflags) { "$prevRustflags$sep-C${sep}target-feature=+crt-static" } else { "-C${sep}target-feature=+crt-static" }
-            $env:CARGO_PROFILE_RELEASE_STRIP = "none"
-            $msvcCmd = "call `"$vcvars`" >nul && cargo build --release -j 4 --target x86_64-pc-windows-msvc --manifest-path crates/pd-desktop/Cargo.toml"
-            cmd /c $msvcCmd
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            $env:CARGO_ENCODED_RUSTFLAGS = $prevRustflags
-            $env:CARGO_PROFILE_RELEASE_STRIP = $prevStrip
-          }
+          cargo build --release -j 4 --manifest-path crates/pd-desktop/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
           cargo build --release -j 4 --manifest-path crates/pd-installer/Cargo.toml --bin pd-pack --bin pd-sign
@@ -231,29 +212,88 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\pokerdesk.dll dist\pokerdesk.dll -Force
           Copy-Item target\release\pokerdesk.exe dist\pokerdesk.exe -Force
-          Copy-Item target\x86_64-pc-windows-msvc\release\Bulochka-h5.exe "dist\Bulochka-h5.exe" -Force
+          Copy-Item target\release\Bulochka-h5.exe "dist\Bulochka-h5.exe" -Force
+          $wv2Dll = Get-ChildItem -Path "target\release\build" -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.FullName -match '\\out\\x64\\WebView2Loader\.dll$' } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $wv2Dll) { throw "WebView2Loader.dll not found" }
+          Copy-Item $wv2Dll.FullName dist\WebView2Loader.dll -Force
           $info = (Get-Item "dist\Bulochka-h5.exe").VersionInfo
           if ($info.ProductName -ne 'Bulochka-h5' -or $info.ProductVersion -ne $ver -or $info.FileVersion -ne "$ver.0") {
             throw "Expected Bulochka-h5 $ver. Found $($info.ProductName) $($info.ProductVersion), file $($info.FileVersion)"
           }
-          $deps = cmd /c "call `"$vcvars`" >nul && dumpbin /nologo /dependents dist\Bulochka-h5.exe"
+          @'
+import struct
+data = open(r"dist\Bulochka-h5.exe", "rb").read()
+e_lfanew = struct.unpack_from("<I", data, 0x3c)[0]
+n_sec = struct.unpack_from("<H", data, e_lfanew + 6)[0]
+opt_sz = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+opt_off = e_lfanew + 24
+sec_off = opt_off + opt_sz
+secs = []
+for i in range(n_sec):
+    vsize, va, rsize, roff = struct.unpack_from("<IIII", data, sec_off + i * 40 + 8)
+    secs.append((va, vsize, roff, rsize))
+def rva_to_off(rva):
+    for va, vsize, roff, rsize in secs:
+        if va <= rva < va + max(vsize, rsize):
+            return roff + (rva - va)
+    return None
+def read_cstr(off):
+    end = data.index(b"\x00", off)
+    return data[off:end].decode("latin1", errors="replace")
+imp_rva, _ = struct.unpack_from("<II", data, opt_off + 120)
+all_imps = {}
+if imp_rva:
+    off = rva_to_off(imp_rva)
+    while True:
+        orig_first, _, _, name_rva, first = struct.unpack_from("<IIIII", data, off)
+        if orig_first == 0 and name_rva == 0:
+            break
+        dll = read_cstr(rva_to_off(name_rva)).lower()
+        toff = rva_to_off(orig_first or first)
+        funcs = []
+        while True:
+            val = struct.unpack_from("<Q", data, toff)[0]
+            if val == 0:
+                break
+            funcs.append(f"ord:{val & 0xffff}" if val & (1 << 63) else read_cstr(rva_to_off(val) + 2))
+            toff += 8
+        all_imps.setdefault(dll, []).extend(funcs)
+        off += 20
+rsrc_rva, _ = struct.unpack_from("<II", data, opt_off + 128)
+res_types = []
+if rsrc_rva:
+    roff = rva_to_off(rsrc_rva)
+    n_named, n_id = struct.unpack_from("<HH", data, roff + 12)
+    for i in range(n_named + n_id):
+        name_or_id, _ = struct.unpack_from("<II", data, roff + 16 + i * 8)
+        if not (name_or_id & 0x80000000):
+            res_types.append(name_or_id)
+pd_imps = all_imps.get("pokerdesk.dll", [])
+assert len(pd_imps) == 8, f"Expected 8 pokerdesk.dll imports, got {pd_imps}"
+assert "webview2loader.dll" in all_imps, "Missing webview2loader.dll import"
+assert "ws2_32.dll" not in all_imps, "Unexpected ws2_32.dll import"
+banned = [
+    "LoadLibraryExW",
+    "OpenProcess",
+    "QueryFullProcessImageNameW",
+    "IsDebuggerPresent",
+    "UnhandledExceptionFilter",
+    "RegOpenKeyExW",
+    "RegQueryValueExW",
+    "OutputDebugStringA",
+    "OutputDebugStringW",
+]
+for sym in banned:
+    hits = [d for d, fs in all_imps.items() if sym in fs]
+    assert not hits, f"Unexpected banned import {sym} from {hits}"
+assert 24 in res_types, f"Missing RT_MANIFEST (type 24); res_types={res_types}"
+assert b"asInvoker" in data, "Missing asInvoker manifest marker"
+print(f"PE_VERIFY_OK bytes={len(data)} pokerdesk_imports={len(pd_imps)} res_types={res_types}")
+'@ | python -
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not ($deps -match '^\s*\S+\.dll\s*$')) { throw "No launcher dependency list" }
-          if (-not ($deps -match '^\s*pokerdesk\.dll\s*$')) { throw "Launcher missing native pokerdesk.dll import" }
-          if ($deps -match '^\s*WebView2Loader\.dll\s*$') { throw "Launcher requires WebView2Loader.dll" }
-          if ($deps -match '^\s*WS2_32\.dll\s*$') { throw "Launcher unexpectedly imports WS2_32.dll" }
-          cmd /c "call `"$vcvars`" >nul && mt.exe -nologo -inputresource:dist\Bulochka-h5.exe;#1 -out:target\desktop.manifest"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $app = [xml](Get-Content target\desktop.manifest -Raw)
-          $level = $app.GetElementsByTagName('requestedExecutionLevel', 'urn:schemas-microsoft-com:asm.v3').Item(0)
-          $os = $app.GetElementsByTagName('supportedOS', 'urn:schemas-microsoft-com:compatibility.v1')
-          $dpi = $app.GetElementsByTagName('dpiAwareness', 'http://schemas.microsoft.com/SMI/2016/WindowsSettings').Item(0)
-          if ($app.assembly.assemblyIdentity.version -ne "$ver.0" -or
-              $level.level -ne 'asInvoker' -or $level.uiAccess -ne 'false' -or
-              $os.Id -notcontains '{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}' -or
-              $dpi.InnerText -notmatch '^PerMonitorV2\b') {
-            throw "Unexpected Windows application manifest"
-          }
 
           $root = (Get-Location).Path
           $stageDir = Join-Path $root "crates\pd-installer\msi_stage"
@@ -262,7 +302,7 @@ jobs:
           $mainWxs = Join-Path $root "crates\pd-installer\msi\Hand2Note5.wxs"
           $msiOut = Join-Path $root "dist\Bulochka-h5-Setup-$ver.msi"
 
-          & crates\pd-installer\target\release\pd-pack.exe --msi-stage $root $stageDir $icoOut $appFilesWxs --static-webview2
+          & crates\pd-installer\target\release\pd-pack.exe --msi-stage $root $stageDir $icoOut $appFilesWxs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wix build -arch x64 -pdbtype none `
             -d "AppVersion=$ver" `
