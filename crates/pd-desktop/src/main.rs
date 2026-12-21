@@ -18,8 +18,7 @@ use clap::Parser;
 use config::{
     load_settings, normalize_zoom_factor, remove_runtime_info, resolve_default_runtime_info_path,
     resolve_desktop_env, resolve_fallback_dll_path, save_last_db_path, save_popout_sizes,
-    save_window_zooms, write_runtime_info, DesktopCli, ResolvedDesktopEnv, RuntimeInfo,
-    SavedWindowSize,
+    save_window_zooms, write_runtime_info, DesktopCli, ResolvedDesktopEnv, SavedWindowSize,
 };
 use window_host::{DesktopCommand, DesktopWindowHost, TaoWindowHost};
 use std::cell::RefCell;
@@ -503,46 +502,7 @@ fn clamp_window_onto_monitor(
 
 fn forward_db_open_to_primary_instance(db_path: &Path) -> bool {
     let rt_path = resolve_default_runtime_info_path();
-    let Ok(raw) = std::fs::read(&rt_path) else {
-        return false;
-    };
-    let Ok(info) = serde_json::from_slice::<RuntimeInfo>(&raw) else {
-        return false;
-    };
-    let addr_str = format!("{}:{}", info.host, info.port);
-    let Ok(addr) = addr_str.parse::<SocketAddr>() else {
-        return false;
-    };
-    let resolved = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
-    let clean = config::strip_win_verbatim_prefix(&resolved);
-    let body = serde_json::json!({
-        "path": clean,
-        "create_if_missing": true,
-        "activate": true
-    })
-    .to_string();
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
-    else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
-    let token_hdr = info
-        .token
-        .as_deref()
-        .map(|t| format!("X-H2N5-Token: {t}\r\n"))
-        .unwrap_or_default();
-    let req = format!(
-        "POST /api/databases HTTP/1.1\r\nHost: {addr}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    if std::io::Write::write_all(&mut stream, req.as_bytes()).is_err() {
-        return false;
-    }
-    let mut buf = [0u8; 256];
-    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
-    let head = String::from_utf8_lossy(&buf[..n]);
-    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+    bridge::forward_db_open(&rt_path, db_path)
 }
 
 struct ServerCleanup(Rc<RefCell<Option<EmbeddedServer>>>);
@@ -728,6 +688,7 @@ fn run() -> Result<()> {
         if let Some(ic) = taskbar_icon {
             window.set_taskbar_icon(Some(ic));
         }
+        win32::mark_main_window(window.hwnd());
         win32::apply_dark_titlebar(window.hwnd());
     }
     #[cfg(not(windows))]
@@ -1383,7 +1344,7 @@ fn install_crash_diagnostics(crash_log_path: PathBuf) {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let mem = win32::system_memory_summary();
-        let bt = std::backtrace::Backtrace::force_capture();
+        let bt = std::backtrace::Backtrace::capture();
         let ver = env!("H2N5_APP_VERSION");
         let entry = format!(
             "\n=== RUST PANIC (v{ver}, unix={ts}, pid={}, thread={thread_name}) ===\nLocation: {loc}\nMessage:  {payload}\nMemory:   {mem}\nBacktrace:\n{bt}\n========================================================\n",
@@ -1511,7 +1472,7 @@ mod tests {
 
         // 2. Wrong Host port must fail with 403 even with valid token
         let rt_raw = fs::read_to_string(&env.runtime_info_path).expect("read runtime.json");
-        let rt_info: RuntimeInfo = serde_json::from_str(&rt_raw).expect("parse runtime.json");
+        let rt_info: config::RuntimeInfo = serde_json::from_str(&rt_raw).expect("parse runtime.json");
         let tok = rt_info.token.expect("runtime.json must contain token");
         assert_eq!(tok.len(), 64);
         assert!(tok.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));

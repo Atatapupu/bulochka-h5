@@ -12,45 +12,32 @@ mod imp {
     use std::path::Path;
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::OnceLock;
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, GENERIC_WRITE, HANDLE, HWND,
-        INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE,
+        LPARAM, LRESULT, RECT, WPARAM,
     };
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
     use windows_sys::Win32::Graphics::Gdi::{
         CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoW, MonitorFromWindow, HBRUSH, HDC,
         MONITORINFO, MONITOR_DEFAULTTONEAREST,
     };
-    use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, SetFilePointer, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_END, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, OPEN_ALWAYS,
-    };
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        SetUnhandledExceptionFilter, EXCEPTION_POINTERS,
-    };
     use windows_sys::Win32::System::SystemInformation::{
         GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
     };
-    use windows_sys::Win32::System::Threading::{
-        CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-        QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use windows_sys::Win32::System::Threading::CreateMutexW;
 
     unsafe extern "system" {
-        fn GetModuleHandleW(lpModuleName: *const u16) -> *mut c_void;
         fn RegisterApplicationRestart(pwzCommandline: *const u16, dwFlags: u32) -> i32;
     }
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClientRect, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible, KillTimer, MessageBoxW, PostMessageW, SetForegroundWindow,
-        SetTimer, ShowWindow, MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW,
-        SW_SHOWNORMAL, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING,
-        WM_NCDESTROY, WM_SIZE, WM_TIMER,
+        EnumWindows, GetClientRect, GetPropW, GetWindowRect, IsIconic, IsWindowVisible, KillTimer,
+        MessageBoxW, PostMessageW, SetForegroundWindow, SetPropW, SetTimer, ShowWindow,
+        MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_ENTERSIZEMOVE,
+        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING, WM_NCDESTROY, WM_SIZE, WM_TIMER,
     };
 
     const RESTART_NO_CRASH: u32 = 1;
@@ -61,12 +48,8 @@ mod imp {
     const ENDSESSION_CLOSEAPP: u32 = 0x0000_0001;
     pub const WM_APP_DEFERRED_OPS: u32 = 0x8000 + 0x4852;
 
-    static CRASH_LOG_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
-    static CRASH_LOG_DISPLAY: OnceLock<String> = OnceLock::new();
-    static CRASH_HANDLED: AtomicBool = AtomicBool::new(false);
     static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
     static ENDSESSION_REQUESTED: AtomicBool = AtomicBool::new(false);
-    static CURRENT_EXE_LOWER: OnceLock<Option<String>> = OnceLock::new();
 
     #[inline]
     pub fn is_shutdown_requested() -> bool {
@@ -471,133 +454,20 @@ mod imp {
         )
     }
 
-    fn exception_code_label(code: u32) -> &'static str {
-        match code {
-            0xC000_0005 => "ACCESS_VIOLATION",
-            0xC000_00FD => "STACK_OVERFLOW",
-            0xC000_0409 => "STACK_BUFFER_OVERRUN / FAST_FAIL / OOM_ABORT",
-            0xC000_0094 => "INTEGER_DIVIDE_BY_ZERO",
-            0xC000_001D => "ILLEGAL_INSTRUCTION",
-            0xC000_0006 => "IN_PAGE_ERROR (mmap I/O failure)",
-            0xE06D_7363 => "CPP_EXCEPTION",
-            _ => "WINDOWS_SEH_EXCEPTION",
+    /// No-op in the thin launcher EXE: registering `SetUnhandledExceptionFilter` directly in an
+    /// unsigned launcher stub triggered heuristic false positives (`Gen:Variant.Doina`).
+    /// Rust panics are still logged to `crash.log` via `std::panic::set_hook`.
+    pub fn install_unhandled_exception_filter(_crash_log_path: &Path) {}
+
+    /// Tags the primary window via a unique Win32 window property so a second instance locates it
+    /// without calling `OpenProcess` or `QueryFullProcessImageNameW`.
+    pub fn mark_main_window(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
         }
-    }
-
-    struct StackWriter<'a> {
-        buf: &'a mut [u8],
-        pos: usize,
-    }
-
-    impl<'a> std::fmt::Write for StackWriter<'a> {
-        fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            let bytes = s.as_bytes();
-            let avail = self.buf.len().saturating_sub(self.pos);
-            let n = bytes.len().min(avail);
-            if n > 0 {
-                self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
-                self.pos += n;
-            }
-            Ok(())
-        }
-    }
-
-    unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
-        if CRASH_HANDLED.swap(true, Ordering::SeqCst) {
-            return 1; // EXCEPTION_EXECUTE_HANDLER
-        }
-        let (code, addr) = unsafe {
-            if !info.is_null() && !(*info).ExceptionRecord.is_null() {
-                let rec = &*(*info).ExceptionRecord;
-                (rec.ExceptionCode as u32, rec.ExceptionAddress as usize)
-            } else {
-                (0u32, 0usize)
-            }
-        };
-        let label = exception_code_label(code);
-        let pid = std::process::id();
-        let tid = unsafe { GetCurrentThreadId() };
-        let base = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
-        let rva = addr.saturating_sub(base);
-        let ver = env!("H2N5_APP_VERSION");
-
-        // Format and write minimal emergency crash entry strictly from a stack buffer BEFORE
-        // allocating on the heap (safe on OOM aborts and STACK_OVERFLOW).
-        let mut stack_buf = [0u8; 512];
-        let stack_len = {
-            use std::fmt::Write as _;
-            let mut w = StackWriter {
-                buf: &mut stack_buf,
-                pos: 0,
-            };
-            let _ = write!(
-                w,
-                "\r\n=== FATAL OS CRASH (v{ver}, pid={pid}, tid={tid}) ===\r\nException:  0x{code:08X} ({label})\r\nAddress:    0x{addr:016X}\r\nModuleBase: 0x{base:016X} (RVA +0x{rva:X})\r\n"
-            );
-            w.pos
-        };
-
-        if let Some(path_w) = CRASH_LOG_PATH_W.get() {
-            unsafe {
-                let handle = CreateFileW(
-                    path_w.as_ptr(),
-                    GENERIC_WRITE,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    std::ptr::null(),
-                    OPEN_ALWAYS,
-                    FILE_ATTRIBUTE_NORMAL,
-                    std::ptr::null_mut(),
-                );
-                if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
-                    let _ = SetFilePointer(handle, 0, std::ptr::null_mut(), FILE_END);
-                    let mut written: u32 = 0;
-                    let _ = WriteFile(
-                        handle,
-                        stack_buf.as_ptr(),
-                        stack_len as u32,
-                        &mut written,
-                        std::ptr::null_mut(),
-                    );
-                    if code != 0xC000_00FD && code != 0xC000_0409 {
-                        let mem = system_memory_summary();
-                        let extra = format!("Memory:     {mem}\r\n===========================================\r\n");
-                        let _ = WriteFile(
-                            handle,
-                            extra.as_ptr(),
-                            extra.len() as u32,
-                            &mut written,
-                            std::ptr::null_mut(),
-                        );
-                    }
-                    let _ = CloseHandle(handle);
-                }
-            }
-        }
-
-        if !is_shutdown_requested() && code != 0xC000_00FD && code != 0xC000_0409 {
-            let mem = system_memory_summary();
-            let log_path = CRASH_LOG_DISPLAY
-                .get()
-                .map(String::as_str)
-                .unwrap_or("%LOCALAPPDATA%\\Hand2Note 5\\logs\\crash.log");
-            let dialog_msg = format!(
-                "Bulochka-h5 v{ver} encountered an internal error / столкнулся с внутренней ошибкой:\n\nCode / Код: 0x{code:08X} ({label})\n{mem}\n\nCrash report saved to / Отчёт записан в файл:\n{log_path}\n\nPlease send this report to support / Отправьте этот файл разработчику."
-            );
-            show_error_dialog("Bulochka-h5 — Crash Report", &dialog_msg);
-        }
-        1 // EXCEPTION_EXECUTE_HANDLER
-    }
-
-    /// Installs a native Windows SEH unhandled-exception filter so fatal crashes (OOM abort,
-    /// stack overflow, access violation, mmap I/O errors) ALWAYS write `crash.log` and show
-    /// a diagnostic dialog instead of disappearing silently.
-    pub fn install_unhandled_exception_filter(crash_log_path: &Path) {
-        let disp = crash_log_path.display().to_string();
-        let _ = CRASH_LOG_DISPLAY.set(disp.clone());
-        let wide: Vec<u16> = disp.encode_utf16().chain(std::iter::once(0)).collect();
-        let _ = CRASH_LOG_PATH_W.set(wide);
+        let prop_w: Vec<u16> = "BulochkaH5_MainWindow_v1\0".encode_utf16().collect();
         unsafe {
-            SetUnhandledExceptionFilter(Some(unhandled_exception_filter));
+            let _ = SetPropW(hwnd_raw as HWND, prop_w.as_ptr(), 1isize as HANDLE);
         }
     }
 
@@ -629,40 +499,8 @@ mod imp {
     }
 
     fn is_h2n5_process_hwnd(hwnd: HWND) -> bool {
-        unsafe {
-            let mut pid: u32 = 0;
-            let _ = GetWindowThreadProcessId(hwnd, &raw mut pid);
-            if pid == 0 || pid == GetCurrentProcessId() {
-                return false;
-            }
-            let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if hproc.is_null() {
-                return false;
-            }
-            let mut exe_buf = [0u16; 512];
-            let mut exe_len = exe_buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(hproc, 0, exe_buf.as_mut_ptr(), &raw mut exe_len);
-            let _ = CloseHandle(hproc);
-            if ok == 0 || exe_len == 0 {
-                return false;
-            }
-            let path = String::from_utf16_lossy(&exe_buf[..exe_len as usize]);
-            let file_name = Path::new(&path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let self_exe = CURRENT_EXE_LOWER.get_or_init(|| {
-                std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
-            });
-            file_name == "bulochka-h5.exe"
-                || file_name == "hand2note 5.exe"
-                || file_name == "hand2note5.exe"
-                || file_name == "pd-desktop.exe"
-                || self_exe.as_deref() == Some(file_name.as_str())
-        }
+        let prop_w: Vec<u16> = "BulochkaH5_MainWindow_v1\0".encode_utf16().collect();
+        unsafe { !GetPropW(hwnd, prop_w.as_ptr()).is_null() }
     }
 
     unsafe extern "system" fn find_h2n5_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -670,15 +508,7 @@ mod imp {
             if IsWindowVisible(hwnd) == 0 {
                 return 1;
             }
-            let mut buf = [0u16; 256];
-            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            if len <= 0 {
-                return 1;
-            }
-            let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if (title.starts_with("Bulochka-h5") || title.starts_with("Hand2Note 5"))
-                && is_h2n5_process_hwnd(hwnd)
-            {
+            if is_h2n5_process_hwnd(hwnd) {
                 let target = lparam as *mut HWND;
                 if !target.is_null() {
                     *target = hwnd;
@@ -883,6 +713,7 @@ mod imp {
         "RAM: n/a".to_string()
     }
     pub fn install_unhandled_exception_filter(_crash_log_path: &Path) {}
+    pub fn mark_main_window(_hwnd_raw: isize) {}
     pub fn show_error_dialog(title: &str, message: &str) {
         eprintln!("{title}: {message}");
     }
@@ -896,7 +727,8 @@ mod imp {
 
 pub use imp::{
     acquire_single_instance_or_focus, apply_dark_titlebar, attach_smooth_resize_subclass,
-    install_unhandled_exception_filter, is_shutdown_requested, mark_shutdown_requested,
+    install_unhandled_exception_filter, is_shutdown_requested, mark_main_window,
+    mark_shutdown_requested,
     monitor_work_area_for_hwnd, open_external_url, outer_frame_overhead_for_hwnd,
     post_deferred_ops, register_application_restart, set_deferred_ops_handler, show_error_dialog,
     system_memory_summary, SingleInstanceGuard,

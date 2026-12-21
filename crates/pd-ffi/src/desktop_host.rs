@@ -1010,6 +1010,81 @@ pub extern "C" fn pd_desktop_server_shutdown(handle: *mut PdDesktopServerHandle)
     })
 }
 
+/// Forwards a `.pddb` open request to an already-running primary desktop instance over loopback
+/// HTTP using the session token in `runtime.json`. Returns `1` on HTTP 200, `0` otherwise.
+/// Keeps `WS2_32.dll` TCP client code inside `pokerdesk.dll` rather than the thin launcher EXE.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pd_desktop_forward_db_open(
+    runtime_json_path_utf8: *const c_char,
+    db_path_utf8: *const c_char,
+) -> i32 {
+    ffi_guard_i32("pd_desktop_forward_db_open", || {
+        let Ok(Some(rt_str)) = cstr_to_opt_str(runtime_json_path_utf8, "runtime_json_path_utf8")
+        else {
+            return 0;
+        };
+        let Ok(Some(db_str)) = cstr_to_opt_str(db_path_utf8, "db_path_utf8") else {
+            return 0;
+        };
+        let Ok(raw) = std::fs::read(rt_str.trim()) else {
+            return 0;
+        };
+        let Ok(info) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            return 0;
+        };
+        let Some(host) = info.get("host").and_then(|v| v.as_str()) else {
+            return 0;
+        };
+        let Some(port) = info.get("port").and_then(|v| v.as_u64()).and_then(|p| u16::try_from(p).ok()) else {
+            return 0;
+        };
+        let addr_str = format!("{host}:{port}");
+        let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+            return 0;
+        };
+        let db_path = Path::new(db_str.trim());
+        let resolved = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+        let disp = resolved.display().to_string();
+        let clean = if let Some(rest) = disp.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{rest}")
+        } else {
+            disp.strip_prefix(r"\\?\").unwrap_or(&disp).to_string()
+        };
+        let body = serde_json::json!({
+            "path": clean,
+            "create_if_missing": true,
+            "activate": true
+        })
+        .to_string();
+        let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1500)) else {
+            return 0;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+        let token_hdr = info
+            .get("token")
+            .and_then(|v| v.as_str())
+            .filter(|t| !t.is_empty())
+            .map(|t| format!("X-H2N5-Token: {t}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST /api/databases HTTP/1.1\r\nHost: {addr}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        if std::io::Write::write_all(&mut stream, req.as_bytes()).is_err() {
+            return 0;
+        }
+        let mut buf = [0u8; 256];
+        let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+        let head = String::from_utf8_lossy(&buf[..n]);
+        if head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200") {
+            1
+        } else {
+            0
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1424,6 +1499,55 @@ mod tests {
         );
 
         drop(_restore);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_forward_db_open_returns_zero_on_missing_runtime_and_one_on_live_server() {
+        let tmp = std::env::temp_dir().join(format!("pd_ffi_fwd_db_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let missing_rt = CString::new(tmp.join("missing.json").to_string_lossy().as_ref()).unwrap();
+        let db_a = tmp.join("a.pddb");
+        let db_b = tmp.join("b.pddb");
+        let c_db_b = CString::new(db_b.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(unsafe { pd_desktop_forward_db_open(missing_rt.as_ptr(), c_db_b.as_ptr()) }, 0);
+
+        let ui_dir = tmp.join("ui_dist");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<!doctype html><title>Bulochka</title>").unwrap();
+        let cfg_json = serde_json::json!({
+            "host": "127.0.0.1",
+            "port": 0,
+            "initial_db": db_a,
+            "ui_dist_dir": ui_dir,
+            "default_h2n_config": tmp.join("no_h2n"),
+            "dll_path": null,
+            "ui_dist_found": true,
+            "config_sqlite_path": tmp.join("config.sqlite"),
+        })
+        .to_string();
+        let c_cfg = CString::new(cfg_json).unwrap();
+        let mut handle: *mut PdDesktopServerHandle = ptr::null_mut();
+        let start_res = unsafe { take_json(pd_desktop_server_start(c_cfg.as_ptr(), &mut handle)) };
+        assert_eq!(start_res["ok"], true, "{start_res}");
+
+        let rt_path = tmp.join("runtime.json");
+        std::fs::write(
+            &rt_path,
+            serde_json::json!({
+                "host": start_res["host"],
+                "port": start_res["port"],
+                "token": start_res["api_token"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let c_rt = CString::new(rt_path.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(unsafe { pd_desktop_forward_db_open(c_rt.as_ptr(), c_db_b.as_ptr()) }, 1);
+
+        let _ = unsafe { take_json(pd_desktop_server_shutdown(handle)) };
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

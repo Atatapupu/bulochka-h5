@@ -1,0 +1,10 @@
+LIBRARY pokerdesk.dll
+EXPORTS
+  pd_desktop_abi_version
+  pd_desktop_app_version
+  pd_free_string
+  pd_desktop_read_last_db_json
+  pd_desktop_server_start
+  pd_desktop_server_set_host
+  pd_desktop_server_shutdown
+  pd_desktop_forward_db_open

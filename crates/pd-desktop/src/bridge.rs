@@ -1,18 +1,24 @@
-//! Dynamic C ABI loader and safe lifecycle wrapper around `pokerdesk.dll` (`libpokerdesk.so`).
+//! Native PE import-table bridge to `pokerdesk.dll` on Windows (`dlopen`/`dlsym` on Unix).
 //!
 //! Keeps `pd-server`, `axum`, `tokio`, `rusqlite`, and the entire poker engine inside a single
-//! `pokerdesk.dll` binary while leaving `Bulochka-h5.exe` as a thin WebView2 native shell.
+//! `pokerdesk.dll` binary while avoiding runtime `LoadLibraryExW` + `GetProcAddress` stub loading
+//! in `Bulochka-h5.exe`.
 
 use crate::config::{remove_runtime_info, strip_win_verbatim_prefix, ServerConfig};
 use crate::window_host::{DesktopCommand, DesktopWindowHost, OpenHandWindowRequest};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::OnceLock;
+#[cfg(not(windows))]
+use std::collections::HashMap;
+#[cfg(not(windows))]
+use std::sync::{Mutex, OnceLock};
 use tao::event_loop::EventLoopProxy;
 
 const EXPECTED_DESKTOP_ABI_VERSION: u32 = 1;
@@ -69,164 +75,40 @@ struct PdDesktopHostCallbacks {
     is_shutdown_requested: Option<unsafe extern "C" fn(ctx: *mut c_void) -> u8>,
 }
 
-type FnAbiVersion = unsafe extern "C" fn() -> u32;
-type FnAppVersion = unsafe extern "C" fn() -> *const c_char;
-type FnFreeString = unsafe extern "C" fn(ptr: *mut c_char);
-type FnReadLastDbJson = unsafe extern "C" fn(data_dir_utf8: *const c_char) -> *mut c_char;
-type FnServerStart =
-    unsafe extern "C" fn(config_json_utf8: *const c_char, out_handle: *mut *mut c_void) -> *mut c_char;
-type FnServerSetHost =
-    unsafe extern "C" fn(handle: *mut c_void, callbacks: *const PdDesktopHostCallbacks) -> i32;
-type FnServerShutdown = unsafe extern "C" fn(handle: *mut c_void) -> *mut c_char;
-
-struct LoadedApi {
-    free_string: FnFreeString,
-    read_last_db_json: FnReadLastDbJson,
-    server_start: FnServerStart,
-    server_set_host: FnServerSetHost,
-    server_shutdown: FnServerShutdown,
+#[cfg(windows)]
+unsafe extern "C" {
+    fn pd_desktop_abi_version() -> u32;
+    fn pd_desktop_app_version() -> *const c_char;
+    fn pd_free_string(ptr: *mut c_char);
+    fn pd_desktop_read_last_db_json(data_dir_utf8: *const c_char) -> *mut c_char;
+    fn pd_desktop_server_start(
+        config_json_utf8: *const c_char,
+        out_handle: *mut *mut c_void,
+    ) -> *mut c_char;
+    fn pd_desktop_server_set_host(
+        handle: *mut c_void,
+        callbacks: *const PdDesktopHostCallbacks,
+    ) -> i32;
+    fn pd_desktop_server_shutdown(handle: *mut c_void) -> *mut c_char;
+    fn pd_desktop_forward_db_open(
+        runtime_json_path_utf8: *const c_char,
+        db_path_utf8: *const c_char,
+    ) -> i32;
 }
-
-static BRIDGE_CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static LoadedApi>>> = OnceLock::new();
 
 #[cfg(windows)]
-mod dl {
-    use super::strip_win_verbatim_prefix;
-    use anyhow::{bail, Result};
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
-    };
+static ABI_CHECK: OnceLock<std::result::Result<(), String>> = OnceLock::new();
 
-    pub struct NativeModule(*mut c_void);
-
-    pub unsafe fn open_module(path: &Path) -> Result<NativeModule> {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else if let Ok(cwd) = std::env::current_dir() {
-            cwd.join(path)
-        } else {
-            path.to_path_buf()
-        };
-        let clean = strip_win_verbatim_prefix(&abs);
-        if !Path::new(&clean).is_file() {
-            bail!(
-                "pokerdesk.dll not found at '{}'. Ensure pokerdesk.dll sits next to Bulochka-h5.exe or pass --dll <path>.",
-                clean
-            );
-        }
-        let wide: Vec<u16> = Path::new(&clean)
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // Strictly load from the verified explicit DLL directory without CWD search-order fallback,
-        // and keep loaded for process lifetime (`Never FreeLibrary`) so worker TLS tears down cleanly.
-        let h = unsafe {
-            LoadLibraryExW(
-                wide.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
-            )
-        };
-        if h.is_null() {
-            let err = std::io::Error::last_os_error();
-            bail!("failed to LoadLibraryExW('{clean}'): {err}");
-        }
-        Ok(NativeModule(h))
-    }
-
-    pub unsafe fn get_symbol(module: &NativeModule, name: &std::ffi::CStr) -> Result<*const c_void> {
-        let sym = unsafe { GetProcAddress(module.0, name.as_ptr() as *const u8) };
-        match sym {
-            Some(f) => Ok(f as *const c_void),
-            None => {
-                let err = std::io::Error::last_os_error();
-                bail!(
-                    "pokerdesk.dll is missing symbol '{}': {err}",
-                    name.to_string_lossy()
-                );
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-mod dl {
-    use anyhow::{bail, Result};
-    use std::ffi::{c_void, CStr, CString};
-    use std::os::unix::ffi::OsStrExt;
-    use std::path::Path;
-
-    pub struct NativeModule(*mut c_void);
-
-    pub unsafe fn open_module(path: &Path) -> Result<NativeModule> {
-        if !path.is_file() {
-            bail!(
-                "libpokerdesk shared library not found at '{}'. Pass --dll <path> or place it next to the executable.",
-                path.display()
-            );
-        }
-        let c_path = CString::new(path.as_os_str().as_bytes())?;
-        let h = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-        if h.is_null() {
-            let msg = unsafe {
-                let e = libc::dlerror();
-                if e.is_null() {
-                    "unknown dlopen error".to_string()
-                } else {
-                    CStr::from_ptr(e).to_string_lossy().into_owned()
-                }
-            };
-            bail!("failed to dlopen '{}': {msg}", path.display());
-        }
-        Ok(NativeModule(h))
-    }
-
-    pub unsafe fn get_symbol(module: &NativeModule, name: &CStr) -> Result<*const c_void> {
-        let p = unsafe { libc::dlsym(module.0, name.as_ptr()) };
-        if p.is_null() {
-            bail!(
-                "shared library missing symbol '{}'",
-                name.to_string_lossy()
-            );
-        }
-        Ok(p as *const c_void)
-    }
-}
-
-fn load_bridge(dll_path: &Path) -> Result<&'static LoadedApi> {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let norm_key = dll_path
-        .canonicalize()
-        .unwrap_or_else(|_| dll_path.to_path_buf());
-    if let Ok(g) = cache.lock() {
-        if let Some(&api) = g.get(&norm_key) {
-            return Ok(api);
-        }
-    }
-
-    let api: &'static LoadedApi = unsafe {
-        let module = dl::open_module(dll_path)?;
-        let abi_fn: FnAbiVersion = std::mem::transmute(dl::get_symbol(
-            &module,
-            CStr::from_bytes_with_nul_unchecked(b"pd_desktop_abi_version\0"),
-        )?);
-        let ver = abi_fn();
+#[cfg(windows)]
+fn ensure_abi_compatible() -> Result<()> {
+    let res = ABI_CHECK.get_or_init(|| unsafe {
+        let ver = pd_desktop_abi_version();
         if ver != EXPECTED_DESKTOP_ABI_VERSION {
-            bail!(
-                "Incompatible pokerdesk.dll desktop ABI version at '{}': got v{ver}, expected v{EXPECTED_DESKTOP_ABI_VERSION}",
-                dll_path.display()
-            );
+            return Err(format!(
+                "Incompatible pokerdesk.dll desktop ABI version: got v{ver}, expected v{EXPECTED_DESKTOP_ABI_VERSION}"
+            ));
         }
-        let app_ver_fn: FnAppVersion = std::mem::transmute(dl::get_symbol(
-            &module,
-            CStr::from_bytes_with_nul_unchecked(b"pd_desktop_app_version\0"),
-        )?);
-        let dll_ver_ptr = app_ver_fn();
+        let dll_ver_ptr = pd_desktop_app_version();
         let dll_ver = if dll_ver_ptr.is_null() {
             ""
         } else {
@@ -234,49 +116,20 @@ fn load_bridge(dll_path: &Path) -> Result<&'static LoadedApi> {
         };
         let expected_app_ver = env!("H2N5_APP_VERSION");
         if dll_ver != expected_app_ver {
-            bail!(
-                "Mismatched pokerdesk.dll version at '{}': got v{dll_ver}, expected v{expected_app_ver}. Reinstall or place matching Bulochka-h5.exe and pokerdesk.dll together.",
-                dll_path.display()
-            );
+            return Err(format!(
+                "Mismatched pokerdesk.dll version: got v{dll_ver}, expected v{expected_app_ver}. Reinstall or place matching Bulochka-h5.exe and pokerdesk.dll together."
+            ));
         }
-        let free_string: FnFreeString = std::mem::transmute(dl::get_symbol(
-            &module,
-            CStr::from_bytes_with_nul_unchecked(b"pd_free_string\0"),
-        )?);
-        let read_last_db_json: FnReadLastDbJson = std::mem::transmute(dl::get_symbol(
-            &module,
-            CStr::from_bytes_with_nul_unchecked(b"pd_desktop_read_last_db_json\0"),
-        )?);
-        let server_start: FnServerStart = std::mem::transmute(dl::get_symbol(
-            &module,
-            CStr::from_bytes_with_nul_unchecked(b"pd_desktop_server_start\0"),
-        )?);
-        let server_set_host: FnServerSetHost = std::mem::transmute(dl::get_symbol(
-            &module,
-            CStr::from_bytes_with_nul_unchecked(b"pd_desktop_server_set_host\0"),
-        )?);
-        let server_shutdown: FnServerShutdown = std::mem::transmute(dl::get_symbol(
-            &module,
-            CStr::from_bytes_with_nul_unchecked(b"pd_desktop_server_shutdown\0"),
-        )?);
-        // Intentionally leak NativeModule handle so Windows/Unix never unloads `pokerdesk.dll` prematurely.
-        std::mem::forget(module);
-        Box::leak(Box::new(LoadedApi {
-            free_string,
-            read_last_db_json,
-            server_start,
-            server_set_host,
-            server_shutdown,
-        }))
-    };
-
-    if let Ok(mut g) = cache.lock() {
-        g.entry(norm_key).or_insert(api);
+        Ok(())
+    });
+    match res {
+        Ok(()) => Ok(()),
+        Err(msg) => bail!("{msg}"),
     }
-    Ok(api)
 }
 
-unsafe fn take_owned_json(api: &LoadedApi, ptr: *mut c_char) -> Result<serde_json::Value> {
+#[cfg(windows)]
+unsafe fn take_owned_json(ptr: *mut c_char) -> Result<serde_json::Value> {
     if ptr.is_null() {
         bail!("pokerdesk.dll returned NULL JSON pointer");
     }
@@ -284,15 +137,131 @@ unsafe fn take_owned_json(api: &LoadedApi, ptr: *mut c_char) -> Result<serde_jso
         .to_str()
         .context("pokerdesk.dll returned non-UTF-8 JSON")?
         .to_string();
-    unsafe { (api.free_string)(ptr) };
+    unsafe { pd_free_string(ptr) };
     serde_json::from_str(&text).context("parse JSON returned by pokerdesk.dll")
 }
 
+#[cfg(not(windows))]
+mod unix {
+    use super::*;
+    pub type FnAbiVersion = unsafe extern "C" fn() -> u32;
+    pub type FnAppVersion = unsafe extern "C" fn() -> *const c_char;
+    pub type FnFreeString = unsafe extern "C" fn(ptr: *mut c_char);
+    pub type FnReadLastDbJson = unsafe extern "C" fn(data_dir_utf8: *const c_char) -> *mut c_char;
+    pub type FnServerStart = unsafe extern "C" fn(
+        config_json_utf8: *const c_char,
+        out_handle: *mut *mut c_void,
+    ) -> *mut c_char;
+    pub type FnServerSetHost =
+        unsafe extern "C" fn(handle: *mut c_void, callbacks: *const PdDesktopHostCallbacks) -> i32;
+    pub type FnServerShutdown = unsafe extern "C" fn(handle: *mut c_void) -> *mut c_char;
+    pub type FnForwardDbOpen = unsafe extern "C" fn(
+        runtime_json_path_utf8: *const c_char,
+        db_path_utf8: *const c_char,
+    ) -> i32;
+
+    pub struct LoadedApi {
+        pub free_string: FnFreeString,
+        pub read_last_db_json: FnReadLastDbJson,
+        pub server_start: FnServerStart,
+        pub server_set_host: FnServerSetHost,
+        pub server_shutdown: FnServerShutdown,
+        pub forward_db_open: FnForwardDbOpen,
+    }
+
+    static BRIDGE_CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static LoadedApi>>> = OnceLock::new();
+
+    unsafe fn sym(h: *mut c_void, name: &CStr) -> Result<*const c_void> {
+        let p = unsafe { libc::dlsym(h, name.as_ptr()) };
+        if p.is_null() {
+            bail!("shared library missing symbol '{}'", name.to_string_lossy());
+        }
+        Ok(p as *const c_void)
+    }
+
+    pub fn load_bridge(dll_path: &Path) -> Result<&'static LoadedApi> {
+        let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = dll_path.canonicalize().unwrap_or_else(|_| dll_path.to_path_buf());
+        if let Ok(g) = cache.lock() {
+            if let Some(&api) = g.get(&key) {
+                return Ok(api);
+            }
+        }
+        if !dll_path.is_file() {
+            bail!(
+                "libpokerdesk shared library not found at '{}'. Pass --dll <path> or place it next to the executable.",
+                dll_path.display()
+            );
+        }
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(dll_path.as_os_str().as_bytes())?;
+        let api: &'static LoadedApi = unsafe {
+            let h = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if h.is_null() {
+                let e = libc::dlerror();
+                let msg = if e.is_null() {
+                    "unknown dlopen error".to_string()
+                } else {
+                    CStr::from_ptr(e).to_string_lossy().into_owned()
+                };
+                bail!("failed to dlopen '{}': {msg}", dll_path.display());
+            }
+            let abi_fn: FnAbiVersion = std::mem::transmute(sym(h, c"pd_desktop_abi_version")?);
+            let ver = abi_fn();
+            if ver != EXPECTED_DESKTOP_ABI_VERSION {
+                bail!("Incompatible libpokerdesk ABI version: got v{ver}, expected v{EXPECTED_DESKTOP_ABI_VERSION}");
+            }
+            let app_ver_fn: FnAppVersion = std::mem::transmute(sym(h, c"pd_desktop_app_version")?);
+            let ptr = app_ver_fn();
+            let dll_ver = if ptr.is_null() { "" } else { CStr::from_ptr(ptr).to_str().unwrap_or("") };
+            let expected = env!("H2N5_APP_VERSION");
+            if dll_ver != expected {
+                bail!("Mismatched libpokerdesk version: got v{dll_ver}, expected v{expected}");
+            }
+            Box::leak(Box::new(LoadedApi {
+                free_string: std::mem::transmute(sym(h, c"pd_free_string")?),
+                read_last_db_json: std::mem::transmute(sym(h, c"pd_desktop_read_last_db_json")?),
+                server_start: std::mem::transmute(sym(h, c"pd_desktop_server_start")?),
+                server_set_host: std::mem::transmute(sym(h, c"pd_desktop_server_set_host")?),
+                server_shutdown: std::mem::transmute(sym(h, c"pd_desktop_server_shutdown")?),
+                forward_db_open: std::mem::transmute(sym(h, c"pd_desktop_forward_db_open")?),
+            }))
+        };
+        if let Ok(mut g) = cache.lock() {
+            g.entry(key).or_insert(api);
+        }
+        Ok(api)
+    }
+
+    pub unsafe fn take_owned_json(api: &LoadedApi, ptr: *mut c_char) -> Result<serde_json::Value> {
+        if ptr.is_null() {
+            bail!("libpokerdesk returned NULL JSON pointer");
+        }
+        let text = unsafe { CStr::from_ptr(ptr) }
+            .to_str()
+            .context("libpokerdesk returned non-UTF-8 JSON")?
+            .to_string();
+        unsafe { (api.free_string)(ptr) };
+        serde_json::from_str(&text).context("parse JSON returned by libpokerdesk")
+    }
+}
+
 pub fn read_last_db(dll_path: &Path, data_dir: &Path) -> Option<PathBuf> {
-    let api = load_bridge(dll_path).ok()?;
     let c_dir = CString::new(strip_win_verbatim_prefix(data_dir)).ok()?;
-    let ptr = unsafe { (api.read_last_db_json)(c_dir.as_ptr()) };
-    let val = unsafe { take_owned_json(api, ptr) }.ok()?;
+    #[cfg(windows)]
+    let val = {
+        ensure_abi_compatible().ok()?;
+        let ptr = unsafe { pd_desktop_read_last_db_json(c_dir.as_ptr()) };
+        unsafe { take_owned_json(ptr) }.ok()?
+    };
+    #[cfg(not(windows))]
+    let val = {
+        let api = unix::load_bridge(dll_path).ok()?;
+        let ptr = unsafe { (api.read_last_db_json)(c_dir.as_ptr()) };
+        unsafe { unix::take_owned_json(api, ptr) }.ok()?
+    };
+    #[cfg(windows)]
+    let _ = dll_path;
     if val.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return None;
     }
@@ -301,6 +270,32 @@ pub fn read_last_db(dll_path: &Path, data_dir: &Path) -> Option<PathBuf> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+}
+
+pub fn forward_db_open(runtime_json_path: &Path, db_path: &Path) -> bool {
+    let Ok(c_rt) = CString::new(strip_win_verbatim_prefix(runtime_json_path)) else {
+        return false;
+    };
+    let Ok(c_db) = CString::new(strip_win_verbatim_prefix(db_path)) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        if ensure_abi_compatible().is_err() {
+            return false;
+        }
+        unsafe { pd_desktop_forward_db_open(c_rt.as_ptr(), c_db.as_ptr()) == 1 }
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(dll) = crate::config::resolve_fallback_dll_path() else {
+            return false;
+        };
+        let Ok(api) = unix::load_bridge(&dll) else {
+            return false;
+        };
+        unsafe { (api.forward_db_open)(c_rt.as_ptr(), c_db.as_ptr()) == 1 }
+    }
 }
 
 #[derive(Serialize)]
@@ -553,7 +548,8 @@ unsafe extern "C" fn cb_is_shutdown_requested(_ctx: *mut c_void) -> u8 {
 }
 
 pub struct BridgeServer {
-    api: &'static LoadedApi,
+    #[cfg(not(windows))]
+    api: &'static unix::LoadedApi,
     handle: Option<*mut c_void>,
     host_ctx: Option<Box<CallbackContext>>,
     pub bound_addr: SocketAddr,
@@ -567,7 +563,19 @@ impl BridgeServer {
         ui_dist_found: bool,
         config_sqlite_path: Option<PathBuf>,
     ) -> Result<Self> {
-        let api = load_bridge(dll_path)?;
+        #[cfg(windows)]
+        {
+            if !dll_path.is_file() {
+                bail!(
+                    "pokerdesk.dll not found at '{}'. Ensure pokerdesk.dll sits next to Bulochka-h5.exe or pass --dll <path>.",
+                    dll_path.display()
+                );
+            }
+            ensure_abi_compatible()?;
+        }
+        #[cfg(not(windows))]
+        let api = unix::load_bridge(dll_path)?;
+
         let payload = serde_json::to_string(&BridgeStartConfig {
             host: &cfg.host,
             port: cfg.port,
@@ -580,8 +588,16 @@ impl BridgeServer {
         })?;
         let c_payload = CString::new(payload).context("desktop config contains NUL byte")?;
         let mut handle: *mut c_void = ptr::null_mut();
-        let raw_ptr = unsafe { (api.server_start)(c_payload.as_ptr(), &mut handle) };
-        let val = unsafe { take_owned_json(api, raw_ptr) }?;
+        #[cfg(windows)]
+        let val = {
+            let raw_ptr = unsafe { pd_desktop_server_start(c_payload.as_ptr(), &mut handle) };
+            unsafe { take_owned_json(raw_ptr) }?
+        };
+        #[cfg(not(windows))]
+        let val = {
+            let raw_ptr = unsafe { (api.server_start)(c_payload.as_ptr(), &mut handle) };
+            unsafe { unix::take_owned_json(api, raw_ptr) }?
+        };
         let parsed: BridgeStartResp =
             serde_json::from_value(val).context("decode bridge start response")?;
         if !parsed.ok {
@@ -599,6 +615,7 @@ impl BridgeServer {
             .with_context(|| format!("invalid bound host '{}'", parsed.host))?;
         let bound_addr = SocketAddr::new(ip, parsed.port);
         Ok(Self {
+            #[cfg(not(windows))]
             api,
             handle: Some(handle),
             host_ctx: None,
@@ -634,6 +651,11 @@ impl BridgeServer {
             is_shutdown_requested: Some(cb_is_shutdown_requested),
         };
         let old_ctx = self.host_ctx.replace(ctx_box);
+        #[cfg(windows)]
+        unsafe {
+            pd_desktop_server_set_host(handle, &cbs);
+        }
+        #[cfg(not(windows))]
         unsafe {
             (self.api.server_set_host)(handle, &cbs);
         }
@@ -646,8 +668,16 @@ impl BridgeServer {
 
     fn shutdown_inner(&mut self) -> Option<PathBuf> {
         let handle = self.handle.take()?;
-        let ptr = unsafe { (self.api.server_shutdown)(handle) };
-        let resp = unsafe { take_owned_json(self.api, ptr) }.ok();
+        #[cfg(windows)]
+        let resp = {
+            let ptr = unsafe { pd_desktop_server_shutdown(handle) };
+            unsafe { take_owned_json(ptr) }.ok()
+        };
+        #[cfg(not(windows))]
+        let resp = {
+            let ptr = unsafe { (self.api.server_shutdown)(handle) };
+            unsafe { unix::take_owned_json(self.api, ptr) }.ok()
+        };
         if let Some(ref v) = resp {
             if v.get("shutdown_incomplete").and_then(|b| b.as_bool()) == Some(true) {
                 eprintln!("warning: Bulochka-h5 shutdown reported incomplete background/WAL cleanup: {v}");

@@ -1,8 +1,4 @@
-//! Build script for `Hand2Note 5.exe`:
-//! On Windows, generates a multi-resolution `.ico` (16, 32, 48, 64, 128) and `VERSIONINFO`
-//! metadata (`ProductName = "Hand2Note 5"`), compiles them with `windres` into a COFF resource
-//! object, and links it directly into the binary so Windows Explorer, Taskbar, and Task Manager
-//! display the native Hand2Note 5 icon and product metadata.
+//! Bulochka-h5 launcher version, import library, and Windows resources.
 
 include!("src/icon_gen.rs");
 
@@ -11,27 +7,20 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-fn read_app_version() -> (String, u16, u16, u16) {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let version_file = manifest_dir.join("..").join("..").join("VERSION");
-    println!("cargo:rerun-if-changed={}", version_file.display());
-    let ver = fs::read_to_string(&version_file)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    let mut parts = ver.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
-    let maj = parts.next().unwrap_or(5);
-    let min = parts.next().unwrap_or(0);
-    let pat = parts.next().unwrap_or(0);
-    (ver, maj, min, pat)
-}
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/icon_gen.rs");
+    println!("cargo:rerun-if-changed=../../VERSION");
+    println!("cargo:rerun-if-changed=pokerdesk.def");
 
-    let (app_ver, maj, min, pat) = read_app_version();
+    // The DLL handshake, CLI, manifest and Explorer must all see the same version.
+    let app_ver = include_str!("../../VERSION").trim();
+    let [maj, min, pat]: [u16; 3] = app_ver
+        .split('.')
+        .map(|s| s.parse().expect("invalid VERSION component"))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("VERSION must be major.minor.patch");
     println!("cargo:rustc-env=H2N5_APP_VERSION={app_ver}");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
@@ -40,26 +29,91 @@ fn main() {
     }
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let msvc = target_env == "msvc";
 
     // Reserve an 8 MiB main-thread stack on Windows (default is 1–2 MiB) for deep archive/UI work.
-    if target_env == "msvc" {
+    if msvc {
         println!("cargo:rustc-link-arg-bin=Bulochka-h5=/STACK:8388608");
     } else {
         println!("cargo:rustc-link-arg-bin=Bulochka-h5=-Wl,--stack,8388608");
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let def_path = manifest_dir.join("pokerdesk.def");
+
+    // Link pokerdesk.dll via a normal PE import library instead of runtime LoadLibraryExW/GetProcAddress.
+    if msvc {
+        let lib_out = out_dir.join("pokerdesk.lib");
+        let st = Command::new("lib.exe")
+            .args([
+                "/nologo",
+                "/machine:x64",
+                &format!("/def:{}", def_path.display()),
+                &format!("/out:{}", lib_out.display()),
+            ])
+            .status()
+            .expect("invoke lib.exe for pokerdesk.def");
+        assert!(st.success(), "lib.exe failed with {st}");
+    } else {
+        let lib_out = out_dir.join("libpokerdesk.dll.a");
+        let st = Command::new("dlltool")
+            .args([
+                "-d",
+                &def_path.to_string_lossy(),
+                "-l",
+                &lib_out.to_string_lossy(),
+            ])
+            .status()
+            .expect("invoke dlltool for pokerdesk.def");
+        assert!(st.success(), "dlltool failed with {st}");
+    }
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=dylib=pokerdesk");
+
     let ico_path = out_dir.join("hand2note5.ico");
     let rc_path = out_dir.join("hand2note5.rc");
-    let res_path = out_dir.join("hand2note5_res.o");
 
     let ico_bytes = build_ico(&[16, 32, 48, 64, 128]);
     fs::write(&ico_path, ico_bytes).expect("write hand2note5.ico");
 
-    // Embed icon + Windows VERSIONINFO (avoid duplicate manifest which ld/CRT already provides).
+    // On MSVC embed our full application manifest (WinLibs GNU already links default-manifest.o,
+    // so adding resource 1 24 there triggers `.rsrc merge failure: multiple non-default manifests`).
+    let manifest_rc_line = if msvc {
+        let manifest = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="Bulochka.h5" version="{app_ver}.0" processorArchitecture="*"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+"#
+        );
+        fs::write(out_dir.join("app.manifest"), manifest).expect("write app.manifest");
+        "1 24 \"app.manifest\"\n"
+    } else {
+        ""
+    };
+
     let rc_text = format!(
         r#"1 ICON "hand2note5.ico"
-
+{manifest_rc_line}
 1 VERSIONINFO
 FILEVERSION     {maj},{min},{pat},0
 PRODUCTVERSION  {maj},{min},{pat},0
@@ -91,64 +145,43 @@ END
     );
     fs::write(&rc_path, rc_text).expect("write hand2note5.rc");
 
-    let is_release = env::var("PROFILE").as_deref() == Ok("release");
-    if target_env == "msvc" {
-        let msvc_res_path = out_dir.join("hand2note5.res");
-        let status = Command::new("rc.exe")
-            .current_dir(&out_dir)
-            .args(["/nologo", "/fo", "hand2note5.res", "hand2note5.rc"])
-            .status();
-        match status {
-            Ok(s) if s.success() => {
-                println!(
-                    "cargo:rustc-link-arg-bin=Bulochka-h5={}",
-                    msvc_res_path.display()
-                );
-            }
-            Ok(s) if is_release => {
-                panic!("rc.exe failed with {s} in release build — cannot ship icon-less/versionless Bulochka-h5.exe");
-            }
-            Err(e) if is_release => {
-                panic!("rc.exe unavailable ({e}) in release build — ensure Windows SDK rc.exe is in PATH");
-            }
-            Ok(s) => {
-                println!(
-                    "cargo:warning=rc.exe exited with {s}; skipping embedded PE icon/versioninfo"
-                );
-            }
-            Err(e) => {
-                println!(
-                    "cargo:warning=rc.exe not available ({e}); skipping embedded PE icon/versioninfo"
-                );
-            }
-        }
+    let (compiler, args, resource): (_, &[&str], _) = if msvc {
+        (
+            "rc.exe".into(),
+            &["/nologo", "/fo", "hand2note5.res", "hand2note5.rc"],
+            "hand2note5.res",
+        )
     } else {
-        let status = Command::new("windres")
-            .current_dir(&out_dir)
-            .args(["-O", "coff", "-i", "hand2note5.rc", "-o", "hand2note5_res.o"])
-            .status();
-        match status {
-            Ok(s) if s.success() => {
-                println!("cargo:rustc-link-arg-bin=Bulochka-h5={}", res_path.display());
+        println!("cargo:rerun-if-env-changed=WINDRES");
+        (
+            env::var_os("WINDRES").unwrap_or_else(|| "windres".into()),
+            &["-O", "coff", "-i", "hand2note5.rc", "-o", "hand2note5_res.o"],
+            "hand2note5_res.o",
+        )
+    };
+    let status = Command::new(&compiler)
+        .current_dir(&out_dir)
+        .args(args)
+        .status();
+    let failure = match status {
+        Ok(s) if s.success() => {
+            if msvc {
+                // Resource 1 already contains the full application manifest.
+                println!("cargo:rustc-link-arg-bin=Bulochka-h5=/MANIFEST:NO");
             }
-            Ok(s) if is_release => {
-                panic!("windres failed with {s} in release build — cannot ship icon-less/versionless Bulochka-h5.exe");
-            }
-            Err(e) if is_release => {
-                panic!("windres unavailable ({e}) in release build — ensure MinGW windres is in PATH");
-            }
-            Ok(s) => {
-                println!(
-                    "cargo:warning=windres exited with {s}; skipping embedded PE icon/versioninfo"
-                );
-            }
-            Err(e) => {
-                println!(
-                    "cargo:warning=windres not available ({e}); skipping embedded PE icon/versioninfo"
-                );
-            }
+            println!(
+                "cargo:rustc-link-arg-bin=Bulochka-h5={}",
+                out_dir.join(resource).display()
+            );
+            return;
         }
+        Ok(s) => format!("{compiler:?} exited with {s}"),
+        Err(e) => format!("{compiler:?} unavailable ({e})"),
+    };
+    if env::var("PROFILE").as_deref() == Ok("release") {
+        panic!("{failure}: Bulochka-h5.exe requires its icon, version and manifest");
     }
+    println!("cargo:warning={failure}: skipping Windows resources");
 }
 
 /// Encodes multiple RGBA square icon images as a standard Windows `.ico` file (32bpp DIBs).

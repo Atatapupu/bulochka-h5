@@ -93,9 +93,15 @@ jobs:
           $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
           if (-not $vsPath) { throw "Visual Studio C++ Build Tools not found" }
           $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
-          $msvcCmd = "call `"$vcvars`" >nul && cargo test -j 4 --target x86_64-pc-windows-msvc --manifest-path crates/pd-desktop/Cargo.toml"
-          cmd /c $msvcCmd
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prevPath = $env:PATH
+          $env:PATH = "$sharedTarget\debug;$prevPath"
+          try {
+            $msvcCmd = "call `"$vcvars`" >nul && cargo test -j 4 --target x86_64-pc-windows-msvc --manifest-path crates/pd-desktop/Cargo.toml"
+            cmd /c $msvcCmd
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            $env:PATH = $prevPath
+          }
           Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
           cargo test -j 4 --manifest-path crates/pd-installer/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -226,16 +232,28 @@ jobs:
           Copy-Item target\release\pokerdesk.dll dist\pokerdesk.dll -Force
           Copy-Item target\release\pokerdesk.exe dist\pokerdesk.exe -Force
           Copy-Item target\x86_64-pc-windows-msvc\release\Bulochka-h5.exe "dist\Bulochka-h5.exe" -Force
-          $builtVer = (Get-Item "dist\Bulochka-h5.exe").VersionInfo.ProductVersion
-          if ($builtVer -ne $ver) {
-            throw "Version mismatch: dist\Bulochka-h5.exe ProductVersion='$builtVer' != expected '$ver'"
+          $info = (Get-Item "dist\Bulochka-h5.exe").VersionInfo
+          if ($info.ProductName -ne 'Bulochka-h5' -or $info.ProductVersion -ne $ver -or $info.FileVersion -ne "$ver.0") {
+            throw "Expected Bulochka-h5 $ver. Found $($info.ProductName) $($info.ProductVersion), file $($info.FileVersion)"
           }
-          $wv2Dll = Get-ChildItem -Path "target\x86_64-pc-windows-msvc\release\build" -Recurse -Filter "WebView2Loader.dll" |
-            Where-Object { $_.FullName -match '\\out\\x64\\WebView2Loader\.dll$' } |
-            Sort-Object LastWriteTime -Descending |
-            Select-Object -First 1
-          if (-not $wv2Dll) { throw "WebView2Loader.dll not found" }
-          Copy-Item $wv2Dll.FullName dist\WebView2Loader.dll -Force
+          $deps = cmd /c "call `"$vcvars`" >nul && dumpbin /nologo /dependents dist\Bulochka-h5.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($deps -match '^\s*\S+\.dll\s*$')) { throw "No launcher dependency list" }
+          if (-not ($deps -match '^\s*pokerdesk\.dll\s*$')) { throw "Launcher missing native pokerdesk.dll import" }
+          if ($deps -match '^\s*WebView2Loader\.dll\s*$') { throw "Launcher requires WebView2Loader.dll" }
+          if ($deps -match '^\s*WS2_32\.dll\s*$') { throw "Launcher unexpectedly imports WS2_32.dll" }
+          cmd /c "call `"$vcvars`" >nul && mt.exe -nologo -inputresource:dist\Bulochka-h5.exe;#1 -out:target\desktop.manifest"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $app = [xml](Get-Content target\desktop.manifest -Raw)
+          $level = $app.GetElementsByTagName('requestedExecutionLevel', 'urn:schemas-microsoft-com:asm.v3').Item(0)
+          $os = $app.GetElementsByTagName('supportedOS', 'urn:schemas-microsoft-com:compatibility.v1')
+          $dpi = $app.GetElementsByTagName('dpiAwareness', 'http://schemas.microsoft.com/SMI/2016/WindowsSettings').Item(0)
+          if ($app.assembly.assemblyIdentity.version -ne "$ver.0" -or
+              $level.level -ne 'asInvoker' -or $level.uiAccess -ne 'false' -or
+              $os.Id -notcontains '{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}' -or
+              $dpi.InnerText -notmatch '^PerMonitorV2\b') {
+            throw "Unexpected Windows application manifest"
+          }
 
           $root = (Get-Location).Path
           $stageDir = Join-Path $root "crates\pd-installer\msi_stage"
@@ -244,13 +262,19 @@ jobs:
           $mainWxs = Join-Path $root "crates\pd-installer\msi\Hand2Note5.wxs"
           $msiOut = Join-Path $root "dist\Bulochka-h5-Setup-$ver.msi"
 
-          & crates\pd-installer\target\release\pd-pack.exe --msi-stage $root $stageDir $icoOut $appFilesWxs
+          & crates\pd-installer\target\release\pd-pack.exe --msi-stage $root $stageDir $icoOut $appFilesWxs --static-webview2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wix build -arch x64 -pdbtype none `
             -d "AppVersion=$ver" `
             -d "StageDir=$stageDir" `
             -d "IconPath=$icoOut" `
             -o $msiOut $mainWxs $appFilesWxs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           wix msi validate -sice ICE91 $msiOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $msiBytes = (Get-Item -LiteralPath $msiOut).Length
+          Write-Host "MSI_BYTES=$msiBytes"
+          if ($msiBytes -gt (13905920 + 500000)) { throw "MSI exceeds v5.0.112 + 0.5 MB" }
 
           # Keep legacy filename copy so <= v5.0.63 updater clients can upgrade seamlessly.
           Copy-Item $msiOut (Join-Path $root "dist\Hand2Note5-Setup-$ver.msi") -Force

@@ -2,7 +2,10 @@
 
 [package]
 name = "pd-desktop"
+# Private crate version stays fixed across releases (scripts/release.ps1).
+# The launcher, its resources and the DLL use the repository VERSION.
 version = "5.0.55"
+publish = false
 edition = "2024"
 description = "Bulochka-h5 — Native Windows Desktop Application (tao + wry WebView2 + in-process pd-server)"
 build = "build.rs"
@@ -36,10 +39,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
-    "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Kernel",
-    "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
@@ -51,6 +52,7 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 debug = false
+# GNU release profile. The MSVC release and cache jobs explicitly override this to "none".
 strip = "symbols"
 
 [profile.dev]
