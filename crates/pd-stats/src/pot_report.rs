@@ -9787,10 +9787,13 @@ mod tests {
         let mk_mtt_hand = |hid: &str, tid: &str, ts: i64, hero: &str, stack_bb: i64, bust: bool| {
             let hero_stack = stack_bb * bb;
             let events = if bust {
+                let mut shove = RawEvent::simple(1, Street::Preflop, ActionKind::Raise, hero_stack);
+                shove.is_raise_to = true;
+                shove.is_allin_marked = true;
                 vec![
                     RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
                     RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
-                    RawEvent::allin(1, Street::Preflop, ActionKind::Raise, hero_stack - bb / 2),
+                    shove,
                     RawEvent::simple(2, Street::Preflop, ActionKind::Call, hero_stack - bb),
                     RawEvent::simple(2, Street::Showdown, ActionKind::Collect, hero_stack * 2),
                 ]
@@ -9863,7 +9866,9 @@ mod tests {
                 ],
                 events,
                 boards: if bust {
-                    BoardSet::from_primary_tokens("2c 7d 9h Js Qd")
+                    let mut bs = BoardSet::EMPTY;
+                    bs.set_board(0, &["2c", "7d", "9h", "Js", "Qd"].map(|c| Card::parse(c).unwrap()));
+                    bs
                 } else {
                     BoardSet::EMPTY
                 },
