@@ -20,7 +20,8 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use crate::tournament_meta::{
-    parse_gg_summary_block, parse_ipoker_xml_tournament_summary, ParsedTournamentSummary,
+    parse_gg_summary_block, parse_ipoker_xml_tournament_summary, parse_pt4_summary_block,
+    ParsedTournamentSummary,
 };
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
 use flate2::read::MultiGzDecoder;
@@ -1580,15 +1581,29 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     let mut cur_p888_id: Option<String> = None;
     let mut cur_non_empty_lines = 0usize;
     let mut cur_truncated = false;
-    let mut gg_summary_buf = String::new();
-    let mut gg_truncated = false;
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    enum SummaryBlockKind {
+        Gg,
+        Pt4,
+    }
+    let mut summary_buf = String::new();
+    let mut summary_kind: Option<SummaryBlockKind> = None;
+    let mut summary_truncated = false;
 
-    let mut flush_gg_summary = |buf: &mut String, truncated: &mut bool| {
-        if !buf.is_empty() {
-            if let Some(summary) = parse_gg_summary_block(buf, *truncated) {
-                on_summary(summary);
+    let mut flush_summary = |buf: &mut String,
+                             kind: &mut Option<SummaryBlockKind>,
+                             truncated: &mut bool| {
+        if let Some(k) = kind.take() {
+            if !buf.is_empty() {
+                let parsed = match k {
+                    SummaryBlockKind::Gg => parse_gg_summary_block(buf, *truncated),
+                    SummaryBlockKind::Pt4 => parse_pt4_summary_block(buf),
+                };
+                if let Some(summary) = parsed {
+                    on_summary(summary);
+                }
+                buf.clear();
             }
-            buf.clear();
             *truncated = false;
         }
     };
@@ -1629,14 +1644,28 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     let mut feed_segment = |clean_seg: &str, has_mid_hash: Option<bool>| {
         // Skip non-hand tournament summary blocks (e.g. Winamax `*_summary.txt`) so they never pollute quarantine.
         if clean_seg.starts_with("Winamax Poker - Tournament summary") {
-            flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
+            flush_summary(&mut summary_buf, &mut summary_kind, &mut summary_truncated);
             flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
             return;
         }
 
-        // GG Tournament Summary (`Tournament #<id>, ...` without `Hand #`): parse cleanly with zero quarantine.
         let tr_seg = clean_seg.trim_start_matches('\u{FEFF}').trim_start();
-        if let Some(tournament) = tr_seg.strip_prefix("Tournament #")
+        // PokerTracker 4 exported Tournament Summary (`T#<id> - <buyin> - <date> - Summary.txt`).
+        // Must run BEFORE GG `Tournament #` check so `Tournament #: <id>` inside PT4 stays in this block.
+        if tr_seg.starts_with("PokerTracker 4 Tournament Summary")
+            || tr_seg.starts_with("PokerTracker Tournament Summary")
+        {
+            flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
+            flush_summary(&mut summary_buf, &mut summary_kind, &mut summary_truncated);
+            summary_kind = Some(SummaryBlockKind::Pt4);
+            summary_buf.push_str(tr_seg);
+            summary_buf.push('\n');
+            return;
+        }
+
+        // GG Tournament Summary (`Tournament #<id>, ...` without `Hand #`): parse cleanly with zero quarantine.
+        if summary_kind != Some(SummaryBlockKind::Pt4)
+            && let Some(tournament) = tr_seg.strip_prefix("Tournament #")
             && !tr_seg.contains("Hand #")
             && (cur_kind.is_none()
                 // A standalone GG summary can immediately follow a finished hand.
@@ -1645,9 +1674,10 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
                     && cur.contains("\n*** SUMMARY ***")))
         {
             flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
-            flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
-            gg_summary_buf.push_str(tr_seg);
-            gg_summary_buf.push('\n');
+            flush_summary(&mut summary_buf, &mut summary_kind, &mut summary_truncated);
+            summary_kind = Some(SummaryBlockKind::Gg);
+            summary_buf.push_str(tr_seg);
+            summary_buf.push('\n');
             return;
         }
 
@@ -1682,7 +1712,7 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
                 }
                 return;
             }
-            flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
+            flush_summary(&mut summary_buf, &mut summary_kind, &mut summary_truncated);
             // Special merge 1: 888 "***** ... Game <ID> *****" immediately following "#Game No : <ID>"
             let merge_888 = kind == BoundaryKind::P888Banner
                 && cur_kind == Some(BoundaryKind::P888GameNo)
@@ -1709,20 +1739,24 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
                 cur_kind = Some(kind);
                 cur_p888_id = id_opt.map(str::to_owned);
             }
-        } else if !gg_summary_buf.is_empty() && cur_kind.is_none() {
-            let new_len = gg_summary_buf.len().saturating_add(clean_seg.len() + 1);
+        } else if let Some(sk) = summary_kind
+            && cur_kind.is_none()
+        {
+            let new_len = summary_buf.len().saturating_add(clean_seg.len() + 1);
             if new_len > MAX_GG_SUMMARY_BYTES {
-                let result_line = clean_seg.trim_start().starts_with("You finished in ")
-                    || clean_seg.split_once(':')
-                        .and_then(|(_, rhs)| rhs.split_once(','))
-                        .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Hero"));
+                let result_line = sk == SummaryBlockKind::Gg
+                    && (clean_seg.trim_start().starts_with("You finished in ")
+                        || clean_seg
+                            .split_once(':')
+                            .and_then(|(_, rhs)| rhs.split_once(','))
+                            .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Hero")));
                 if !result_line || new_len > MAX_GG_SUMMARY_BYTES + MAX_GG_RESULT_BYTES {
-                    gg_truncated = true;
+                    summary_truncated = true;
                     return;
                 }
             }
-            gg_summary_buf.push_str(clean_seg);
-            gg_summary_buf.push('\n');
+            summary_buf.push_str(clean_seg);
+            summary_buf.push('\n');
             return;
         }
 
@@ -1765,7 +1799,7 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     while let Some(line) = lines.read_line(&mut scratch)? {
         feed_line(line);
     }
-    flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
+    flush_summary(&mut summary_buf, &mut summary_kind, &mut summary_truncated);
     flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines, &mut cur_truncated);
     Ok(emitted)
 }
@@ -3926,5 +3960,39 @@ You finished in 1st place.
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_stream_parses_pt4_tournament_summary_without_breaking_on_tournament_hash() {
+        let pt4 = "\
+PokerTracker 4 Tournament Summary
+Site: Winning Poker Network
+Game: Holdem
+Tournament #: 34478243
+Started: 2026/12/03 22:00:00
+Buyin: $60.00
+Fee: $6.00
+Prize Pool: $30000.00
+Table Type: MTT (8 max) BOUNTY
+Tourney Type: No Limit
+Players: 500
+Place: 1, Player: Winner, Won: $5000.00, Bounty: $500.00,
+";
+        let mut hands = Vec::new();
+        let mut sums = Vec::new();
+        let count = split_hands_and_summaries_stream(
+            Cursor::new(pt4.as_bytes()),
+            |h| hands.push(h),
+            |s| sums.push(s),
+        )
+        .unwrap();
+        assert_eq!(count, 0);
+        assert!(hands.is_empty());
+        assert_eq!(sums.len(), 1);
+        assert_eq!(sums[0].room, pd_model::Room::Wpn);
+        assert_eq!(sums[0].tournament_id, "34478243");
+        assert_eq!(sums[0].buyin_cents, Some(6600));
+        assert_eq!(sums[0].rake_cents, Some(600));
+        assert_eq!(sums[0].format, Some(pd_model::GameFormat::Pko));
     }
 }

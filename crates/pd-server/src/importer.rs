@@ -902,10 +902,27 @@ pub fn enrich_chunk_from_summaries(
         let Some(sum) = known.get(&(ch.hand_rec.room_id, th)) else {
             continue;
         };
-        if sum.format_code == Some(GameFormat::BlastSpin as u8)
-            && ch.hand_rec.format == GameFormat::Mtt as u8
-        {
-            ch.hand_rec.format = GameFormat::BlastSpin as u8;
+        if ch.hand_rec.format == GameFormat::Mtt as u8 {
+            if let Some(sf) = sum.format_code.map(GameFormat::from_u8) {
+                if matches!(
+                    sf,
+                    GameFormat::Pko
+                        | GameFormat::MysteryBounty
+                        | GameFormat::Satellite
+                        | GameFormat::Sng
+                        | GameFormat::BlastSpin
+                        | GameFormat::Flipout
+                ) || (sf == GameFormat::BattleRoyale && ch.hand_rec.room_id == Room::GGPoker as u8)
+                {
+                    ch.hand_rec.format = sf as u8;
+                    if matches!(
+                        sf,
+                        GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
+                    ) {
+                        ch.hand_rec.flags |= hand_flags::HAS_PKO;
+                    }
+                }
+            }
         }
         if let Some(sbi) = sum.buyin_cents {
             if sbi > 0 {
@@ -3604,6 +3621,133 @@ Board [2s 7c Jd 4h 9c]
         assert_eq!(h_gg_b.buyin_cents, 5000);
         let h_ps_b = d2.get_hand_by_uid(2).unwrap().unwrap().hand;
         assert_eq!(h_ps_b.format, GameFormat::BlastSpin as u8);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5119_wpn_pt4_summary_enriches_hands_in_both_orders_and_on_reimport() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5119_wpn_pt4_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let hh_dir = dir.join("hh");
+        let sum_dir = dir.join("sum");
+        let db_a = dir.join("a.pddb");
+        let db_b = dir.join("b.pddb");
+        fs::create_dir_all(&hh_dir).unwrap();
+        fs::create_dir_all(&sum_dir).unwrap();
+
+        let wpn_hh = "\
+Winning Poker Network Hand #2743443319:  Tournament #34478243, Hold'em No Limit - Level XI (1000/2000 - Ante 250) - 2026/12/03 22:10:00 UTC
+Table '34478243 1' 8-max Seat #1 is the button
+Seat 1: Hero (50000 in chips)
+Seat 2: Villain (50000 in chips)
+Hero: posts the ante 250
+Villain: posts the ante 250
+Hero: posts small blind 1000
+Villain: posts big blind 2000
+*** HOLE CARDS ***
+Dealt to Hero [As Kd]
+Hero: folds
+Uncalled bet (1000) returned to Villain
+Villain collected 2500 from pot
+*** SUMMARY ***
+Total pot 2500 | Rake 0
+Seat 1: Hero (small blind) folded before Flop
+Seat 2: Villain (big blind) collected (2500)
+";
+        let pt4_sum = "\
+PokerTracker 4 Tournament Summary
+Site: Winning Poker Network
+Game: Holdem
+Tournament #: 34478243
+Started: 2026/12/03 22:00:00
+Buyin: $60.00
+Fee: $6.00
+Prize Pool: $30000.00
+Table Type: MTT (8 max) BOUNTY
+Tourney Type: No Limit
+Players: 500
+Place: 1, Player: Villain, Won: $5000.00, Bounty: $500.00,
+";
+        fs::write(hh_dir.join("wpn.txt"), wpn_hh).unwrap();
+        // Also place a duplicate copy of the WPN HH inside `sum_dir` to reproduce real Issue #14 re-import.
+        fs::write(sum_dir.join("wpn.txt"), wpn_hh).unwrap();
+        fs::write(sum_dir.join("T#34478243 - $60+$6 - 20260312 - Summary.txt"), pt4_sum).unwrap();
+
+        let run_import = |db: &mut pd_storage::Database, path: &Path| -> (usize, u64) {
+            let obs = NoopObserver;
+            let collector = SummaryCollector::new(&obs);
+            let known = db.get_tournament_summaries_map().unwrap_or_default();
+            let dedup = Arc::new(db.prepare_dedup_prefilter().unwrap());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let bytes = Arc::new(AtomicU64::new(0));
+            let upload_id = db
+                .begin_streaming_upload(
+                    &path.display().to_string(),
+                    pd_storage::IngestOptions {
+                        store_raw_text: true,
+                    },
+                )
+                .unwrap();
+            let (cancelled, fast_deduped, _) = stream_process_paths_with_dedup_in_dir(
+                &[path.to_path_buf()],
+                true,
+                2,
+                None,
+                cancel,
+                bytes,
+                None,
+                None,
+                Some(dedup),
+                &collector,
+                |_| {},
+                |mut hands, q, _| {
+                    enrich_chunk_from_summaries(&mut hands, &known);
+                    let prep = db.prepare_upload_chunk(upload_id, hands, q)?;
+                    let built = prep.build_segment()?;
+                    db.commit_prepared_chunk(built)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(!cancelled);
+            let sums = collector.take_summaries();
+            let (saved, _) = finalize_import_summaries(db, sums).unwrap();
+            db.finish_streaming_upload(upload_id).unwrap();
+            (saved, fast_deduped)
+        };
+
+        // 1. HH first -> then re-import folder containing duplicate HH + PT4 Summary
+        let mut d1 = pd_storage::Database::open_or_create(&db_a).unwrap();
+        assert_eq!(run_import(&mut d1, &hh_dir), (0, 0));
+        let h_before = d1.get_hand_by_uid(1).unwrap().unwrap().hand;
+        assert_eq!(h_before.format, GameFormat::Mtt as u8);
+        assert!(!h_before.buyin_is_known());
+
+        assert_eq!(run_import(&mut d1, &sum_dir), (1, 1));
+        assert!(d1.list_quarantine(None, 10, 0).unwrap().is_empty());
+        assert_eq!(d1.stats_summary().unwrap().total_hands, 1);
+        let h_after = d1.get_hand_by_uid(1).unwrap().unwrap().hand;
+        assert_eq!(h_after.format, GameFormat::Pko as u8);
+        assert_ne!(h_after.flags & hand_flags::HAS_PKO, 0);
+        assert!(h_after.buyin_is_known());
+        assert_eq!(h_after.buyin_cents, 6600);
+        assert_eq!(h_after.buyin_currency, pd_model::Currency::Usd as u8);
+
+        // 2. Summary folder (with HH) fresh import -> already enriched immediately
+        let mut d2 = pd_storage::Database::open_or_create(&db_b).unwrap();
+        assert_eq!(run_import(&mut d2, &sum_dir), (1, 0));
+        assert_eq!(run_import(&mut d2, &hh_dir), (0, 1));
+        let h_b = d2.get_hand_by_uid(1).unwrap().unwrap().hand;
+        assert_eq!(h_b.format, GameFormat::Pko as u8);
+        assert_ne!(h_b.flags & hand_flags::HAS_PKO, 0);
+        assert!(h_b.buyin_is_known());
+        assert_eq!(h_b.buyin_cents, 6600);
 
         let _ = fs::remove_dir_all(&dir);
     }

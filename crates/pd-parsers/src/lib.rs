@@ -132,18 +132,12 @@ pub fn detect_source_format_hint(source_path: &str) -> SourceFormatHint {
     if fname.contains("battle royale") || fname.contains("battle_royale") {
         return SourceFormatHint::BattleRoyale;
     }
-    if fname.contains("satellite")
-        || fname.contains("mega to ")
-        || fname.contains("mega_to")
-        || fname.contains("sat to ")
-        || fname.contains("sat_to")
-        || tournament_meta::has_step_digit(&fname)
-        || fname_raw.contains("Сателлит")
-        || fname_raw.contains("сателлит")
-    {
+    if tournament_meta::has_satellite_marker(&fname, fname_raw) {
         return SourceFormatHint::Satellite;
     }
     if fname.contains("mystery")
+        || tournament_meta::has_word_ci(&fname, "enigma")
+        || tournament_meta::has_word_ci(&fname, "cryptic")
         || fname.contains("wonderbox")
         || fname.contains("golden vault")
         || fname.contains("golden_vault")
@@ -243,13 +237,15 @@ pub(crate) fn apply_source_hint_fields(
             }
         }
         SourceFormatHint::BattleRoyale => {
-            if matches!(
-                *format,
-                GameFormat::Mtt
-                    | GameFormat::Sng
-                    | GameFormat::Pko
-                    | GameFormat::MysteryBounty
-            ) {
+            if room == Room::GGPoker
+                && matches!(
+                    *format,
+                    GameFormat::Mtt
+                        | GameFormat::Sng
+                        | GameFormat::Pko
+                        | GameFormat::MysteryBounty
+                )
+            {
                 *format = GameFormat::BattleRoyale;
             }
         }

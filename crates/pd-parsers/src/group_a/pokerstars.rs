@@ -853,6 +853,7 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     )?;
 
     let total_seated_chips: i128 = seats.iter().map(|s| s.starting_stack as i128).sum();
+    let has_bounty = seats.iter().any(|s| s.bounty > 0);
 
     // Keep only seats that actually participated (posted, acted, dealt, showed/mucked, returned, or collected).
     let active_seats: Vec<RawSeat> = seats
@@ -868,7 +869,6 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         return Err(QuarantineReason::TooFewSeats);
     }
 
-    let has_bounty = active_seats.iter().any(|s| s.bounty > 0);
     let mut format = if is_tournament {
         detect_tournament_format_canonical(room, title, "", has_bounty, bounty_pool_cents)
     } else if is_zoom_header {

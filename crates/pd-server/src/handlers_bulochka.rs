@@ -10689,6 +10689,7 @@ fn clean_bulochka_buyin_str(raw: Option<&str>) -> Option<String> {
 }
 
 fn refine_mtt_format_from_eval(
+    room: Room,
     fmt: GameFormat,
     title: Option<&str>,
     buyin_raw: Option<&str>,
@@ -10704,7 +10705,7 @@ fn refine_mtt_format_from_eval(
         .map(pd_parsers::tournament_meta::parse_tournament_buyin)
         .map_or(0, |pb| pb.bounty_pool_cents);
     let canonical = pd_parsers::tournament_meta::detect_tournament_format_canonical(
-        Room::Unknown,
+        room,
         &combined,
         id_prefix,
         has_seat_bounty,
@@ -10720,7 +10721,7 @@ fn refine_mtt_format_from_eval(
                 if lo.contains("mystery") {
                     return GameFormat::MysteryBounty;
                 }
-                if lo.contains("battle") {
+                if lo.contains("battle") && matches!(room, Room::GGPoker | Room::Unknown) {
                     return GameFormat::BattleRoyale;
                 }
                 if lo.contains("pko")
@@ -10862,7 +10863,9 @@ pub(crate) fn enrich_hand_detail_from_bulochka_payload(
             .take_while(|c| c.is_ascii_alphabetic())
             .collect();
         let fallback_name = payload_opt.as_ref().and_then(|p| p.tournament_name.as_deref());
+        let detail_room = parse_remote_room(Some(&detail.room)).unwrap_or(Room::Unknown);
         let upgraded = refine_mtt_format_from_eval(
+            detail_room,
             GameFormat::Mtt,
             detail.tournament_title.as_deref().or(fallback_name),
             detail.tournament_buyin_raw.as_deref(),
@@ -12308,15 +12311,14 @@ pub async fn list_vychitka_mistakes(
                         );
                     let has_seat_bounty = head
                         .lines()
-                        .any(|l| {
-                            l.starts_with("Seat ") && l.to_ascii_lowercase().contains("bounty")
-                        });
+                        .any(pd_parsers::tournament_meta::seat_line_has_bounty);
                     let id_prefix: String = rec
                         .room_hand_id
                         .chars()
                         .take_while(|c| c.is_ascii_alphabetic())
                         .collect();
                     let fmt = refine_mtt_format_from_eval(
+                        room_parsed,
                         GameFormat::Mtt,
                         clean_title
                             .as_deref()
@@ -12539,6 +12541,7 @@ pub async fn list_vychitka_mistakes(
                     } else {
                         let bi_raw = clean_bulochka_buyin_str(eval.tournament_buyin.as_deref());
                         let fmt = refine_mtt_format_from_eval(
+                            Room::from_u8(h.room_id),
                             raw_fmt,
                             eval.tournament_name.as_deref(),
                             bi_raw.as_deref(),

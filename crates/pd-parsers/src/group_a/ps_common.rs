@@ -15,13 +15,13 @@ use pd_model::{
     QuarantineReason, RawEvent, RawSeat, Street, Units, UNIT_SCALE,
 };
 
-/// Zero-allocation ASCII case-insensitive substring match (`needle_lower` must be lowercase ASCII).
+/// Zero-allocation ASCII case-insensitive substring byte offset (`needle_lower` must be lowercase ASCII).
 #[inline]
-pub fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+pub fn find_ascii_ci_pos(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
     let hb = haystack.as_bytes();
     let nl = needle_lower.len();
     if nl == 0 || hb.len() < nl {
-        return false;
+        return None;
     }
     let first = needle_lower[0];
     let mut i = 0;
@@ -38,12 +38,18 @@ pub fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
                 j += 1;
             }
             if ok {
-                return true;
+                return Some(i);
             }
         }
         i += 1;
     }
-    false
+    None
+}
+
+/// Zero-allocation ASCII case-insensitive substring match (`needle_lower` must be lowercase ASCII).
+#[inline]
+pub fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    find_ascii_ci_pos(haystack, needle_lower).is_some()
 }
 
 /// Parse a timestamp `"YYYY/MM/DD H:MM:SS"` (or `"YYYY-MM-DD HH:MM:SS"`) with an optional timezone
@@ -492,7 +498,7 @@ pub fn parse_buyin_cents(text: &str) -> (i32, i32) {
 /// Delegates to canonical [`crate::tournament_meta::detect_tournament_format_canonical`].
 pub fn detect_tournament_format(title: &str, has_seat_bounty: bool, bounty_pool_cents: i32) -> GameFormat {
     crate::tournament_meta::detect_tournament_format_canonical(
-        pd_model::Room::PokerStars,
+        pd_model::Room::Unknown,
         title,
         "",
         has_seat_bounty,
@@ -565,8 +571,15 @@ pub fn extract_table_name_fast(raw_hand: &str) -> Option<&str> {
 pub fn parse_ps_seat_line(line: &str) -> Option<RawSeat> {
     let (seat_no, after_colon) = split_seat_label(line)?;
 
-    // Find the LAST " in chips" occurrence and walk back to its opening " ("
-    let in_chips_pos = after_colon.rfind(" in chips")?;
+    // Find the LAST " in chips" (or Spanish " en fichas") occurrence and walk back to its opening " ("
+    let (in_chips_pos, marker_len) = after_colon
+        .rfind(" in chips")
+        .map(|p| (p, " in chips".len()))
+        .or_else(|| {
+            after_colon
+                .rfind(" en fichas")
+                .map(|p| (p, " en fichas".len()))
+        })?;
     let paren_open = after_colon[..in_chips_pos].rfind(" (")?;
     // Exact player name (DO NOT trim — PokerStars allows leading/trailing spaces like " LeadSpace1"!)
     let player_name = after_colon[..paren_open].to_owned();
@@ -577,14 +590,17 @@ pub fn parse_ps_seat_line(line: &str) -> Option<RawSeat> {
     let stack_str = &after_colon[paren_open + 2..in_chips_pos];
     let starting_stack = parse_units(stack_str)?;
 
-    let after_chips = &after_colon[in_chips_pos + " in chips".len()..];
+    let after_chips = &after_colon[in_chips_pos + marker_len..];
     let mut bounty: Units = 0;
     if let Some(close_paren) = after_chips.find(')') {
         let inside = &after_chips[..close_paren];
-        if inside.contains("bounty") {
-            if let Some(comma) = inside.find(',') {
-                let b_part = inside[comma + 1..].replace("bounty", "");
-                if let Some(bu) = parse_units(b_part.trim()) {
+        if let Some(comma) = inside.find(',') {
+            let raw_b = inside[comma + 1..].trim();
+            let b_end = find_ascii_ci_pos(raw_b, b"bounty")
+                .or_else(|| find_ascii_ci_pos(raw_b, b"recompensa"));
+            if let Some(pos) = b_end {
+                let amount_slice = raw_b[..pos].trim();
+                if let Some(bu) = parse_units(amount_slice) {
                     bounty = bu;
                 }
             }

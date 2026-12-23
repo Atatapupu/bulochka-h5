@@ -220,7 +220,7 @@ const TOURNEY_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u32))
 
 /// Current header backfill version; bumped whenever tournament/format header backfill rules change
 /// so up-to-date or already-migrated DBs hide the legacy «Обновить форматы и бай-ины» button.
-pub const CURRENT_HEADER_BACKFILL_VERSION: u32 = 2;
+pub const CURRENT_HEADER_BACKFILL_VERSION: u32 = 3;
 
 /// Single source of truth checking whether a segment's header flags/masks warrant tournament/AoF
 /// format & buy-in backfill inspection. Only GGPoker (`Room::GGPoker`) `AllInOrFold` segments are
@@ -9214,14 +9214,34 @@ fn rebuild_canonical_hand_from_stored(
                         continue;
                     };
                     let mut new_fmt = h.format;
-                    if sum.format_code == Some(GameFormat::BlastSpin as u8)
-                        && h.format == GameFormat::Mtt as u8
-                    {
-                        new_fmt = GameFormat::BlastSpin as u8;
+                    let mut new_flags = h.flags;
+                    if h.format == GameFormat::Mtt as u8 {
+                        if let Some(sf) = sum.format_code.map(GameFormat::from_u8) {
+                            if matches!(
+                                sf,
+                                GameFormat::Pko
+                                    | GameFormat::MysteryBounty
+                                    | GameFormat::Satellite
+                                    | GameFormat::Sng
+                                    | GameFormat::BlastSpin
+                                    | GameFormat::Flipout
+                            ) || (sf == GameFormat::BattleRoyale
+                                && h.room_id == Room::GGPoker as u8)
+                            {
+                                new_fmt = sf as u8;
+                                if matches!(
+                                    sf,
+                                    GameFormat::Pko
+                                        | GameFormat::MysteryBounty
+                                        | GameFormat::BattleRoyale
+                                ) {
+                                    new_flags |= hand_flags::HAS_PKO;
+                                }
+                            }
+                        }
                     }
                     let mut new_bi = h.buyin_cents;
                     let mut new_cur = h.buyin_currency;
-                    let mut new_flags = h.flags;
                     if let Some(sbi) = sum.buyin_cents {
                         if sbi > 0
                             && (!h.buyin_is_known()

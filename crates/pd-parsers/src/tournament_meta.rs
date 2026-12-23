@@ -236,10 +236,39 @@ pub(crate) fn has_step_digit(lo: &str) -> bool {
         let before = i == 0 || !b[i - 1].is_ascii_alphanumeric();
         let after = b[i + 4..]
             .iter()
-            .find(|c| !c.is_ascii_whitespace() && **c != b'-' && **c != b':')
+            .find(|c| !c.is_ascii_whitespace() && !matches!(**c, b'-' | b':' | b'[' | b'(' | b'#'))
             .is_some_and(|c| c.is_ascii_digit());
         before && after
     })
+}
+
+/// Shared satellite marker predicate used by title classification, buy-in target stripping,
+/// and source filename/path format hints.
+#[inline]
+pub(crate) fn has_satellite_marker(lo: &str, raw: &str) -> bool {
+    lo.contains("satellite")
+        || lo.contains("qualifier")
+        || lo.contains("mega to ")
+        || lo.contains("mega_to")
+        || lo.contains("mega step")
+        || lo.contains("step to ")
+        || lo.contains("sat to ")
+        || lo.contains("sat_to")
+        || lo.contains("express: step")
+        || lo.contains("sub-sat")
+        || lo.contains("seat to ")
+        || lo.contains("seats to ")
+        || lo.contains("seat_to")
+        || lo.contains("seats_to")
+        || lo.contains("ticket to ")
+        || lo.contains("tickets to ")
+        || lo.contains("ticket_to")
+        || lo.contains("tickets_to")
+        || has_step_digit(lo)
+        || raw.contains("Сателлит")
+        || raw.contains("сателлит")
+        || raw.contains("Степ ")
+        || raw.contains("степ ")
 }
 
 /// Split the fragment immediately after `Tournament #` at the end of the ID.
@@ -873,24 +902,7 @@ fn level_trimmed(s: &str) -> &str {
 }
 
 fn is_satellite_title(lo: &str, title: &str, before_target: &str) -> bool {
-    if lo.contains("satellite")
-        || lo.contains("qualifier")
-        || lo.contains("mega to ")
-        || lo.contains("mega step")
-        || lo.contains("step to ")
-        || lo.contains("sat to ")
-        || lo.contains("sat_to")
-        || lo.contains("sub-sat")
-        || lo.contains("ticket to ")
-        || lo.contains("tickets to ")
-        || lo.contains("seat to ")
-        || lo.contains("seats to ")
-        || has_step_digit(lo)
-        || title.contains("Сателлит")
-        || title.contains("сателлит")
-        || title.contains("Степ ")
-        || title.contains("степ ")
-    {
+    if has_satellite_marker(lo, title) {
         return true;
     }
     let rest = title[before_target.len()..].trim_start();
@@ -1047,7 +1059,7 @@ pub fn parse_tournament_buyin_with_context(
 /// Precedence prevents satellites to PKO events, `Bounty BLASTOFF`, `Mystery Battle Royale`,
 /// `Showdown [Mystery Bounty]`, `Heater`, `Friday Night Fight`, etc. from being misbucketed.
 pub fn detect_tournament_format_canonical(
-    _room: Room,
+    room: Room,
     title: &str,
     id_prefix: &str,
     has_seat_bounty: bool,
@@ -1068,27 +1080,15 @@ pub fn detect_tournament_format_canonical(
         return GameFormat::Flipout;
     }
 
-    // 2. Battle Royale (#BR prefix or explicit Battle Royale)
-    if id_prefix == "BR" || lo.contains("battle royale") {
+    // 2. Battle Royale (#BR prefix or explicit Battle Royale) — GGPoker 18-max format only!
+    if (id_prefix == "BR" && matches!(room, Room::GGPoker | Room::Unknown))
+        || (room == Room::GGPoker && lo.contains("battle royale"))
+    {
         return GameFormat::BattleRoyale;
     }
 
-    // 3. Satellites / Step / MEGA to ... (must run BEFORE PKO/Mystery so `MEGA to $525 Bounty Hunters` is Satellite!)
-    if lo.contains("satellite")
-        || lo.contains("mega to ")
-        || lo.contains("mega step")
-        || lo.contains("step to ")
-        || lo.contains("sat to ")
-        || lo.contains("sat_to")
-        || lo.contains("express: step")
-        || has_step_digit(&lo)
-        || lo.contains("sub-sat")
-        || lo.contains("qualifier")
-        || title.contains("Сателлит")
-        || title.contains("сателлит")
-        || title.contains("Степ ")
-        || title.contains("степ ")
-    {
+    // 3. Satellites / Step / MEGA to ... / N Seats to ... (must run BEFORE PKO/Mystery)
+    if has_satellite_marker(&lo, title) {
         return GameFormat::Satellite;
     }
 
@@ -1136,9 +1136,29 @@ pub fn detect_tournament_format_canonical(
         || lo.contains("wonderbox")
         || lo.contains("golden vault")
         || lo.contains("secret ko")
+        || (matches!(room, Room::PokerStars | Room::Unknown)
+            && (has_word_ci(&lo, "enigma") || has_word_ci(&lo, "cryptic")))
         || ((lo.contains("showdown") || lo.contains("snowdown"))
             && !is_explicit_nlh_code
             && !is_showdown_pko_exception)
+    {
+        return GameFormat::MysteryBounty;
+    }
+
+    // Native PokerStars (.com/.es) omits tournament titles from raw HH headers, writing only a
+    // 3-part buy-in (prize+bounty+rake). Verified on 3,815 real files: PKO/KO ALWAYS lists each
+    // player's bounty on Seat lines (2,751/2,751), while Mystery Bounty NEVER does (0/1,064).
+    let has_explicit_pko_title = lo.contains("bounty")
+        || lo.contains("bounties")
+        || lo.contains("knockout")
+        || lo.contains("knock-out")
+        || lo.contains("progressive")
+        || lo.contains("pko")
+        || has_ko_word(&lo);
+    if room == Room::PokerStars
+        && bounty_pool_cents > 0
+        && !has_seat_bounty
+        && !has_explicit_pko_title
     {
         return GameFormat::MysteryBounty;
     }
@@ -1630,7 +1650,7 @@ pub fn reclassify_raw_header(
 
 /// Check parenthesized seat segments after `: ` so nicknames with `bounty` (e.g. `bounty_king`
 /// or `Player (bounty)`) never trigger PKO, while `(5000 in chips, $4.60 bounty) (moved ...)` does.
-fn seat_line_has_bounty(line: &str) -> bool {
+pub fn seat_line_has_bounty(line: &str) -> bool {
     if !line.starts_with("Seat ") {
         return false;
     }
@@ -1648,7 +1668,9 @@ fn seat_line_has_bounty(line: &str) -> bool {
         let starts_amount = inner.trim_start().starts_with(|c: char| {
             c.is_ascii_digit() || matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽')
         });
-        if inner_lo.contains("bounty") && (inner_lo.contains("in chips") || starts_amount) {
+        if (inner_lo.contains("bounty") || inner_lo.contains("recompensa"))
+            && (inner_lo.contains("in chips") || inner_lo.contains("en fichas") || starts_amount)
+        {
             return true;
         }
         rest = &after_open[close + 1..];
@@ -1946,6 +1968,7 @@ pub fn reclassify_raw_header_with_source(
         let existing_fmt = GameFormat::from_u8(existing.format);
         if existing_fmt == GameFormat::MysteryBounty
             && matches!(new_fmt, GameFormat::Mtt | GameFormat::Pko)
+            && !(room == Room::PokerStars && has_seat_bounty)
         {
             new_fmt = GameFormat::MysteryBounty;
         } else if existing_fmt == GameFormat::Flipout
@@ -1964,18 +1987,13 @@ pub fn reclassify_raw_header_with_source(
             && new_fmt == GameFormat::Mtt
             && matches!(
                 existing_fmt,
-                GameFormat::Pko
-                    | GameFormat::Satellite
-                    | GameFormat::BattleRoyale
-                    | GameFormat::BlastSpin
+                GameFormat::Pko | GameFormat::Satellite | GameFormat::BlastSpin
             )
         {
             new_fmt = existing_fmt;
         } else if new_fmt == GameFormat::Mtt
-            && matches!(
-                existing_fmt,
-                GameFormat::Pko | GameFormat::Satellite | GameFormat::BattleRoyale
-            )
+            && (matches!(existing_fmt, GameFormat::Pko | GameFormat::Satellite)
+                || (existing_fmt == GameFormat::BattleRoyale && room == Room::GGPoker))
             && source_path.map_or(true, |p| {
                 let p = p.trim().to_ascii_lowercase();
                 [".zip", ".7z", ".rar", ".gz", ".tar"]
@@ -1983,7 +2001,7 @@ pub fn reclassify_raw_header_with_source(
                     .any(|ext| p.ends_with(ext))
             })
         {
-            // Keep archive/pathless format hints (e.g. PKO filenames inside a zip).
+            // Keep archive/pathless format hints (e.g. PKO filenames inside a zip; BattleRoyale GG-only).
             new_fmt = existing_fmt;
         }
     }
@@ -3152,5 +3170,314 @@ pub fn parse_ps_winner_summary(
         hero_place: None,
         hero_prize_cents: None,
         started_at_ts: (timestamp_utc > 0).then_some(timestamp_utc),
+    })
+}
+
+fn map_pt4_site_to_room(site: &str) -> Option<Room> {
+    let lo = site.trim().to_ascii_lowercase();
+    if lo.is_empty() {
+        return None;
+    }
+    if lo.contains("winning poker")
+        || lo == "wpn"
+        || lo.contains("americas cardroom")
+        || lo == "acr"
+        || lo.contains("black chip")
+        || lo.contains("yapoker")
+    {
+        Some(Room::Wpn)
+    } else if lo.contains("pokerstars") {
+        Some(Room::PokerStars)
+    } else if lo.contains("pacific poker") || lo.contains("888") {
+        Some(Room::Poker888)
+    } else if lo.contains("ggnetwork")
+        || lo.contains("ggpoker")
+        || lo.contains("gg poker")
+        || lo.contains("natural8")
+        || lo.contains("pokerok")
+    {
+        Some(Room::GGPoker)
+    } else if lo.contains("ipoker") {
+        Some(Room::IPoker)
+    } else if lo.contains("winamax") {
+        Some(Room::Winamax)
+    } else if lo.contains("partypoker") || lo.contains("party poker") || lo.contains("bwin") {
+        Some(Room::PartyPoker)
+    } else if lo.contains("chico")
+        || lo.contains("betonline")
+        || lo.contains("tigergaming")
+        || lo.contains("sportsbetting")
+    {
+        Some(Room::Chico)
+    } else if lo.contains("coinpoker") {
+        Some(Room::CoinPoker)
+    } else if lo.contains("wpt global") || lo.contains("wptglobal") {
+        Some(Room::WptGlobal)
+    } else if lo.contains("clubgg") {
+        Some(Room::ClubGG)
+    } else if lo.contains("pokerdom") {
+        Some(Room::Pokerdom)
+    } else {
+        None
+    }
+}
+
+/// Parse a PokerTracker 4 exported Tournament Summary text block (`T#<id> - <buyin> - <date> - Summary.txt`).
+pub fn parse_pt4_tournament_summary(text: &str) -> Option<ParsedTournamentSummary> {
+    parse_pt4_summary_block(text)
+}
+
+pub(crate) fn parse_pt4_summary_block(text: &str) -> Option<ParsedTournamentSummary> {
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut lines = trimmed.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    if !first.starts_with("PokerTracker 4 Tournament Summary")
+        && !first.starts_with("PokerTracker Tournament Summary")
+    {
+        return None;
+    }
+
+    let mut room: Option<Room> = None;
+    let mut tournament_id = String::new();
+    let mut description = String::new();
+    let mut table_type = String::new();
+    let mut tourney_type = String::new();
+    let mut buyin_raw: Option<String> = None;
+    let mut fee_raw: Option<String> = None;
+    let mut bounty_raw: Option<String> = None;
+    let mut prize_pool_raw: Option<String> = None;
+    let mut players_count: Option<u32> = None;
+    let mut started_at_ts: Option<i64> = None;
+    let mut has_place_bounty = false;
+
+    for l in lines {
+        let Some((k_raw, v_raw)) = l.split_once(':') else {
+            continue;
+        };
+        let key = k_raw.trim().to_ascii_lowercase();
+        let val = v_raw.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "site" => {
+                room = map_pt4_site_to_room(val);
+            }
+            "tournament #" | "tournament id" | "tourney #" | "tourney id" => {
+                let tid = val.trim_start_matches('#').trim();
+                if !tid.is_empty() {
+                    tournament_id = tid.to_string();
+                }
+            }
+            "description" | "tournament name" | "tourney name" => {
+                description = val.to_string();
+            }
+            "table type" => {
+                table_type = val.to_string();
+            }
+            "tourney type" => {
+                tourney_type = val.to_string();
+            }
+            "buyin" | "buy-in" | "buy in" => {
+                buyin_raw = Some(val.to_string());
+            }
+            "fee" | "rake" => {
+                fee_raw = Some(val.to_string());
+            }
+            "bounty" | "knockout" | "ko" => {
+                bounty_raw = Some(val.to_string());
+            }
+            "prize pool" | "total prize pool" => {
+                prize_pool_raw = Some(val.to_string());
+            }
+            "players" | "total players" => {
+                if let Some(n) = val
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.replace(',', "").parse::<u32>().ok())
+                {
+                    if n > 0 {
+                        players_count = Some(n);
+                    }
+                }
+            }
+            "started" | "start date" => {
+                let ts = parse_timestamp_utc(val);
+                if ts > 0 {
+                    started_at_ts = Some(ts);
+                }
+            }
+            "place" => {
+                let lo = l.to_ascii_lowercase();
+                if let Some((_, rest)) = lo.split_once("bounty:") {
+                    let amt = rest.split(',').next().unwrap_or(rest).trim();
+                    let clean = normalize_currency_mojibake(amt);
+                    if parse_money_cents(clean.as_ref()).is_some_and(|v| v > 0) {
+                        has_place_bounty = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let room = room?;
+    if tournament_id.is_empty() {
+        return None;
+    }
+
+    let detect_cur = |s: &str| -> Option<Currency> {
+        let clean = normalize_currency_mojibake(s);
+        detect_symbol_currency(clean.as_ref()).or_else(|| detect_iso_currency(clean.as_ref()))
+    };
+    let detected_cur = buyin_raw
+        .as_deref()
+        .and_then(detect_cur)
+        .or_else(|| fee_raw.as_deref().and_then(detect_cur))
+        .or_else(|| bounty_raw.as_deref().and_then(detect_cur))
+        .or_else(|| prize_pool_raw.as_deref().and_then(detect_cur))
+        .unwrap_or(Currency::Usd);
+
+    let parse_opt_money = |opt: Option<&str>| -> Option<u64> {
+        let s = opt?;
+        let clean = normalize_currency_mojibake(s);
+        parse_money_cents(clean.as_ref())
+    };
+    let fee_part = parse_opt_money(fee_raw.as_deref());
+    let bounty_part = parse_opt_money(bounty_raw.as_deref());
+    let total_prize_pool_cents = parse_opt_money(prize_pool_raw.as_deref()).filter(|&v| v > 0);
+
+    let combined = format!("{description} {table_type} {tourney_type}");
+    let combined_lo = combined.to_ascii_lowercase();
+    let is_freeroll = combined_lo.contains("freeroll");
+
+    let (buyin_cents, rake_cents, buyin_currency, bounty_cents_for_fmt): (
+        Option<u32>,
+        Option<u32>,
+        u8,
+        i32,
+    ) = if let Some(ref b_str) = buyin_raw {
+        let clean_b = normalize_currency_mojibake(b_str);
+        if clean_b.contains('+') {
+            let pb = parse_tournament_buyin_with_context(clean_b.as_ref(), detected_cur, false);
+            let cur = if pb.currency != Currency::Chips {
+                pb.currency
+            } else {
+                detected_cur
+            };
+            let b_cents = pb.bounty_pool_cents.max(bounty_part.unwrap_or(0) as i32);
+            if pb.known && pb.buyin_cents > 0 {
+                (
+                    Some(pb.buyin_cents as u32),
+                    fee_part.map(|v| v as u32),
+                    cur as u8,
+                    b_cents,
+                )
+            } else if is_freeroll {
+                (Some(0), Some(0), cur as u8, b_cents)
+            } else {
+                (None, None, cur as u8, b_cents)
+            }
+        } else {
+            let b_part = parse_money_cents(clean_b.as_ref());
+            let total = b_part
+                .unwrap_or(0)
+                .saturating_add(fee_part.unwrap_or(0))
+                .saturating_add(bounty_part.unwrap_or(0));
+            let b_cents = bounty_part.unwrap_or(0).min(i32::MAX as u64) as i32;
+            if total > 0 {
+                (
+                    u32::try_from(total).ok(),
+                    fee_part.and_then(|v| u32::try_from(v).ok()),
+                    detected_cur as u8,
+                    b_cents,
+                )
+            } else if is_freeroll {
+                (Some(0), Some(0), detected_cur as u8, b_cents)
+            } else {
+                (None, None, detected_cur as u8, b_cents)
+            }
+        }
+    } else {
+        let total = fee_part
+            .unwrap_or(0)
+            .saturating_add(bounty_part.unwrap_or(0));
+        let b_cents = bounty_part.unwrap_or(0).min(i32::MAX as u64) as i32;
+        if total > 0 {
+            (
+                u32::try_from(total).ok(),
+                fee_part.and_then(|v| u32::try_from(v).ok()),
+                detected_cur as u8,
+                b_cents,
+            )
+        } else {
+            (None, None, detected_cur as u8, b_cents)
+        }
+    };
+
+    let format = Some(
+        if combined_lo.contains("lottery")
+            || combined_lo.contains("spin")
+            || combined_lo.contains("jackpot")
+            || combined_lo.contains("blast")
+            || combined_lo.contains("expresso")
+            || combined_lo.contains("twister")
+            || combined_lo.contains("windfall")
+        {
+            GameFormat::BlastSpin
+        } else if combined_lo.contains("mystery") {
+            GameFormat::MysteryBounty
+        } else if has_satellite_marker(&combined_lo, &combined) || has_word_ci(&combined_lo, "sat")
+        {
+            GameFormat::Satellite
+        } else if bounty_cents_for_fmt > 0
+            || has_place_bounty
+            || combined_lo.contains("bounty")
+            || combined_lo.contains("pko")
+            || combined_lo.contains("knockout")
+            || combined_lo.contains("knock-out")
+            || has_ko_word(&combined_lo)
+        {
+            GameFormat::Pko
+        } else if combined_lo.contains("flipout")
+            || combined_lo.contains("flip & go")
+            || combined_lo.contains("flip&go")
+        {
+            GameFormat::Flipout
+        } else if (has_word_ci(&combined_lo, "stt")
+            || has_word_ci(&combined_lo, "sng")
+            || combined_lo.contains("sit & go")
+            || combined_lo.contains("sit&go"))
+            && !has_word_ci(&combined_lo, "mtt")
+        {
+            GameFormat::Sng
+        } else if has_word_ci(&combined_lo, "mtt") {
+            GameFormat::Mtt
+        } else {
+            detect_tournament_format_canonical(room, &combined, "", false, bounty_cents_for_fmt)
+        },
+    );
+
+    let multiplier_x100 = compute_spin_multiplier_x100(format, total_prize_pool_cents, buyin_cents);
+    // PT4 Tournament Summary does not mark which `Place:` row belongs to Hero, so leave hero_* empty.
+    Some(ParsedTournamentSummary {
+        room,
+        tournament_hash: compute_tournament_hash(room, &tournament_id),
+        tournament_id,
+        title: description,
+        format,
+        buyin_cents,
+        rake_cents,
+        buyin_currency,
+        players_count,
+        total_prize_pool_cents,
+        multiplier_x100,
+        hero_name: String::new(),
+        hero_place: None,
+        hero_prize_cents: None,
+        started_at_ts,
     })
 }
