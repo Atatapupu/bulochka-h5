@@ -4007,7 +4007,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     {tr('Клик по строке отфильтрует раздачи', 'Click a row to filter hands')}
                   </span>
                 </div>
-              ) : result.mtt_entries && !result.mtt_entries.needs_backfill && breakdownTab !== 'mtt_entries' ? (
+              ) : result.mtt_entries && !result.mtt_entries.needs_backfill && !result.mtt_entries.limit_exceeded && breakdownTab !== 'mtt_entries' ? (
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, fontSize: 11.5 }}>
                   <span className="dim">
                     {tr('Реентри:', 'Re-entry:')}{' '}
@@ -4069,6 +4069,29 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                           ? tr('Индексирую…', 'Indexing…')
                           : tr('Индексировать турниры', 'Index Tournaments')}
                       </button>
+                    </div>
+                  );
+                }
+                if (mtt.limit_exceeded) {
+                  const handLim = mtt.hand_limit && mtt.hand_limit > 0 ? mtt.hand_limit : 2000000;
+                  return (
+                    <div
+                      data-testid="mtt-limit-exceeded"
+                      style={{
+                        padding: '14px 16px',
+                        display: 'grid',
+                        gap: 4,
+                      }}
+                    >
+                      <b style={{ fontSize: 13 }}>
+                        {tr('Слишком большая выборка для списка турниров', 'Sample too large for tournament list')}
+                      </b>
+                      <span className="dim" style={{ fontSize: 12 }}>
+                        {tr(
+                          `В выборке больше ${fmtInt(handLim)} MTT-раздач — сузьте период (например, 7d / 30d), фильтры или выберите конкретного игрока.`,
+                          `Selection exceeds ${fmtInt(handLim)} MTT hands — narrow the date range (e.g. 7d / 30d), add filters, or select a specific player.`
+                        )}
+                      </span>
                     </div>
                   );
                 }

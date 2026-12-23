@@ -2020,6 +2020,8 @@ export interface MttEntriesSummary {
   continuity_pct: number | null;
   missing_tournament_id_hands: number;
   needs_backfill: boolean;
+  limit_exceeded?: boolean;
+  hand_limit?: number;
   initial_entries: MttEntrySlice;
   reentries: MttEntrySlice;
   all_entries: MttEntrySlice;

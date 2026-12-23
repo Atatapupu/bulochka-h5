@@ -1,5 +1,7 @@
 # Bulochka-h5 (`bulochka-h5`)
 
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/bulochka-h5/)
+
 Independent open-source, strictly local, offline poker analytics engine, stat compiler, popup & HUD workbench, sizing distribution explorer, 13x13 range matrix viewer, hand replayer, and Python research SDK.
 
 > **Disclaimer:** This is an independent open-source project licensed under **AGPL-3.0**. It is **not** affiliated with, endorsed by, or developed by `hand2note.com` (the commercial Hand2Note 3/4 vendor). Bulochka-h5 features optional read-only compatibility with legacy Hand2Note 3 config directories (`Config/`) and PopupStudio `.json` / `.pdpack.json` formats.
@@ -64,7 +66,6 @@ For per-version release notes and signed Windows `.msi` downloads, see **[GitHub
 Official Windows installers are built publicly on GitHub Actions ([`.github/workflows/release-windows.yml`](.github/workflows/release-windows.yml)) with reproducible build path remapping, SLSA build provenance attestations, and offline Ed25519 manifest signing (`pd-sign`).
 
 - **Auto-updater behavior:** The app checks `latest.json`, verifies the pinned Key ID, checks the Ed25519 signature (`h2n5-update-manifest-v1`), validates HTTPS download origins (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `bulochka.gg`, `updates.bulochka.gg`), and verifies the `.msi` SHA-256 digest before launching `msiexec`. Updates **never** download or install silently without an explicit click.
-- **Code Signing Policy:** See [`CODE_SIGNING_POLICY.md`](CODE_SIGNING_POLICY.md) (application to SignPath Foundation pending approval). Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
 - **Pinned Offline Release Signing Key:**
   - Key ID: `c7ade72c`
   - Public Key (Base64): `s2JsC4gXSJ+0pIe0qwA5XxlDZwJvwXFbUEtZ/ILAs/8=`
