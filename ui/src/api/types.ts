@@ -2779,7 +2779,8 @@ export interface UpdateStatusDto {
   current_version: string;
   repo: string;
   key_configured: boolean;
-  auto_check_updates: boolean;
+  /** `null` until the user has answered whether to check for updates on startup. */
+  auto_check_updates: boolean | null;
   status: 'not_configured' | 'idle' | 'up_to_date' | 'update_available' | 'error' | string;
   latest_version: string | null;
   published_at: string | null;
