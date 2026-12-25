@@ -15,8 +15,8 @@ use crate::RoomParser;
 use pd_model::{
     parse_units,
     pot_layers::{is_summary_monetary_line, parse_summary_pot_line_strict},
-    ActionKind, BoardSet, Currency, GameFormat, HoleCards, QuarantineReason, RawEvent,
-    RawParsedHand, RawSeat, Room, Street, Units,
+    winamax_tournament_id, ActionKind, BoardSet, Currency, GameFormat, HoleCards,
+    QuarantineReason, RawEvent, RawParsedHand, RawSeat, Room, Street, Units,
 };
 use std::collections::HashMap;
 
@@ -210,10 +210,9 @@ impl RoomParser for WinamaxParser {
             table_max = seats.len() as u8;
         }
 
-        // Tournament ID from `(512034707)#0001` in table name, fallback to first segment of HandId
+        // Tournament ID from `(512034707)#0001` in table name, fallback to the HandId
         let mut tournament_id = if is_tournament {
-            extract_winamax_tour_id(&table_name)
-                .or_else(|| hand_id.split('-').next().map(|s| s.to_string()))
+            winamax_tournament_id(&table_name, &hand_id)
         } else {
             None
         };
@@ -1024,7 +1023,7 @@ fn looks_like_winamax_player_action(rest: &str) -> bool {
         || s.starts_with("collected ")
 }
 
-fn extract_winamax_hand_id(header: &str) -> Option<String> {
+pub(crate) fn extract_winamax_hand_id(header: &str) -> Option<String> {
     let pos = header.find("HandId: #").or_else(|| header.find("HandId:#"))?;
     let rest = header[pos..].split('#').nth(1)?;
     let end = rest
@@ -1036,23 +1035,6 @@ fn extract_winamax_hand_id(header: &str) -> Option<String> {
     } else {
         Some(id.to_string())
     }
-}
-
-fn extract_winamax_tour_id(table_name: &str) -> Option<String> {
-    // Scan all `(...)` groups from right to left and take the first purely numeric tournament ID
-    // (e.g. `'AFTER WORK(512034707)#0001 (6-max)'` -> `512034707`, ignoring `(6-max)` / `(KO)`).
-    let mut end = table_name.len();
-    while let Some(open) = table_name[..end].rfind('(') {
-        let after = &table_name[open + 1..end];
-        if let Some(close) = after.find(')') {
-            let id = after[..close].trim();
-            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
-                return Some(id.to_string());
-            }
-        }
-        end = open;
-    }
-    None
 }
 
 fn parse_winamax_seat_line(line: &str) -> Option<(RawSeat, bool, bool)> {

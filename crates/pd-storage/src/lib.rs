@@ -54,9 +54,10 @@ pub use segment::{
 
 use error::{atomic_write_file, now_unix_secs};
 use pd_model::{
-    compute_hand_dedup_key, compute_tournament_hash, ev_flags, hand_flags, pf_flags, ActionKind,
-    CanonicalHand, CanonicalPlayer, EventV2Rec, GameFormat, GameType, HandAccounting,
-    HandRec, PlayerHandRec, QuarantineReason, Room, SegmentHeader, Street, Units,
+    compute_hand_dedup_key, compute_tournament_hash, ev_flags, hand_flags, pf_flags,
+    winamax_tournament_id, ActionKind, CanonicalHand, CanonicalPlayer, EventV2Rec, GameFormat,
+    GameType, HandAccounting, HandRec, PlayerHandRec, QuarantineReason, Room, SegmentHeader,
+    Street, Units,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -11339,8 +11340,11 @@ pub fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<Stri
         return None;
     }
 
-    // 1. Standard `"Tournament #..."` across PS, GGPoker, CoinPoker, WPN, 888, Chico, ClubGG, WPT, Suprema, H2N exports
-    for &line in lines {
+    // 1. Standard `"Tournament #..."` across PS, GGPoker, CoinPoker, WPN, 888, Chico, ClubGG, WPT, Suprema, H2N exports.
+    // In a native Winamax hand it could only be a part of the title.
+    let native_winamax = lines[0].starts_with("Winamax Poker");
+    let numbered = if native_winamax { &lines[..0] } else { lines };
+    for &line in numbered {
         if let Some(pos) = find_ascii_ci(line, b"tournament #") {
             let after = &line[pos + "tournament #".len()..];
             let end = after
@@ -11355,44 +11359,22 @@ pub fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<Stri
         }
     }
 
-    // 2. Winamax native (`Table: 'NAME(512034707)#0001' 6-max ...`, fallback to HandId prefix before '-')
-    if room == Room::Winamax || lines[0].starts_with("Winamax Poker") {
-        for &line in lines.iter().skip(1) {
-            if line.starts_with("Table:") || line.starts_with("Table ") {
-                if let Some(q1) = line.find('\'') {
-                    let after_q1 = &line[q1 + 1..];
-                    if let Some(q2) = after_q1.find('\'') {
-                        let tname = &after_q1[..q2];
-                        let mut search = tname;
-                        while let Some(open) = search.rfind('(') {
-                            let rest = &search[open + 1..];
-                            if let Some(close) = rest.find(')') {
-                                let cand = rest[..close].trim();
-                                if !cand.is_empty() && cand.bytes().all(|b| b.is_ascii_digit()) {
-                                    return Some(cand.to_string());
-                                }
-                            }
-                            search = &search[..open];
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(hpos) = lines[0]
-            .find("HandId: #")
-            .or_else(|| lines[0].find("HandId:#"))
-        {
-            if let Some(after_hash) = lines[0][hpos..].split('#').nth(1) {
-                let id_end = after_hash
-                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                    .unwrap_or(after_hash.len());
-                let full_id = &after_hash[..id_end];
-                if let Some(first_seg) = full_id.split('-').next() {
-                    if !first_seg.is_empty() {
-                        return Some(first_seg.to_string());
-                    }
-                }
-            }
+    // 2. Winamax native (`Table: 'NAME(512034707)#0001' 6-max ...`, fallback to HandId): the same
+    // rule as the parser, so a backfilled hash equals the one computed at import.
+    if room == Room::Winamax || native_winamax {
+        // Split on the final quote: titles such as `L'APERO(512034707)#0001` contain apostrophes.
+        let table_name = lines[1..]
+            .iter()
+            .find_map(|l| l.strip_prefix("Table: '").or_else(|| l.strip_prefix("Table '")))
+            .and_then(|rest| rest.rsplit_once('\''))
+            .map_or("", |(name, _)| name);
+        let hand_id = lines[0]
+            .split_once("HandId:")
+            .and_then(|(_, after)| after.trim_start().strip_prefix('#'))
+            .and_then(|id| id.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').next())
+            .unwrap_or("");
+        if let Some(tid) = winamax_tournament_id(table_name, hand_id) {
+            return Some(tid);
         }
     }
 

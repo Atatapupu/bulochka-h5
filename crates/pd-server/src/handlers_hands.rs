@@ -3899,6 +3899,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn winamax_hand_detail_has_the_tournament_id() {
+        let raw = "\
+Winamax Poker - Tournament \"EXAMPLE DAILY\" buyIn: 9€ + 1€ level: 1 - HandId: #3865470579284901889-2-1767614490 - Holdem no limit (10/50/100) - 2026/01/05 12:01:30 UTC
+Table: 'EXAMPLE DAILY(900000003)#001' 6-max (real money) Seat #2 is the button
+Seat 1: NickA (10320)
+Seat 2: PlayerB (9940)
+Seat 3: PlayerC (9740)
+*** ANTE/BLINDS ***
+NickA posts ante 10
+PlayerB posts ante 10
+PlayerC posts ante 10
+PlayerC posts small blind 50
+NickA posts big blind 100
+Dealt to NickA [Jc Td]
+*** PRE-FLOP ***
+PlayerB folds
+PlayerC raises 150 to 250
+NickA folds
+PlayerC collected 380 from pot
+*** SUMMARY ***
+Total pot 380 | No rake
+Seat 3: PlayerC (small blind) won 380
+";
+        let hand = pd_parsers::parse_hand_auto(raw).unwrap();
+        let hand = pd_model::canonicalize_and_verify(hand, 1, 1).unwrap();
+        let detail = build_hand_detail_from_canonical(&hand, None).unwrap();
+        assert_eq!(detail.tournament_id.as_deref(), Some("900000003"));
+        assert_eq!(detail.tournament_title.as_deref(), Some("EXAMPLE DAILY"));
+        assert_eq!(detail.tournament_buyin_raw.as_deref(), Some("9€+1€"));
+        assert_eq!(detail.buyin_cents, 1000);
+    }
+
+    #[test]
     fn build_export_hh_roundtrips_cash_mtt_and_plo4_through_pokerstars_parser() {
         let tmp = std::env::temp_dir().join(format!("pd_export_hh_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);

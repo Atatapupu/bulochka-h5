@@ -4,10 +4,11 @@
 use std::borrow::Cow;
 
 use crate::group_a::ps_common::{parse_ps_seat_line, parse_ps_table_line};
-use crate::group_b::common::parse_timestamp_utc;
+use crate::group_b::common::{extract_table_name, parse_timestamp_utc};
+use crate::group_b::winamax::extract_winamax_hand_id;
 use pd_model::{
-    compute_tournament_hash, hand_flags, parse_units, Currency, GameFormat, HandRec, Room,
-    UNIT_SCALE,
+    compute_tournament_hash, hand_flags, parse_units, winamax_tournament_id, Currency,
+    GameFormat, HandRec, Room, UNIT_SCALE,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1238,7 +1239,7 @@ pub fn is_pokerstars_spin_and_go(
 }
 
 /// Extract the clean tournament ID (e.g. PokerStars/GG `"746658986548"`, CoinPoker `"998877"`,
-/// iPoker `<tournamentcode>`) from raw hand history text.
+/// Winamax `"512034707"`, iPoker `<tournamentcode>`) from raw hand history text.
 pub fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<String> {
     fn take_tid_token(s: &str) -> Option<String> {
         let tok: String = s
@@ -1269,6 +1270,15 @@ pub fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<Stri
             }
         }
         return None;
+    }
+
+    // Winamax never prints `Tournament #`: the ID sits in the table title and inside the HandId.
+    if let Some(header) = trimmed.lines().next().filter(|l| l.starts_with("Winamax Poker")) {
+        if !header.contains("Tournament") {
+            return None;
+        }
+        let hand_id = extract_winamax_hand_id(header).unwrap_or_default();
+        return winamax_tournament_id(extract_table_name(trimmed).unwrap_or_default(), &hand_id);
     }
 
     for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()).take(5) {
