@@ -14,6 +14,7 @@ use pd_equity::classify::board_bits;
 use pd_model::{
     ev_flags, hand_flags, pf_flags, ratio_bp, units_to_f64, ActionKind, CanonicalHand, Card,
     Currency, EventV2Rec, GameFormat, GameType, HandRec, PlayerHandRec, Position, Room, Street,
+    Units, UNIT_SCALE,
 };
 use pd_stats::canonical_table_position;
 use pd_storage::{Database, HandBookmarkFolderRecord, HandBookmarkRecord, StoredHand};
@@ -64,6 +65,8 @@ pub struct HandSeatDto {
     pub starting_stack: f64,
     pub starting_stack_bb: f64,
     pub bounty: f64,
+    /// What knocking this player out pays at once, see `knockout_units`.
+    pub knockout: f64,
     pub hole_cards: Vec<String>,
     pub net: f64,
     pub net_bb: f64,
@@ -253,6 +256,20 @@ pub struct HandDetailResponse {
     pub export_hh: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ev_pending: bool,
+}
+
+/// The part of a player's bounty that a knockout pays at once.
+///
+/// PokerStars writes the whole bounty in the seat line, `$39.79 bounty`, and pays half of it: `wins
+/// $19.90 for eliminating X and their own bounty increases by $19.89`. That is a progressive
+/// knockout; Mystery Bounty and the flat knockouts seen so far have no bounty in the seat line.
+/// Other rooms do not say how they split a bounty, so it stays as written.
+fn knockout_units(room: Room, bounty: Units) -> Units {
+    const CENT: Units = UNIT_SCALE / 100;
+    match room {
+        Room::PokerStars => (bounty / CENT + 1) / 2 * CENT,
+        _ => bounty,
+    }
 }
 
 fn action_slug_and_color(action: ActionKind, is_allin: bool) -> (&'static str, &'static str) {
@@ -616,6 +633,7 @@ fn build_hand_detail_core(
             starting_stack: units_to_f64(p.starting_stack),
             starting_stack_bb: (p.starting_stack as f64) / bb_f,
             bounty: units_to_f64(p.bounty_units),
+            knockout: units_to_f64(knockout_units(room, p.bounty_units)),
             hole_cards,
             net: units_to_f64(p.net_units),
             net_bb,
@@ -3438,6 +3456,7 @@ fn synthesize_ps_hh_core(
         );
     }
 
+    let (bounty_sym, _) = cash_currency_ps(Currency::from_u8(h.buyin_currency));
     for p in players_sorted {
         let nm = seat_name
             .get(&p.seat_idx)
@@ -3447,7 +3466,7 @@ fn synthesize_ps_hh_core(
         if p.bounty_units > 0 {
             let _ = writeln!(
                 &mut out,
-                "Seat {}: {nm} ({stack_s} in chips, ${:.2} bounty)",
+                "Seat {}: {nm} ({stack_s} in chips, {bounty_sym}{:.2} bounty)",
                 p.seat_no.max(1),
                 units_to_f64(p.bounty_units)
             );
@@ -3929,6 +3948,78 @@ Seat 3: PlayerC (small blind) won 380
         assert_eq!(detail.tournament_title.as_deref(), Some("EXAMPLE DAILY"));
         assert_eq!(detail.tournament_buyin_raw.as_deref(), Some("9€+1€"));
         assert_eq!(detail.buyin_cents, 1000);
+    }
+
+    #[test]
+    fn knockout_is_the_half_paid_at_once_in_the_buyin_currency() {
+        let canonical = |raw: &str| {
+            pd_model::canonicalize_and_verify(pd_parsers::parse_hand_auto(raw).unwrap(), 1, 1).unwrap()
+        };
+        let detail = |hand: &CanonicalHand| {
+            serde_json::to_value(build_hand_detail_from_canonical(hand, None).unwrap()).unwrap()
+        };
+
+        let mut hand = canonical(
+            "\
+PokerStars Hand #900000000001: Tournament #900000004, €13.50+€13.50+€3.00 EUR Hold'em No Limit - Level VII (200/400) - 2026/01/05 12:00:00 ET
+Table '900000004 1' 7-max Seat #1 is the button
+Seat 1: NickA (10000 in chips, €13.50 bounty)
+Seat 2: PlayerB (10000 in chips, €20.25 bounty)
+Seat 3: PlayerC (10000 in chips, €39.79 bounty)
+PlayerB: posts small blind 200
+PlayerC: posts big blind 400
+*** HOLE CARDS ***
+Dealt to NickA [As Kd]
+NickA: folds
+PlayerB: folds
+Uncalled bet (200) returned to PlayerC
+PlayerC collected 400 from pot
+*** SUMMARY ***
+Total pot 400 | Rake 0
+",
+        );
+        let pokerstars = detail(&hand);
+        assert_eq!(pokerstars["buyin_currency_symbol"], "€");
+        for (seat, bounty, knockout) in [(0, 13.5, 6.75), (1, 20.25, 10.13), (2, 39.79, 19.9)] {
+            assert_eq!(pokerstars["seats"][seat]["bounty"], bounty);
+            assert_eq!(pokerstars["seats"][seat]["knockout"], knockout);
+        }
+
+        // Winamax does not write how a bounty is split: show what the file says.
+        let winamax = detail(&canonical(
+            "\
+Winamax Poker - Tournament \"EXAMPLE KO\" buyIn: 18€ + 2€ level: 1 - HandId: #3865470579284901889-2-1767614490 - Holdem no limit (50/100) - 2026/01/05 12:01:30 UTC
+Table: 'EXAMPLE KO(900000003)#001' 6-max (real money) Seat #1 is the button
+Seat 1: NickA (20000, 9€ bounty)
+Seat 2: PlayerB (20000, 17.43€ bounty)
+*** ANTE/BLINDS ***
+NickA posts small blind 50
+PlayerB posts big blind 100
+Dealt to NickA [Jc Td]
+*** PRE-FLOP ***
+NickA folds
+PlayerB collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | No rake
+Seat 2: PlayerB (big blind) won 100
+",
+        ));
+        assert_eq!(winamax["seats"][1]["bounty"], 17.43);
+        assert_eq!(winamax["seats"][1]["knockout"], 17.43);
+
+        // A hand stored without its text is exported as a PokerStars one: whole bounties, same currency.
+        let tmp = std::env::temp_dir().join(format!("pd_export_bounty_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut db = Database::open_or_create(&tmp).unwrap();
+        hand.raw_text.clear();
+        db.ingest_hands("no_raw.txt", vec![hand], vec![]).unwrap();
+        let stored = db.get_hand_by_uid(1).unwrap().unwrap();
+        let export = build_export_hh(&db, &stored, None);
+        for bounty in ["€13.50 bounty", "€20.25 bounty", "€39.79 bounty"] {
+            assert!(export.contains(bounty), "{bounty} is missing in:\n{export}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

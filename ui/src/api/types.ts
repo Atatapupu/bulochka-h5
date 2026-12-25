@@ -1419,6 +1419,7 @@ export interface HandSeatDto {
   starting_stack: number;
   starting_stack_bb: number;
   bounty: number;
+  knockout?: number;
   hole_cards: string[];
   net: number;
   net_bb: number;

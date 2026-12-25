@@ -1,4 +1,4 @@
-import type { HandDetailResponse } from '../api/types';
+import type { HandDetailResponse, HandSeatDto } from '../api/types';
 import {
   battleRoyaleStageForTableMax,
   currencySymbol,
@@ -24,6 +24,30 @@ export function getHandRawSource(hand: HandDetailResponse): string {
   return hand.raw_text && hand.raw_text.trim().length > 0
     ? hand.raw_text
     : (hand.export_hh ?? '');
+}
+
+/** Bounties are money in the buy-in currency, while a tournament hand itself counts in chips. */
+function fmtBounty(hand: HandDetailResponse, amount: number): string {
+  return `${hand.buyin_currency_symbol ?? ''}${amount.toFixed(2)}`;
+}
+
+/** What knocking the player out pays at once: the amount shown next to the stack. */
+export function fmtKnockout(hand: HandDetailResponse, seat: HandSeatDto): string {
+  return fmtBounty(hand, seat.knockout ?? seat.bounty);
+}
+
+/** The whole bounty from the hand history, when it is not the amount that is shown. */
+export function knockoutHint(
+  hand: HandDetailResponse,
+  seat: HandSeatDto,
+  tr: (ru: string, en: string) => string
+): string | undefined {
+  if (seat.knockout == null || seat.knockout === seat.bounty) return undefined;
+  const whole = fmtBounty(hand, seat.bounty);
+  return tr(
+    `Столько платят сразу за нокаут. Полное баунти игрока — ${whole}: вторая половина прибавится к баунти победителя`,
+    `Paid at once for this knockout. The full bounty is ${whole}: the other half is added to the winner's own bounty`
+  );
 }
 
 /** Copies hand raw/exported HH text with normalized CRLF line endings. */
