@@ -20,12 +20,12 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use crate::tournament_meta::{
-    parse_gg_summary_block, parse_ipoker_xml_tournament_summary, parse_pt4_summary_block,
-    ParsedTournamentSummary,
+    parse_gg_summary_block, parse_ipoker_xml_tournament_summary, parse_ots_summary,
+    parse_pt4_summary_block, ParsedTournamentSummary,
 };
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
 use flate2::read::MultiGzDecoder;
-use memchr::memchr;
+use memchr::{memchr, memmem};
 use pd_model::{QuarantineReason, RawParsedHand};
 use rayon::prelude::*;
 use sevenz_rust2::{ArchiveReader as SevenZArchiveReader, EntryDecision, Password as SevenZPassword};
@@ -329,7 +329,7 @@ where
         |h| on_hand(&src_ref, h),
         |s| {
             entry_summaries += 1;
-            on_summary(s);
+            on_summary(s.with_buyin_from_file_name(full_inner));
         },
     );
     if matches!(res, Ok(0)) && entry_summaries == 0 && sniff.saw_meaningful_bytes() {
@@ -578,6 +578,57 @@ impl<R: Read> StreamingLineReader<R> {
                 self.text_buf.push_str(&s[i..]);
                 break;
             }
+        }
+    }
+
+    fn unread(&self) -> &str {
+        &self.text_buf[self.text_pos..]
+    }
+
+    /// Consume Open Tournament Summary JSON at the start of the stream. A summary keeps all its
+    /// players on one line, which can be longer than `MAX_SINGLE_LINE_BYTES`. Any other stream, and
+    /// whatever follows the JSON, stays unread.
+    fn take_ots_summaries<FS: FnMut(ParsedTournamentSummary)>(
+        &mut self,
+        on_summary: &mut FS,
+    ) -> io::Result<()> {
+        const HEAD_BYTES: usize = 4 * 1024;
+        const MAX_SUMMARY_BYTES: usize = 8 * 1024 * 1024;
+
+        loop {
+            let unread = self.unread().trim_start_matches('\u{FEFF}').as_bytes().trim_ascii_start();
+            let head = &unread[..unread.len().min(HEAD_BYTES)];
+            // Open Hand History JSON has a `spec_version` too, inside the key `"ohh"`.
+            let is_ohh = memmem::find_iter(head, b"\"ohh\"")
+                .any(|at| head[at + 5..].trim_ascii_start().starts_with(b":"));
+            if is_ohh || head.first().is_some_and(|&b| b != b'{') {
+                return Ok(());
+            }
+            if memmem::find(head, b"\"spec_version\"").is_some() {
+                break;
+            }
+            if self.unread().len() >= HEAD_BYTES || !self.refill()? {
+                return Ok(());
+            }
+        }
+
+        loop {
+            while self.unread().len() < MAX_SUMMARY_BYTES && self.refill()? {}
+            let json = self.unread().trim_start_matches('\u{FEFF}');
+            let start = self.text_buf.len() - json.len();
+            let mut consumed = 0;
+            let mut objects = serde_json::Deserializer::from_str(json)
+                .into_iter::<serde_json::Map<String, serde_json::Value>>();
+            while let Some(Ok(object)) = objects.next() {
+                consumed = objects.byte_offset();
+                if let Some(summary) = parse_ots_summary(&object) {
+                    on_summary(summary);
+                }
+            }
+            if consumed == 0 {
+                return Ok(());
+            }
+            self.text_pos = start + consumed;
         }
     }
 
@@ -1572,13 +1623,14 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String), FS: FnMut(ParsedTournament
 }
 
 /// Stream hands and tournament summaries from any `Read` source (`.txt`, `.xml`, `.gz`, `.zip` entry).
-/// Calls `on_hand` per hand and `on_summary` per GG/iPoker summary block with zero false quarantine.
+/// Calls `on_hand` per hand and `on_summary` per tournament summary with zero false quarantine.
 pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(ParsedTournamentSummary)>(
     reader: R,
     mut on_hand: F,
     mut on_summary: FS,
 ) -> io::Result<usize> {
     let mut lines = StreamingLineReader::new(reader);
+    lines.take_ots_summaries(&mut on_summary)?;
     let mut scratch = String::new();
 
     // Peek first non-empty line to detect XML vs text stream.
@@ -2563,14 +2615,14 @@ pub fn stream_hands_and_summaries_from_7z_reader_with_cancel<
             split_hands_and_summaries_stream(
                 gz,
                 |h| on_hand(&src_ref, h),
-                |s| on_summary(s),
+                |s| on_summary(s.with_buyin_from_file_name(&full_inner)),
             )
         } else {
             let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
             split_hands_and_summaries_stream(
                 BoundedRead::new(entry_reader, 0),
                 |h| on_hand(&src_ref, h),
-                |s| on_summary(s),
+                |s| on_summary(s.with_buyin_from_file_name(&full_inner)),
             )
         };
 
@@ -2904,7 +2956,7 @@ fn stream_hands_and_summaries_from_extracted_dir<
                         split_hands_and_summaries_stream(
                             gz,
                             |h| on_hand(&src_ref, h),
-                            |s| on_summary(s),
+                            |s| on_summary(s.with_buyin_from_file_name(&rel)),
                         )
                     })
                 } else {
@@ -2913,7 +2965,7 @@ fn stream_hands_and_summaries_from_extracted_dir<
                         split_hands_and_summaries_stream(
                             BufReader::with_capacity(256 * 1024, file),
                             |h| on_hand(&src_ref, h),
-                            |s| on_summary(s),
+                            |s| on_summary(s.with_buyin_from_file_name(&rel)),
                         )
                     })
                 };

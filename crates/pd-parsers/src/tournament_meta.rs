@@ -3189,6 +3189,7 @@ fn map_pt4_site_to_room(site: &str) -> Option<Room> {
         return None;
     }
     if lo.contains("winning poker")
+        || lo.contains("winningpoker")
         || lo == "wpn"
         || lo.contains("americas cardroom")
         || lo == "acr"
@@ -3229,6 +3230,133 @@ fn map_pt4_site_to_room(site: &str) -> Option<Room> {
         Some(Room::Pokerdom)
     } else {
         None
+    }
+}
+
+/// Parse one [Open Tournament Summary](https://ts-specs.handhistory.org) object, with or without
+/// the `"ots"` wrapper. The WPN client writes such files; PokerTracker 4 exports summaries as
+/// `T#<id> - <buyin> - <date> - Summary.txt`, whatever is inside.
+pub(crate) fn parse_ots_summary(
+    doc: &serde_json::Map<String, serde_json::Value>,
+) -> Option<ParsedTournamentSummary> {
+    let ots = doc.get("ots").and_then(|v| v.as_object()).unwrap_or(doc);
+    let text = |key: &str| ots.get(key).and_then(|v| v.as_str()).unwrap_or("").trim();
+    let cents = |key: &str| {
+        let value = ots.get(key)?;
+        let amount: f64 = value.as_f64().or_else(|| value.as_str()?.trim().parse().ok())?;
+        (0.0..1e12).contains(&amount).then(|| (amount * 100.0).round() as u64)
+    };
+    let has_flag = |wanted: &[&str]| {
+        ots.get("flags").and_then(|v| v.as_array()).is_some_and(|flags| {
+            flags
+                .iter()
+                .filter_map(|f| f.as_str())
+                .any(|f| wanted.iter().any(|w| f.eq_ignore_ascii_case(w)))
+        })
+    };
+
+    let room = map_pt4_site_to_room(text("network_name"))
+        .or_else(|| map_pt4_site_to_room(text("site_name")))?;
+    // WPN writes `T#34478243` here and `Tournament #34478243` in the hands.
+    let id = text("tournament_number");
+    let tournament_id = id.strip_prefix("T#").unwrap_or(id).trim_start_matches('#').to_owned();
+    if tournament_id.is_empty() {
+        return None;
+    }
+
+    // Play money and tickets have codes of their own (`XPM`, `TTS`): such amounts are not money.
+    let money = detect_iso_currency(text("currency"));
+    let fee = cents("fee_amount").unwrap_or(0);
+    let bounty = cents("bounty_fee_amount").unwrap_or(0);
+    let buyin_cents = money
+        .and(cents("buyin_amount"))
+        .and_then(|buyin| u32::try_from(buyin + fee + bounty).ok())
+        .filter(|&total| total > 0);
+    let total_prize_pool_cents = money.and(cents("prize_pool")).filter(|&pool| pool > 0);
+
+    let title = text("tournament_name");
+    let kind = text("type");
+    let format = match detect_tournament_format_canonical(room, title, "", false, 0) {
+        GameFormat::Mtt if has_flag(&["Lottery"]) => Some(GameFormat::BlastSpin),
+        GameFormat::Mtt if has_flag(&["Satellite", "Steps"]) => Some(GameFormat::Satellite),
+        GameFormat::Mtt if bounty > 0 || has_flag(&["Bounty", "Progressive-Bounty"]) => {
+            Some(GameFormat::Pko)
+        }
+        GameFormat::Mtt if has_flag(&["Flipout"]) => Some(GameFormat::Flipout),
+        GameFormat::Mtt if kind == "STT" || has_flag(&["SNG"]) => Some(GameFormat::Sng),
+        // The WPN client writes no name, type or flags: the format stays unknown.
+        GameFormat::Mtt if title.is_empty() && kind.is_empty() => None,
+        by_title => Some(by_title),
+    };
+    let started_at = text("start_date_utc").replace('T', " ").replace('Z', " UTC");
+
+    // WPN writes no `hero_player_name` and a zero prize for everyone, so leave hero_* empty.
+    Some(ParsedTournamentSummary {
+        room,
+        tournament_hash: compute_tournament_hash(room, &tournament_id),
+        tournament_id,
+        title: title.to_owned(),
+        format,
+        buyin_cents,
+        rake_cents: buyin_cents.map(|_| fee as u32),
+        buyin_currency: match money {
+            Some(currency) => currency as u8,
+            None if text("currency").is_empty() => Currency::Chips as u8,
+            None => Currency::Other as u8,
+        },
+        players_count: ots
+            .get("player_count")
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0),
+        total_prize_pool_cents,
+        multiplier_x100: compute_spin_multiplier_x100(format, total_prize_pool_cents, buyin_cents),
+        hero_name: String::new(),
+        hero_place: None,
+        hero_prize_cents: None,
+        started_at_ts: Some(parse_timestamp_utc(&started_at)).filter(|&ts| ts > 0),
+    })
+}
+
+impl ParsedTournamentSummary {
+    /// WPN summaries have no buy-in inside. The client and PokerTracker 4 write it in the file name
+    /// only: `TS20260322 T34478243 E1 NL Hold'em $60.00 + $6.00.ots` or
+    /// `T#34478243 - $60+$6 - 20262203 - Summary.txt`. Take it from there if the name has the ID of
+    /// this very tournament and the summary does not state another currency. `$0+$0` proves nothing,
+    /// so that buy-in stays unknown.
+    pub fn with_buyin_from_file_name(mut self, path: &str) -> Self {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        // Entries of nested archives are called `inner.zip::name`.
+        let name = name.rsplit("::").next().unwrap_or(name);
+        let is_own_name = name.split(' ').any(|token| {
+            token
+                .strip_prefix('T')
+                .is_some_and(|id| id.trim_start_matches('#') == self.tournament_id)
+        });
+        if self.buyin_cents.is_some() || !is_own_name {
+            return self;
+        }
+        let money = name
+            .find(['$', '€', '£'])
+            .and_then(|start| {
+                name[start..].split(|c: char| !(c.is_ascii_digit() || " .,+$€£".contains(c))).next()
+            })
+            .unwrap_or("");
+        let Some((buyin, fee)) = money.split_once('+') else {
+            return self;
+        };
+        let cents = |part: &str| {
+            parse_money_cents(part.trim_matches([' ', '.'])).and_then(|v| u32::try_from(v).ok())
+        };
+        if let (Some(buyin @ 1..), Some(fee)) = (cents(buyin), cents(fee))
+            && let Some(currency) = detect_symbol_currency(money).map(|c| c as u8)
+            && [Currency::Chips as u8, currency].contains(&self.buyin_currency)
+        {
+            self.buyin_cents = buyin.checked_add(fee);
+            self.rake_cents = Some(fee);
+            self.buyin_currency = currency;
+        }
+        self
     }
 }
 

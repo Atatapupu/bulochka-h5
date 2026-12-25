@@ -358,7 +358,7 @@ fn is_watchable_hand_file(path: &Path) -> bool {
     }
     matches!(
         Path::new(&lower).extension().and_then(|e| e.to_str()),
-        Some("txt" | "xml" | "hh" | "log" | "zip" | "rar" | "7z" | "gz")
+        Some("txt" | "xml" | "hh" | "log" | "ots" | "zip" | "rar" | "7z" | "gz")
     )
 }
 

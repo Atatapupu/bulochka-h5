@@ -1300,7 +1300,8 @@ fn process_non_external_file_in_worker(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let file_hint = pd_parsers::detect_source_format_hint(&file_path.to_string_lossy());
+    let file_name = file_path.to_string_lossy();
+    let file_hint = pd_parsers::detect_source_format_hint(&file_name);
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut entry_errors: Vec<(String, String)> = Vec::new();
     let mut saw_summary_file = false;
@@ -1430,7 +1431,7 @@ fn process_non_external_file_in_worker(
                 |h| sink.push_raw_hand_with_hint(&h, file_hint),
                 |s| {
                     saw_summary_file = true;
-                    observer.on_tournament_summary(s);
+                    observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name));
                 },
             )
         }
@@ -1447,7 +1448,7 @@ fn process_non_external_file_in_worker(
             |h| sink.push_raw_hand_with_hint(&h, file_hint),
             |s| {
                 saw_summary_file = true;
-                observer.on_tournament_summary(s);
+                observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name));
             },
         );
         if read_buf.capacity() > MAX_RETAINED_READ_BUF_BYTES {
@@ -1469,7 +1470,7 @@ fn process_non_external_file_in_worker(
             |h| sink.push_raw_hand_with_hint(&h, file_hint),
             |s| {
                 saw_summary_file = true;
-                observer.on_tournament_summary(s);
+                observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name));
             },
         )
     };
@@ -1519,7 +1520,8 @@ fn process_single_large_file_parallel(
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let file_hint = pd_parsers::detect_source_format_hint(&file_path.to_string_lossy());
+    let file_name = file_path.to_string_lossy();
+    let file_hint = pd_parsers::detect_source_format_hint(&file_name);
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut raw_buf: Vec<String> = Vec::with_capacity(STREAM_PAR_BATCH);
     let mut raw_hints: Vec<pd_parsers::SourceFormatHint> = Vec::new();
@@ -1704,7 +1706,7 @@ fn process_single_large_file_parallel(
             split_hands_and_summaries_stream(
                 gz,
                 |h| push_hand(h, None),
-                |s| observer.on_tournament_summary(s),
+                |s| observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name)),
             )
         }
     } else {
@@ -1719,7 +1721,7 @@ fn process_single_large_file_parallel(
         split_hands_and_summaries_stream(
             BufReader::with_capacity(1024 * 1024, reader),
             |h| push_hand(h, None),
-            |s| observer.on_tournament_summary(s),
+            |s| observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name)),
         )
     };
 

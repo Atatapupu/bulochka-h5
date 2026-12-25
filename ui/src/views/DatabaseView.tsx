@@ -417,14 +417,14 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     try {
       const res = await api.pickFiles({
         title: tr(
-          'Выбрать файлы или архивы рук (.txt, .xml, .zip, .rar, .7z, .gz)',
-          'Choose hand history files or archives (.txt, .xml, .zip, .rar, .7z, .gz)'
+          'Выбрать файлы или архивы рук (.txt, .xml, .ots, .zip, .rar, .7z, .gz)',
+          'Choose hand history files or archives (.txt, .xml, .ots, .zip, .rar, .7z, .gz)'
         ),
         multiple: true,
         filters: [
           {
             name: tr('Истории рук и архивы', 'Hand Histories & Archives'),
-            extensions: ['txt', 'xml', 'zip', 'rar', '7z', 'gz', 'hh', 'log'],
+            extensions: ['txt', 'xml', 'ots', 'zip', 'rar', '7z', 'gz', 'hh', 'log'],
           },
         ],
       });

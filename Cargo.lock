@@ -1742,6 +1742,7 @@ dependencies = [
  "quick-xml 0.37.5",
  "rayon",
  "serde",
+ "serde_json",
  "sevenz-rust2",
  "thiserror",
  "zip",
