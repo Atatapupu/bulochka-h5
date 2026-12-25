@@ -4731,6 +4731,14 @@ fn extract_id_token(after_hash: &str) -> &str {
 }
 
 fn extract_quarantine_identity(raw_snippet: &str) -> Option<(&'static str, String)> {
+    // An iPoker record opens with the `<general>` of its session, which all its games share. The
+    // number of a game may be cut off before its closing quote.
+    if let Some((_, after)) = raw_snippet.split_once("gamecode=\"") {
+        let id = extract_id_token(after);
+        if !id.is_empty() {
+            return Some(("ipoker", id.to_owned()));
+        }
+    }
     for raw_line in raw_snippet
         .lines()
         .map(|l| l.trim_start_matches('\u{FEFF}').trim())
@@ -4805,15 +4813,6 @@ fn extract_quarantine_identity(raw_snippet: &str) -> Option<(&'static str, Strin
                 let id = extract_id_token(&raw_line[hid_pos + "HandId: #".len()..]);
                 if !id.is_empty() {
                     return Some(("winamax", id.to_owned()));
-                }
-            }
-        }
-        if let Some(gc_pos) = raw_line.find("gamecode=\"") {
-            let after = &raw_line[gc_pos + "gamecode=\"".len()..];
-            if let Some(end) = after.find('"') {
-                let id = after[..end].trim();
-                if !id.is_empty() {
-                    return Some(("ipoker", id.to_owned()));
                 }
             }
         }

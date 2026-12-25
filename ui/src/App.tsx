@@ -948,6 +948,18 @@ export const App: React.FC = () => {
     [stopCompactPolling, notify, refreshDatabases]
   );
 
+  const answerUpdateCheckQuestion = useCallback(
+    async (check: boolean) => {
+      try {
+        setUpdateInfo(await api.setUpdatePreferences(check));
+        if (check) setUpdateInfo(await api.checkForUpdates());
+      } catch (err: unknown) {
+        notify('bad', err instanceof Error ? err.message : trRef.current('Не удалось сохранить настройку', 'Failed to save update setting'));
+      }
+    },
+    [notify]
+  );
+
   const handleStartCompactJob = useCallback(async () => {
     if (!activeDbPathRef.current) return;
     setStartingCompact(true);
@@ -3326,6 +3338,26 @@ export const App: React.FC = () => {
             </button>
             <button type="button" className="pd-btn xs ghost" onClick={() => setOpeningDb(null)}>
               <X size={12} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* No update request leaves the machine until the user has answered this once */}
+      {updateInfo?.key_configured && updateInfo.auto_check_updates == null ? (
+        <div className="pd-active-filters" role="status" style={{ justifyContent: 'space-between' }}>
+          <span style={{ fontSize: 12 }}>
+            {tr(
+              'Проверять обновления при запуске? Запрос уйдёт на bulochka.gg, а если он не отвечает — на github.com. Ответ можно поменять в настройках.',
+              'Check for updates on startup? The request goes to bulochka.gg, or to github.com if that does not respond. You can change the answer in Settings.'
+            )}
+          </span>
+          <div style={{ display: 'inline-flex', gap: 6 }}>
+            <button type="button" className="pd-btn xs" onClick={() => void answerUpdateCheckQuestion(true)}>
+              {tr('Проверять', 'Check')}
+            </button>
+            <button type="button" className="pd-btn xs ghost" onClick={() => void answerUpdateCheckQuestion(false)}>
+              {tr('Не проверять', "Don't check")}
             </button>
           </div>
         </div>

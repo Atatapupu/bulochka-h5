@@ -18,7 +18,6 @@ import { useI18n } from '../../i18n';
 import {
   actionColor,
   actionLabelRu,
-  currencySymbol,
   fmtBb,
   fmtInt,
   fmtMoney,
@@ -33,8 +32,10 @@ import {
 import {
   buildHandContextMeta,
   copyHandRawToClipboard,
+  fmtKnockout,
   getHandIdentityKey,
   getHandRawSource,
+  knockoutHint,
 } from '../../utils/handText';
 import { CardRow, CardTile } from '../CardTile';
 import { registerEscapeHandler } from '../../utils/escapeStack';
@@ -529,13 +530,6 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
 
   const isTournament = isTournamentFormatKey(hand.format);
   const chipCurrency = isTournament ? 'chips' : hand.currency;
-  const bountySym =
-    hand.currency && hand.currency !== 'chips'
-      ? hand.currency_symbol || currencySymbol(hand.currency) || (hand.currency === 'other' ? '' : '$')
-      : hand.currency_symbol && !/^(chips|t|)$/i.test(hand.currency_symbol.trim())
-        ? hand.currency_symbol
-        : '$';
-  const fmtBounty = (b: number) => `${bountySym}${b.toFixed(2)}`;
 
   const fmtAmt = (cash: number, bb: number) =>
     unitMode === 'bb' ? fmtBb(bb) : fmtMoney(cash, chipCurrency);
@@ -988,8 +982,8 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                           : fmtAmt(st.stack, st.stackBb)}
                       </span>
                       {s.bounty > 0 ? (
-                        <span className="tbl-bounty">
-                          KO {fmtBounty(s.bounty)}
+                        <span className="tbl-bounty" title={knockoutHint(hand, s, tr)}>
+                          KO {fmtKnockout(hand, s)}
                         </span>
                       ) : null}
                     </div>

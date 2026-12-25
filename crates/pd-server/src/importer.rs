@@ -30,9 +30,9 @@ use pd_parsers::archive::{
 use pd_parsers::tournament_meta::{
     extract_tournament_title_from_raw, parse_ps_winner_summary, ParsedTournamentSummary,
 };
-use pd_storage::{seat_exposed_bit, DedupReadHandle, TournamentSummaryRecord};
+use pd_storage::{seat_exposed_bit, DedupReadHandle, HiddenSeats, TournamentSummaryRecord};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1111,6 +1111,23 @@ impl ImportLiveObserver for NoopObserver {
     fn on_warning(&self, _msg: String) {}
 }
 
+/// One line per player whose cards were added to stored hands while the seat kept its hidden GG
+/// id. Without it "duplicates 2, cards merged 2" reads as a complete merge. All ids are listed, in
+/// the form that the alias editor takes.
+pub fn hidden_seat_warnings(hidden_seats: &BTreeMap<String, HiddenSeats>) -> Vec<String> {
+    hidden_seats
+        .iter()
+        .map(|(player, seats)| {
+            let ids: Vec<&str> = seats.ids.iter().map(String::as_str).collect();
+            format!(
+                "Ник «{player}» не подставлен в уже сохранённые раздачи: карты дописаны (раздач: {}), но место в них осталось под скрытым номером GG, и в статистику «{player}» они не входят. Чтобы их учесть, импортируйте эти файлы в отдельную базу или добавьте в алиас игрока номера (рум GGPoker): {}",
+                seats.hands,
+                ids.join(", "),
+            )
+        })
+        .collect()
+}
+
 /// Result of a chunk flush callback supplied by the caller (`pd-server` or `pd-cli`).
 #[derive(Clone, Debug, Default)]
 pub struct ChunkFlushStats {
@@ -1300,7 +1317,8 @@ fn process_non_external_file_in_worker(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let file_hint = pd_parsers::detect_source_format_hint(&file_path.to_string_lossy());
+    let file_name = file_path.to_string_lossy();
+    let file_hint = pd_parsers::detect_source_format_hint(&file_name);
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut entry_errors: Vec<(String, String)> = Vec::new();
     let mut saw_summary_file = false;
@@ -1430,7 +1448,7 @@ fn process_non_external_file_in_worker(
                 |h| sink.push_raw_hand_with_hint(&h, file_hint),
                 |s| {
                     saw_summary_file = true;
-                    observer.on_tournament_summary(s);
+                    observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name));
                 },
             )
         }
@@ -1447,7 +1465,7 @@ fn process_non_external_file_in_worker(
             |h| sink.push_raw_hand_with_hint(&h, file_hint),
             |s| {
                 saw_summary_file = true;
-                observer.on_tournament_summary(s);
+                observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name));
             },
         );
         if read_buf.capacity() > MAX_RETAINED_READ_BUF_BYTES {
@@ -1469,7 +1487,7 @@ fn process_non_external_file_in_worker(
             |h| sink.push_raw_hand_with_hint(&h, file_hint),
             |s| {
                 saw_summary_file = true;
-                observer.on_tournament_summary(s);
+                observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name));
             },
         )
     };
@@ -1519,7 +1537,8 @@ fn process_single_large_file_parallel(
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let file_hint = pd_parsers::detect_source_format_hint(&file_path.to_string_lossy());
+    let file_name = file_path.to_string_lossy();
+    let file_hint = pd_parsers::detect_source_format_hint(&file_name);
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut raw_buf: Vec<String> = Vec::with_capacity(STREAM_PAR_BATCH);
     let mut raw_hints: Vec<pd_parsers::SourceFormatHint> = Vec::new();
@@ -1704,7 +1723,7 @@ fn process_single_large_file_parallel(
             split_hands_and_summaries_stream(
                 gz,
                 |h| push_hand(h, None),
-                |s| observer.on_tournament_summary(s),
+                |s| observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name)),
             )
         }
     } else {
@@ -1719,7 +1738,7 @@ fn process_single_large_file_parallel(
         split_hands_and_summaries_stream(
             BufReader::with_capacity(1024 * 1024, reader),
             |h| push_hand(h, None),
-            |s| observer.on_tournament_summary(s),
+            |s| observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name)),
         )
     };
 
@@ -3107,6 +3126,13 @@ impl ImportJobHandle {
             if dto.warnings.len() < 20 && !dto.warnings.contains(&msg) {
                 dto.warnings.push(msg);
             }
+        }
+    }
+
+    /// Goes before the warnings about files: the card shows only the first few.
+    pub fn report_hidden_seats(&self, hidden_seats: &BTreeMap<String, HiddenSeats>) {
+        if let Ok(mut dto) = self.inner.lock() {
+            dto.warnings.splice(0..0, hidden_seat_warnings(hidden_seats));
         }
     }
 

@@ -25,8 +25,8 @@ use pd_parsers::archive::{parse_hands_parallel, stream_hands_from_path_with_erro
 use pd_server::handlers_antifraud::discover_real_antifraud_profiles;
 use pd_server::importer::{
     clamp_import_threads, dir_size_bytes, enrich_chunk_from_summaries, finalize_import_summaries,
-    stream_process_paths_with_dedup_in_dir, DbImportTmpGuard, ImportLiveObserver, StreamProgress,
-    SummaryCollector, IMPORT_CHUNK_HANDS,
+    hidden_seat_warnings, stream_process_paths_with_dedup_in_dir, DbImportTmpGuard,
+    ImportLiveObserver, StreamProgress, SummaryCollector, IMPORT_CHUNK_HANDS,
 };
 use pd_server::{start_server, start_server_with_config_path, ServerConfig};
 use pd_stats::{
@@ -981,6 +981,9 @@ fn cmd_import(
             bph_str,
             summary.total_hands
         );
+        for msg in hidden_seat_warnings(&receipt.hidden_seats) {
+            println!("  ! {msg}");
+        }
     }
     if !entry_errors.is_empty() {
         return Err(anyhow::anyhow!(

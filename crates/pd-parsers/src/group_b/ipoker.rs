@@ -163,6 +163,13 @@ struct XmlGame {
     raw_snippet: String,
 }
 
+fn truncated_game_error(game: &XmlGame) -> QuarantineReason {
+    QuarantineReason::ParseError(format!(
+        "iPoker XML <game gamecode=\"{}\"> is cut off: no closing </game>",
+        game.gamecode
+    ))
+}
+
 fn is_singleton_monetary_tag(tag: &str) -> bool {
     matches!(tag, "rake" | "smallblind" | "bigblind" | "ante")
 }
@@ -212,6 +219,15 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                             cur_game.attr_error.get_or_insert(msg);
                         }
                     }
+                }
+                // The next record starts while a game is still open: that game was cut off.
+                if in_game && matches!(name.as_str(), "root" | "session" | "game") {
+                    results.push(Err(truncated_game_error(&cur_game)));
+                    in_game = false;
+                    in_game_general = false;
+                    cur_round = None;
+                    pending_cards = None;
+                    tag_stack.clear();
                 }
                 match name.as_str() {
                     "root" | "session" => {
@@ -584,7 +600,12 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                     _ => {}
                 }
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                if in_game {
+                    results.push(Err(truncated_game_error(&cur_game)));
+                }
+                break;
+            }
             Err(err) => {
                 results.push(Err(QuarantineReason::ParseError(format!(
                     "iPoker XML error: {err}"

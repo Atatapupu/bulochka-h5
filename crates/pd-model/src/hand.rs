@@ -31,6 +31,49 @@ pub fn compute_tournament_hash(room: Room, tournament_id: &str) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
+/// Tournament ID of a Winamax hand: the number in the table title (`AFTER WORK(512034707)#0001`),
+/// or else the tournament half of the HandId.
+///
+/// The parser, the hand detail and the hash backfill share this one rule, so all three agree on
+/// the tournament of a hand. A cash HandId looks the same: call it for tournament hands only.
+pub fn winamax_tournament_id(table_name: &str, hand_id: &str) -> Option<String> {
+    // Scan `(...)` groups from right to left for the first purely numeric one, skipping
+    // `(6-max)` / `(KO)`.
+    let mut end = table_name.len();
+    while let Some(open) = table_name[..end].rfind('(') {
+        let after = &table_name[open + 1..end];
+        if let Some(close) = after.find(')') {
+            let id = after[..close].trim();
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(id.to_owned());
+            }
+        }
+        end = open;
+    }
+
+    // `tournament_id << 32 | (table + 1)`: the whole number differs between tables of one
+    // tournament, its upper half does not. When the lower half cannot be a table number the
+    // segment is not packed that way and stays whole.
+    const MAX_TABLES: u64 = 1_000_000;
+    let first = hand_id.split('-').next().filter(|s| !s.is_empty())?;
+    let packed = first.parse::<u64>().unwrap_or(0);
+    let (tournament, table) = (packed >> 32, packed & 0xFFFF_FFFF);
+    Some(if tournament > 0 && (1..=MAX_TABLES).contains(&table) {
+        tournament.to_string()
+    } else {
+        first.to_owned()
+    })
+}
+
+/// GG hides opponents behind a 32-bit hash in lowercase hex, without leading zeros: `a1b2c3d4`,
+/// sometimes only seven digits.
+pub fn is_gg_hidden_id(player_name: &str) -> bool {
+    (6..=8).contains(&player_name.len())
+        && player_name
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum Position {
@@ -245,4 +288,27 @@ pub enum QuarantineReason {
     InvalidAction(String),
     #[error("duplicate card detected: {0}")]
     DuplicateCard(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_gg_hidden_id;
+
+    #[test]
+    fn gg_hidden_ids_are_short_lowercase_hex() {
+        for id in ["a1b2c3d4", "00000000", "2c3d4e5", "3d4e5f"] {
+            assert!(is_gg_hidden_id(id), "{id}");
+        }
+        for name in [
+            "",
+            "Hero",
+            "NickA",
+            "A1B2C3D4",
+            "a1b2c3d4e",
+            "beef",
+            "a1b2c3dg",
+        ] {
+            assert!(!is_gg_hidden_id(name), "{name}");
+        }
+    }
 }
