@@ -103,9 +103,9 @@ const PRESET_COORDS: Record<number, Array<{ x: number; y: number; bx: number; by
   ],
   4: [
     { x: 50, y: 86.5, bx: 50, by: 67.5, dx: 66, dy: 78 },
-    { x: 11.5, y: 49, bx: 32, by: 49, dx: 21, dy: 60 },
+    { x: 11.5, y: 49, bx: 26, by: 56, dx: 21, dy: 60 },
     { x: 50, y: 12.5, bx: 50, by: 28.5, dx: 34, dy: 21 },
-    { x: 88.5, y: 49, bx: 68, by: 49, dx: 79, dy: 39 },
+    { x: 88.5, y: 49, bx: 74, by: 56, dx: 79, dy: 39 },
   ],
   5: [
     { x: 50, y: 86.5, bx: 50, by: 67.5, dx: 66, dy: 78 },
@@ -275,7 +275,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
       const aspect = narrow
         ? Math.max(1.05, Math.min(1.28, naturalAspect))
         : Math.max(1.24, Math.min(1.52, naturalAspect));
-      const maxW = narrow ? availW : Math.min(availW, 1160);
+      const maxW = narrow ? availW : Math.min(availW, 1680);
       let w = maxW;
       let h = w / aspect;
       if (h > availH) {

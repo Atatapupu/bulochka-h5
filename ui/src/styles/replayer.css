@@ -4,6 +4,47 @@
  * zero layout shifts, full Russian poker terminology.
  * ============================================================================ */
 
+.hv-resize-handle {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 18px;
+  height: 18px;
+  z-index: 25;
+  cursor: nwse-resize;
+  touch-action: none;
+  border-radius: 0 0 8px 0;
+  opacity: 0.55;
+  transition: opacity 0.12s;
+  background:
+    linear-gradient(
+      135deg,
+      transparent 0%,
+      transparent 44%,
+      var(--line-3) 44%,
+      var(--line-3) 53%,
+      transparent 53%,
+      transparent 66%,
+      var(--line-3) 66%,
+      var(--line-3) 75%,
+      transparent 75%,
+      transparent 86%,
+      var(--line-3) 86%,
+      var(--line-3) 94%,
+      transparent 94%
+    );
+}
+
+.hv-resize-handle:hover {
+  opacity: 1;
+}
+
+@media (max-width: 760px) {
+  .hv-resize-handle {
+    display: none;
+  }
+}
+
 .hv-shell-wrap {
   flex: 1 1 0;
   min-width: 0;
@@ -1114,7 +1155,7 @@
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
-  width: min(calc(100cqw - 16px), calc((100cqh - 18px) * 1.38), 1160px);
+  width: min(calc(100cqw - 16px), calc((100cqh - 18px) * 1.38), 1680px);
   height: auto;
   aspect-ratio: 1.38 / 1;
   max-width: calc(100% - 16px);
@@ -1122,24 +1163,24 @@
   container-name: tblcanvas;
   container-type: inline-size;
   /* Generous proportions filling the full stage without cramping bets against the pot! */
-  --bw: clamp(32px, 6.2cqw, 62px);
-  --hw: clamp(26px, 4.9cqw, 50px);
-  --hhw: clamp(30px, 5.4cqw, 56px);
-  --sw: clamp(94px, 19.5cqw, 196px);
+  --bw: clamp(32px, 6.2cqw, 88px);
+  --hw: clamp(26px, 4.9cqw, 70px);
+  --hhw: clamp(30px, 5.4cqw, 78px);
+  --sw: clamp(94px, 19.5cqw, 276px);
 }
 
 .tbl-canvas[data-seats="7"],
 .tbl-canvas[data-seats="8"] {
-  --hw: clamp(24px, 4.3cqw, 44px);
-  --hhw: clamp(28px, 4.9cqw, 50px);
-  --sw: clamp(86px, 16.5cqw, 168px);
+  --hw: clamp(24px, 4.3cqw, 62px);
+  --hhw: clamp(28px, 4.9cqw, 70px);
+  --sw: clamp(86px, 16.5cqw, 236px);
 }
 
 .tbl-canvas[data-seats="9"],
 .tbl-canvas[data-seats="10"] {
-  --hw: clamp(22px, 3.8cqw, 40px);
-  --hhw: clamp(26px, 4.4cqw, 46px);
-  --sw: clamp(80px, 14.2cqw, 146px);
+  --hw: clamp(22px, 3.8cqw, 54px);
+  --hhw: clamp(26px, 4.4cqw, 64px);
+  --sw: clamp(80px, 14.2cqw, 204px);
 }
 
 /* Leather rail with crisp outer specular highlight & subtle inner felt stitch */
@@ -1147,7 +1188,7 @@
   position: absolute;
   inset: 11.5% 6.5% 12.5% 6.5%;
   border-radius: 999px;
-  border: clamp(10px, 1.7cqw, 16px) solid #161a1e;
+  border: clamp(10px, 1.7cqw, 22px) solid #161a1e;
   background: radial-gradient(ellipse at 50% 42%, var(--f1), var(--f2) 82%) padding-box;
   box-shadow:
     0 24px 52px rgba(0, 0, 0, 0.7),
@@ -1158,7 +1199,7 @@
 .tbl-felt::before {
   content: "";
   position: absolute;
-  inset: calc(-1 * clamp(10px, 1.7cqw, 16px) - 1px);
+  inset: calc(-1 * clamp(10px, 1.7cqw, 22px) - 1px);
   border: 1.5px solid #353d42;
   border-radius: inherit;
   pointer-events: none;
@@ -1167,7 +1208,7 @@
 .tbl-felt::after {
   content: "";
   position: absolute;
-  inset: clamp(8px, 1.4cqw, 14px);
+  inset: clamp(8px, 1.4cqw, 18px);
   border: 1px solid rgba(255, 255, 255, 0.13);
   border-radius: inherit;
   pointer-events: none;
@@ -1198,7 +1239,7 @@
   background: rgba(8, 12, 11, 0.56);
   border: 1px solid rgba(232, 184, 115, 0.16);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24);
-  font-size: clamp(11px, 1.48cqw, 14px);
+  font-size: clamp(11px, 1.48cqw, 19px);
   line-height: 1.3;
   white-space: nowrap;
 }
@@ -1221,7 +1262,7 @@
   padding: 2px 9px;
   border-radius: 999px;
   background: rgba(10, 14, 13, 0.78);
-  font-size: clamp(12.5px, 1.7cqw, 16px);
+  font-size: clamp(12.5px, 1.7cqw, 22px);
   font-weight: 750;
   color: #ffffff;
   white-space: nowrap;
@@ -1340,8 +1381,8 @@
   position: relative;
   z-index: 2;
   width: 100%;
-  min-height: 54px;
-  padding: 6px 11px 7px;
+  min-height: clamp(48px, 5.4cqw, 74px);
+  padding: clamp(5px, 0.6cqw, 9px) clamp(9px, 1.1cqw, 15px) clamp(6px, 0.7cqw, 10px);
   border-radius: 11px;
   background: #12171b;
   border: 1.5px solid #353b40;
@@ -1360,7 +1401,7 @@
 }
 
 .tbl-nick {
-  font-size: clamp(11.5px, 1.45cqw, 14px);
+  font-size: clamp(11.5px, 1.45cqw, 19px);
   font-weight: 560;
   color: #c2c0b9;
   overflow: hidden;
@@ -1369,7 +1410,7 @@
 }
 
 .tbl-pos {
-  font-size: clamp(10.5px, 1.25cqw, 12.5px);
+  font-size: clamp(10.5px, 1.25cqw, 16px);
   font-weight: 700;
   color: #93969c;
   letter-spacing: 0.02em;
@@ -1385,7 +1426,7 @@
 
 /* Stack is the primary bold cream hero figure (always legible on dark felt seat plate) */
 .tbl-stack {
-  font-size: clamp(15px, 2.15cqw, 21px);
+  font-size: clamp(15px, 2.15cqw, 28px);
   font-weight: 760;
   color: #efebe4;
   line-height: 1.12;
@@ -1397,7 +1438,7 @@
 }
 
 .tbl-bounty {
-  font-size: 11px;
+  font-size: clamp(10.5px, 1.15cqw, 15px);
   font-weight: 700;
   color: #e8b873;
   white-space: nowrap;
@@ -1476,7 +1517,7 @@
 
 /* Fixed-height action caption beneath plate (zero vertical shift) */
 .tbl-seat-act {
-  height: 22px;
+  height: clamp(20px, 2.2cqw, 28px);
   margin-top: 3px;
   display: flex;
   align-items: center;
@@ -1490,7 +1531,7 @@
   padding: 1px 8px;
   border-radius: 6px;
   background: rgba(10, 13, 15, 0.9);
-  font-size: 12px;
+  font-size: clamp(11px, 1.25cqw, 16px);
   font-weight: 700;
   white-space: nowrap;
 }
@@ -1518,7 +1559,7 @@
   padding: 2px 9px;
   border-radius: 999px;
   background: rgba(10, 14, 13, 0.78);
-  font-size: clamp(12.5px, 1.7cqw, 16px);
+  font-size: clamp(12.5px, 1.7cqw, 22px);
   font-weight: 750;
   color: #ffffff;
   white-space: nowrap;
@@ -1529,12 +1570,12 @@
   position: absolute;
   bottom: -7px;
   z-index: 8;
-  width: 21px;
-  height: 21px;
+  width: clamp(20px, 2.2cqw, 28px);
+  height: clamp(20px, 2.2cqw, 28px);
   border-radius: 50%;
   background: #f4efe6;
   color: #16181a;
-  font-size: 11.5px;
+  font-size: clamp(11px, 1.2cqw, 15px);
   font-weight: 850;
   display: grid;
   place-items: center;

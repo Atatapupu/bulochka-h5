@@ -1120,6 +1120,10 @@ button:disabled {
   box-sizing: border-box;
 }
 
+.pd-modal-backdrop.is-full {
+  padding: 6px;
+}
+
 .pd-modal {
   width: min(640px, 100%);
   max-width: 100%;
@@ -1142,6 +1146,16 @@ button:disabled {
 .pd-modal.xl {
   width: min(1440px, 100%);
   height: min(900px, 100%);
+}
+
+.pd-modal.full {
+  width: 100%;
+  height: 100%;
+  border-radius: 10px;
+}
+
+.pd-modal.is-resizable {
+  position: relative;
 }
 
 .pd-modal-head {
@@ -1201,7 +1215,8 @@ button:disabled {
   min-height: 0;
 }
 
-.pd-modal.xl .pd-modal-body {
+.pd-modal.xl .pd-modal-body,
+.pd-modal.full .pd-modal-body {
   flex: 1 1 0;
 }
 

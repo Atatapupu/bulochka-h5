@@ -2671,7 +2671,7 @@ pub struct PotsReportResponse {
     pub initial_hands: Option<PotHandsPageResult>,
 }
 
-fn build_pot_report_spec(req: &PotsReportRequest) -> ApiResult<PotReportSpec> {
+pub(crate) fn build_pot_report_spec(req: &PotsReportRequest) -> ApiResult<PotReportSpec> {
     let mut spec = PotReportSpec {
         filter: build_query_filter(req.filter.as_ref())?,
         stack_basis: req.stack_basis,
@@ -2718,7 +2718,7 @@ fn build_pot_report_spec(req: &PotsReportRequest) -> ApiResult<PotReportSpec> {
 
 /// The index records one optional strength value per row. A missing value
 /// means "unknown hand" only when that street was actually evaluated.
-fn index_supports_drill(spec: &PotReportSpec, drill: Option<&PotBucketDrill>) -> bool {
+pub(crate) fn index_supports_drill(spec: &PotReportSpec, drill: Option<&PotBucketDrill>) -> bool {
     match drill {
         Some(PotBucketDrill::HandStrength { street, .. }) => {
             spec.sections.by_hand_strength && *street == spec.hand_strength_street
@@ -2727,7 +2727,7 @@ fn index_supports_drill(spec: &PotReportSpec, drill: Option<&PotBucketDrill>) ->
     }
 }
 
-fn pots_report_cache_key(
+pub(crate) fn pots_report_cache_key(
     db_path_str: &str,
     db_sig: &str,
     subject: &pd_stats::Subject,

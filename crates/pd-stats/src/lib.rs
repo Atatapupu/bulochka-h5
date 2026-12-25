@@ -45,13 +45,14 @@ pub use drilldown::{
 };
 pub use error::{Result, StatsError};
 pub use pot_report::{
+    collect_cached_pot_export_hands, collect_pot_report_export_hands_cancellable,
     collect_tournament_hands, collect_tournament_hands_with_tail, compute_pot_report,
     compute_pot_report_with_index,
     compute_pot_report_with_index_cancellable, pot_report_to_dashboard_json,
     query_cached_pot_hand_uids, query_cached_pot_hands, query_pot_report_hand_uids_cancellable,
     query_pot_report_hands, query_pot_report_hands_cancellable, CachedPotHand,
     CachedPotHandIndex, FlopPlayersFilter, HandStrengthStreet, MttTournamentRow, NetThresholdScope,
-    PotBucketDrill, PotBucketRow, PotHandsPageResult, PotHandsSort, PotReportResult,
+    PotBucketDrill, PotBucketRow, PotExportHand, PotHandsPageResult, PotHandsSort, PotReportResult,
     PotReportSections, PotReportSpec, PotReportStackBasis, PotTopHand, PotTypeFilter,
     StasFilterTag, TriFilter, MAX_CACHED_POT_HANDS,
 };

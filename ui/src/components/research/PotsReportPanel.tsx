@@ -4852,11 +4852,13 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     data-testid="pots-export-btn"
                     onClick={() =>
                       onOpenExport({
-                        mode: 'spot',
+                        mode: 'pot_report',
                         label: activeDrill
                           ? `${activeDrill.label} · ${effectiveSubjectLabel}`
                           : tr(`Банки · ${effectiveSubjectLabel}`, `Pots · ${effectiveSubjectLabel}`),
-                        fetchHandUids: () => fetchPotHandUids(50_000, false),
+                        potReportReq: lastAppliedReqRef.current ?? buildRequestPayload(),
+                        potDrill: activeDrill?.drill ?? null,
+                        expectedDbUuid: resultDbUuidRef.current,
                         subject: effectiveSubject,
                         subjectLabel: effectiveSubjectLabel,
                       })

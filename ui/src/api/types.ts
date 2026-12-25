@@ -3011,7 +3011,7 @@ export interface SpinReportRequest {
   folder?: string;
 }
 
-export type ExportSourceMode = 'db' | 'cabinet' | 'hand_uids';
+export type ExportSourceMode = 'db' | 'cabinet' | 'hand_uids' | 'pot_report';
 export type ExportTextFormat = 'original' | 'pokerstars';
 export type ExportOutputMode = 'single_txt' | 'zip_by_day' | 'zip_chunks';
 
@@ -3020,6 +3020,10 @@ export interface ExportHandsFilterRequest {
   subject?: SubjectSpec | null;
   filter?: FilterSpec | null;
   hand_uids?: number[] | null;
+  pot_report_req?: PotsReportRequest | null;
+  pot_drill?: PotBucketDrill | null;
+  expected_db_uuid?: string | null;
+  expected_db_snapshot_sig?: string | null;
   vychitka_zone?: string | null;
   vychitka_street?: string | null;
   vychitka_topic?: string | null;
@@ -3044,6 +3048,8 @@ export interface ExportHandsPreviewResponse {
   has_vychitka_evals: boolean;
   recommended_zip: boolean;
   browser_download_limit: number;
+  db_uuid?: string | null;
+  db_snapshot_sig?: string | null;
   warning?: string | null;
 }
 
@@ -3080,6 +3086,15 @@ export type ExportModalPreset =
       label: string;
       handUids?: number[];
       fetchHandUids?: () => Promise<number[]>;
+      subject?: SubjectSpec;
+      subjectLabel?: string;
+    }
+  | {
+      mode: 'pot_report';
+      label: string;
+      potReportReq: PotsReportRequest;
+      potDrill?: PotBucketDrill | null;
+      expectedDbUuid?: string | null;
       subject?: SubjectSpec;
       subjectLabel?: string;
     };

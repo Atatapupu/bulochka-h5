@@ -3650,9 +3650,15 @@ export const App: React.FC = () => {
         open={exportModalPreset != null}
         onClose={() => setExportModalPreset(null)}
         preset={exportModalPreset}
-        subject={exportModalPreset?.mode === 'spot' && exportModalPreset.subject ? exportModalPreset.subject : subjectInfo.spec}
+        subject={
+          (exportModalPreset?.mode === 'spot' || exportModalPreset?.mode === 'pot_report') &&
+          exportModalPreset.subject
+            ? exportModalPreset.subject
+            : subjectInfo.spec
+        }
         subjectLabel={
-          exportModalPreset?.mode === 'spot' && exportModalPreset.subjectLabel
+          (exportModalPreset?.mode === 'spot' || exportModalPreset?.mode === 'pot_report') &&
+          exportModalPreset.subjectLabel
             ? exportModalPreset.subjectLabel
             : subjectInfo.spec.kind === 'all'
               ? tr('Вся база', 'All Hands')

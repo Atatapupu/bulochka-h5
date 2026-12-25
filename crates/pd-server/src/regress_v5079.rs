@@ -597,3 +597,286 @@ async fn v5079_zip_chunks_splits_over_100_and_hand_uids_spot_mode() {
     assert_eq!(first.matches("PokerStars Hand #").count(), 100);
     assert_eq!(second.matches("PokerStars Hand #").count(), 5);
 }
+
+#[tokio::test]
+async fn v5120_pot_report_export_cache_hit_miss_dedups_and_drills() {
+    let dir = std::env::temp_dir().join(format!("pd_v5120_pot_export_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _g = Dir(dir.clone());
+    let db_dir = dir.join("pots.pddb");
+    let mut db = Database::open_or_create(&db_dir).unwrap();
+
+    let mut hands = Vec::with_capacity(24);
+    for i in 0..24i64 {
+        hands.push(mk_mtt_hand(
+            Room::PokerStars,
+            &format!("pot_{i}"),
+            "PotHero",
+            "PotOpp",
+            1100,
+            1_767_225_600 + i * 10,
+            5,
+            "",
+        ));
+    }
+    db.ingest_hands("pots.txt", hands, vec![]).unwrap();
+    let state = new_state_with_db("pots", db, &db_dir);
+
+    let pot_req: crate::handlers_research::PotsReportRequest =
+        serde_json::from_value(serde_json::json!({
+            "subject": { "kind": "all" }
+        }))
+        .unwrap();
+
+    // 1. Cache MISS preview & export (Subject::All has 2 seats per hand => must dedup to 24 unique hands)
+    let Json(miss_prev) = preview_hands_export(
+        State(state.clone()),
+        Json(ExportHandsFilterRequest {
+            source_mode: Some("pot_report".into()),
+            pot_report_req: Some(pot_req.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(miss_prev.source_mode, "pot_report");
+    assert_eq!(miss_prev.matched, 24);
+
+    let out_miss = dir.join("miss.txt");
+    let Json(started_miss) = start_hands_export(
+        State(state.clone()),
+        Json(ExportHandsStartRequest {
+            query: ExportHandsFilterRequest {
+                source_mode: Some("pot_report".into()),
+                pot_report_req: Some(pot_req.clone()),
+                output_mode: Some("single_txt".into()),
+                ..Default::default()
+            },
+            output_path: out_miss.display().to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    let done_miss = wait_export_job_done(&state, &started_miss.job_id).await;
+    assert_eq!(done_miss.status, "done");
+    assert_eq!(done_miss.exported, 24);
+    let txt_miss = std::fs::read_to_string(&out_miss).unwrap();
+    assert_eq!(txt_miss.matches("PokerStars Hand #").count(), 24);
+
+    // 2. Populate pots_report_index_cache via compute_pots_report and verify Cache HIT parity
+    let _ = crate::handlers_research::compute_pots_report(
+        State(state.clone()),
+        Json(pot_req.clone()),
+    )
+    .await
+    .unwrap();
+
+    let Json(hit_prev) = preview_hands_export(
+        State(state.clone()),
+        Json(ExportHandsFilterRequest {
+            source_mode: Some("pot_report".into()),
+            pot_report_req: Some(pot_req.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hit_prev.matched, 24);
+
+    let out_hit = dir.join("hit.txt");
+    let Json(started_hit) = start_hands_export(
+        State(state.clone()),
+        Json(ExportHandsStartRequest {
+            query: ExportHandsFilterRequest {
+                source_mode: Some("pot_report".into()),
+                pot_report_req: Some(pot_req.clone()),
+                output_mode: Some("single_txt".into()),
+                ..Default::default()
+            },
+            output_path: out_hit.display().to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    let done_hit = wait_export_job_done(&state, &started_hit.job_id).await;
+    assert_eq!(done_hit.status, "done");
+    assert_eq!(done_hit.exported, 24);
+    let txt_hit = std::fs::read_to_string(&out_hit).unwrap();
+    assert_eq!(txt_hit.matches("PokerStars Hand #").count(), 24);
+
+    // 3. Drilldown filtering by position (2-handed seats are SB and BB => 24 unique hands each, CO => 0)
+    let drill_bb = pd_stats::PotBucketDrill::Position {
+        position: "BB".to_string(),
+    };
+    let Json(bb_prev) = preview_hands_export(
+        State(state.clone()),
+        Json(ExportHandsFilterRequest {
+            source_mode: Some("pot_report".into()),
+            pot_report_req: Some(pot_req.clone()),
+            pot_drill: Some(drill_bb),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bb_prev.matched, 24);
+
+    let drill_co = pd_stats::PotBucketDrill::Position {
+        position: "CO".to_string(),
+    };
+    let Json(co_prev) = preview_hands_export(
+        State(state.clone()),
+        Json(ExportHandsFilterRequest {
+            source_mode: Some("pot_report".into()),
+            pot_report_req: Some(pot_req.clone()),
+            pot_drill: Some(drill_co),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(co_prev.matched, 0);
+
+    // 4. Subject::All anonymized PokerStars HH export on BB drill MUST preserve real Hero (As Kh), never substituting PotOpp!
+    let out_anon = dir.join("bb_anon.txt");
+    let Json(started_anon) = start_hands_export(
+        State(state.clone()),
+        Json(ExportHandsStartRequest {
+            query: ExportHandsFilterRequest {
+                source_mode: Some("pot_report".into()),
+                pot_report_req: Some(pot_req.clone()),
+                pot_drill: Some(pd_stats::PotBucketDrill::Position {
+                    position: "BB".to_string(),
+                }),
+                anonymize: true,
+                output_mode: Some("single_txt".into()),
+                expected_db_uuid: miss_prev.db_uuid.clone(),
+                expected_db_snapshot_sig: miss_prev.db_snapshot_sig.clone(),
+                ..Default::default()
+            },
+            output_path: out_anon.display().to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    let done_anon = wait_export_job_done(&state, &started_anon.job_id).await;
+    assert_eq!(done_anon.status, "done");
+    assert_eq!(done_anon.exported, 24);
+    let txt_anon = std::fs::read_to_string(&out_anon).unwrap();
+    assert_eq!(
+        txt_anon.matches("Dealt to Hero [As Kh]").count(),
+        24,
+        "Subject::All BB drill export must keep real Hero hole cards [As Kh]"
+    );
+
+    // 5. Snapshot drift guard rejects stale db_uuid / db_snapshot_sig with 409 Conflict
+    assert!(miss_prev.db_uuid.is_some() && miss_prev.db_snapshot_sig.is_some());
+    let stale_uuid = preview_hands_export(
+        State(state.clone()),
+        Json(ExportHandsFilterRequest {
+            source_mode: Some("pot_report".into()),
+            pot_report_req: Some(pot_req.clone()),
+            expected_db_uuid: Some("00000000-0000-0000-0000-000000000000".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .err()
+    .expect("stale db_uuid must fail");
+    assert_eq!(stale_uuid.status, StatusCode::CONFLICT);
+
+    let stale_sig = preview_hands_export(
+        State(state.clone()),
+        Json(ExportHandsFilterRequest {
+            source_mode: Some("pot_report".into()),
+            pot_report_req: Some(pot_req.clone()),
+            expected_db_snapshot_sig: Some("stale_sig_123".into()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .err()
+    .expect("stale db_snapshot_sig must fail");
+    assert_eq!(stale_sig.status, StatusCode::CONFLICT);
+
+    // 6. Missing pot_report_req fails cleanly with 400
+    let err = preview_hands_export(
+        State(state.clone()),
+        Json(ExportHandsFilterRequest {
+            source_mode: Some("pot_report".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
+    assert!(err.is_err());
+}
+
+#[tokio::test]
+async fn v5120_pot_report_cache_miss_dedups_across_player_sorted_flushes() {
+    let dir = std::env::temp_dir().join(format!("pd_v5120_bitset_dedup_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _g = Dir(dir.clone());
+    let db_dir = dir.join("bitset.pddb");
+    let mut db = Database::open_or_create(&db_dir).unwrap();
+
+    // 700 hands * 2 players = 1,400 player recs (> 1,024 pending flush threshold).
+    // PlayerHandRecs inside a segment are sorted by player_id (all Hero recs, then all Opp recs),
+    // so the same hand_local_idx lands in DIFFERENT pending flushes!
+    let mut hands = Vec::with_capacity(700);
+    for i in 0..700i64 {
+        hands.push(mk_mtt_hand(
+            Room::PokerStars,
+            &format!("bs_{i}"),
+            "AlphaHero",
+            "ZetaOpp",
+            1100,
+            1_767_225_600 + i * 10,
+            5,
+            "",
+        ));
+    }
+    db.ingest_hands("bitset.txt", hands, vec![]).unwrap();
+    let state = new_state_with_db("bitset", db, &db_dir);
+    let pot_req: crate::handlers_research::PotsReportRequest =
+        serde_json::from_value(serde_json::json!({
+            "subject": { "kind": "all" }
+        }))
+        .unwrap();
+
+    // Cache MISS preview (count_only = true)
+    let Json(prev) = preview_hands_export(
+        State(state.clone()),
+        Json(ExportHandsFilterRequest {
+            source_mode: Some("pot_report".into()),
+            pot_report_req: Some(pot_req.clone()),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prev.matched, 700, "bitset dedup must return 700 unique hands, not 1400");
+
+    // Cache MISS full streaming export (count_only = false)
+    let out = dir.join("bitset.txt");
+    let Json(started) = start_hands_export(
+        State(state.clone()),
+        Json(ExportHandsStartRequest {
+            query: ExportHandsFilterRequest {
+                source_mode: Some("pot_report".into()),
+                pot_report_req: Some(pot_req),
+                output_mode: Some("single_txt".into()),
+                ..Default::default()
+            },
+            output_path: out.display().to_string(),
+        }),
+    )
+    .await
+    .unwrap();
+    let done = wait_export_job_done(&state, &started.job_id).await;
+    assert_eq!(done.status, "done");
+    assert_eq!(done.exported, 700);
+    let txt = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(txt.matches("PokerStars Hand #").count(), 700);
+}

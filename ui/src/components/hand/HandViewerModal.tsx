@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowUp, ExternalLink, Eye, EyeOff, PanelLeftClose, PanelLeftOpen, Sparkles, Star } from 'lucide-react';
+import { ArrowDown, ArrowUp, ExternalLink, Eye, EyeOff, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen, Sparkles, Star } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
   BulochkaBadgeRecord,
@@ -136,6 +136,35 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     if (typeof saved === 'boolean') return saved;
     return typeof window !== 'undefined' ? window.innerWidth > 820 : true;
   });
+  const [expanded, setExpandedState] = useState<boolean>(() =>
+    Boolean(getUiPref<boolean>('hand_viewer_expanded', false))
+  );
+  const [customSize, setCustomSizeState] = useState<{ w: number; h: number } | null>(() => {
+    const saved = getUiPref<{ w?: unknown; h?: unknown } | null>('hand_viewer_size', null);
+    if (
+      saved &&
+      typeof saved === 'object' &&
+      Number.isFinite(Number(saved.w)) &&
+      Number.isFinite(Number(saved.h))
+    ) {
+      return {
+        w: Math.max(760, Math.round(Number(saved.w))),
+        h: Math.max(520, Math.round(Number(saved.h))),
+      };
+    }
+    return null;
+  });
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const customSizeRef = useRef<{ w: number; h: number } | null>(customSize);
+  customSizeRef.current = customSize;
+
+  const setExpanded = useCallback((updater: boolean | ((v: boolean) => boolean)) => {
+    setExpandedState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      setUiPref('hand_viewer_expanded', next);
+      return next;
+    });
+  }, []);
 
   const setMode = useCallback((updater: HandViewerMode | ((m: HandViewerMode) => HandViewerMode)) => {
     setModeState((prev) => {
@@ -176,6 +205,22 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
       if (typeof mk === 'boolean') setMaskNamesState(mk);
       const r = getUiPref<boolean | null>('hand_viewer_rail', null);
       if (typeof r === 'boolean') setRailOpenState(r);
+      const ex = getUiPref<boolean | null>('hand_viewer_expanded', null);
+      if (typeof ex === 'boolean') setExpandedState(ex);
+      const sz = getUiPref<{ w?: unknown; h?: unknown } | null>('hand_viewer_size', null);
+      if (
+        sz &&
+        typeof sz === 'object' &&
+        Number.isFinite(Number(sz.w)) &&
+        Number.isFinite(Number(sz.h))
+      ) {
+        setCustomSizeState({
+          w: Math.max(760, Math.round(Number(sz.w))),
+          h: Math.max(520, Math.round(Number(sz.h))),
+        });
+      } else if (sz === null) {
+        setCustomSizeState(null);
+      }
     });
   }, []);
   const [hand, setHand] = useState<HandDetailResponse | null>(null);
@@ -706,19 +751,102 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
         if (!canBookmark) return;
         e.preventDefault();
         toggleStar();
+      } else if (e.key === 'f' || e.key === 'F' || e.key === 'а' || e.key === 'А') {
+        e.preventDefault();
+        setExpanded((v) => !v);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handUid, hand, goPrevHand, goNextHand, toggleStar, canBookmark]);
+  }, [handUid, hand, goPrevHand, goNextHand, toggleStar, canBookmark, setExpanded]);
+
+  const handleResizePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || expanded) return;
+    const modalEl = modalRef.current;
+    if (!modalEl) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const rect = modalEl.getBoundingClientRect();
+    const zoom = modalEl.offsetWidth > 0 ? rect.width / modalEl.offsetWidth : 1;
+    const startW = modalEl.offsetWidth;
+    const startH = modalEl.offsetHeight;
+    let latestSize: { w: number; h: number } | null = null;
+    const prevCursor = document.body.style.cursor;
+    const prevUserSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'nwse-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = (ev.clientX - startX) / zoom;
+      const dy = (ev.clientY - startY) / zoom;
+      const maxW = Math.max(760, Math.floor(window.innerWidth / zoom - 24));
+      const maxH = Math.max(520, Math.floor(window.innerHeight / zoom - 24));
+      // Centered modal: dragging bottom-right corner grows symmetrically around center.
+      const nextW = Math.round(Math.max(760, Math.min(maxW, startW + dx * 2)));
+      const nextH = Math.round(Math.max(520, Math.min(maxH, startH + dy * 2)));
+      latestSize = { w: nextW, h: nextH };
+      setCustomSizeState(latestSize);
+    };
+
+    const finish = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', finish);
+      window.removeEventListener('pointercancel', finish);
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevUserSelect;
+      if (latestSize) {
+        customSizeRef.current = latestSize;
+        setUiPref('hand_viewer_size', latestSize);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', finish);
+    window.addEventListener('pointercancel', finish);
+  }, [expanded]);
+
+  const handleResizeDoubleClick = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    customSizeRef.current = null;
+    setCustomSizeState(null);
+    setUiPref('hand_viewer_size', null);
+  }, []);
 
   const showRail = hasList && railOpen;
+  const modalStyle =
+    !expanded && customSize
+      ? {
+          width: `min(${customSize.w}px, 100%)`,
+          height: `min(${customSize.h}px, 100%)`,
+        }
+      : undefined;
 
   return (
     <Modal
       open={handUid != null}
       onClose={onClose}
-      size="xl"
+      size={expanded ? 'full' : 'xl'}
+      modalClassName={expanded ? undefined : 'is-resizable'}
+      modalStyle={modalStyle}
+      modalRef={modalRef}
+      modalOverlay={
+        !expanded ? (
+          <div
+            className="hv-resize-handle"
+            data-testid="hv-resize-handle"
+            role="presentation"
+            title={tr(
+              'Потяните, чтобы изменить размер (двойной клик — сброс)',
+              'Drag to resize (double-click to reset)'
+            )}
+            onPointerDown={handleResizePointerDown}
+            onDoubleClick={handleResizeDoubleClick}
+          />
+        ) : null
+      }
       noBodyPadding
       title={
         <div className="hv-title">
@@ -855,6 +983,22 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
               {tr('Оба рядом', 'Split')}
             </button>
           </div>
+
+          <button
+            type="button"
+            className={`pd-btn sm icon-only ${expanded ? 'active' : ''}`}
+            data-testid="hv-expand-btn"
+            aria-pressed={expanded}
+            aria-label={expanded ? tr('Обычный размер', 'Restore size') : tr('Развернуть на всё окно', 'Expand replayer')}
+            onClick={() => setExpanded((v) => !v)}
+            title={
+              expanded
+                ? tr('Обычный размер (F)', 'Restore size (F)')
+                : tr('Развернуть на всё окно (F)', 'Expand to fill window (F)')
+            }
+          >
+            {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
+          </button>
 
           {handUid != null ? (
             <button

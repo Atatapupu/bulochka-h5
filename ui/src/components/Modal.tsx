@@ -8,10 +8,14 @@ interface ModalProps {
   onClose: () => void;
   closeOnBackdrop?: boolean;
   title?: React.ReactNode;
-  size?: 'normal' | 'wide' | 'xl';
+  size?: 'normal' | 'wide' | 'xl' | 'full';
   headerExtra?: React.ReactNode;
   footer?: React.ReactNode;
   noBodyPadding?: boolean;
+  modalClassName?: string;
+  modalStyle?: React.CSSProperties;
+  modalRef?: React.Ref<HTMLDivElement>;
+  modalOverlay?: React.ReactNode;
   children: React.ReactNode;
 }
 
@@ -24,6 +28,10 @@ export const Modal: React.FC<ModalProps> = ({
   headerExtra,
   footer,
   noBodyPadding = false,
+  modalClassName,
+  modalStyle,
+  modalRef,
+  modalOverlay,
   children,
 }) => {
   const { tr } = useI18n();
@@ -40,7 +48,7 @@ export const Modal: React.FC<ModalProps> = ({
 
   return (
     <div
-      className="pd-modal-backdrop"
+      className={`pd-modal-backdrop${size === 'full' ? ' is-full' : ''}`}
       role="dialog"
       aria-modal="true"
       onMouseDown={(e) => {
@@ -54,7 +62,11 @@ export const Modal: React.FC<ModalProps> = ({
         }
       }}
     >
-      <div className={`pd-modal ${size === 'wide' ? 'wide' : size === 'xl' ? 'xl' : ''}`}>
+      <div
+        ref={modalRef}
+        className={`pd-modal${size === 'wide' ? ' wide' : size === 'xl' ? ' xl' : size === 'full' ? ' full' : ''}${modalClassName ? ` ${modalClassName}` : ''}`}
+        style={modalStyle}
+      >
         {title || headerExtra ? (
           <div className="pd-modal-head">
             <div className="pd-modal-head-title">
@@ -81,6 +93,7 @@ export const Modal: React.FC<ModalProps> = ({
           {children}
         </div>
         {footer ? <div className="pd-modal-foot">{footer}</div> : null}
+        {modalOverlay}
       </div>
     </div>
   );

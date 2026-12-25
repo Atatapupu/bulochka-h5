@@ -15,7 +15,7 @@ use crate::handlers_bulochka::{
 use crate::handlers_hands::{
     build_export_hh_with_options, format_raw_hh_with_options, ExportHhOptions,
 };
-use crate::state::{AppState, ExportJobHandle, ExportJobStatusDto};
+use crate::state::{AppState, CancelOnDrop, ExportJobHandle, ExportJobStatusDto};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -39,7 +39,7 @@ const RECOMMENDED_ZIP_THRESHOLD: u64 = 50_000;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ExportHandsFilterRequest {
-    /// `"db"` (default), `"cabinet"`, or `"hand_uids"`.
+    /// `"db"` (default), `"cabinet"`, `"hand_uids"`, or `"pot_report"`.
     #[serde(default)]
     pub source_mode: Option<String>,
     #[serde(default)]
@@ -48,6 +48,10 @@ pub struct ExportHandsFilterRequest {
     pub filter: Option<FilterSpec>,
     #[serde(default)]
     pub hand_uids: Option<Vec<u64>>,
+    #[serde(default)]
+    pub pot_report_req: Option<crate::handlers_research::PotsReportRequest>,
+    #[serde(default)]
+    pub pot_drill: Option<pd_stats::PotBucketDrill>,
     /// `None` / `""` = all DB hands; `"20"` = `<10% + 10-20%`; `"10"` = `<10%`; `"10-20"` = `10-20%`; `"evaluated"` = any evaluated.
     #[serde(default)]
     pub vychitka_zone: Option<String>,
@@ -73,6 +77,10 @@ pub struct ExportHandsFilterRequest {
     pub chunk_size: Option<usize>,
     #[serde(default)]
     pub anonymize: bool,
+    #[serde(default)]
+    pub expected_db_uuid: Option<String>,
+    #[serde(default)]
+    pub expected_db_snapshot_sig: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -90,6 +98,10 @@ pub struct ExportHandsPreviewResponse {
     pub has_vychitka_evals: bool,
     pub recommended_zip: bool,
     pub browser_download_limit: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_uuid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub db_snapshot_sig: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -116,6 +128,7 @@ enum ExportSourceMode {
     Db,
     Cabinet,
     HandUids,
+    PotReport,
 }
 
 impl ExportSourceMode {
@@ -124,6 +137,7 @@ impl ExportSourceMode {
             "" | "db" => Ok(Self::Db),
             "cabinet" => Ok(Self::Cabinet),
             "hand_uids" | "uids" | "spot" => Ok(Self::HandUids),
+            "pot_report" | "pots" => Ok(Self::PotReport),
             other => Err(ApiError::bad_request(format!(
                 "неизвестный режим экспорта '{other}'"
             ))),
@@ -135,6 +149,7 @@ impl ExportSourceMode {
             Self::Db => "db",
             Self::Cabinet => "cabinet",
             Self::HandUids => "hand_uids",
+            Self::PotReport => "pot_report",
         }
     }
 }
@@ -173,10 +188,10 @@ fn parse_export_format(raw: Option<&str>) -> ApiResult<bool> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct DbMatchItem {
     hand_uid: u64,
-    target_player_id: Option<u64>,
+    target_player_id: Option<std::num::NonZeroU64>,
     timestamp_utc: i64,
 }
 
@@ -193,6 +208,8 @@ enum ExportPlan {
         subject_label: String,
         source_mode: ExportSourceMode,
         has_vychitka_evals: bool,
+        db_uuid: String,
+        db_snapshot_sig: String,
         db_path: PathBuf,
         db_arc: Arc<std::sync::RwLock<Database>>,
     },
@@ -206,6 +223,8 @@ enum ExportPlan {
         subject_label: String,
         source_mode: ExportSourceMode,
         has_vychitka_evals: bool,
+        db_uuid: Option<String>,
+        db_snapshot_sig: Option<String>,
     },
 }
 
@@ -234,22 +253,34 @@ impl ExportPlan {
 
     fn preview_dto(&self, browser_limit: usize) -> ExportHandsPreviewResponse {
         let matched = self.len();
-        let (subject_label, source_mode, has_vychitka_evals) = match self {
+        let (subject_label, source_mode, has_vychitka_evals, db_uuid, db_snapshot_sig) = match self {
             Self::Db {
                 subject_label,
                 source_mode,
                 has_vychitka_evals,
-                ..
-            }
-            | Self::CountOnly {
-                subject_label,
-                source_mode,
-                has_vychitka_evals,
+                db_uuid,
+                db_snapshot_sig,
                 ..
             } => (
                 subject_label.clone(),
                 source_mode.as_str().to_string(),
                 *has_vychitka_evals,
+                Some(db_uuid.clone()),
+                Some(db_snapshot_sig.clone()),
+            ),
+            Self::CountOnly {
+                subject_label,
+                source_mode,
+                has_vychitka_evals,
+                db_uuid,
+                db_snapshot_sig,
+                ..
+            } => (
+                subject_label.clone(),
+                source_mode.as_str().to_string(),
+                *has_vychitka_evals,
+                db_uuid.clone(),
+                db_snapshot_sig.clone(),
             ),
             Self::Cabinet {
                 subject_label,
@@ -259,6 +290,8 @@ impl ExportPlan {
                 subject_label.clone(),
                 ExportSourceMode::Cabinet.as_str().to_string(),
                 *has_vychitka_evals,
+                None,
+                None,
             ),
         };
         let warning = if matched > browser_limit as u64 {
@@ -276,6 +309,8 @@ impl ExportPlan {
             has_vychitka_evals,
             recommended_zip: matched > RECOMMENDED_ZIP_THRESHOLD,
             browser_download_limit: browser_limit,
+            db_uuid,
+            db_snapshot_sig,
             warning,
         }
     }
@@ -584,8 +619,17 @@ fn build_export_plan(
     req: &ExportHandsFilterRequest,
     limit: ExportPlanLimit,
 ) -> ApiResult<ExportPlan> {
+    build_export_plan_cancellable(state, req, limit, &|| false)
+}
+
+fn build_export_plan_cancellable(
+    state: &AppState,
+    req: &ExportHandsFilterRequest,
+    limit: ExportPlanLimit,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> ApiResult<ExportPlan> {
     let qf = build_query_filter(req.filter.as_ref())?;
-    build_export_plan_with_qf(state, req, qf, limit)
+    build_export_plan_with_qf(state, req, qf, limit, is_cancelled)
 }
 
 fn build_export_plan_with_qf(
@@ -593,6 +637,7 @@ fn build_export_plan_with_qf(
     req: &ExportHandsFilterRequest,
     qf: pd_stats::QueryFilter,
     limit: ExportPlanLimit,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> ApiResult<ExportPlan> {
     let mode = ExportSourceMode::parse(req.source_mode.as_deref())?;
     let count_only = matches!(limit, ExportPlanLimit::CountOnly);
@@ -619,6 +664,8 @@ fn build_export_plan_with_qf(
                     subject_label: "Вычитка · Кабинет".to_string(),
                     source_mode: mode,
                     has_vychitka_evals: false,
+                    db_uuid: None,
+                    db_snapshot_sig: None,
                 }
             } else {
                 ExportPlan::Cabinet {
@@ -689,6 +736,8 @@ fn build_export_plan_with_qf(
                 subject_label: label,
                 source_mode: mode,
                 has_vychitka_evals: any_total > 0,
+                db_uuid: None,
+                db_snapshot_sig: None,
             });
         }
         items.sort_by(|a, b| {
@@ -708,6 +757,88 @@ fn build_export_plan_with_qf(
     let db = db_arc
         .read()
         .map_err(|_| ApiError::internal("db lock poisoned"))?;
+    let db_uuid = db.db_uuid().to_string();
+    let db_sig = db.db_snapshot_sig();
+    check_expected_db_snapshot(req, &db_uuid, &db_sig)?;
+    if mode == ExportSourceMode::PotReport {
+        let Some(pot_req) = req.pot_report_req.as_ref() else {
+            return Err(ApiError::bad_request(
+                "pot_report_req обязателен для режима экспорта 'pot_report'",
+            ));
+        };
+        let spec = crate::handlers_research::build_pot_report_spec(pot_req)?;
+        let (subject, subject_label) = resolve_subject_global(state, &db, &pot_req.subject)?;
+        let emit_target_pid = subject.explicit_members().is_some();
+        let has_vychitka_evals =
+            db_has_any_vychitka_evals(state, &db, req.vychitka_player.as_deref());
+        let db_path_str = strip_windows_unc_prefix_str(&db_path.display().to_string());
+        let pots_key =
+            crate::handlers_research::pots_report_cache_key(&db_path_str, &db_sig, &subject, &spec);
+        let cached_idx =
+            if crate::handlers_research::index_supports_drill(&spec, req.pot_drill.as_ref()) {
+                state
+                    .pots_report_index_cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.get(&pots_key))
+            } else {
+                None
+            };
+        let (pot_hands, count) = if let Some(idx) = cached_idx {
+            pd_stats::collect_cached_pot_export_hands(
+                &idx,
+                req.pot_drill.as_ref(),
+                emit_target_pid,
+                count_only,
+                max_cap,
+            )
+        } else {
+            let is_cancelled_wrap = || is_cancelled();
+            pd_stats::collect_pot_report_export_hands_cancellable(
+                &db,
+                &subject,
+                &spec,
+                req.pot_drill.as_ref(),
+                count_only,
+                max_cap,
+                &is_cancelled_wrap,
+            )?
+        };
+        if count_only {
+            return Ok(ExportPlan::CountOnly {
+                count,
+                subject_label,
+                source_mode: mode,
+                has_vychitka_evals,
+                db_uuid: Some(db_uuid),
+                db_snapshot_sig: Some(db_sig),
+            });
+        }
+        let mut items: Vec<DbMatchItem> = pot_hands
+            .into_iter()
+            .map(|h| DbMatchItem {
+                hand_uid: h.hand_uid,
+                target_player_id: h.target_player_id,
+                timestamp_utc: h.timestamp_utc,
+            })
+            .collect();
+        items.sort_unstable_by(|a, b| {
+            a.timestamp_utc
+                .cmp(&b.timestamp_utc)
+                .then_with(|| a.hand_uid.cmp(&b.hand_uid))
+        });
+        return Ok(ExportPlan::Db {
+            items,
+            subject_label,
+            source_mode: mode,
+            has_vychitka_evals,
+            db_uuid,
+            db_snapshot_sig: db_sig,
+            db_path,
+            db_arc: db_arc_for_plan,
+        });
+    }
+
     let subj_spec = req.subject.as_ref().unwrap_or(&SubjectSpec::All);
     let (subject, subject_label) = resolve_subject_global(state, &db, subj_spec)?;
     let has_vychitka_evals = db_has_any_vychitka_evals(state, &db, req.vychitka_player.as_deref());
@@ -797,7 +928,7 @@ fn build_export_plan_with_qf(
             if !count_only {
                 items.push(DbMatchItem {
                     hand_uid: uid,
-                    target_player_id: target_pid,
+                    target_player_id: target_pid.and_then(std::num::NonZeroU64::new),
                     timestamp_utc: hand.timestamp_utc,
                 });
             }
@@ -811,6 +942,8 @@ fn build_export_plan_with_qf(
                 subject_label,
                 source_mode: mode,
                 has_vychitka_evals,
+                db_uuid: Some(db_uuid),
+                db_snapshot_sig: Some(db_sig),
             });
         }
         items.sort_by(|a, b| {
@@ -823,6 +956,8 @@ fn build_export_plan_with_qf(
             subject_label,
             source_mode: mode,
             has_vychitka_evals,
+            db_uuid,
+            db_snapshot_sig: db_sig,
             db_path,
             db_arc: db_arc_for_plan,
         });
@@ -837,6 +972,8 @@ fn build_export_plan_with_qf(
                 subject_label,
                 source_mode: mode,
                 has_vychitka_evals,
+                db_uuid: Some(db_uuid),
+                db_snapshot_sig: Some(db_sig),
             }
         } else {
             ExportPlan::Db {
@@ -844,6 +981,8 @@ fn build_export_plan_with_qf(
                 subject_label,
                 source_mode: mode,
                 has_vychitka_evals,
+                db_uuid,
+                db_snapshot_sig: db_sig,
                 db_path,
                 db_arc: db_arc_for_plan,
             }
@@ -864,6 +1003,8 @@ fn build_export_plan_with_qf(
                     subject_label,
                     source_mode: mode,
                     has_vychitka_evals,
+                    db_uuid: Some(db_uuid),
+                    db_snapshot_sig: Some(db_sig),
                 }
             } else {
                 ExportPlan::Db {
@@ -871,6 +1012,8 @@ fn build_export_plan_with_qf(
                     subject_label,
                     source_mode: mode,
                     has_vychitka_evals,
+                    db_uuid,
+                    db_snapshot_sig: db_sig,
                     db_path,
                     db_arc: db_arc_for_plan,
                 }
@@ -974,7 +1117,7 @@ fn build_export_plan_with_qf(
                         if !count_only {
                             items.push(DbMatchItem {
                                 hand_uid: hand.hand_uid,
-                                target_player_id: Some(m.player_id),
+                                target_player_id: std::num::NonZeroU64::new(m.player_id),
                                 timestamp_utc: hand.timestamp_utc,
                             });
                         }
@@ -1098,7 +1241,7 @@ fn build_export_plan_with_qf(
                     if !count_only {
                         items.push(DbMatchItem {
                             hand_uid: hand.hand_uid,
-                            target_player_id: target_pid,
+                            target_player_id: target_pid.and_then(std::num::NonZeroU64::new),
                             timestamp_utc: hand.timestamp_utc,
                         });
                     }
@@ -1116,6 +1259,8 @@ fn build_export_plan_with_qf(
             subject_label,
             source_mode: mode,
             has_vychitka_evals,
+            db_uuid: Some(db_uuid),
+            db_snapshot_sig: Some(db_sig),
         });
     }
 
@@ -1130,6 +1275,8 @@ fn build_export_plan_with_qf(
         subject_label,
         source_mode: mode,
         has_vychitka_evals,
+        db_uuid,
+        db_snapshot_sig: db_sig,
         db_path,
         db_arc: db_arc_for_plan,
     })
@@ -1350,7 +1497,7 @@ where
                                 let hh = build_export_hh_with_options(
                                     &db,
                                     &stored,
-                                    item.target_player_id,
+                                    item.target_player_id.map(std::num::NonZeroU64::get),
                                     hh_opts,
                                 );
                                 let trimmed = hh.trim();
@@ -1371,8 +1518,12 @@ where
                             stats.skipped += 1;
                             continue;
                         };
-                        let hh =
-                            build_export_hh_with_options(&db, &stored, item.target_player_id, hh_opts);
+                        let hh = build_export_hh_with_options(
+                            &db,
+                            &stored,
+                            item.target_player_id.map(std::num::NonZeroU64::get),
+                            hh_opts,
+                        );
                         let trimmed = hh.trim();
                         if trimmed.is_empty() {
                             stats.skipped += 1;
@@ -1553,15 +1704,65 @@ fn finalize_atomic_export_file(tmp_path: &Path, target: &Path) -> Result<u64, St
     Ok(bytes)
 }
 
+fn check_expected_db_snapshot(
+    req: &ExportHandsFilterRequest,
+    db_uuid: &str,
+    db_sig: &str,
+) -> ApiResult<()> {
+    if let Some(exp_uuid) = req
+        .expected_db_uuid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if exp_uuid != db_uuid {
+            return Err(ApiError::conflict(
+                "Активная база данных была переключена — обновите предпросмотр экспорта",
+            ));
+        }
+    }
+    if let Some(exp_sig) = req
+        .expected_db_snapshot_sig
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if exp_sig != db_sig {
+            return Err(ApiError::conflict(
+                "База данных обновилась после подсчёта — обновите предпросмотр экспорта",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub async fn preview_hands_export(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExportHandsFilterRequest>,
 ) -> ApiResult<Json<ExportHandsPreviewResponse>> {
     let _ = ExportOutputMode::parse(req.output_mode.as_deref())?;
     let _ = parse_export_format(req.format.as_deref())?;
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(ApiError::cancelled("export preview cancelled by client"));
+    }
     let state_cl = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<ExportHandsPreviewResponse> {
-        let plan = build_export_plan(&state_cl, &req, ExportPlanLimit::CountOnly)?;
+        let _permit = permit;
+        let is_aborted = || client_cancelled.load(std::sync::atomic::Ordering::Relaxed);
+        let plan = build_export_plan_cancellable(
+            &state_cl,
+            &req,
+            ExportPlanLimit::CountOnly,
+            &is_aborted,
+        )?;
         Ok(plan.preview_dto(MAX_BROWSER_DOWNLOAD_HANDS))
     })
     .await
@@ -1569,10 +1770,79 @@ pub async fn preview_hands_export(
     Ok(Json(resp))
 }
 
+fn spawn_export_write_job(
+    state: Arc<AppState>,
+    job: Arc<ExportJobHandle>,
+    plan: ExportPlan,
+    tmp_file: File,
+    tmp_path: PathBuf,
+    target_path: PathBuf,
+    hh_opts: ExportHhOptions,
+    output_mode: ExportOutputMode,
+    chunk_size: usize,
+) {
+    tokio::task::spawn_blocking(move || {
+        job.update(|s| s.phase = "writing".to_string());
+        let is_cancelled = || job.is_cancelled();
+        let res = stream_write_export(
+            tmp_file,
+            &state,
+            &plan,
+            hh_opts,
+            output_mode,
+            chunk_size,
+            &is_cancelled,
+            |st| {
+                job.update(|s| {
+                    s.exported = st.exported;
+                    s.skipped = st.skipped;
+                    s.bytes_written = st.bytes_written;
+                    s.files_written = st.files_written;
+                });
+            },
+        );
+
+        match res {
+            Ok(st) => {
+                if job.is_cancelled() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    mark_export_cancelled(&job);
+                    return;
+                }
+                job.update(|s| s.phase = "finalizing".to_string());
+                match finalize_atomic_export_file(&tmp_path, &target_path) {
+                    Ok(actual_bytes) => {
+                        let elapsed = job.started_at.elapsed().as_secs_f64();
+                        job.update(|s| {
+                            s.status = "done".to_string();
+                            s.phase = "done".to_string();
+                            s.exported = st.exported;
+                            s.skipped = st.skipped;
+                            s.bytes_written = actual_bytes.max(st.bytes_written);
+                            s.files_written = st.files_written;
+                            s.elapsed_sec = elapsed;
+                        });
+                    }
+                    Err(msg) => mark_export_error(&job, msg),
+                }
+            }
+            Err(msg) if msg == "CANCELLED" => {
+                let _ = std::fs::remove_file(&tmp_path);
+                mark_export_cancelled(&job);
+            }
+            Err(msg) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                mark_export_error(&job, msg);
+            }
+        }
+    });
+}
+
 pub async fn start_hands_export(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ExportHandsStartRequest>,
 ) -> ApiResult<Json<ExportJobStatusDto>> {
+    let source_mode = ExportSourceMode::parse(req.query.source_mode.as_deref())?;
     let output_mode = ExportOutputMode::parse(req.query.output_mode.as_deref())?;
     let force_ps = parse_export_format(req.query.format.as_deref())?;
     let chunk_size = req.query.chunk_size.unwrap_or(10_000).clamp(100, 100_000);
@@ -1581,9 +1851,147 @@ pub async fn start_hands_export(
         anonymize: req.query.anonymize,
     };
 
+    // Fast upfront validation for pot_report requests + snapshot drift guard before creating temp files / jobs.
+    let mut pot_report_cache_miss = false;
     let active_db = state.active_db().ok().map(|(p, _)| p);
+    if source_mode != ExportSourceMode::Cabinet {
+        let (db_path, db_arc) = state.active_db()?;
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let db_uuid = db.db_uuid().to_string();
+        let db_sig = db.db_snapshot_sig();
+        check_expected_db_snapshot(&req.query, &db_uuid, &db_sig)?;
+        if source_mode == ExportSourceMode::PotReport {
+            let Some(pot_req) = req.query.pot_report_req.as_ref() else {
+                return Err(ApiError::bad_request(
+                    "pot_report_req обязателен для режима экспорта 'pot_report'",
+                ));
+            };
+            let spec = crate::handlers_research::build_pot_report_spec(pot_req)?;
+            let (subject, _) = resolve_subject_global(&state, &db, &pot_req.subject)?;
+            let db_path_str = strip_windows_unc_prefix_str(&db_path.display().to_string());
+            let pots_key = crate::handlers_research::pots_report_cache_key(
+                &db_path_str,
+                &db_sig,
+                &subject,
+                &spec,
+            );
+            let cache_hit = crate::handlers_research::index_supports_drill(
+                &spec,
+                req.query.pot_drill.as_ref(),
+            ) && state
+                .pots_report_index_cache
+                .lock()
+                .ok()
+                .and_then(|mut c| c.get(&pots_key))
+                .is_some();
+            pot_report_cache_miss = !cache_hit;
+        }
+    }
+
     let (target_path, tmp_path, tmp_file, clean_target_str) =
         validate_export_output_path(&req.output_path, active_db.as_deref())?;
+
+    // For pot_report cache MISS (potentially long full-DB scan), return a cancellable job immediately
+    // so the UI disables double-clicks and lets the user cancel during scanning!
+    if source_mode == ExportSourceMode::PotReport && pot_report_cache_miss {
+        let job = state
+            .export_jobs
+            .create_job(0, clean_target_str, active_db.clone());
+        job.update(|s| s.phase = "scanning".to_string());
+        let initial = job.snapshot();
+        let job_bg = Arc::clone(&job);
+        let state_bg = Arc::clone(&state);
+        let query_cl = req.query.clone();
+
+        tokio::spawn(async move {
+            let permit = match state_bg.heavy_query_sem.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    drop(tmp_file);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    mark_export_error(&job_bg, "query semaphore closed".to_string());
+                    return;
+                }
+            };
+            if job_bg.is_cancelled() {
+                drop(permit);
+                drop(tmp_file);
+                let _ = std::fs::remove_file(&tmp_path);
+                mark_export_cancelled(&job_bg);
+                return;
+            }
+            let state_plan = Arc::clone(&state_bg);
+            let job_plan = Arc::clone(&job_bg);
+            let plan_res = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let is_cancelled = || job_plan.is_cancelled();
+                build_export_plan_cancellable(
+                    &state_plan,
+                    &query_cl,
+                    ExportPlanLimit::Full,
+                    &is_cancelled,
+                )
+            })
+            .await;
+
+            let plan = match plan_res {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => {
+                    drop(tmp_file);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    if job_bg.is_cancelled() || e.status == StatusCode::from_u16(499).unwrap() {
+                        mark_export_cancelled(&job_bg);
+                    } else {
+                        mark_export_error(&job_bg, e.message);
+                    }
+                    return;
+                }
+                Err(e) => {
+                    drop(tmp_file);
+                    let _ = std::fs::remove_file(&tmp_path);
+                    mark_export_error(&job_bg, format!("join error: {e}"));
+                    return;
+                }
+            };
+
+            if job_bg.is_cancelled() {
+                drop(tmp_file);
+                let _ = std::fs::remove_file(&tmp_path);
+                mark_export_cancelled(&job_bg);
+                return;
+            }
+
+            let total_matched = plan.len();
+            if total_matched == 0 {
+                drop(tmp_file);
+                let _ = std::fs::remove_file(&tmp_path);
+                mark_export_error(
+                    &job_bg,
+                    "нет раздач, подходящих под выбранные фильтры".to_string(),
+                );
+                return;
+            }
+
+            job_bg.update(|s| {
+                s.total_matched = total_matched;
+                s.phase = "writing".to_string();
+            });
+            spawn_export_write_job(
+                state_bg,
+                job_bg,
+                plan,
+                tmp_file,
+                tmp_path,
+                target_path,
+                hh_opts,
+                output_mode,
+                chunk_size,
+            );
+        });
+        return Ok(Json(initial));
+    }
 
     let state_plan = Arc::clone(&state);
     let query_cl = req.query.clone();
@@ -1618,64 +2026,17 @@ pub async fn start_hands_export(
         .export_jobs
         .create_job(total_matched, clean_target_str, plan.db_path().cloned());
     let initial = job.snapshot();
-    let job_bg = Arc::clone(&job);
-    let state_bg = Arc::clone(&state);
-
-    tokio::task::spawn_blocking(move || {
-        job_bg.update(|s| s.phase = "writing".to_string());
-        let is_cancelled = || job_bg.is_cancelled();
-        let res = stream_write_export(
-            tmp_file,
-            &state_bg,
-            &plan,
-            hh_opts,
-            output_mode,
-            chunk_size,
-            &is_cancelled,
-            |st| {
-                job_bg.update(|s| {
-                    s.exported = st.exported;
-                    s.skipped = st.skipped;
-                    s.bytes_written = st.bytes_written;
-                    s.files_written = st.files_written;
-                });
-            },
-        );
-
-        match res {
-            Ok(st) => {
-                if job_bg.is_cancelled() {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    mark_export_cancelled(&job_bg);
-                    return;
-                }
-                job_bg.update(|s| s.phase = "finalizing".to_string());
-                match finalize_atomic_export_file(&tmp_path, &target_path) {
-                    Ok(actual_bytes) => {
-                        let elapsed = job_bg.started_at.elapsed().as_secs_f64();
-                        job_bg.update(|s| {
-                            s.status = "done".to_string();
-                            s.phase = "done".to_string();
-                            s.exported = st.exported;
-                            s.skipped = st.skipped;
-                            s.bytes_written = actual_bytes.max(st.bytes_written);
-                            s.files_written = st.files_written;
-                            s.elapsed_sec = elapsed;
-                        });
-                    }
-                    Err(msg) => mark_export_error(&job_bg, msg),
-                }
-            }
-            Err(msg) if msg == "CANCELLED" => {
-                let _ = std::fs::remove_file(&tmp_path);
-                mark_export_cancelled(&job_bg);
-            }
-            Err(msg) => {
-                let _ = std::fs::remove_file(&tmp_path);
-                mark_export_error(&job_bg, msg);
-            }
-        }
-    });
+    spawn_export_write_job(
+        Arc::clone(&state),
+        Arc::clone(&job),
+        plan,
+        tmp_file,
+        tmp_path,
+        target_path,
+        hh_opts,
+        output_mode,
+        chunk_size,
+    );
 
     Ok(Json(initial))
 }
@@ -1738,12 +2099,27 @@ pub async fn download_hands_export(
         anonymize: req.anonymize,
     };
 
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(ApiError::cancelled("export download cancelled by client"));
+    }
+
     let state_cl = Arc::clone(&state);
     let (bytes, is_zip) = tokio::task::spawn_blocking(move || -> ApiResult<(Vec<u8>, bool)> {
-        let plan = build_export_plan(
+        let _permit = permit;
+        let is_aborted = || client_cancelled.load(std::sync::atomic::Ordering::Relaxed);
+        let plan = build_export_plan_cancellable(
             &state_cl,
             &req,
             ExportPlanLimit::Capped(MAX_BROWSER_DOWNLOAD_HANDS + 1),
+            &is_aborted,
         )?;
         let n = plan.len();
         if n == 0 {
@@ -1764,10 +2140,16 @@ pub async fn download_hands_export(
             hh_opts,
             output_mode,
             chunk_size,
-            &|| false,
+            &is_aborted,
             |_| {},
         )
-        .map_err(ApiError::internal)?;
+        .map_err(|msg| {
+            if msg == "CANCELLED" {
+                ApiError::cancelled("export download cancelled by client")
+            } else {
+                ApiError::internal(msg)
+            }
+        })?;
         Ok((cursor.into_inner(), output_mode.is_zip()))
     })
     .await
@@ -2317,7 +2699,7 @@ mod tests {
             subject: Some(SubjectSpec::All),
             ..Default::default()
         };
-        match build_export_plan_with_qf(&state, &req_all, qf.clone(), ExportPlanLimit::Full).unwrap() {
+        match build_export_plan_with_qf(&state, &req_all, qf.clone(), ExportPlanLimit::Full, &|| false).unwrap() {
             ExportPlan::Db { items, .. } => {
                 assert_eq!(items.len(), 1, "export AllPlayers + HAS_ALLIN_EQUITY must match overlaid hand");
             }
@@ -2328,7 +2710,7 @@ mod tests {
             subject: Some(SubjectSpec::Player { player_id: hero_pid }),
             ..Default::default()
         };
-        match build_export_plan_with_qf(&state, &req_pl, qf.clone(), ExportPlanLimit::Full).unwrap() {
+        match build_export_plan_with_qf(&state, &req_pl, qf.clone(), ExportPlanLimit::Full, &|| false).unwrap() {
             ExportPlan::Db { items, .. } => {
                 assert_eq!(items.len(), 1, "export Player + HAS_ALLIN_EQUITY must match overlaid hand");
             }
@@ -2341,7 +2723,7 @@ mod tests {
             subject: Some(SubjectSpec::Player { player_id: hero_pid }),
             ..Default::default()
         };
-        match build_export_plan_with_qf(&state, &req_uids, qf.clone(), ExportPlanLimit::Full).unwrap() {
+        match build_export_plan_with_qf(&state, &req_uids, qf.clone(), ExportPlanLimit::Full, &|| false).unwrap() {
             ExportPlan::Db { items, .. } => {
                 assert_eq!(items.len(), 1, "export HandUids + HAS_ALLIN_EQUITY must match overlaid hand");
             }

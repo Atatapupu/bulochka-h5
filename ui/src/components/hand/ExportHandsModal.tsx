@@ -130,16 +130,23 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
   const [preview, setPreview] = useState<ExportHandsPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewNonce, setPreviewNonce] = useState(0);
   const [job, setJob] = useState<ExportJobStatusDto | null>(null);
+  const [starting, setStarting] = useState(false);
   const [browserDownloading, setBrowserDownloading] = useState(false);
   const [browserDoneCount, setBrowserDoneCount] = useState<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const downloadAbortRef = useRef<AbortController | null>(null);
 
   const stopPolling = () => {
     if (pollTimerRef.current != null) {
       window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
+    }
+    if (downloadAbortRef.current != null) {
+      downloadAbortRef.current.abort();
+      downloadAbortRef.current = null;
     }
   };
 
@@ -152,6 +159,7 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
     setJob(null);
     setActionError(null);
     setPreviewError(null);
+    setStarting(false);
     setBrowserDownloading(false);
     setBrowserDoneCount(null);
 
@@ -163,6 +171,17 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
       setBuyinMaxUsd('');
       setOnlyUnknownBuyin(false);
       setVychitkaZone(mapUiZoneToParam(preset.zone));
+      setOnlyWithHoleCards(false);
+      setSpotUids(null);
+      setSpotResolving(false);
+    } else if (preset.mode === 'pot_report') {
+      setDateRange(EMPTY_DATE_RANGE);
+      setRoomFilter('');
+      setFormatFilter('');
+      setBuyinMinUsd('');
+      setBuyinMaxUsd('');
+      setOnlyUnknownBuyin(false);
+      setVychitkaZone('');
       setOnlyWithHoleCards(false);
       setSpotUids(null);
       setSpotResolving(false);
@@ -226,18 +245,23 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
   const isCabinetVychitka = preset?.mode === 'vychitka' && preset.scope === 'cabinet';
   const isCashScope = isCashFormatKey(formatFilter);
 
-  const exportPayload: ExportHandsFilterRequest | null = useMemo(() => {
+  const previewPayload: ExportHandsFilterRequest | null = useMemo(() => {
     if (!open || !preset) return null;
+    if (preset.mode === 'pot_report') {
+      return {
+        source_mode: 'pot_report',
+        subject,
+        pot_report_req: preset.potReportReq,
+        pot_drill: preset.potDrill ?? null,
+        expected_db_uuid: preset.expectedDbUuid ?? undefined,
+      };
+    }
     if (preset.mode === 'spot') {
       if (spotUids == null) return null;
       return {
         source_mode: 'hand_uids',
         subject,
         hand_uids: spotUids,
-        format: anonymize ? 'pokerstars' : textFormat,
-        output_mode: outputMode,
-        chunk_size: 10_000,
-        anonymize,
       };
     }
 
@@ -306,10 +330,6 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
         vychitka_only_unreviewed: preset.onlyUnreviewed,
         vychitka_only_starred: preset.onlyStarred,
         vychitka_player: preset.playerParam || undefined,
-        format: anonymize ? 'pokerstars' : textFormat,
-        output_mode: outputMode,
-        chunk_size: 10_000,
-        anonymize,
       };
     }
 
@@ -318,19 +338,12 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
       subject,
       filter,
       vychitka_zone: vychitkaZone || undefined,
-      format: anonymize ? 'pokerstars' : textFormat,
-      output_mode: outputMode,
-      chunk_size: 10_000,
-      anonymize,
     };
   }, [
     open,
     preset,
     spotUids,
     subject,
-    anonymize,
-    textFormat,
-    outputMode,
     isCabinetVychitka,
     initialGameFilter,
     roomFilter,
@@ -346,18 +359,36 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
     initialExtraFilter,
   ]);
 
+  const exportPayload: ExportHandsFilterRequest | null = useMemo(() => {
+    if (!previewPayload) return null;
+    return {
+      ...previewPayload,
+      format: anonymize ? 'pokerstars' : textFormat,
+      output_mode: outputMode,
+      chunk_size: 10_000,
+      anonymize,
+    };
+  }, [previewPayload, anonymize, textFormat, outputMode]);
+
+  // Memoize preview key so toggling .txt/.zip/anonymize or parent re-renders NEVER rescans the DB.
+  const previewKey = useMemo(
+    () => (previewPayload ? JSON.stringify(previewPayload) : ''),
+    [previewPayload]
+  );
+
   // Debounced live count preview
   useEffect(() => {
-    if (!open || !exportPayload) {
+    if (!open || !previewKey) {
       setPreview(null);
       return;
     }
+    const payload = JSON.parse(previewKey) as ExportHandsFilterRequest;
     const ac = new AbortController();
     const t = window.setTimeout(() => {
       setPreviewLoading(true);
       setPreviewError(null);
       api
-        .previewHandsExport(exportPayload, ac.signal)
+        .previewHandsExport(payload, ac.signal)
         .then((res) => {
           if (!ac.signal.aborted) {
             setPreview(res);
@@ -373,17 +404,17 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
         .finally(() => {
           if (!ac.signal.aborted) setPreviewLoading(false);
         });
-    }, preset?.mode === 'spot' ? 30 : 180);
+    }, preset?.mode === 'spot' || preset?.mode === 'pot_report' ? 30 : 180);
 
     return () => {
       ac.abort();
       window.clearTimeout(t);
     };
-  }, [open, exportPayload, preset?.mode]);
+  }, [open, previewKey, previewNonce, preset?.mode]);
 
   const contextBadge = useMemo(() => {
     if (!preset) return '';
-    if (preset.mode === 'spot') return preset.label;
+    if (preset.mode === 'spot' || preset.mode === 'pot_report') return preset.label;
     if (preset.mode === 'vychitka') {
       return preset.scope === 'cabinet'
         ? tr('Вычитка · Кабинет', 'Vychitka · Cabinet')
@@ -421,10 +452,17 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
   };
 
   const handleExport = async () => {
-    if (!exportPayload || previewLoading || spotResolving || !preview || preview.matched === 0) return;
+    if (!exportPayload || starting || job?.status === 'running' || browserDownloading || previewLoading || spotResolving || !preview || preview.matched === 0) return;
+    setStarting(true);
     setActionError(null);
     setBrowserDoneCount(null);
     setJob(null);
+
+    const requestWithSnapshot: ExportHandsFilterRequest = {
+      ...exportPayload,
+      expected_db_uuid: preview.db_uuid ?? undefined,
+      expected_db_snapshot_sig: preview.db_snapshot_sig ?? undefined,
+    };
 
     const isZip = outputMode !== 'single_txt';
     const ext = isZip ? 'zip' : 'txt';
@@ -445,7 +483,7 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
 
       if (saveRes.path) {
         const started = await api.startHandsExport({
-          ...exportPayload,
+          ...requestWithSnapshot,
           output_path: saveRes.path,
         });
         setJob(started);
@@ -456,9 +494,12 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
       }
 
       // Browser session fallback (no native Windows window host)
+      const ac = new AbortController();
+      downloadAbortRef.current = ac;
       setBrowserDownloading(true);
       try {
-        const { blob, filename } = await api.downloadHandsExport(exportPayload);
+        const { blob, filename } = await api.downloadHandsExport(requestWithSnapshot, ac.signal);
+        if (ac.signal.aborted) return;
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -473,14 +514,24 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
           tr(`Скачано раздач: ${fmtInt(preview.matched)}`, `Downloaded ${fmtInt(preview.matched, 'en')} hands`)
         );
       } finally {
+        if (downloadAbortRef.current === ac) downloadAbortRef.current = null;
         setBrowserDownloading(false);
       }
     } catch (err: unknown) {
-      setActionError(err instanceof Error ? err.message : tr('Ошибка экспорта', 'Export failed'));
+      if ((err as { name?: string } | null)?.name === 'AbortError') return;
+      const msg = err instanceof Error ? err.message : tr('Ошибка экспорта', 'Export failed');
+      setActionError(msg);
+      if ((err as { status?: number } | null)?.status === 409) {
+        setPreviewNonce((n) => n + 1);
+      }
+    } finally {
+      setStarting(false);
     }
   };
 
-  const isRunning = job?.status === 'running' || browserDownloading;
+  const isRunning = starting || job?.status === 'running' || browserDownloading;
+  const isScanningPhase =
+    job?.status === 'running' && (job.phase === 'scanning' || job.phase === 'preparing');
   const pct =
     job && job.total_matched > 0
       ? Math.min(100, Math.round((job.exported / job.total_matched) * 100))
@@ -550,7 +601,16 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
     >
       <div className="pd-export-form" data-testid="export-hands-modal">
         {/* 1. Filters block */}
-        {preset?.mode === 'spot' ? (
+        {preset?.mode === 'pot_report' ? (
+          <div className="pd-export-summary">
+            <span className="dim" style={{ fontSize: 12.5 }}>
+              {tr(
+                'Выгрузка всех раздач из отчёта «Банки и позиции» (потоково на диск без лимита).',
+                'Exporting all hands from Pots & Positions report (streaming to disk, no cap).'
+              )}
+            </span>
+          </div>
+        ) : preset?.mode === 'spot' ? (
           <div className="pd-export-summary">
             <span className="dim" style={{ fontSize: 12.5 }}>
               {spotResolving
@@ -849,12 +909,20 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
           <div style={{ display: 'grid', gap: 6 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12 }}>
               <span className="num">
-                {fmtInt(job.exported, lang)} / {fmtInt(job.total_matched, lang)} ({pct}%)
+                {isScanningPhase
+                  ? tr('Подготовка списка раздач…', 'Scanning matching hands…')
+                  : `${fmtInt(job.exported, lang)} / ${fmtInt(job.total_matched, lang)} (${pct}%)`}
               </span>
-              <span className="faint num">{fmtBytes(job.bytes_written, lang)}</span>
+              <span className="faint num">
+                {isScanningPhase ? '' : fmtBytes(job.bytes_written, lang)}
+              </span>
             </div>
-            <div className="pd-export-progress-track">
-              <div className="pd-export-progress-bar" style={{ width: `${pct}%` }} />
+            <div className={isScanningPhase ? 'imp-progress-bar' : 'pd-export-progress-track'}>
+              {isScanningPhase ? (
+                <div className="imp-progress-fill indeterminate" />
+              ) : (
+                <div className="pd-export-progress-bar" style={{ width: `${pct}%` }} />
+              )}
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
               <button
