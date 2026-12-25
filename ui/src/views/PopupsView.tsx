@@ -1722,6 +1722,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const availWRef = useRef<number>(0);
   const availHRef = useRef<number>(0);
   const currentScaleRef = useRef<number>(1.0);
+  const fitWidthOnlyRef = useRef<boolean>(false);
   const inspectedRef = useRef(inspected);
   inspectedRef.current = inspected;
   const activePageRef = useRef<PopupPageLayout | null>(null);
@@ -2445,12 +2446,13 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   // Pure DOM GPU-composited scaling via `transform: scale(...)` + ResizeObserver rAF coalescing:
   // Scales ONLY the popup grid — NEVER shrinks the top bar, sidebar, or Hands Inspector drawer!
   const applySheetScale = useCallback(
-    (availW: number, availH: number) => {
+    (availW: number, availH: number, fitWidthOnly?: boolean) => {
       if (!pageCanvas) return;
+      const widthOnly = fitWidthOnly ?? fitWidthOnlyRef.current;
       let scale = 1.0;
       if (typeof zoomMode === 'number') {
         scale = zoomMode;
-      } else if (zoomMode === 'fit-width') {
+      } else if (zoomMode === 'fit-width' || widthOnly) {
         const rawW = frameOuterW > 0 && availW > 0 ? availW / frameOuterW : 1.0;
         if (rawW < 0.995) {
           scale = Math.max(0.52, Math.min(1.0, Math.floor(rawW * 1000) / 1000));
@@ -2508,24 +2510,29 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     let settleTimer = 0;
 
     const applyNow = () => {
+      const autoHeight = window.matchMedia('(max-width: 780px)').matches;
+      fitWidthOnlyRef.current = autoHeight;
       const w = scroller.clientWidth - 18;
       const h = scroller.clientHeight - 16;
       if (w > 0) availWRef.current = w;
-      if (h > 0) availHRef.current = h;
-      applySheetScale(availWRef.current, availHRef.current);
+      if (h > 0 && !autoHeight) availHRef.current = h;
+      applySheetScale(availWRef.current, availHRef.current, autoHeight);
     };
 
     applyNow();
 
     const ro = new ResizeObserver((entries) => {
       const entry = entries[entries.length - 1];
+      const autoHeight = window.matchMedia('(max-width: 780px)').matches;
       const w = (entry ? entry.contentRect.width : scroller.clientWidth) - 18;
       const h = (entry ? entry.contentRect.height : scroller.clientHeight) - 16;
+      const modeChanged = autoHeight !== fitWidthOnlyRef.current;
+      fitWidthOnlyRef.current = autoHeight;
       const dw = Math.abs(w - availWRef.current);
-      const dh = Math.abs(h - availHRef.current);
-      if ((w <= 0 && h <= 0) || (dw < 0.5 && dh < 0.5)) return;
+      const dh = autoHeight ? 0 : Math.abs(h - availHRef.current);
+      if (!modeChanged && ((w <= 0 && h <= 0) || (dw < 0.5 && dh < 0.5))) return;
       if (w > 0) availWRef.current = w;
-      if (h > 0) availHRef.current = h;
+      if (h > 0 && !autoHeight) availHRef.current = h;
 
       const frame = sheetFrameRef.current;
       if (frame) frame.classList.add('is-resizing');
@@ -2537,7 +2544,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       if (!rafId) {
         rafId = window.requestAnimationFrame(() => {
           rafId = 0;
-          applySheetScale(availWRef.current, availHRef.current);
+          applySheetScale(availWRef.current, availHRef.current, fitWidthOnlyRef.current);
         });
       }
     });

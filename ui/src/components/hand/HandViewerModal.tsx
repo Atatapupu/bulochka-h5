@@ -155,8 +155,11 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     return null;
   });
   const modalRef = useRef<HTMLDivElement | null>(null);
+  const expandedRef = useRef<boolean>(expanded);
+  expandedRef.current = expanded;
   const customSizeRef = useRef<{ w: number; h: number } | null>(customSize);
   customSizeRef.current = customSize;
+  const wheelResizeLockRef = useRef<number>(0);
 
   const setExpanded = useCallback((updater: boolean | ((v: boolean) => boolean)) => {
     setExpandedState((prev) => {
@@ -760,6 +763,138 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [handUid, hand, goPrevHand, goNextHand, toggleStar, canBookmark, setExpanded]);
 
+  const stepModalSize = useCallback(
+    (dir: 1 | -1 | 0) => {
+      const modalEl = modalRef.current;
+      if (!modalEl) return;
+      if (dir === 0) {
+        setExpanded(false);
+        customSizeRef.current = null;
+        setCustomSizeState(null);
+        setUiPref('hand_viewer_size', null);
+        return;
+      }
+      const rect = modalEl.getBoundingClientRect();
+      const zoom = modalEl.offsetWidth > 0 ? rect.width / modalEl.offsetWidth : 1;
+      const backdrop = modalEl.closest('.pd-modal-backdrop') as HTMLElement | null;
+      const backdropStyle = backdrop ? window.getComputedStyle(backdrop) : null;
+      const padX = backdropStyle
+        ? parseFloat(backdropStyle.paddingLeft || '0') + parseFloat(backdropStyle.paddingRight || '0')
+        : 24;
+      const padY = backdropStyle
+        ? parseFloat(backdropStyle.paddingTop || '0') + parseFloat(backdropStyle.paddingBottom || '0')
+        : 24;
+      const maxW = Math.max(
+        260,
+        Math.floor(backdrop ? backdrop.clientWidth - padX : window.innerWidth / zoom - 24)
+      );
+      const maxH = Math.max(
+        240,
+        Math.floor(backdrop ? backdrop.clientHeight - padY : window.innerHeight / zoom - 24)
+      );
+      const minW = Math.min(760, maxW);
+      const minH = Math.min(520, maxH);
+      const isExpanded = expandedRef.current;
+
+      if (dir === 1) {
+        if (isExpanded) return;
+        const curW = modalEl.offsetWidth;
+        const curH = modalEl.offsetHeight;
+        const nextW = curW + 160;
+        const nextH = curH + 100;
+        if (nextW >= maxW - 12 && nextH >= maxH - 12) {
+          setExpanded(true);
+          return;
+        }
+        const clamped = {
+          w: Math.round(Math.max(minW, Math.min(maxW, nextW))),
+          h: Math.round(Math.max(minH, Math.min(maxH, nextH))),
+        };
+        customSizeRef.current = clamped;
+        setCustomSizeState(clamped);
+        setUiPref('hand_viewer_size', clamped);
+      } else {
+        if (isExpanded) {
+          const next = {
+            w: Math.round(Math.max(minW, maxW - 160)),
+            h: Math.round(Math.max(minH, maxH - 100)),
+          };
+          setExpanded(false);
+          customSizeRef.current = next;
+          setCustomSizeState(next);
+          setUiPref('hand_viewer_size', next);
+          return;
+        }
+        const curW = modalEl.offsetWidth;
+        const curH = modalEl.offsetHeight;
+        const next = {
+          w: Math.round(Math.max(minW, Math.min(maxW, curW - 160))),
+          h: Math.round(Math.max(minH, Math.min(maxH, curH - 100))),
+        };
+        customSizeRef.current = next;
+        setCustomSizeState(next);
+        setUiPref('hand_viewer_size', next);
+      }
+    },
+    [setExpanded]
+  );
+
+  // Intercept Ctrl +/-/0 (RU/EN/Numpad safe) and Ctrl+Wheel inside HandViewerModal so they grow/shrink the replayer window instead of zooming the whole WebView2 app!
+  useEffect(() => {
+    if (handUid == null) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      const backs = document.querySelectorAll('.pd-modal-backdrop');
+      const myBack = modalRef.current?.closest('.pd-modal-backdrop');
+      if (backs.length > 0 && myBack && myBack !== backs[backs.length - 1]) return;
+
+      if (e.key === '+' || e.key === '=' || e.code === 'Equal' || e.code === 'NumpadAdd') {
+        e.preventDefault();
+        e.stopPropagation();
+        stepModalSize(1);
+      } else if (e.key === '-' || e.key === '_' || e.code === 'Minus' || e.code === 'NumpadSubtract') {
+        e.preventDefault();
+        e.stopPropagation();
+        stepModalSize(-1);
+      } else if (e.key === '0' || e.code === 'Digit0' || e.code === 'Numpad0') {
+        e.preventDefault();
+        e.stopPropagation();
+        stepModalSize(0);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [handUid, stepModalSize]);
+
+  useEffect(() => {
+    if (handUid == null) return;
+    const el = modalRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      if (Math.abs(e.deltaY) < 2) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      const backs = document.querySelectorAll('.pd-modal-backdrop');
+      const myBack = el.closest('.pd-modal-backdrop');
+      if (backs.length > 0 && myBack && myBack !== backs[backs.length - 1]) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const now = Date.now();
+      if (now - wheelResizeLockRef.current < 80) return;
+      wheelResizeLockRef.current = now;
+      stepModalSize(e.deltaY < 0 ? 1 : -1);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [handUid, stepModalSize]);
+
   const handleResizePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || expanded) return;
     const modalEl = modalRef.current;
@@ -829,7 +964,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
       open={handUid != null}
       onClose={onClose}
       size={expanded ? 'full' : 'xl'}
-      modalClassName={expanded ? undefined : 'is-resizable'}
+      modalClassName={expanded ? 'hv-modal' : 'hv-modal is-resizable'}
       modalStyle={modalStyle}
       modalRef={modalRef}
       modalOverlay={
@@ -860,9 +995,9 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
               {railOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
             </button>
           ) : null}
-          <span>{tr('Просмотр раздачи', 'Hand Viewer')}</span>
+          <span className="hv-title-word">{tr('Просмотр раздачи', 'Hand Viewer')}</span>
           {handUid != null ? <span className="pd-badge gold">#{handUid}</span> : null}
-          {hand && isTournamentFormatKey(hand.format) ? (
+          {mode !== 'table' && hand && isTournamentFormatKey(hand.format) ? (
             <span
               className="tbl-fmt-badge"
               data-felt={feltVariantForFormat(hand.format, hand.table_max)}
@@ -872,7 +1007,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
               {formatBadgeShort(hand.format, lang, hand.table_max)}
             </span>
           ) : null}
-          {hand?.buyin_known ? (
+          {mode !== 'table' && hand?.buyin_known ? (
             <span className="pd-badge" data-testid="hand-viewer-buyin-badge">
               {hand.tournament_buyin_raw?.trim() ||
                 fmtBuyin(hand.buyin_cents, hand.buyin_currency, hand.buyin_known, hand.buyin_usd_cents, lang)}
@@ -993,8 +1128,8 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
             onClick={() => setExpanded((v) => !v)}
             title={
               expanded
-                ? tr('Обычный размер (F)', 'Restore size (F)')
-                : tr('Развернуть на всё окно (F)', 'Expand to fill window (F)')
+                ? tr('Обычный размер (F · Ctrl +/−)', 'Restore size (F · Ctrl +/−)')
+                : tr('Развернуть на всё окно (F · Ctrl +/−)', 'Expand to fill window (F · Ctrl +/−)')
             }
           >
             {expanded ? <Minimize2 size={14} /> : <Maximize2 size={14} />}
@@ -1417,6 +1552,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   showHandActions={mode === 'table' || (mode === 'both' && rightTab === 'bulochka')}
                   onNotify={onNotify}
                   canBookmark={canBookmark}
+                  canResizeModal
                   handNav={
                     hasList && currentListIndex >= 0
                       ? {

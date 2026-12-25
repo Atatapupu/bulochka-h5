@@ -3011,7 +3011,11 @@
 
 @media (max-width: 780px) {
   .pop-toolbar-actions {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
     flex-wrap: wrap;
+    width: 100%;
   }
   .pop-editor-statbuilder-wrap {
     overflow-y: auto;

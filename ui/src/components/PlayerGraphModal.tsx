@@ -493,7 +493,7 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
 
         {/* KPI Summary Strip */}
         {data ? (
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 8 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(122px, 1fr))', gap: 8 }}>
             <div className="res-kpi-card">
               <small>{tr('Раздач', 'Hands')}</small>
               <b>{fmtInt(data.total_hands)}</b>

@@ -88,6 +88,9 @@ type NavTab = 'popups' | 'research' | 'database';
 
 const H2N_CONFIG_KEY = 'h2n5:config-path';
 const LAST_SUBJECT_BY_DB_KEY = 'h2n5:last-subject-by-db';
+const TOPBAR_BASE_MIN_WIDE = 1380;
+const TOPBAR_BASE_MIN_COMPACT = 820;
+const TOPBAR_BASE_MIN_WRAP = 600;
 
 function normalizeDbKeyPath(p: string): string {
   return p.trim().replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
@@ -368,16 +371,16 @@ export const App: React.FC = () => {
   const [topbarMode, setTopbarMode] = useState<'wide' | 'compact' | 'wrap' | 'mobile'>(() => {
     if (typeof window === 'undefined') return 'wide';
     const w = window.innerWidth;
-    if (w <= 640) return 'mobile';
-    if (w < 1160) return 'wrap';
-    if (w < 1660) return 'compact';
+    if (w <= TOPBAR_BASE_MIN_WRAP) return 'mobile';
+    if (w < TOPBAR_BASE_MIN_COMPACT) return 'wrap';
+    if (w < TOPBAR_BASE_MIN_WIDE) return 'compact';
     return 'wide';
   });
   const topbarModeRef = useRef(topbarMode);
   topbarModeRef.current = topbarMode;
-  const minWideWidthRef = useRef(1660);
-  const minCompactWidthRef = useRef(1160);
-  const minWrapWidthRef = useRef(640);
+  const minWideWidthRef = useRef(TOPBAR_BASE_MIN_WIDE);
+  const minCompactWidthRef = useRef(TOPBAR_BASE_MIN_COMPACT);
+  const minWrapWidthRef = useRef(TOPBAR_BASE_MIN_WRAP);
 
   const filterPopoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -1772,9 +1775,17 @@ export const App: React.FC = () => {
     setAllinMode,
   ]);
 
+  const hasStarredItems = starredMap.size > 0;
+  const hasFilterChips = activeFilterChips.length > 0;
+  const hasOpeningDb = Boolean(openingDb?.path);
+  const hasUpdateBadge = updateInfo?.status === 'update_available';
+
   useLayoutEffect(() => {
     const header = topbarRef.current;
     if (!header) return;
+    minWideWidthRef.current = TOPBAR_BASE_MIN_WIDE;
+    minCompactWidthRef.current = TOPBAR_BASE_MIN_COMPACT;
+    minWrapWidthRef.current = TOPBAR_BASE_MIN_WRAP;
     const evaluateTopbar = () => {
       const el = topbarRef.current;
       if (!el) return;
@@ -1789,32 +1800,42 @@ export const App: React.FC = () => {
       const nr = navEl?.getBoundingClientRect();
       const rr = rightEl?.getBoundingClientRect();
 
-      const hasHorizontalOverflow = el.scrollWidth > w + 1;
+      const hasHorizontalOverflow = el.scrollWidth > w + 2;
       const singleRowCollision =
         (cur === 'wide' || cur === 'compact') &&
-        Boolean(lr && nr && rr && (lr.right + 4 > nr.left || nr.right + 4 > rr.left));
+        Boolean(
+          lr &&
+            nr &&
+            rr &&
+            (nr.top >= lr.bottom - 2 ||
+              (Math.abs(lr.top - nr.top) < 8 && (lr.right + 2 > nr.left || nr.right + 2 > rr.left)))
+        );
       const wrapRowCollision =
         cur === 'wrap' &&
-        Boolean(lr && rr && lr.height > 0 && rr.height > 0 && Math.abs(lr.top - rr.top) < 8 && lr.right + 4 > rr.left);
+        Boolean(lr && rr && lr.height > 0 && rr.height > 0 && Math.abs(lr.top - rr.top) < 8 && lr.right + 2 > rr.left);
+      const wrapRowWrapped =
+        cur === 'wrap' &&
+        Boolean(lr && rr && lr.height > 0 && rr.height > 0 && Math.abs(lr.top - rr.top) >= 8);
       const needsDowngrade =
-        (leftEl ? leftEl.scrollWidth > leftEl.clientWidth + 1 : false) ||
-        (rightEl ? rightEl.scrollWidth > rightEl.clientWidth + 1 : false) ||
+        (leftEl ? leftEl.scrollWidth > leftEl.clientWidth + 2 : false) ||
+        (rightEl ? rightEl.scrollWidth > rightEl.clientWidth + 2 : false) ||
         hasHorizontalOverflow ||
         singleRowCollision ||
-        wrapRowCollision;
+        wrapRowCollision ||
+        wrapRowWrapped;
 
       if (cur === 'wide' && needsDowngrade) {
-        minWideWidthRef.current = Math.max(minWideWidthRef.current, Math.ceil(w + 24));
+        minWideWidthRef.current = Math.max(minWideWidthRef.current, Math.ceil(w + 18));
         setTopbarMode('compact');
         return;
       }
       if (cur === 'compact' && needsDowngrade) {
-        minCompactWidthRef.current = Math.max(minCompactWidthRef.current, Math.ceil(w + 24));
+        minCompactWidthRef.current = Math.max(minCompactWidthRef.current, Math.ceil(w + 18));
         setTopbarMode('wrap');
         return;
       }
       if (cur === 'wrap' && needsDowngrade) {
-        minWrapWidthRef.current = Math.max(minWrapWidthRef.current, Math.ceil(w + 24));
+        minWrapWidthRef.current = Math.max(minWrapWidthRef.current, Math.ceil(w + 18));
         setTopbarMode('mobile');
         return;
       }
@@ -1847,7 +1868,7 @@ export const App: React.FC = () => {
       window.removeEventListener('resize', onResize);
       unsubZoom();
     };
-  }, [nav, dbLoaded, databases.length, formatScopeOptions.length, dbGameTypes.length, starredMap.size, activeFilterChips.length, openingDb?.path, isCompactRunning, isImportRunning]);
+  }, [nav, lang, dbLoaded, activeDbPath, databases.length, formatScopeOptions.length, dbGameTypes.length, hasStarredItems, hasFilterChips, hasOpeningDb, hasUpdateBadge, isCompactRunning, isImportRunning]);
 
   const resetAllFilters = () => {
     setRoomFilter('');
@@ -2952,7 +2973,7 @@ export const App: React.FC = () => {
 
                 <div className="form-row">
                   <label>{tr('Глубина стека (bb)', 'Stack depth (bb)')}</label>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)', alignItems: 'center', gap: '8px' }}>
                     <input
                       type="number"
                       min={0}
@@ -2962,7 +2983,7 @@ export const App: React.FC = () => {
                       placeholder={tr('от, bb', 'min bb')}
                       value={stackMinBb}
                       onChange={(e) => setStackMinBb(e.target.value)}
-                      style={{ flex: 1, minWidth: 0 }}
+                      style={{ width: '100%', minWidth: 0 }}
                     />
                     <span style={{ color: 'var(--text-muted)' }}>–</span>
                     <input
@@ -2974,7 +2995,7 @@ export const App: React.FC = () => {
                       placeholder={tr('до, bb', 'max bb')}
                       value={stackMaxBb}
                       onChange={(e) => setStackMaxBb(e.target.value)}
-                      style={{ flex: 1, minWidth: 0 }}
+                      style={{ width: '100%', minWidth: 0 }}
                     />
                   </div>
                 </div>
@@ -2982,7 +3003,7 @@ export const App: React.FC = () => {
                 {!isCashOnlyScope ? (
                   <div className="form-row" data-testid="global-buyin-filter">
                     <label>{tr('Бай-ин (USD)', 'Buy-in (USD)')}</label>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)', alignItems: 'center', gap: '8px' }}>
                       <input
                         type="number"
                         min={0}
@@ -2996,7 +3017,7 @@ export const App: React.FC = () => {
                           setBuyinMinUsd(e.target.value);
                           setOnlyUnknownBuyin(false);
                         }}
-                        style={{ flex: 1, minWidth: 0 }}
+                        style={{ width: '100%', minWidth: 0 }}
                       />
                       <span style={{ color: 'var(--text-muted)' }}>–</span>
                       <input
@@ -3012,7 +3033,7 @@ export const App: React.FC = () => {
                           setBuyinMaxUsd(e.target.value);
                           setOnlyUnknownBuyin(false);
                         }}
-                        style={{ flex: 1, minWidth: 0 }}
+                        style={{ width: '100%', minWidth: 0 }}
                       />
                     </div>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
@@ -3049,7 +3070,7 @@ export const App: React.FC = () => {
 
                 <div className="form-row" data-testid="global-table-max-filter">
                   <label>{tr('Размер стола (max мест)', 'Table size (max seats)')}</label>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)', alignItems: 'center', gap: '8px' }}>
                     <input
                       type="number"
                       min={2}
@@ -3061,7 +3082,7 @@ export const App: React.FC = () => {
                       placeholder={tr('от (2)', 'min (2)')}
                       value={tableMaxMin}
                       onChange={(e) => setTableMaxMin(e.target.value)}
-                      style={{ flex: 1, minWidth: 0 }}
+                      style={{ width: '100%', minWidth: 0 }}
                     />
                     <span style={{ color: 'var(--text-muted)' }}>–</span>
                     <input
@@ -3075,7 +3096,7 @@ export const App: React.FC = () => {
                       placeholder={tr('до (10)', 'max (10)')}
                       value={tableMaxMax}
                       onChange={(e) => setTableMaxMax(e.target.value)}
-                      style={{ flex: 1, minWidth: 0 }}
+                      style={{ width: '100%', minWidth: 0 }}
                     />
                   </div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
@@ -3108,7 +3129,7 @@ export const App: React.FC = () => {
 
                 <div className="form-row" data-testid="global-players-filter">
                   <label>{tr('Игроков в раздаче', 'Players dealt')}</label>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)', alignItems: 'center', gap: '8px' }}>
                     <input
                       type="number"
                       min={2}
@@ -3120,7 +3141,7 @@ export const App: React.FC = () => {
                       placeholder={tr('от (2)', 'min (2)')}
                       value={playersMin}
                       onChange={(e) => setPlayersMin(e.target.value)}
-                      style={{ flex: 1, minWidth: 0 }}
+                      style={{ width: '100%', minWidth: 0 }}
                     />
                     <span style={{ color: 'var(--text-muted)' }}>–</span>
                     <input
@@ -3134,7 +3155,7 @@ export const App: React.FC = () => {
                       placeholder={tr('до (10)', 'max (10)')}
                       value={playersMax}
                       onChange={(e) => setPlayersMax(e.target.value)}
-                      style={{ flex: 1, minWidth: 0 }}
+                      style={{ width: '100%', minWidth: 0 }}
                     />
                   </div>
                 </div>

@@ -73,6 +73,8 @@ interface VisualTableReplayerProps {
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
   /** Whether the parent container handles `M` / Star bookmarking hotkeys. */
   canBookmark?: boolean;
+  /** Whether the parent modal handles `F` expand and `Ctrl +/−/0` window resizing. */
+  canResizeModal?: boolean;
   /** Optional hand-list navigation rendered in its own visually isolated capsule on the bottom-left anchor. */
   handNav?: ReplayerHandNav | null;
 }
@@ -198,6 +200,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
   showHandActions = false,
   onNotify,
   canBookmark = false,
+  canResizeModal = false,
   handNav = null,
 }) => {
   const { lang, tr } = useI18n();
@@ -267,10 +270,10 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
       const sh = el.clientHeight;
       if (sw <= 0 || sh <= 0) return;
       const narrow = sw < 560;
-      const padX = narrow ? 10 : 18;
-      const padY = narrow ? 10 : 12;
-      const availW = Math.max(240, sw - padX);
-      const availH = Math.max(240, sh - padY);
+      const padX = narrow ? 8 : 16;
+      const padY = sh < 280 ? 6 : 12;
+      const availW = Math.max(1, sw - padX);
+      const availH = Math.max(1, sh - padY);
       const naturalAspect = availW / availH;
       const aspect = narrow
         ? Math.max(1.05, Math.min(1.28, naturalAspect))
@@ -1342,6 +1345,18 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                       <span className="dim">{tr('Звёздочка', 'Star')}</span>
                       <kbd className="tbl-kbd">M</kbd>
                     </div>
+                  ) : null}
+                  {canResizeModal ? (
+                    <>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+                        <span className="dim">{tr('Развернуть', 'Expand')}</span>
+                        <kbd className="tbl-kbd">F</kbd>
+                      </div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+                        <span className="dim">{tr('Размер окна', 'Window size')}</span>
+                        <span><kbd className="tbl-kbd">Ctrl</kbd> <kbd className="tbl-kbd">+</kbd>/<kbd className="tbl-kbd">−</kbd>/<kbd className="tbl-kbd">0</kbd></span>
+                      </div>
+                    </>
                   ) : null}
                 </div>
               ) : null}

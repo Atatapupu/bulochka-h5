@@ -532,7 +532,7 @@
 /* Database cards & sections */
 .db-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
   gap: 10px;
 }
 
@@ -654,7 +654,7 @@
 /* Research weighted KPI strip & Horizontal Dual-Metric Chart */
 .res-kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(138px, 1fr));
   gap: 9px;
 }
 
@@ -4258,18 +4258,22 @@
 }
 
 @media (max-width: 1120px) {
+  .pots-workspace {
+    grid-template-columns: clamp(205px, 21vw, 245px) minmax(0, 1fr);
+  }
   .pots-kpi-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 
-@media (max-width: 1024px) {
+@media (max-width: 860px) {
   .pots-workspace {
     grid-template-columns: minmax(0, 1fr);
   }
   .pots-sidebar {
     position: static;
-    max-height: none;
+    max-height: 215px;
+    overflow: hidden;
   }
 }
 
