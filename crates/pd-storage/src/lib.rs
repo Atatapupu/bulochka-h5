@@ -54,8 +54,8 @@ pub use segment::{
 
 use error::{atomic_write_file, now_unix_secs};
 use pd_model::{
-    compute_hand_dedup_key, compute_tournament_hash, ev_flags, hand_flags, pf_flags,
-    winamax_tournament_id, ActionKind, CanonicalHand, CanonicalPlayer, EventV2Rec, GameFormat,
+    compute_hand_dedup_key, compute_tournament_hash, ev_flags, hand_flags, is_gg_hidden_id,
+    pf_flags, winamax_tournament_id, ActionKind, CanonicalHand, CanonicalPlayer, EventV2Rec, GameFormat,
     GameType, HandAccounting, HandRec, PlayerHandRec, QuarantineReason, Room, SegmentHeader,
     Street, Units,
 };
@@ -340,6 +340,25 @@ pub struct StreamingUploadHandle {
     /// Running count of quarantine rows written to SQLite for this upload (avoids `SELECT COUNT(*)`).
     #[serde(skip)]
     pub quarantine_logged_sqlite: u64,
+    /// See [`UploadReceipt::hidden_seats`].
+    #[serde(skip)]
+    pub hidden_seats: BTreeMap<String, HiddenSeats>,
+}
+
+/// Seats of one named GG player that stay under a hidden id: the hands were already stored, maybe by
+/// an earlier chunk of the same import, the duplicate added the hole cards, and a stored seat cannot
+/// be renamed.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HiddenSeats {
+    pub hands: u64,
+    pub ids: BTreeSet<String>,
+}
+
+impl HiddenSeats {
+    pub fn merge(&mut self, other: HiddenSeats) {
+        self.hands += other.hands;
+        self.ids.extend(other.ids);
+    }
 }
 
 /// Summary returned by [`Database::append_upload_chunk`] for a single flushed chunk.
@@ -1040,6 +1059,7 @@ impl DbManifest {
     preexisting_ev_deltas: Vec<(u32, u64, u64, PlayerSummaryDelta)>,
     quarantined: Vec<(String, String, QuarantineReason)>,
     chunk_rooms: BTreeSet<String>,
+    hidden_seats: BTreeMap<String, HiddenSeats>,
 }
 
 /// Finished segment ready to be registered in [`Database::commit_prepared_chunk`] under a brief write lock.
@@ -1075,6 +1095,7 @@ pub struct BuiltChunkWork {
     preexisting_ev_deltas: Vec<(u32, u64, u64, PlayerSummaryDelta)>,
     quarantined: Vec<(String, String, QuarantineReason)>,
     chunk_rooms: BTreeSet<String>,
+    hidden_seats: BTreeMap<String, HiddenSeats>,
 }
 
 impl PreparedChunkWork {
@@ -1138,6 +1159,7 @@ impl PreparedChunkWork {
             preexisting_ev_deltas: self.preexisting_ev_deltas,
             quarantined: self.quarantined,
             chunk_rooms: self.chunk_rooms,
+            hidden_seats: self.hidden_seats,
         })
     }
 }
@@ -1167,6 +1189,9 @@ pub struct UploadReceipt {
     pub first_hand_uid: Option<u64>,
     pub last_hand_uid: Option<u64>,
     pub rooms: Vec<String>,
+    /// Named players whose cards were merged into stored hands while the seat kept its hidden GG id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hidden_seats: BTreeMap<String, HiddenSeats>,
 }
 
 /// Summary returned by [`Database::compact_segments`].
@@ -3673,6 +3698,7 @@ impl Database {
                 pending_ev_deltas: HashMap::new(),
                 unflushed_from_hand_uid: None,
                 quarantine_logged_sqlite: 0,
+                hidden_seats: BTreeMap::new(),
             },
         );
         Ok(upload_id)
@@ -3865,6 +3891,19 @@ fn board_cards_mask(hand: &HandRec) -> u64 {
         }
     }
     mask
+}
+
+/// Gives `existing` the names that another copy of the same GG hand has for its hidden seats.
+/// The raw text follows, so it still matches the player dictionary.
+fn take_names_of_hidden_seats(existing: &mut CanonicalHand, other: &CanonicalHand) {
+    let seats: Vec<(u8, &str)> =
+        existing.players.iter().map(|p| (p.rec.seat_no, p.player_name.as_str())).collect();
+    for (seat_no, hidden, name) in names_of_hidden_seats(&seats, other) {
+        existing.raw_text = replace_word(&existing.raw_text, &hidden, &name);
+        if let Some(p) = existing.players.iter_mut().find(|p| p.rec.seat_no == seat_no) {
+            p.player_name = name;
+        }
+    }
 }
 
 /// Validates that revealing `incoming` hole cards onto `existing` introduces zero duplicate
@@ -4325,6 +4364,7 @@ fn rebuild_canonical_hand_from_stored(
 
         let mut hands_deduped = 0u64;
         let mut cards_merged = 0u64;
+        let mut hidden_seats: BTreeMap<String, HiddenSeats> = BTreeMap::new();
 
         for mut hand in hands {
             let room = Room::from_u8(hand.hand_rec.room_id);
@@ -4339,6 +4379,9 @@ fn rebuild_canonical_hand_from_stored(
             if let Some(&prev_idx) = batch_seen.get(&dkey) {
                 hands_deduped += 1;
                 let existing = &mut accepted[prev_idx];
+                if room == Room::GGPoker {
+                    Self::take_names_of_hidden_seats(existing, &hand);
+                }
                 let board_mask = Self::board_cards_mask(&existing.hand_rec);
                 let mut merged_any_in_hand = false;
                 for inc_p in &hand.players {
@@ -4549,6 +4592,20 @@ fn rebuild_canonical_hand_from_stored(
                             }
                             merged_any_for_hand = true;
                             cards_merged += 1;
+                        }
+                    }
+
+                    if merged_any_for_hand && room == Room::GGPoker {
+                        let mut stored = Vec::with_capacity(base_players.len());
+                        for bp in &base_players {
+                            if let Some((_, name)) = self.try_player_name_owned(bp.player_id)? {
+                                stored.push((bp.seat_no, name));
+                            }
+                        }
+                        for (_, hidden, name) in names_of_hidden_seats(&stored, &hand) {
+                            let seats = hidden_seats.entry(name).or_default();
+                            seats.hands += 1;
+                            seats.ids.insert(hidden);
                         }
                     }
 
@@ -4941,6 +4998,7 @@ fn rebuild_canonical_hand_from_stored(
             preexisting_ev_deltas,
             quarantined,
             chunk_rooms,
+            hidden_seats,
         })
     }
 
@@ -4983,6 +5041,7 @@ fn rebuild_canonical_hand_from_stored(
             preexisting_ev_deltas,
             quarantined,
             chunk_rooms,
+            hidden_seats,
         } = built;
 
         let uncommitted_seg_dir = new_reader.as_ref().map(|r| r.dir().to_path_buf());
@@ -5332,6 +5391,9 @@ fn rebuild_canonical_hand_from_stored(
                 handle.quarantine_logged_sqlite.saturating_add(hands_quarantined);
             handle.first_hand_uid = prev_first_uid.or(first_hand_uid);
             handle.last_hand_uid = last_hand_uid.or(prev_last_uid);
+            for (player, seats) in hidden_seats {
+                handle.hidden_seats.entry(player).or_default().merge(seats);
+            }
         }
         // Dropped, cancelled or failed preparations must not suppress a later retry.
         self.dedup.set_exposed_masks_batch(&pending_mask_updates);
@@ -5625,6 +5687,7 @@ fn rebuild_canonical_hand_from_stored(
             first_hand_uid: handle.first_hand_uid,
             last_hand_uid: handle.last_hand_uid,
             rooms: handle.rooms.into_iter().collect(),
+            hidden_seats: handle.hidden_seats,
         })
     }
 
@@ -11291,6 +11354,56 @@ fn accumulate_hand_player_summaries(
     for rec in players {
         accumulate_player_hand_summary(hand, &masks, rec, sign, deltas);
     }
+}
+
+/// Seats that have only a hidden GG id in the copy we keep (its seats and names) and a real name in
+/// `other`, a copy of the same hand: `(seat_no, hidden id, name)`. `Hero` is not a name, but any
+/// other name of the file owner is, even `777777`. A name that already sits elsewhere in the hand is
+/// a wrong "replace Hero" nick, not a second seat.
+fn names_of_hidden_seats(
+    kept: &[(u8, impl AsRef<str>)],
+    other: &CanonicalHand,
+) -> Vec<(u8, String, String)> {
+    let mut found = Vec::new();
+    for p in &other.players {
+        let name = p.player_name.as_str();
+        let owner = p.rec.preflop_flags & pf_flags::IS_HERO != 0;
+        if name.is_empty()
+            || name.eq_ignore_ascii_case("hero")
+            || (is_gg_hidden_id(name) && !owner)
+            || kept.iter().any(|(_, seated)| seated.as_ref() == name)
+        {
+            continue;
+        }
+        if let Some((seat_no, hidden)) = kept
+            .iter()
+            .find(|(seat_no, seated)| *seat_no == p.rec.seat_no && is_gg_hidden_id(seated.as_ref()))
+        {
+            found.push((*seat_no, hidden.as_ref().to_owned(), name.to_owned()));
+        }
+    }
+    found
+}
+
+/// Replaces `word` where it stands alone: not inside a longer word, not a `#number`.
+fn replace_word(text: &str, word: &str, with: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut copied = 0;
+    for (at, _) in text.match_indices(word) {
+        let end = at + word.len();
+        let before = text[..at].chars().next_back();
+        let after = text[end..].chars().next();
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '#')
+            || after.is_some_and(char::is_alphanumeric)
+        {
+            continue;
+        }
+        out.push_str(&text[copied..at]);
+        out.push_str(with);
+        copied = end;
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 fn find_ascii_ci(haystack: &str, needle_lower: &[u8]) -> Option<usize> {

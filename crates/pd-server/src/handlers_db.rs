@@ -2164,11 +2164,12 @@ pub async fn import_hands(
         let db_size_bytes = dir_size_bytes(&db_path);
 
         let files_scanned = sync_obs.files_scanned.load(Ordering::Relaxed);
-        let warnings = sync_obs
+        let mut warnings = sync_obs
             .warnings
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
+        warnings.splice(0..0, crate::importer::hidden_seat_warnings(&receipt.hidden_seats));
         let no_hands_recognised = sync_obs
             .no_hands_recognised
             .lock()
@@ -2468,6 +2469,12 @@ pub async fn start_import_job(
         });
 
         let collected_sums = collector.take_summaries();
+        // The chunks committed so far stay, and so do their merged cards.
+        let cancel_upload = |db: &mut pd_storage::Database| {
+            if let Ok(receipt) = db.cancel_streaming_upload(upload_id, false) {
+                job_bg.report_hidden_seats(&receipt.hidden_seats);
+            }
+        };
         match stream_res {
             Ok((cancelled, fast_deduped, fast_rooms))
                 if !cancelled
@@ -2489,7 +2496,7 @@ pub async fn start_import_job(
                             }
                         }
                         if job_bg.cancel.load(Ordering::Acquire) || state_bg.is_shutting_down() {
-                            let _ = db.cancel_streaming_upload(upload_id, false);
+                            cancel_upload(&mut db);
                             state_bg.update_cached_db_meta(
                                 &db_path,
                                 db.fast_live_hand_count(),
@@ -2507,6 +2514,7 @@ pub async fn start_import_job(
                                 first_hand_uid: None,
                                 last_hand_uid: None,
                                 rooms: Vec::new(),
+                                hidden_seats: Default::default(),
                             });
                         }
                         if post_err.is_none() {
@@ -2521,7 +2529,7 @@ pub async fn start_import_job(
                             }
                         }
                         if let Some(err) = post_err {
-                            let _ = db.cancel_streaming_upload(upload_id, false);
+                            cancel_upload(&mut db);
                             state_bg.update_cached_db_meta(
                                 &db_path,
                                 db.fast_live_hand_count(),
@@ -2545,7 +2553,10 @@ pub async fn start_import_job(
                     .unwrap_or_else(|_| dir_size_bytes(&db_path));
                 match fin_res {
                     Ok(_) if aborted_by_cancel => job_bg.finish("cancelled", final_bytes, None),
-                    Ok(_) => job_bg.finish("done", final_bytes, None),
+                    Ok(receipt) => {
+                        job_bg.report_hidden_seats(&receipt.hidden_seats);
+                        job_bg.finish("done", final_bytes, None);
+                    }
                     Err(e) => job_bg.finish("error", final_bytes, Some(e.to_string())),
                 }
             }
@@ -2556,7 +2567,7 @@ pub async fn start_import_job(
                     if fast_deduped > 0 {
                         let _ = db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms);
                     }
-                    let _ = db.cancel_streaming_upload(upload_id, false);
+                    cancel_upload(&mut db);
                     state_bg.update_cached_db_meta(
                         &db_path,
                         db.fast_live_hand_count(),
@@ -2569,7 +2580,7 @@ pub async fn start_import_job(
             Err(err) => {
                 let mut final_bytes = initial_size;
                 if let Ok(mut db) = db_arc.write() {
-                    let _ = db.cancel_streaming_upload(upload_id, false);
+                    cancel_upload(&mut db);
                     state_bg.update_cached_db_meta(
                         &db_path,
                         db.fast_live_hand_count(),

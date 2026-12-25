@@ -2076,6 +2076,7 @@ export interface FolderRuntimeStats {
   cards_merged: number;
   files_processed: number;
   last_error: string | null;
+  notice?: string | null;
 }
 
 export interface AutoImportRuntimeDto {

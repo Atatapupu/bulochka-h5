@@ -1254,6 +1254,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     fontSize: 12,
                     display: 'grid',
                     gap: 3,
+                    maxHeight: 180,
+                    overflowY: 'auto',
                   }}
                 >
                   {visibleJob.warnings.slice(0, 5).map((w, idx) => (

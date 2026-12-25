@@ -30,9 +30,9 @@ use pd_parsers::archive::{
 use pd_parsers::tournament_meta::{
     extract_tournament_title_from_raw, parse_ps_winner_summary, ParsedTournamentSummary,
 };
-use pd_storage::{seat_exposed_bit, DedupReadHandle, TournamentSummaryRecord};
+use pd_storage::{seat_exposed_bit, DedupReadHandle, HiddenSeats, TournamentSummaryRecord};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1109,6 +1109,23 @@ impl ImportLiveObserver for NoopObserver {
     fn on_file_started(&self, _file_label: &str) {}
     fn on_file_finished(&self, _files_done: u64) {}
     fn on_warning(&self, _msg: String) {}
+}
+
+/// One line per player whose cards were added to stored hands while the seat kept its hidden GG
+/// id. Without it "duplicates 2, cards merged 2" reads as a complete merge. All ids are listed, in
+/// the form that the alias editor takes.
+pub fn hidden_seat_warnings(hidden_seats: &BTreeMap<String, HiddenSeats>) -> Vec<String> {
+    hidden_seats
+        .iter()
+        .map(|(player, seats)| {
+            let ids: Vec<&str> = seats.ids.iter().map(String::as_str).collect();
+            format!(
+                "Ник «{player}» не подставлен в уже сохранённые раздачи: карты дописаны (раздач: {}), но место в них осталось под скрытым номером GG, и в статистику «{player}» они не входят. Чтобы их учесть, импортируйте эти файлы в отдельную базу или добавьте в алиас игрока номера (рум GGPoker): {}",
+                seats.hands,
+                ids.join(", "),
+            )
+        })
+        .collect()
 }
 
 /// Result of a chunk flush callback supplied by the caller (`pd-server` or `pd-cli`).
@@ -3109,6 +3126,13 @@ impl ImportJobHandle {
             if dto.warnings.len() < 20 && !dto.warnings.contains(&msg) {
                 dto.warnings.push(msg);
             }
+        }
+    }
+
+    /// Goes before the warnings about files: the card shows only the first few.
+    pub fn report_hidden_seats(&self, hidden_seats: &BTreeMap<String, HiddenSeats>) {
+        if let Ok(mut dto) = self.inner.lock() {
+            dto.warnings.splice(0..0, hidden_seat_warnings(hidden_seats));
         }
     }
 
