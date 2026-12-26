@@ -71,6 +71,7 @@ export function formatBadgeShort(
   }
   if (f === 'blast_spin') return 'Spin';
   if (f === 'sng') return 'SNG';
+  if (f === 'rocket_dash') return 'Rocket Dash';
   if (f === 'satellite') return lang === 'en' ? 'Satellite' : 'Сателлит';
   if (f === 'flipout') return 'Flipout';
   if (f === 'cash' || f === 'cash_hu' || f === 'snap_zoom' || f === 'allin_or_fold') {

@@ -1037,12 +1037,13 @@ pub fn parse_ps_like_hand(
         infer_uncalled_if_needed(&seats, &mut events, total_fees, bb_units);
     }
 
-    let final_format = if is_tournament {
+    let has_seat_bounty = seats.iter().any(|s| s.bounty > 0);
+    let mut final_format = if is_tournament {
         crate::tournament_meta::detect_tournament_format_canonical(
             room,
             format_title,
             "",
-            seats.iter().any(|s| s.bounty > 0),
+            has_seat_bounty,
             bounty_pool_cents,
         )
     } else if is_fast_fold {
@@ -1050,6 +1051,13 @@ pub fn parse_ps_like_hand(
     } else {
         GameFormat::Cash
     };
+    if is_tournament
+        && !has_seat_bounty
+        && final_format == GameFormat::Mtt
+        && pd_model::raw_text_has_bounty_elim_award(raw_hand)
+    {
+        final_format = GameFormat::MysteryBounty;
+    }
 
     let mut collect_buckets: Vec<((u8, CollectPotBucket), Units, u32)> = Vec::new();
     let mut seat_collects: Vec<(u8, CollectPotBucket, usize, Units)> = Vec::new();

@@ -2672,13 +2672,24 @@ pub struct PotsReportResponse {
 }
 
 pub(crate) fn build_pot_report_spec(req: &PotsReportRequest) -> ApiResult<PotReportSpec> {
+    let filter = build_query_filter(req.filter.as_ref())?;
+    crate::dto::validate_stage_x_bounds(req.min_stage_x, req.max_stage_x)?;
+    let eff_min_stage_x = match (req.min_stage_x, filter.min_stage_x) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let eff_max_stage_x = match (req.max_stage_x, filter.max_stage_x) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    crate::dto::validate_stage_x_bounds(eff_min_stage_x, eff_max_stage_x)?;
     let mut spec = PotReportSpec {
-        filter: build_query_filter(req.filter.as_ref())?,
+        filter,
         stack_basis: req.stack_basis,
         min_stack_bb: req.min_stack_bb,
         max_stack_bb: req.max_stack_bb,
-        min_stage_x: req.min_stage_x,
-        max_stage_x: req.max_stage_x,
+        min_stage_x: eff_min_stage_x,
+        max_stage_x: eff_max_stage_x,
         min_pot_bb: req.min_pot_bb,
         max_pot_bb: req.max_pot_bb,
         net_scope: req.net_scope,
@@ -3027,8 +3038,9 @@ async fn compute_pots_report_impl(
                 "stack_basis": req.stack_basis,
                 "min_stack_bb": req.min_stack_bb,
                 "max_stack_bb": req.max_stack_bb,
-                "min_stage_x": req.min_stage_x,
-                "max_stage_x": req.max_stage_x,
+                "min_stage_x": req.min_stage_x.or_else(|| spec.min_stage_x),
+                "max_stage_x": req.max_stage_x.or_else(|| spec.max_stage_x),
+                "mystery_bounty_phase": req.filter.as_ref().and_then(|f| f.mystery_bounty_phase.clone()),
                 "stack_edges_bb": report.stack_edges_bb,
                 "min_pot_bb": req.min_pot_bb,
                 "max_pot_bb": req.max_pot_bb,

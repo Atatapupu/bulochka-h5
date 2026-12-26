@@ -178,7 +178,7 @@ fn count_db_game_types_and_formats(
     // inside `GET /api/databases` — attribute mixed-mask segments in O(S) (< 2 ms) from headers!
     let allow_hand_scan = total_fast <= 2_000_000;
     let mut gt_counts = [0u64; 5];
-    let mut fmt_counts = [0u64; 11];
+    let mut fmt_counts = [0u64; 12];
     for seg in db.segments() {
         let hdr = seg.header();
         if hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
@@ -457,6 +457,7 @@ fn game_format_static_str(s: &str) -> &'static str {
         "satellite" => "satellite",
         "flipout" => "flipout",
         "battle_royale" => "battle_royale",
+        "rocket_dash" | "rocketdash" => "rocket_dash",
         _ => "cash",
     }
 }
@@ -1232,6 +1233,21 @@ pub async fn backfill_formats_buyins(
 
     let (h_rep, t_rep) = tokio::task::spawn_blocking(
         move || -> ApiResult<(pd_storage::HeaderBackfillReport, pd_storage::TournamentBackfillReport)> {
+            // Ensure missing `tournament_hashes.bin` exist BEFORE sibling `Mtt -> MysteryBounty` promotion.
+            let need_th = {
+                let db = db_arc
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                db.needs_tournament_hashes_backfill()
+            };
+            let t_rep = if need_th {
+                let mut db = db_arc
+                    .write()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                db.backfill_tournament_hashes()?
+            } else {
+                pd_storage::TournamentBackfillReport::default()
+            };
             // Phase 1: decompress & scan `raw_blocks.zst` under shared read lock so read endpoints stay responsive.
             let prepared = {
                 let db = db_arc
@@ -1241,12 +1257,11 @@ pub async fn backfill_formats_buyins(
                     pd_parsers::tournament_meta::reclassify_raw_header_with_source,
                 )?
             };
-            // Phase 2: brief write lock to swap modified segment headers & backfill tournament hashes.
+            // Phase 2: brief write lock to swap modified segment headers & apply tournament summaries.
             let mut db = db_arc
                 .write()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
             let h_rep = db.commit_header_backfill(prepared)?;
-            let t_rep = db.backfill_tournament_hashes()?;
             let stored_sums = db.list_tournament_summaries()?;
             if !stored_sums.is_empty() {
                 let _ = db.apply_tournament_summaries_to_segments(&stored_sums)?;

@@ -614,6 +614,11 @@ const FIELD_LABELS_RU: Record<string, string> = {
   net_bb: 'Итог раздачи (bb)',
   ev_net_bb: 'EV олл-ина (bb)',
   ev_from_node_bb: 'EV от решения (bb)',
+  aggressor_starting_stack_bb: 'Старт. стек агрессора (bb)',
+  max_starting_stack_behind_bb: 'Макс. старт. стек за спиной (bb)',
+  max_opp_starting_stack_bb: 'Макс. старт. стек оппонентов (bb)',
+  aggressor_bounty_units: 'Баунти агрессора',
+  aggressor_bounty_x: 'Баунти агрессора (× старт)',
 };
 
 const FIELD_LABELS_EN: Record<string, string> = {
@@ -642,6 +647,11 @@ const FIELD_LABELS_EN: Record<string, string> = {
   net_bb: 'Hand net (bb)',
   ev_net_bb: 'All-in EV (bb)',
   ev_from_node_bb: 'Decision EV (bb)',
+  aggressor_starting_stack_bb: 'Aggressor start stack (bb)',
+  max_starting_stack_behind_bb: 'Max start stack behind (bb)',
+  max_opp_starting_stack_bb: 'Max opp start stack (bb)',
+  aggressor_bounty_units: 'Aggressor bounty',
+  aggressor_bounty_x: 'Aggressor bounty (× start)',
 };
 
 function formatFieldComparison(expr: string, lang: 'ru' | 'en'): string {

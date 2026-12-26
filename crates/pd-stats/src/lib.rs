@@ -5,6 +5,7 @@ pub mod drilldown;
 pub mod error;
 pub mod pot_report;
 pub mod query;
+pub(crate) mod stage_filter;
 pub mod vm;
 
 pub use builtin_pack::{
@@ -60,6 +61,10 @@ pub use query::{
     canonical_hero_position, canonical_table_position, canonical_table_position_parts, AliasMember,
     AllInMode, CompiledFilter,
     QueryFilter, StackBasis, StackFilter, Subject,
+};
+pub use stage_filter::{
+    hand_passes_mystery_phase, hand_passes_stage_x, resolve_export_stage_mystery_ctx,
+    ExportStageMysteryCtx,
 };
 pub use vm::{
     evaluate_expression_formula, hand_matches_decision_stacks, parse_expression, pos_bit,
@@ -3392,7 +3397,7 @@ mod tests {
 
     #[test]
     fn test_v5042_canonical_numeric_fields_all_parse() {
-        assert_eq!(CANONICAL_NUMERIC_FIELDS.len(), 82);
+        assert_eq!(CANONICAL_NUMERIC_FIELDS.len(), 87);
         let mut seen = std::collections::HashSet::new();
         for &field in CANONICAL_NUMERIC_FIELDS {
             assert!(seen.insert(field), "duplicate canonical field '{field}'");
@@ -8705,5 +8710,591 @@ mod tests {
                 "{name} preflop to_call mismatch"
             );
         }
+    }
+
+    #[test]
+    fn v50122_stage_x_mystery_phase_and_opp_stack_bounty_fields() {
+        let dir = temp_db_dir("v50122_features");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+        let tour_mb = "T596516".to_string();
+        let tour_pko = "T777001".to_string();
+
+        let mk_t_hand = |id: &str,
+                         tid: Option<String>,
+                         ts: i64,
+                         format: GameFormat,
+                         buyin_cents: i32,
+                         bounty_pool_cents: i32,
+                         seats: Vec<RawSeat>,
+                         events: Vec<RawEvent>,
+                         raw_text: &str|
+         -> CanonicalHand {
+            let raw = RawParsedHand {
+                room: Room::WptGlobal,
+                room_hand_id: id.to_string(),
+                tournament_id: tid,
+                table_name: "T1".into(),
+                game_type: GameType::Nlh,
+                format,
+                currency: Currency::Chips,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents,
+                bounty_pool_cents,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                fixed_short_bb: false,
+                seats,
+                events,
+                boards: BoardSet::EMPTY,
+                raw_text: raw_text.to_string(),
+            };
+            let mut ch = canonicalize_and_verify(raw, ts as u64, 1).expect("canonicalize t_hand");
+            enrich_hand(&mut ch);
+            ch
+        };
+
+        let seat_b = |no: u8, name: &str, stack: i64, bounty: i64, cards: &str| RawSeat {
+            seat_no: no,
+            player_name: name.into(),
+            starting_stack: stack,
+            bounty,
+            hole_cards: if cards.is_empty() {
+                HoleCards::EMPTY
+            } else {
+                HoleCards::parse_tokens(cards)
+            },
+            is_hero: name == "Hero",
+            is_sitting_out: false,
+            showed_hand: !cards.is_empty(),
+            mucked_hand: false,
+        };
+
+        // MB hand 1 (ts=100, PreBounty): S0 = 100bb, avg = 100bb (stage_x = 1.0x)
+        let mb_pre = mk_t_hand(
+            "mb_1",
+            Some(tour_mb.clone()),
+            1_700_000_100,
+            GameFormat::MysteryBounty,
+            11_000,
+            0,
+            vec![
+                seat_b(1, "Hero", 100 * bb, 0, "As Ks"),
+                seat_b(2, "Sb", 100 * bb, 0, ""),
+                seat_b(3, "Bb", 100 * bb, 0, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(1, Street::Preflop, 3 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 2 * bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 5 * bb / 2),
+            ],
+            "Hand #mb_1",
+        );
+        // MB hand 2 (ts=200, Active via bounty elim line): avg = 400bb (stage_x = 4.0x)
+        let mb_active_1 = mk_t_hand(
+            "mb_2",
+            Some(tour_mb.clone()),
+            1_700_000_200,
+            GameFormat::MysteryBounty,
+            11_000,
+            0,
+            vec![
+                seat_b(1, "Hero", 400 * bb, 0, "Qh Qd"),
+                seat_b(2, "Sb", 400 * bb, 0, ""),
+                seat_b(3, "Bb", 400 * bb, 0, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(1, Street::Preflop, 2 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 5 * bb / 2),
+            ],
+            "Hand #mb_2\nHero wins the $100.00 bounty for eliminating Sb",
+        );
+        // MB hand 3 (ts=300, Active via earlier tournament elim): avg = 400bb (stage_x = 4.0x)
+        let mb_active_2 = mk_t_hand(
+            "mb_3",
+            Some(tour_mb.clone()),
+            1_700_000_300,
+            GameFormat::MysteryBounty,
+            11_000,
+            0,
+            vec![
+                seat_b(1, "Hero", 400 * bb, 0, "Ac Kc"),
+                seat_b(2, "Sb", 400 * bb, 0, ""),
+                seat_b(3, "Bb", 400 * bb, 0, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Collect, bb),
+            ],
+            "Hand #mb_3",
+        );
+
+        // PKO hand: BTN (Aggressor, 30bb, $5.00 bounty, buyin $5.50 => bounty_x = 5.0 / (5.5/2.2) = 2.0x)
+        // SB (Hero, 40bb, covers BTN, BB behind has 25bb) -> calls.
+        // BB (25bb, covered by BTN, closes action => max_behind = 0.0).
+        let pko_h = mk_t_hand(
+            "pko_1",
+            Some(tour_pko.clone()),
+            1_700_000_400,
+            GameFormat::Pko,
+            550,
+            0,
+            vec![
+                seat_b(1, "Pusher", 30 * bb, 50_000, "As Jd"),
+                seat_b(2, "Hero", 40 * bb, 25_000, "Kc Qc"),
+                seat_b(3, "BigBlind", 25 * bb, 25_000, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(1, Street::Preflop, 30 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 29 * bb + bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 61 * bb),
+            ],
+            "Hand #pko_1",
+        );
+        // Non-bounty hand: aggressor_bounty_units & aggressor_bounty_x must be NaN (never 0.0).
+        let mtt_h = mk_t_hand(
+            "mtt_1",
+            Some("T777002".to_string()),
+            1_700_000_500,
+            GameFormat::Mtt,
+            1_100,
+            0,
+            vec![
+                seat_b(1, "Pusher", 30 * bb, 0, ""),
+                seat_b(2, "Hero", 40 * bb, 0, "Ah Kd"),
+                seat_b(3, "BigBlind", 25 * bb, 0, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(1, Street::Preflop, 30 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 29 * bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 5 * bb / 2),
+            ],
+            "Hand #mtt_1",
+        );
+
+        db.ingest_hands("v50122", vec![mb_pre, mb_active_1, mb_active_2, pko_h, mtt_h], vec![])
+            .unwrap();
+        let hero_id = db.resolve_player_id(Room::WptGlobal, "Hero").unwrap().unwrap();
+        let bb_id = db.resolve_player_id(Room::WptGlobal, "BigBlind").unwrap().unwrap();
+        let reg = default_registry();
+
+        // 1. Mystery phase parity across stats, inspect, drilldown, pot_report, and export.
+        let q_pre = QueryFilter::new()
+            .with_game_format(GameFormat::MysteryBounty)
+            .with_mystery_bounty_phase(Some(pd_model::MysteryBountyPhase::PreBounty));
+        let q_act = QueryFilter::new()
+            .with_game_format(GameFormat::MysteryBounty)
+            .with_mystery_bounty_phase(Some(pd_model::MysteryBountyPhase::Active));
+        assert_eq!(
+            StatEngine::compute(&db, &reg, &Subject::player(hero_id), &q_pre, &["HANDS"]).unwrap()["HANDS"].opps,
+            1
+        );
+        assert_eq!(
+            StatEngine::compute(&db, &reg, &Subject::player(hero_id), &q_act, &["HANDS"]).unwrap()["HANDS"].opps,
+            2
+        );
+        assert_eq!(
+            compute_cell_distribution(&db, &reg, &Subject::AllPlayers, &q_act, "VPIP", &CellDistributionRequest::default())
+                .unwrap()
+                .stat
+                .opps,
+            5 // mb_2 (3 seats) + mb_3 (2 seats; BB gets a walk!)
+        );
+        assert_eq!(
+            query_stat_hands(&db, &reg, &Subject::player(hero_id), &q_act, "VPIP", HandSet::Opportunity, None, &DrilldownFilter::none(), 10, 0)
+                .unwrap()
+                .total_count,
+            2
+        );
+        let pot_act = compute_pot_report(
+            &db,
+            &Subject::player(hero_id),
+            "Hero",
+            &PotReportSpec {
+                filter: q_act.clone(),
+                ..PotReportSpec::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pot_act.summary.hands, 2);
+
+        // 2. Stage-X parity across stats, inspect, drilldown, pot_report, and export ctx.
+        let q_stage = QueryFilter::new()
+            .with_game_format(GameFormat::MysteryBounty)
+            .with_stage_x_range(Some(2.0), Some(5.0));
+        assert_eq!(
+            StatEngine::compute(&db, &reg, &Subject::player(hero_id), &q_stage, &["HANDS"]).unwrap()["HANDS"].opps,
+            2
+        );
+        assert!(db.cached_subject_s0(0).is_none()); // sanity
+        assert_eq!(
+            compute_cell_distribution(&db, &reg, &Subject::AllPlayers, &q_stage, "VPIP", &CellDistributionRequest::default())
+                .unwrap()
+                .stat
+                .opps,
+            5 // mb_2 (3 seats) + mb_3 (2 seats; BB gets a walk!)
+        );
+        assert!(db.cached_tourney_s0().is_some(), "universal S0 cache must populate on pool stage_x query");
+        assert_eq!(
+            query_stat_hands(&db, &reg, &Subject::player(hero_id), &q_stage, "VPIP", HandSet::Opportunity, None, &DrilldownFilter::none(), 10, 0)
+                .unwrap()
+                .total_count,
+            2
+        );
+        let pot_stage = compute_pot_report(
+            &db,
+            &Subject::player(hero_id),
+            "Hero",
+            &PotReportSpec {
+                filter: q_stage.clone(),
+                ..PotReportSpec::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pot_stage.summary.hands, 2);
+
+        // Invalid / inverted stage_x bounds compile to impossible = true.
+        assert!(QueryFilter::new().with_stage_x_range(Some(f64::NAN), None).compile(&Subject::AllPlayers).impossible);
+        assert!(QueryFilter::new().with_stage_x_range(Some(-1.0), None).compile(&Subject::AllPlayers).impossible);
+        assert!(QueryFilter::new().with_stage_x_range(Some(5.0), Some(2.0)).compile(&Subject::AllPlayers).impossible);
+
+        // 3. All 5 lazy NumericFields: cover, behind, opp_max, aggressor_bounty_units, aggressor_bounty_x (buyin/2.2 fallback).
+        let mut r2 = default_registry();
+        r2.register_plain(PlainStatDef::freq(
+            "COVER_FAT_BOUNTY",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::cmp_expr("starting_stack > aggressor_starting_stack_bb").unwrap(),
+                Pred::cmp_expr("max_starting_stack_behind_bb == 25").unwrap(),
+                Pred::cmp_expr("max_opp_starting_stack_bb == 30").unwrap(),
+                Pred::cmp_expr("aggressor_bounty_units == 5").unwrap(),
+                Pred::cmp_expr("aggressor_bounty_x >= 1.99").unwrap(),
+                Pred::cmp_expr("aggressor_bounty_x <= 2.01").unwrap(),
+            ]),
+            Pred::ActionIs(ActionMask::CALL),
+            "Hero covers 2x bounty pusher with 25bb BB behind",
+        ));
+        r2.register_plain(PlainStatDef::freq(
+            "CLOSING_ZERO_BEHIND",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::cmp_expr("max_starting_stack_behind_bb == 0").unwrap(),
+                Pred::cmp_expr("aggressor_starting_stack_bb == 30").unwrap(),
+            ]),
+            Pred::ActionIs(ActionMask::FOLD),
+            "Closing seat sees max_starting_stack_behind_bb == 0",
+        ));
+        r2.register_plain(PlainStatDef::freq(
+            "BOUNTY_GT_ZERO",
+            StatScope::Preflop,
+            Pred::cmp_expr("aggressor_bounty_units >= 0").unwrap(),
+            Pred::ActionIs(ActionMask::CALL),
+            "Must NOT match non-bounty hands (NaN != >= 0)",
+        ));
+        let cov = StatEngine::compute(
+            &db,
+            &r2,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            &["COVER_FAT_BOUNTY", "BOUNTY_GT_ZERO"],
+        )
+        .unwrap();
+        assert_eq!(cov["COVER_FAT_BOUNTY"].opps, 1);
+        assert_eq!(cov["COVER_FAT_BOUNTY"].actions, 1);
+        assert_eq!(cov["BOUNTY_GT_ZERO"].opps, 1, "non-bounty hand must yield NaN, not 0.0");
+
+        let bb_cov = StatEngine::compute(
+            &db,
+            &r2,
+            &Subject::player(bb_id),
+            &QueryFilter::new().with_game_format(GameFormat::Pko),
+            &["CLOSING_ZERO_BEHIND"],
+        )
+        .unwrap();
+        assert_eq!(bb_cov["CLOSING_ZERO_BEHIND"].opps, 1);
+        assert_eq!(bb_cov["CLOSING_ZERO_BEHIND"].actions, 1);
+
+        // Pool scan (AllPlayers) matches CSR bounty lookup cleanly.
+        let pool_cov = StatEngine::compute(
+            &db,
+            &r2,
+            &Subject::AllPlayers,
+            &QueryFilter::new(),
+            &["COVER_FAT_BOUNTY"],
+        )
+        .unwrap();
+        assert_eq!(pool_cov["COVER_FAT_BOUNTY"].opps, 1);
+        assert_eq!(pool_cov["COVER_FAT_BOUNTY"].actions, 1);
+
+        // CSR > 256 hands path for `build_csr_hand_bounties` (bitset-filtered bulk pass).
+        let mut bulk_hands = Vec::with_capacity(260);
+        for i in 0..260u64 {
+            bulk_hands.push(mk_t_hand(
+                &format!("pko_bulk_{i}"),
+                Some("T777099".to_string()),
+                1_700_100_000 + i as i64,
+                GameFormat::Pko,
+                550,
+                0,
+                vec![
+                    seat_b(1, "Pusher", 30 * bb, 50_000, ""),
+                    seat_b(2, "Hero", 40 * bb, 25_000, ""),
+                    seat_b(3, "BigBlind", 25 * bb, 25_000, ""),
+                ],
+                vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                    raise_ev(1, Street::Preflop, 30 * bb),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, 29 * bb + bb / 2),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 61 * bb),
+                ],
+                "Hand #bulk",
+            ));
+        }
+        db.ingest_hands("v50122_bulk", bulk_hands, vec![]).unwrap();
+        let bulk_cov = StatEngine::compute(
+            &db,
+            &r2,
+            &Subject::player(hero_id),
+            &QueryFilter::new().with_game_format(GameFormat::Pko),
+            &["COVER_FAT_BOUNTY"],
+        )
+        .unwrap();
+        assert_eq!(bulk_cov["COVER_FAT_BOUNTY"].opps, 261);
+        assert_eq!(bulk_cov["COVER_FAT_BOUNTY"].actions, 261);
+
+        // 4. Astra R1 regression checks:
+        // (a) `stage_x` query-order invariance: small explicit subject uses personal S0 even AFTER Pool warms tourney S0 cache.
+        let mut ord_hands = Vec::new();
+        // Earlier hand where OTHER player starts with 50bb; Hero starts later with 20bb.
+        ord_hands.push(mk_t_hand(
+            "ord_other_early",
+            Some("T888001".to_string()),
+            1_700_200_000,
+            GameFormat::Mtt,
+            1_100,
+            0,
+            vec![
+                seat_b(1, "OtherA", 50 * bb, 0, ""),
+                seat_b(2, "OtherB", 50 * bb, 0, ""),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Collect, bb),
+            ],
+            "Hand #ord1",
+        ));
+        // Later hand where Hero enters at 20bb avg=40bb -> personal S0=20bb (2.0x), tourney S0=50bb (0.8x).
+        ord_hands.push(mk_t_hand(
+            "ord_hero_late",
+            Some("T888001".to_string()),
+            1_700_200_100,
+            GameFormat::Mtt,
+            1_100,
+            0,
+            vec![
+                seat_b(1, "OtherA", 60 * bb, 0, ""),
+                seat_b(2, "OrdHero", 20 * bb, 0, "Ah Kd"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Collect, bb),
+            ],
+            "Hand #ord2",
+        ));
+        db.ingest_hands("v50122_ord", ord_hands, vec![]).unwrap();
+        let ord_hero_id = db.resolve_player_id(Room::WptGlobal, "OrdHero").unwrap().unwrap();
+        let q_ord_stage = QueryFilter::new().with_stage_x_range(Some(1.5), None);
+        let before_warm = StatEngine::compute(&db, &reg, &Subject::player(ord_hero_id), &q_ord_stage, &["HANDS"]).unwrap()["HANDS"].opps;
+        assert_eq!(before_warm, 1, "personal S0 = 20bb => 40/20 = 2.0x >= 1.5x");
+        // Warm Pool `tourney_s0_cache`.
+        let _ = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &q_ord_stage, &["HANDS"]).unwrap();
+        assert!(db.cached_tourney_s0().is_some());
+        let after_warm = StatEngine::compute(&db, &reg, &Subject::player(ord_hero_id), &q_ord_stage, &["HANDS"]).unwrap()["HANDS"].opps;
+        assert_eq!(after_warm, before_warm, "stage_x for small subject must not depend on tourney cache warmup");
+
+        // (b) CSR > 256 parity across stats, inspect, and drilldown when all seat bounties are 0 (`has_bounty() == true`).
+        let mut zero_b_hands = Vec::with_capacity(260);
+        for i in 0..260u64 {
+            zero_b_hands.push(mk_t_hand(
+                &format!("pko_zero_{i}"),
+                Some("T777100".to_string()),
+                1_700_300_000 + i as i64,
+                GameFormat::MysteryBounty,
+                1_100,
+                0,
+                vec![
+                    seat_b(1, "ZeroPush", 20 * bb, 0, ""),
+                    seat_b(2, "ZeroHero", 30 * bb, 0, "Ah Kd"),
+                ],
+                vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    raise_ev(1, Street::Preflop, 20 * bb),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, 19 * bb),
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 40 * bb),
+                ],
+                "Hand #zero_b",
+            ));
+        }
+        db.ingest_hands("v50122_zero_b", zero_b_hands, vec![]).unwrap();
+        let zero_hero_id = db.resolve_player_id(Room::WptGlobal, "ZeroHero").unwrap().unwrap();
+        let mut r3 = default_registry();
+        r3.register_plain(PlainStatDef::freq(
+            "AGGR_BOUNTY_EQ_ZERO",
+            StatScope::Preflop,
+            Pred::cmp_expr("aggressor_bounty_units == 0").unwrap(),
+            Pred::ActionIs(ActionMask::CALL),
+            "CSR >256 zero-bounty parity",
+        ));
+        let q_mb = QueryFilter::new().with_game_format(GameFormat::MysteryBounty);
+        let z_stat = StatEngine::compute(&db, &r3, &Subject::player(zero_hero_id), &q_mb, &["AGGR_BOUNTY_EQ_ZERO"]).unwrap()["AGGR_BOUNTY_EQ_ZERO"].opps;
+        let z_dist = compute_cell_distribution(&db, &r3, &Subject::player(zero_hero_id), &q_mb, "AGGR_BOUNTY_EQ_ZERO", &CellDistributionRequest::default()).unwrap().stat.opps;
+        let z_dd = query_stat_hands(&db, &r3, &Subject::player(zero_hero_id), &q_mb, "AGGR_BOUNTY_EQ_ZERO", HandSet::Opportunity, None, &DrilldownFilter::none(), 10, 0).unwrap().total_count;
+        assert_eq!(z_stat, 260);
+        assert_eq!(z_dist, 260, "inspect must match stats on CSR >256 zero-bounty Mystery hands");
+        assert_eq!(z_dd, 260, "drilldown must match stats on CSR >256 zero-bounty Mystery hands");
+
+        // (c) `SpotStatRuntime` in `compute_pot_report` passes lazy seat bounties.
+        let spot_spec = crate::custom_spec::PlainBuilderSpec {
+            scope: Some("preflop".to_string()),
+            field_comparisons: vec!["aggressor_bounty_units == 5".to_string()],
+            action_kinds: vec!["call".to_string()],
+            ..Default::default()
+        };
+        let pot_spot_csr = compute_pot_report(
+            &db,
+            &Subject::player(hero_id),
+            "Hero",
+            &PotReportSpec {
+                filter: QueryFilter::new().with_game_format(GameFormat::Pko),
+                spot_stat_spec: Some(spot_spec.clone()),
+                spot_stat_match: Some("act".to_string()),
+                ..PotReportSpec::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pot_spot_csr.summary.hands, 261, "SpotStatRuntime (CSR) must see $5 aggressor bounty");
+        let pot_spot_pool = compute_pot_report(
+            &db,
+            &Subject::AllPlayers,
+            "All",
+            &PotReportSpec {
+                filter: QueryFilter::new().with_game_format(GameFormat::Pko),
+                spot_stat_spec: Some(spot_spec),
+                spot_stat_match: Some("act".to_string()),
+                ..PotReportSpec::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pot_spot_pool.summary.hands, 261, "SpotStatRuntime (Pool) must see $5 aggressor bounty");
+
+        // 5. Astra R2 regression check: legacy segments without `hand_players.idx`.
+        let seg_ids: Vec<u32> = db.segments().iter().map(|s| s.header().segment_id).collect();
+        drop(db);
+        for sid in seg_ids {
+            let hp_idx = dir
+                .join("segments")
+                .join(format!("seg_{sid:06}"))
+                .join("hand_players.idx");
+            let _ = std::fs::remove_file(&hp_idx);
+        }
+        let db = Database::open_or_create(&dir).unwrap();
+        let leg_pool_cov = StatEngine::compute(
+            &db,
+            &r2,
+            &Subject::AllPlayers,
+            &QueryFilter::new().with_game_format(GameFormat::Pko),
+            &["COVER_FAT_BOUNTY"],
+        )
+        .unwrap();
+        assert_eq!(leg_pool_cov["COVER_FAT_BOUNTY"].opps, 261, "legacy pool fallback must pass seat bounties");
+        assert_eq!(leg_pool_cov["COVER_FAT_BOUNTY"].actions, 261);
+
+        let leg_pp_cov = StatEngine::compute_per_player(
+            &db,
+            &r2,
+            &QueryFilter::new().with_game_format(GameFormat::Pko),
+            &["COVER_FAT_BOUNTY"],
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(leg_pp_cov[&hero_id]["COVER_FAT_BOUNTY"].opps, 261, "legacy per-player fallback must pass seat bounties");
+        assert_eq!(leg_pp_cov[&hero_id]["COVER_FAT_BOUNTY"].actions, 261);
+
+        let leg_pp_stage = StatEngine::compute_per_player(
+            &db,
+            &reg,
+            &q_ord_stage,
+            &["HANDS"],
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            leg_pp_stage.get(&ord_hero_id).map(|m| m["HANDS"].opps).unwrap_or(0),
+            0,
+            "legacy per-player fallback must apply stage_x filter (tourney S0=50bb => 40/50=0.8x < 1.5x)"
+        );
+
+        let leg_pp_mb = StatEngine::compute_per_player(
+            &db,
+            &reg,
+            &q_act,
+            &["HANDS"],
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            leg_pp_mb[&hero_id]["HANDS"].opps, 2,
+            "legacy per-player fallback must apply mystery_bounty_phase filter"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

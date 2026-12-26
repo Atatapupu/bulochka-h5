@@ -216,11 +216,12 @@ const TOURNEY_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u32))
     | (1u32 << (GameFormat::Sng as u32))
     | (1u32 << (GameFormat::Satellite as u32))
     | (1u32 << (GameFormat::Flipout as u32))
-    | (1u32 << (GameFormat::BattleRoyale as u32));
+    | (1u32 << (GameFormat::BattleRoyale as u32))
+    | (1u32 << (GameFormat::RocketDash as u32));
 
 /// Current header backfill version; bumped whenever tournament/format header backfill rules change
 /// so up-to-date or already-migrated DBs hide the legacy «Обновить форматы и бай-ины» button.
-pub const CURRENT_HEADER_BACKFILL_VERSION: u32 = 3;
+pub const CURRENT_HEADER_BACKFILL_VERSION: u32 = 4;
 
 /// Single source of truth checking whether a segment's header flags/masks warrant tournament/AoF
 /// format & buy-in backfill inspection. Only GGPoker (`Room::GGPoker`) `AllInOrFold` segments are
@@ -1511,6 +1512,12 @@ pub struct Database {
     fail_log_rollback_once: bool,
     #[cfg(test)]
     fail_ev_overlay_commit_once: bool,
+    /// Lazy cache of initial tournament stacks `S0` keyed by `(room_id, tournament_hash)`, bound to `db_snapshot_sig`.
+    tourney_s0_cache: RwLock<Option<(String, Arc<HashMap<(u8, u64), Units>>)>>,
+    /// 1-slot lazy cache of per-player initial stacks `S0` for small explicit subjects, bound to `(db_snapshot_sig, subject_hash)`.
+    subject_s0_cache: RwLock<Option<(String, u64, Arc<HashMap<(u64, u8, u64), Units>>)>>,
+    /// Lazy cache of earliest bounty-elimination `(timestamp_utc, hand_uid)` per `(room_id, tournament_hash)`, bound to `db_snapshot_sig`.
+    mystery_bounty_starts_cache: RwLock<Option<(String, Arc<HashMap<(u8, u64), (i64, u64)>>)>>,
     /// Off-lock builds retain the OS lock and reserve the next output directory until consumed.
     writer_lock: Option<Mutex<Arc<File>>>,
 }
@@ -1607,7 +1614,7 @@ impl Database {
         let mut min_ts: Option<i64> = None;
         let mut max_ts: Option<i64> = None;
         let mut gt_counts = [0u64; 5];
-        let mut fmt_counts = [0u64; 11];
+        let mut fmt_counts = [0u64; 12];
         let mut all_seg_hands: Vec<(u32, u64)> = Vec::with_capacity(manifest.active_segments.len());
 
         let cur_root_hash = root_path_hash(root);
@@ -2250,6 +2257,9 @@ impl Database {
             fail_log_rollback_once: false,
             #[cfg(test)]
             fail_ev_overlay_commit_once: false,
+            tourney_s0_cache: RwLock::new(None),
+            subject_s0_cache: RwLock::new(None),
+            mystery_bounty_starts_cache: RwLock::new(None),
             writer_lock: _write_lock.map(|file| Mutex::new(Arc::new(file))),
         };
         db.rebuild_segment_idx_map();
@@ -2903,6 +2913,76 @@ impl Database {
         }
         if let Ok(mut guard) = self.validated_full_room_segs.write() {
             guard.clear();
+        }
+        self.invalidate_lazy_research_caches();
+    }
+
+    fn invalidate_lazy_research_caches(&self) {
+        if let Ok(mut g) = self.tourney_s0_cache.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.subject_s0_cache.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.mystery_bounty_starts_cache.write() {
+            *g = None;
+        }
+    }
+
+    pub fn cached_tourney_s0(&self) -> Option<Arc<HashMap<(u8, u64), Units>>> {
+        let sig = self.db_snapshot_sig();
+        let guard = self.tourney_s0_cache.read().ok()?;
+        let (cached_sig, map) = guard.as_ref()?;
+        (cached_sig == &sig).then(|| Arc::clone(map))
+    }
+
+    pub fn store_tourney_s0(&self, sig: String, map: Arc<HashMap<(u8, u64), Units>>) {
+        if self.db_snapshot_sig() != sig {
+            return;
+        }
+        if let Ok(mut guard) = self.tourney_s0_cache.write() {
+            *guard = Some((sig, map));
+        }
+    }
+
+    pub fn cached_subject_s0(&self, subject_hash: u64) -> Option<Arc<HashMap<(u64, u8, u64), Units>>> {
+        let sig = self.db_snapshot_sig();
+        let guard = self.subject_s0_cache.read().ok()?;
+        let (cached_sig, cached_hash, map) = guard.as_ref()?;
+        (cached_sig == &sig && *cached_hash == subject_hash).then(|| Arc::clone(map))
+    }
+
+    pub fn store_subject_s0(
+        &self,
+        sig: String,
+        subject_hash: u64,
+        map: Arc<HashMap<(u64, u8, u64), Units>>,
+    ) {
+        if self.db_snapshot_sig() != sig {
+            return;
+        }
+        if let Ok(mut guard) = self.subject_s0_cache.write() {
+            *guard = Some((sig, subject_hash, map));
+        }
+    }
+
+    pub fn cached_mystery_bounty_starts(&self) -> Option<Arc<HashMap<(u8, u64), (i64, u64)>>> {
+        let sig = self.db_snapshot_sig();
+        let guard = self.mystery_bounty_starts_cache.read().ok()?;
+        let (cached_sig, map) = guard.as_ref()?;
+        (cached_sig == &sig).then(|| Arc::clone(map))
+    }
+
+    pub fn store_mystery_bounty_starts(
+        &self,
+        sig: String,
+        map: Arc<HashMap<(u8, u64), (i64, u64)>>,
+    ) {
+        if self.db_snapshot_sig() != sig {
+            return;
+        }
+        if let Ok(mut guard) = self.mystery_bounty_starts_cache.write() {
+            *guard = Some((sig, map));
         }
     }
 
@@ -9020,7 +9100,7 @@ fn rebuild_canonical_hand_from_stored(
             Ok((seg_idx, seg_id, deltas))
         };
 
-        let pending: Vec<(usize, u32, Vec<HeaderBackfillDelta>)> = if candidates.len() >= 4 {
+        let mut pending: Vec<(usize, u32, Vec<HeaderBackfillDelta>)> = if candidates.len() >= 4 {
             let n_threads = std::thread::available_parallelism()
                 .map(|n| (n.get() / 4).clamp(2, 4))
                 .unwrap_or(4);
@@ -9042,6 +9122,127 @@ fn rebuild_canonical_hand_from_stored(
             }
             out
         };
+
+        // Promote sibling `Mtt` hands (without `HAS_PKO`) sharing `(room_id, tournament_hash)`
+        // with any hand where `HAS_BOUNTY_ELIM` fired (e.g. WPT Daily Crown [Mystery] pre-bounty phase).
+        let mut bounty_elim_tourneys: HashSet<(u8, u64)> = HashSet::new();
+        for &(seg_idx, _, ref deltas) in &pending {
+            let seg = &self.segments[seg_idx];
+            if !seg.has_tournament_hashes() {
+                continue;
+            }
+            let hands = seg.hands();
+            for &(local_idx, fmt, _, _, _, flg) in deltas {
+                if (flg & hand_flags::HAS_BOUNTY_ELIM) != 0
+                    && fmt == GameFormat::MysteryBounty as u8
+                {
+                    if let Some(h) = hands.get(local_idx as usize) {
+                        if has_tombstones && self.tombstoned_uploads.contains(&h.upload_id) {
+                            continue;
+                        }
+                        let th = seg.tournament_hash(local_idx);
+                        if th != 0 {
+                            bounty_elim_tourneys.insert((h.room_id, th));
+                        }
+                    }
+                }
+            }
+        }
+        // Also seed from already-flagged MysteryBounty hands (e.g. imported directly or previous pass).
+        for (seg_idx, seg) in self.segments.iter().enumerate() {
+            let hdr = seg.header();
+            if has_tombstones && hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id) {
+                continue;
+            }
+            if !seg.has_tournament_hashes()
+                || (hdr.format_mask != 0
+                    && (hdr.format_mask & (1u32 << (GameFormat::MysteryBounty as u32))) == 0)
+            {
+                continue;
+            }
+            let _ = seg_idx;
+            for (li, h) in seg.hands().iter().enumerate() {
+                if has_tombstones && self.tombstoned_uploads.contains(&h.upload_id) {
+                    continue;
+                }
+                if h.format == GameFormat::MysteryBounty as u8
+                    && (h.flags & hand_flags::HAS_BOUNTY_ELIM) != 0
+                {
+                    let th = seg.tournament_hash(li as u32);
+                    if th != 0 {
+                        bounty_elim_tourneys.insert((h.room_id, th));
+                    }
+                }
+            }
+        }
+        if !bounty_elim_tourneys.is_empty() {
+            let mut pos_by_seg: HashMap<usize, usize> =
+                pending.iter().enumerate().map(|(i, &(s, _, _))| (s, i)).collect();
+            for (seg_idx, seg) in self.segments.iter().enumerate() {
+                let hdr = seg.header();
+                if has_tombstones && hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id) {
+                    continue;
+                }
+                if !seg.has_tournament_hashes()
+                    || (!pos_by_seg.contains_key(&seg_idx)
+                        && hdr.format_mask != 0
+                        && (hdr.format_mask & (1u32 << (GameFormat::Mtt as u32))) == 0)
+                {
+                    continue;
+                }
+                let already_idx: HashMap<u32, usize> = pos_by_seg
+                    .get(&seg_idx)
+                    .map(|&pi| {
+                        pending[pi]
+                            .2
+                            .iter()
+                            .enumerate()
+                            .map(|(di, d)| (d.0, di))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut extra: Vec<HeaderBackfillDelta> = Vec::new();
+                for (li, h) in seg.hands().iter().enumerate() {
+                    if has_tombstones && self.tombstoned_uploads.contains(&h.upload_id) {
+                        continue;
+                    }
+                    let li_u32 = li as u32;
+                    let th = seg.tournament_hash(li_u32);
+                    if th == 0 || !bounty_elim_tourneys.contains(&(h.room_id, th)) {
+                        continue;
+                    }
+                    if let Some(&di) = already_idx.get(&li_u32) {
+                        if let Some(&pi) = pos_by_seg.get(&seg_idx) {
+                            let d = &mut pending[pi].2[di];
+                            if d.1 == GameFormat::Mtt as u8 && (d.5 & hand_flags::HAS_PKO) == 0 {
+                                d.1 = GameFormat::MysteryBounty as u8;
+                                d.5 |= hand_flags::HAS_PKO;
+                            }
+                        }
+                    } else if h.format == GameFormat::Mtt as u8
+                        && (h.flags & hand_flags::HAS_PKO) == 0
+                    {
+                        extra.push((
+                            li_u32,
+                            GameFormat::MysteryBounty as u8,
+                            h.buyin_cents,
+                            h.bounty_pool_cents,
+                            h.buyin_currency,
+                            h.flags | hand_flags::HAS_PKO,
+                        ));
+                    }
+                }
+                if !extra.is_empty() {
+                    if let Some(&pi) = pos_by_seg.get(&seg_idx) {
+                        pending[pi].2.extend(extra);
+                    } else {
+                        let pi = pending.len();
+                        pending.push((seg_idx, hdr.segment_id, extra));
+                        pos_by_seg.insert(seg_idx, pi);
+                    }
+                }
+            }
+        }
 
         Ok(PreparedHeaderBackfill {
             expected_sig,
@@ -9132,6 +9333,19 @@ fn rebuild_canonical_hand_from_stored(
         Ok(report)
     }
 
+    pub fn needs_tournament_hashes_backfill(&self) -> bool {
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        self.segments.iter().any(|seg| {
+            let hdr = seg.header();
+            hdr.n_hands > 0
+                && !(has_tombstones
+                    && hdr.upload_id != 0
+                    && self.tombstoned_uploads.contains(&hdr.upload_id))
+                && !seg.has_tournament_hashes()
+                && seg.has_raw_text()
+        })
+    }
+
     pub fn backfill_hand_headers_with_source<F>(
         &mut self,
         reclassify: F,
@@ -9139,6 +9353,9 @@ fn rebuild_canonical_hand_from_stored(
     where
         F: Fn(Room, Option<&str>, &str, &HandRec) -> Option<(u8, i32, i32, u8, u32)> + Sync,
     {
+        if self.needs_tournament_hashes_backfill() {
+            let _ = self.backfill_tournament_hashes()?;
+        }
         let prepared = self.scan_header_backfill_deltas(reclassify)?;
         self.commit_header_backfill(prepared)
     }
@@ -9225,6 +9442,7 @@ fn rebuild_canonical_hand_from_stored(
                                     | GameFormat::Sng
                                     | GameFormat::BlastSpin
                                     | GameFormat::Flipout
+                                    | GameFormat::RocketDash
                             ) || (sf == GameFormat::BattleRoyale
                                 && h.room_id == Room::GGPoker as u8)
                             {
@@ -9954,6 +10172,7 @@ fn rebuild_canonical_hand_from_stored(
         self.cached_disk_bytes
             .store(DISK_BYTES_UNSET, Ordering::Relaxed);
         self.live_counts.take();
+        self.invalidate_lazy_research_caches();
     }
 
     fn update_live_counts_on_segment_append(&mut self, hdr: &SegmentHeader) {
@@ -16691,5 +16910,195 @@ mod tests {
         assert!(!seg_dir.exists(), "discard() must remove uncommitted segment dir");
         assert_eq!(db.segments().len(), 0);
         assert_eq!(db.fast_live_hand_count(), 0);
+    }
+
+    #[test]
+    fn v50122_backfill_sibling_mystery_and_lazy_cache_invalidation() {
+        assert_eq!(CURRENT_HEADER_BACKFILL_VERSION, 4);
+        let tmp = TempDbDir::new("v50122_bf");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        let make_t = |id: &str, ts: i64, raw_text: &str| {
+            let mut h = make_sample_hand(
+                Room::WptGlobal,
+                id,
+                ts,
+                "Hero",
+                "As Kd",
+                "Vil",
+                "Qh Qc",
+                "Seat3",
+                "",
+                raw_text.to_string(),
+            );
+            h.hand_rec.format = GameFormat::Mtt as u8;
+            h.hand_rec.buyin_cents = 11_000;
+            h.hand_rec.buyin_currency = Currency::Usd as u8;
+            h.hand_rec.flags |= hand_flags::BUYIN_KNOWN;
+            h.tournament_id = Some("596516".to_string());
+            h
+        };
+        let h_pre = make_t(
+            "bf_pre",
+            1_797_400_100,
+            "PokerStars Hand #1: Tournament #596516, $110 Daily Crown Friday Main Event Hold'em No Limit",
+        );
+        let h_elim = make_t(
+            "bf_elim",
+            1_797_400_200,
+            "PokerStars Hand #2: Tournament #596516, $110 Daily Crown Friday Main Event Hold'em No Limit\nHero wins the $100.00 bounty for eliminating Vil",
+        );
+        // Directory source_path simulates WPT_Open.pddb upload_id=2 (no filename hint).
+        db.ingest_hands(r"E:\db\wpt", vec![h_pre, h_elim], vec![])
+            .unwrap();
+
+        // Populate lazy caches and confirm upload invalidates them.
+        let sig = db.db_snapshot_sig();
+        let mut m0 = HashMap::new();
+        m0.insert((Room::WptGlobal as u8, 123u64), 500_000i64);
+        db.store_tourney_s0(sig.clone(), Arc::new(m0));
+        let mut m1 = HashMap::new();
+        m1.insert((42u64, Room::WptGlobal as u8, 123u64), 500_000i64);
+        db.store_subject_s0(sig.clone(), 99, Arc::new(m1));
+        let mut m2 = HashMap::new();
+        m2.insert((Room::WptGlobal as u8, 123u64), (100i64, 1u64));
+        db.store_mystery_bounty_starts(sig, Arc::new(m2));
+        assert!(db.cached_tourney_s0().is_some());
+        assert!(db.cached_subject_s0(99).is_some());
+        assert!(db.cached_mystery_bounty_starts().is_some());
+
+        let rep = db
+            .backfill_hand_headers(|_room, raw, existing| {
+                if pd_model::raw_text_has_bounty_elim_award(raw) {
+                    Some((
+                        GameFormat::MysteryBounty as u8,
+                        existing.buyin_cents,
+                        existing.bounty_pool_cents,
+                        existing.buyin_currency,
+                        existing.flags | hand_flags::HAS_PKO | hand_flags::HAS_BOUNTY_ELIM,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(rep.hands_updated, 2, "both elim and pre-bounty sibling hands must promote");
+        for h in db.segments()[0].hands() {
+            assert_eq!(h.format, GameFormat::MysteryBounty as u8);
+            assert_ne!(h.flags & hand_flags::HAS_PKO, 0);
+        }
+        let elim_hand = db.segments()[0]
+            .hands()
+            .iter()
+            .find(|h| h.timestamp_utc == 1_797_400_200)
+            .unwrap();
+        let pre_hand = db.segments()[0]
+            .hands()
+            .iter()
+            .find(|h| h.timestamp_utc == 1_797_400_100)
+            .unwrap();
+        assert_ne!(elim_hand.flags & hand_flags::HAS_BOUNTY_ELIM, 0);
+        assert_eq!(pre_hand.flags & hand_flags::HAS_BOUNTY_ELIM, 0);
+
+        assert!(db.cached_tourney_s0().is_none());
+        assert!(db.cached_subject_s0(99).is_none());
+        assert!(db.cached_mystery_bounty_starts().is_none());
+    }
+
+    #[test]
+    fn v50122_rocket_dash_lightweight_summary_and_missing_hashes_backfill() {
+        let tmp = TempDbDir::new("v50122_rd_bf");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        let mut h_rd = make_sample_hand(
+            Room::WptGlobal,
+            "rd_1",
+            1_797_500_000,
+            "Hero",
+            "As Kd",
+            "Vil",
+            "Qh Qc",
+            "Seat3",
+            "",
+            "PokerStars Hand #10: Tournament #599060, Rocket Dash 10BB Hold'em No Limit".to_string(),
+        );
+        h_rd.hand_rec.format = GameFormat::RocketDash as u8;
+        h_rd.tournament_id = Some("599060".to_string());
+
+        let mut h_pre = make_sample_hand(
+            Room::WptGlobal,
+            "mh_pre",
+            1_797_500_100,
+            "Hero",
+            "As Kd",
+            "Vil",
+            "Qh Qc",
+            "Seat3",
+            "",
+            "PokerStars Hand #11: Tournament #596516, $110 Daily Crown Hold'em No Limit".to_string(),
+        );
+        h_pre.hand_rec.format = GameFormat::Mtt as u8;
+        h_pre.tournament_id = Some("596516".to_string());
+
+        let mut h_elim = make_sample_hand(
+            Room::WptGlobal,
+            "mh_elim",
+            1_797_500_200,
+            "Hero",
+            "As Kd",
+            "Vil",
+            "Qh Qc",
+            "Seat3",
+            "",
+            "PokerStars Hand #12: Tournament #596516, $110 Daily Crown Hold'em No Limit\nHero wins the $100.00 bounty for eliminating Vil".to_string(),
+        );
+        h_elim.hand_rec.format = GameFormat::Mtt as u8;
+        h_elim.tournament_id = Some("596516".to_string());
+
+        db.ingest_hands(r"E:\db\wpt", vec![h_rd, h_pre, h_elim], vec![])
+            .unwrap();
+
+        let lw = Database::read_lightweight_summary(tmp.path()).unwrap();
+        assert!(
+            lw.game_format_counts
+                .iter()
+                .any(|&(fmt, cnt)| fmt == GameFormat::RocketDash as u8 && cnt == 1),
+            "read_lightweight_summary dropped RocketDash: {:?}",
+            lw.game_format_counts
+        );
+
+        // Simulate legacy DB lacking `tournament_hashes.bin` before backfill.
+        let th_path = tmp
+            .path()
+            .join("segments")
+            .join(segment_dir_name(db.segments()[0].header().segment_id))
+            .join("tournament_hashes.bin");
+        drop(db);
+        let _ = std::fs::remove_file(&th_path);
+
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        assert!(!db.segments()[0].has_tournament_hashes());
+        let rep = db
+            .backfill_hand_headers_with_source(|_room, _src, raw, existing| {
+                if pd_model::raw_text_has_bounty_elim_award(raw) {
+                    Some((
+                        GameFormat::MysteryBounty as u8,
+                        existing.buyin_cents,
+                        existing.bounty_pool_cents,
+                        existing.buyin_currency,
+                        existing.flags | hand_flags::HAS_PKO | hand_flags::HAS_BOUNTY_ELIM,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(rep.hands_updated, 2, "missing tournament_hashes.bin must rebuild before sibling promotion");
+        assert!(db.segments()[0].has_tournament_hashes());
+        let mb_cnt = db.segments()[0]
+            .hands()
+            .iter()
+            .filter(|h| h.format == GameFormat::MysteryBounty as u8)
+            .count();
+        assert_eq!(mb_cnt, 2);
     }
 }

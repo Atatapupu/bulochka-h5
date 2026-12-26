@@ -181,6 +181,7 @@ const FORMAT_CODE_TO_KEY: Record<number, GameFormat> = {
   8: 'satellite',
   9: 'flipout',
   10: 'battle_royale',
+  11: 'rocket_dash',
 };
 const potHandKey = (h: PotTopHand) =>
   `${h.hand_uid}:${h.player_id ?? h.position}:${h.seat_idx ?? h.hole_cards.join('')}`;
@@ -370,6 +371,9 @@ function stripGlobalFilterKeys(f?: FilterSpec | null): FilterSpec | null {
     min_players: _minPl,
     max_players: _maxPl,
     battle_royale_stages: _brSt,
+    min_stage_x: _minSx,
+    max_stage_x: _maxSx,
+    mystery_bounty_phase: _mbPh,
     ...localOnly
   } = f;
   return Object.keys(localOnly).length > 0 ? localOnly : null;
@@ -842,6 +846,42 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const bbMatchesScope =
     bbKind == null || explicitFormatKind == null || bbKind === explicitFormatKind;
 
+function applyStageBoundsToPayload(
+  mergedFilter: FilterSpec,
+  localMin: number | null,
+  localMax: number | null,
+  globalFilter: FilterSpec | null | undefined,
+  isCashOnlyScope: boolean
+): { min_stage_x: number | null; max_stage_x: number | null } {
+  if (isCashOnlyScope) {
+    delete mergedFilter.min_stage_x;
+    delete mergedFilter.max_stage_x;
+    return { min_stage_x: null, max_stage_x: null };
+  }
+  const normMin = localMin != null && localMax != null ? Math.min(localMin, localMax) : localMin;
+  const normMax = localMin != null && localMax != null ? Math.max(localMin, localMax) : localMax;
+  const effLocalMin = normMin != null && normMin > 0 ? normMin : null;
+  const effLocalMax = normMax != null && normMax > 0 ? normMax : null;
+  if (effLocalMin != null || effLocalMax != null) {
+    delete mergedFilter.min_stage_x;
+    delete mergedFilter.max_stage_x;
+    return { min_stage_x: effLocalMin, max_stage_x: effLocalMax };
+  }
+  const gLo =
+    globalFilter?.min_stage_x != null && globalFilter.min_stage_x >= 0
+      ? globalFilter.min_stage_x
+      : null;
+  const gHi =
+    globalFilter?.max_stage_x != null && globalFilter.max_stage_x >= 0
+      ? globalFilter.max_stage_x
+      : null;
+  if (gLo != null) mergedFilter.min_stage_x = gLo;
+  else delete mergedFilter.min_stage_x;
+  if (gHi != null) mergedFilter.max_stage_x = gHi;
+  else delete mergedFilter.max_stage_x;
+  return { min_stage_x: null, max_stage_x: null };
+}
+
   const buildRequestPayload = useCallback(
     (
       overrides?: Partial<PotsReportRequest>,
@@ -852,6 +892,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         clearBuyin?: boolean;
         clearBb?: boolean;
         clearLevel?: boolean;
+        clearStageX?: boolean;
       }
     ): PotsReportRequest => {
       const mergedFilter: FilterSpec = { ...(filter ?? {}) };
@@ -912,10 +953,13 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         delete mergedFilter.max_level;
       }
 
-      const sxLo = isCashOnlyScope ? null : parseOptNum(minStageX);
-      const sxHi = isCashOnlyScope ? null : parseOptNum(maxStageX);
-      const sxMin = sxLo != null && sxHi != null ? Math.min(sxLo, sxHi) : sxLo;
-      const sxMax = sxLo != null && sxHi != null ? Math.max(sxLo, sxHi) : sxHi;
+      const { min_stage_x: effMinSx, max_stage_x: effMaxSx } = applyStageBoundsToPayload(
+        mergedFilter,
+        filterPatch?.clearStageX ? null : parseOptNum(minStageX),
+        filterPatch?.clearStageX ? null : parseOptNum(maxStageX),
+        filter,
+        isCashOnlyScope
+      );
 
       return {
         subject,
@@ -923,8 +967,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         stack_basis: stackBasis,
         min_stack_bb: parseOptNum(minStack),
         max_stack_bb: parseOptNum(maxStack),
-        min_stage_x: sxMin != null && sxMin > 0 ? sxMin : null,
-        max_stage_x: sxMax != null && sxMax > 0 ? sxMax : null,
+        min_stage_x: effMinSx,
+        max_stage_x: effMaxSx,
         stack_edges_bb: parseEdgesInput(stackEdgesText),
         min_pot_bb: parseOptNum(minPot),
         max_pot_bb: parseOptNum(maxPot),
@@ -1401,8 +1445,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       setActiveSpotId(opts?.spotId ?? null);
       setActiveQuick('custom');
 
-      const nextMergedFilter: FilterSpec | null | undefined = f ? { ...(filter ?? {}), ...f } : filter;
-      if (nextMergedFilter && f) {
+      const nextMergedFilter: FilterSpec = { ...(filter ?? {}), ...(f ?? {}) };
+      if (f) {
         if (f.only_unknown_buyin) {
           delete nextMergedFilter.min_buyin_cents;
           delete nextMergedFilter.max_buyin_cents;
@@ -1420,14 +1464,21 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           if (f.max_level == null) delete nextMergedFilter.max_level;
         }
       }
+      const { min_stage_x: spotMinSx, max_stage_x: spotMaxSx } = applyStageBoundsToPayload(
+        nextMergedFilter,
+        (p.min_stage_x as number | null) ?? null,
+        (p.max_stage_x as number | null) ?? null,
+        filter,
+        isCashOnlyScope
+      );
       return {
         subject,
-        filter: nextMergedFilter,
+        filter: Object.keys(nextMergedFilter).length > 0 ? nextMergedFilter : null,
         stack_basis: (p.stack_basis as PotReportStackBasis) || 'effective',
         min_stack_bb: (p.min_stack_bb as number | null) ?? null,
         max_stack_bb: (p.max_stack_bb as number | null) ?? null,
-        min_stage_x: (p.min_stage_x as number | null) ?? null,
-        max_stage_x: (p.max_stage_x as number | null) ?? null,
+        min_stage_x: spotMinSx,
+        max_stage_x: spotMaxSx,
         stack_edges_bb: Array.isArray(p.stack_edges_bb) ? (p.stack_edges_bb as number[]) : undefined,
         min_pot_bb: (p.min_pot_bb as number | null) ?? null,
         max_pot_bb: (p.max_pot_bb as number | null) ?? null,
@@ -1498,6 +1549,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             ? (params.subject as SubjectSpec)
             : reqPayload.subject,
         filter: savedFilter,
+        min_stage_x: (params.min_stage_x as number | null) ?? null,
+        max_stage_x: (params.max_stage_x as number | null) ?? null,
       };
       lastAppliedReqRef.current = restoredReq;
       const restoredLabel =
@@ -2947,7 +3000,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                   minStageX.trim() && maxStageX.trim()
                     ? `${tr('Стадия', 'Stage')}: ${minStageX}–${maxStageX}×`
                     : maxStageX.trim()
-                    ? `${tr('Стадия', 'Stage')}: <${maxStageX}×`
+                    ? `${tr('Стадия', 'Stage')}: ≤${maxStageX}×`
                     : `${tr('Стадия', 'Stage')}: ${minStageX}×+`;
                 chips.push({
                   key: 'stage_x',
@@ -2956,7 +3009,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     setMinStageX('');
                     setMaxStageX('');
                     setActiveQuick('custom');
-                    void runReport(buildRequestPayload({ min_stage_x: null, max_stage_x: null }));
+                    void runReport(buildRequestPayload(undefined, undefined, { clearStageX: true }));
                   },
                 });
               }
@@ -3199,7 +3252,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             const stageQuickItems =
               effectiveStageMode === 'stage_x'
                 ? ([
-                    { key: 'sx_lt2', label: '<2×', min: '', max: '2' },
+                    { key: 'sx_lt2', label: '≤2×', min: '', max: '2' },
                     { key: 'sx_2_5', label: '2–5×', min: '2', max: '5' },
                     { key: 'sx_5_15', label: '5–15×', min: '5', max: '15' },
                     { key: 'sx_15p', label: '15×+', min: '15', max: '' },

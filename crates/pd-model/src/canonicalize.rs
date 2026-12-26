@@ -1678,6 +1678,12 @@ pub fn canonicalize_and_verify(
     if any_timings {
         hflags |= hand_flags::HAS_TIMINGS;
     }
+    if raw.format.is_tournament()
+        && !raw.seats.iter().any(|s| s.bounty > 0)
+        && crate::raw_text_has_bounty_elim_award(&raw.raw_text)
+    {
+        hflags |= hand_flags::HAS_BOUNTY_ELIM;
+    }
 
     let mut flat_boards = [NO_CARD.0; 15];
     for b in 0..3 {

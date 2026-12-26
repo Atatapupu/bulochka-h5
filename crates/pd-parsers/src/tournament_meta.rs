@@ -50,7 +50,7 @@ pub fn currency_from_code(s: &str) -> Currency {
         "USDT" | "CPCC" | "₮" => Currency::Usdt,
         "EUR" | "€" => Currency::Eur,
         "GBP" | "£" => Currency::Gbp,
-        "CNY" | "RMB" | "¥" => Currency::Cny,
+        "CNY" | "RMB" | "¥" | "￥" => Currency::Cny,
         "CAD" | "C$" | "CA$" => Currency::Cad,
         "BRL" | "R$" => Currency::Brl,
         "RUB" | "RUR" | "₽" => Currency::Rub,
@@ -62,7 +62,7 @@ fn detect_symbol_currency(s: &str) -> Option<Currency> {
     if s.contains('₮') {
         return Some(Currency::Usdt);
     }
-    if s.contains('¥') {
+    if s.contains('¥') || s.contains('￥') {
         return Some(Currency::Cny);
     }
     if s.contains('€') {
@@ -1055,6 +1055,11 @@ pub fn parse_tournament_buyin_with_context(
     ParsedBuyin::UNKNOWN
 }
 
+#[inline]
+fn contains_mystery_token(lo: &str) -> bool {
+    lo.contains("mystery") || lo.contains("myster¥") || lo.contains("myster￥")
+}
+
 /// Canonical SharkScope-verified tournament format classifier across all 12 rooms.
 /// Precedence prevents satellites to PKO events, `Bounty BLASTOFF`, `Mystery Battle Royale`,
 /// `Showdown [Mystery Bounty]`, `Heater`, `Friday Night Fight`, etc. from being misbucketed.
@@ -1114,22 +1119,28 @@ pub fn detect_tournament_format_canonical(
         || has_word_ci(&lo, "windfall")
         || (has_word_ci(&lo, "spins")
             && !lo.contains("bounty")
-            && !lo.contains("mystery")
+            && !contains_mystery_token(&lo)
             && !has_ko_word(&lo))
         || (!is_blastoff && has_word_ci(&lo, "blast"))
     {
         return GameFormat::BlastSpin;
     }
 
-    let is_explicit_nlh_code = lo.contains("-nlh:")
-        || (has_word_ci(&lo, "nlh") && !lo.contains("bounty") && !lo.contains("mystery"));
+    // 4b. WPT Global Rocket Dash (10BB hyper format — separate from regular MTT/PKO so
+    // `game_formats: ["mtt", "pko"]` never pulls 10BB short-stack hyper hands).
+    if lo.contains("rocket dash") {
+        return GameFormat::RocketDash;
+    }
 
-    // 5. Mystery Bounty (including GG brands stripped by H2N3 converters, SharkScope rules, and iPoker Mysterium)
+    let is_explicit_nlh_code = lo.contains("-nlh:")
+        || (has_word_ci(&lo, "nlh") && !lo.contains("bounty") && !contains_mystery_token(&lo));
+
+    // 5. Mystery Bounty (including GG brands stripped by H2N3 converters, SharkScope rules, WPT `MYSTER¥`, and iPoker Mysterium)
     let is_showdown_pko_exception = lo.contains("thursday snowdown")
         || lo.contains("mini sunday showdown")
         || (lo.contains("saturday showdown") && !lo.contains("mini saturday showdown"));
     if id_prefix == "MB"
-        || lo.contains("mystery")
+        || contains_mystery_token(&lo)
         || lo.contains("mysterium")
         || title.contains("Мистери")
         || title.contains("мистери")
@@ -1700,6 +1711,8 @@ pub fn reclassify_raw_header_with_source(
         .lines()
         .take(18)
         .any(seat_line_has_bounty);
+    let has_bounty_elim =
+        !has_seat_bounty && pd_model::raw_text_has_bounty_elim_award(trimmed);
 
     let (mut new_fmt, mut pb): (GameFormat, ParsedBuyin) = if room == Room::IPoker && trimmed.starts_with('<')
     {
@@ -2006,6 +2019,10 @@ pub fn reclassify_raw_header_with_source(
         }
     }
 
+    if has_bounty_elim && new_fmt == GameFormat::Mtt {
+        new_fmt = GameFormat::MysteryBounty;
+    }
+
     let (final_buyin, final_bounty, final_cur, final_known) = if pb.known {
         (pb.buyin_cents, pb.bounty_pool_cents, pb.currency as u8, true)
     } else {
@@ -2028,6 +2045,11 @@ pub fn reclassify_raw_header_with_source(
     } else {
         let _ = existing_has_seat_bounty_or_pko;
         new_flags &= !hand_flags::HAS_PKO;
+    }
+    if has_bounty_elim {
+        new_flags |= hand_flags::HAS_BOUNTY_ELIM;
+    } else {
+        new_flags &= !hand_flags::HAS_BOUNTY_ELIM;
     }
 
     let new_fmt_u8 = new_fmt as u8;

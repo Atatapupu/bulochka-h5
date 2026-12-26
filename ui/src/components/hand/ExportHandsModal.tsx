@@ -51,7 +51,14 @@ interface ExportHandsModalProps {
   initialOnlyUnknownBuyin: boolean;
   initialExtraFilter?: Pick<
     FilterSpec,
-    'min_table_max' | 'max_table_max' | 'min_players' | 'max_players' | 'battle_royale_stages'
+    | 'min_table_max'
+    | 'max_table_max'
+    | 'min_players'
+    | 'max_players'
+    | 'battle_royale_stages'
+    | 'min_stage_x'
+    | 'max_stage_x'
+    | 'mystery_bounty_phase'
   > | null;
   mttFamilyFormats: GameFormat[];
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
@@ -311,6 +318,20 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
           (!formatFilter || formatFilter === 'battle_royale')
         ) {
           filter.battle_royale_stages = initialExtraFilter.battle_royale_stages;
+        }
+        if (!isCashScope) {
+          if (initialExtraFilter.min_stage_x != null && initialExtraFilter.min_stage_x >= 0) {
+            filter.min_stage_x = initialExtraFilter.min_stage_x;
+          }
+          if (initialExtraFilter.max_stage_x != null && initialExtraFilter.max_stage_x >= 0) {
+            filter.max_stage_x = initialExtraFilter.max_stage_x;
+          }
+        }
+        if (
+          initialExtraFilter.mystery_bounty_phase &&
+          (!formatFilter || formatFilter === 'mystery_bounty')
+        ) {
+          filter.mystery_bounty_phase = initialExtraFilter.mystery_bounty_phase;
         }
       }
     }

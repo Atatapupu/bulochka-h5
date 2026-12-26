@@ -37,6 +37,7 @@ export const FORMAT_OPTIONS: Array<{ id: GameFormat; label: string }> = [
   { id: 'satellite', label: 'Сателлит' },
   { id: 'flipout', label: 'Flipout' },
   { id: 'battle_royale', label: 'Battle Royale' },
+  { id: 'rocket_dash', label: 'Rocket Dash' },
 ];
 
 /** Strips stray NUL bytes from legacy H2N3 XML strings and trims whitespace. */
@@ -276,6 +277,7 @@ export function formatLabel(fmt: string, lang: UiLang = getActiveUiLang()): stri
     satellite: en ? 'Satellite' : 'Сателлит',
     flipout: 'Flipout / Flip&Go',
     battle_royale: 'Battle Royale',
+    rocket_dash: 'Rocket Dash',
   };
   return map[fmt] ?? fmt;
 }
@@ -388,7 +390,8 @@ export function isTournamentFormatKey(fmt?: string | null): boolean {
     f === 'sng' ||
     f === 'satellite' ||
     f === 'flipout' ||
-    f === 'battle_royale'
+    f === 'battle_royale' ||
+    f === 'rocket_dash'
   );
 }
 

@@ -58,6 +58,12 @@ pub struct FilterSpec {
     #[serde(default)]
     pub battle_royale_stages: Vec<String>,
     #[serde(default)]
+    pub min_stage_x: Option<f64>,
+    #[serde(default)]
+    pub max_stage_x: Option<f64>,
+    #[serde(default)]
+    pub mystery_bounty_phase: Option<String>,
+    #[serde(default)]
     pub min_bb: Option<f64>,
     #[serde(default)]
     pub max_bb: Option<f64>,
@@ -71,6 +77,8 @@ pub struct FilterSpec {
     pub max_buyin_cents: Option<i32>,
     #[serde(default)]
     pub only_unknown_buyin: bool,
+    #[serde(default)]
+    pub buyin_currencies: Vec<String>,
     #[serde(default)]
     pub min_timestamp_utc: Option<i64>,
     #[serde(default)]
@@ -170,6 +178,7 @@ pub fn game_format_str(f: GameFormat) -> &'static str {
         GameFormat::Satellite => "satellite",
         GameFormat::Flipout => "flipout",
         GameFormat::BattleRoyale => "battle_royale",
+        GameFormat::RocketDash => "rocket_dash",
     }
 }
 
@@ -186,8 +195,49 @@ pub fn parse_game_format(s: &str) -> ApiResult<GameFormat> {
         "satellite" | "sat" => Ok(GameFormat::Satellite),
         "flipout" => Ok(GameFormat::Flipout),
         "battle_royale" | "battleroyale" | "br" => Ok(GameFormat::BattleRoyale),
+        "rocket_dash" | "rocketdash" | "rocket_dash_10bb" => Ok(GameFormat::RocketDash),
         other => Err(ApiError::bad_request(format!("unknown game_format '{other}'"))),
     }
+}
+
+pub fn parse_mystery_bounty_phase(s: &str) -> ApiResult<pd_model::MysteryBountyPhase> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "pre_bounty" | "pre" | "before_bounty" => Ok(pd_model::MysteryBountyPhase::PreBounty),
+        "active" | "bounty_active" | "in_bounty" | "bounty" => {
+            Ok(pd_model::MysteryBountyPhase::Active)
+        }
+        other => Err(ApiError::bad_request(format!(
+            "unknown mystery_bounty_phase '{other}' (expected 'pre_bounty' or 'active')"
+        ))),
+    }
+}
+
+pub fn validate_stage_x_bounds(
+    min_stage_x: Option<f64>,
+    max_stage_x: Option<f64>,
+) -> ApiResult<()> {
+    if let Some(lo) = min_stage_x {
+        if !lo.is_finite() || lo < 0.0 {
+            return Err(ApiError::bad_request(
+                "min_stage_x must be a finite number >= 0",
+            ));
+        }
+    }
+    if let Some(hi) = max_stage_x {
+        if !hi.is_finite() || hi < 0.0 {
+            return Err(ApiError::bad_request(
+                "max_stage_x must be a finite number >= 0",
+            ));
+        }
+    }
+    if let (Some(lo), Some(hi)) = (min_stage_x, max_stage_x) {
+        if lo > hi {
+            return Err(ApiError::bad_request(
+                "min_stage_x must be <= max_stage_x",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_battle_royale_stage(s: &str) -> ApiResult<BattleRoyaleStage> {
@@ -199,6 +249,15 @@ pub fn parse_battle_royale_stage(s: &str) -> ApiResult<BattleRoyaleStage> {
             "unknown battle_royale_stage '{other}'"
         ))),
     }
+}
+
+pub fn parse_currency(s: &str) -> ApiResult<Currency> {
+    Currency::from_str_ci(s).ok_or_else(|| {
+        ApiError::bad_request(format!(
+            "unknown currency '{}' (expected usd, cny, eur, gbp, usdt, cad, brl, rub, chips, or other)",
+            s.trim().to_ascii_lowercase()
+        ))
+    })
 }
 
 pub fn currency_str(c: Currency) -> &'static str {
@@ -435,6 +494,15 @@ pub fn build_query_filter(spec: Option<&FilterSpec>) -> ApiResult<QueryFilter> {
     for st in &f.battle_royale_stages {
         q = q.with_battle_royale_stage(parse_battle_royale_stage(st)?);
     }
+    validate_stage_x_bounds(f.min_stage_x, f.max_stage_x)?;
+    q.min_stage_x = f.min_stage_x;
+    q.max_stage_x = f.max_stage_x;
+    if let Some(ref ph) = f.mystery_bounty_phase {
+        let trimmed = ph.trim();
+        if !trimmed.is_empty() {
+            q.mystery_bounty_phase = Some(parse_mystery_bounty_phase(trimmed)?);
+        }
+    }
     q.min_bb_units = f.min_bb.map(units_from_f64);
     q.max_bb_units = f.max_bb.map(units_from_f64);
     q.min_tournament_level = f.min_level;
@@ -442,6 +510,9 @@ pub fn build_query_filter(spec: Option<&FilterSpec>) -> ApiResult<QueryFilter> {
     q.min_buyin_cents = f.min_buyin_cents;
     q.max_buyin_cents = f.max_buyin_cents;
     q.only_unknown_buyin = f.only_unknown_buyin;
+    for c in &f.buyin_currencies {
+        q = q.with_buyin_currency(parse_currency(c)?);
+    }
     q.min_timestamp_utc = f.min_timestamp_utc;
     q.max_timestamp_utc = f.max_timestamp_utc;
     q.min_table_max = f.min_table_max;

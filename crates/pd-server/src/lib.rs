@@ -8714,14 +8714,26 @@ Total pot 125 | Rake 0";
         .await;
         assert_eq!(save_expr.status, 200, "save custom expr: {}", String::from_utf8_lossy(&save_expr.body));
 
-        // 2. GET /api/stats/catalog returns all 82 numeric_fields + custom group
+        // 2. GET /api/stats/catalog returns all 87 numeric_fields + custom group
         let cat = http_request(addr, "GET", "/api/stats/catalog", None).await;
         assert_eq!(cat.status, 200);
         let cat_j = cat.json();
         let fields = cat_j["numeric_fields"].as_array().unwrap();
-        assert_eq!(fields.len(), 82, "catalog must expose all 82 canonical numeric fields");
+        assert_eq!(fields.len(), 87, "catalog must expose all 87 canonical numeric fields");
         assert!(fields.iter().any(|v| v == "facing_effective_bet_bb"));
         assert!(fields.iter().any(|v| v == "bounty_units"));
+        for expected in [
+            "aggressor_starting_stack_bb",
+            "max_starting_stack_behind_bb",
+            "max_opp_starting_stack_bb",
+            "aggressor_bounty_units",
+            "aggressor_bounty_x",
+        ] {
+            assert!(
+                fields.iter().any(|v| v == expected),
+                "missing numeric field {expected}"
+            );
+        }
         let cs_entry = cat_j["stats"]
             .as_array()
             .unwrap()
@@ -16549,7 +16561,7 @@ Total pot $4.00 | Rake $0
         let db_path = tmp.0.join("audit.pddb");
         let cfg_path = tmp.0.join("cfg.sqlite");
 
-        // 1. PersistedDbSummaryEntry preserves all 11 GameFormat variants across serialization
+        // 1. PersistedDbSummaryEntry preserves all 12 GameFormat variants across serialization
         {
             let all_formats = [
                 GameFormat::Cash,
@@ -16563,6 +16575,7 @@ Total pot $4.00 | Rake $0
                 GameFormat::Satellite,
                 GameFormat::Flipout,
                 GameFormat::BattleRoyale,
+                GameFormat::RocketDash,
             ];
             let entry = handlers_db::PersistedDbSummaryEntry {
                 stamp: 123,
@@ -16570,7 +16583,7 @@ Total pot $4.00 | Rake $0
                 path: db_path.display().to_string(),
                 format_version: 2,
                 active_segments: 1,
-                total_hands: 11,
+                total_hands: 12,
                 tombstoned_hands: 0,
                 total_events: 50,
                 total_player_hands: 33,
@@ -16585,7 +16598,7 @@ Total pot $4.00 | Rake $0
                 bytes_per_hand: Some(372.0),
                 db_uuid: "audit-db-uuid".to_string(),
                 db_snapshot_sig: "1".to_string(),
-                game_types: vec![("nlh".to_string(), 11)],
+                game_types: vec![("nlh".to_string(), 12)],
                 game_formats: all_formats
                     .iter()
                     .enumerate()
@@ -18255,6 +18268,309 @@ Seat 2: VillainCross (big blind) showed [Js Qd] and lost";
             assert_eq!(opened[0].title, "Bulochka Ask Test");
             assert_eq!(opened[1].mode, "bulochka_ask");
         }
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v50122_rocket_dash_api_databases_count() {
+        use pd_model::{ActionKind, Currency, GameFormat, GameType, Room, Street};
+        use pd_storage::Database;
+
+        let tmp = TempDir::new("pd_server_v50122_rd");
+        let db_path = tmp.0.join("rd.pddb");
+        let cfg_path = tmp.0.join("cfg.sqlite");
+
+        {
+            let mut db = Database::open_or_create(&db_path).unwrap();
+            let bb = 10_000i64;
+            let raw = pd_model::RawParsedHand {
+                room: Room::WptGlobal,
+                room_hand_id: "RD_API_1".into(),
+                tournament_id: Some("599060".into()),
+                table_name: "WPTG_RD 1".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::RocketDash,
+                currency: Currency::Chips,
+                buyin_cents: 1_100,
+                buyin_currency: Currency::Usd,
+                bounty_pool_cents: 0,
+                buyin_known: true,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                tournament_level: 1,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_797_500_000,
+                seats: vec![
+                    pd_model::RawSeat {
+                        seat_no: 1,
+                        player_name: "Hero".into(),
+                        starting_stack: 10 * bb,
+                        bounty: 50_000,
+                        hole_cards: pd_model::HoleCards::default(),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    pd_model::RawSeat {
+                        seat_no: 2,
+                        player_name: "Villain".into(),
+                        starting_stack: 10 * bb,
+                        bounty: 50_000,
+                        hole_cards: pd_model::HoleCards::default(),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                    pd_model::RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb),
+                ],
+                boards: Default::default(),
+                rake_units: 0,
+                jackpot_units: 0,
+                splash_dropped_units: 0,
+                splash_fee_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                raw_text: "PokerStars Hand #1: Tournament #599060, $11 Rocket Dash 10BB Hold'em No Limit".into(),
+            };
+            let ch = pd_model::canonicalize_and_verify(raw, 1, 1).unwrap();
+            db.ingest_hands(r"E:\db\wpt", vec![ch], vec![]).unwrap();
+        }
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: Some(db_path),
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, cfg_path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        state.set_bound_port(addr.port());
+        let app = build_router(state);
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let res = http_request(addr, "GET", "/api/databases", None).await;
+        assert_eq!(res.status, 200);
+        let j = res.json();
+        let fmts = j["databases"][0]["game_formats"].as_array().unwrap();
+        assert!(
+            fmts.iter()
+                .any(|x| x["game_format"] == "rocket_dash" && x["count"] == 1),
+            "GET /api/databases dropped rocket_dash: {fmts:?}"
+        );
+        srv_handle.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v50122_buyin_currencies_and_player_graph_stage_mystery_filters() {
+        use pd_model::{ActionKind, Currency, GameFormat, GameType, Room, Street};
+        use pd_storage::Database;
+
+        let tmp = TempDir::new("pd_server_v50122_cur");
+        let db_path = tmp.0.join("cur.pddb");
+        let cfg_path = tmp.0.join("cfg.sqlite");
+
+        let mk = |hid: &str,
+                  tid: &str,
+                  ts: i64,
+                  fmt: GameFormat,
+                  bi_cents: i32,
+                  bi_cur: Currency,
+                  stack_bb: i64,
+                  raw_text: &str| {
+            let bb = 10_000i64;
+            pd_model::RawParsedHand {
+                room: Room::WptGlobal,
+                room_hand_id: hid.into(),
+                tournament_id: Some(tid.into()),
+                table_name: "WPTG_T 1".into(),
+                game_type: GameType::Nlh,
+                format: fmt,
+                currency: Currency::Chips,
+                buyin_cents: bi_cents,
+                buyin_currency: bi_cur,
+                bounty_pool_cents: 0,
+                buyin_known: true,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                tournament_level: 1,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: ts,
+                seats: vec![
+                    pd_model::RawSeat {
+                        seat_no: 1,
+                        player_name: "MixHero".into(),
+                        starting_stack: stack_bb * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::default(),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    pd_model::RawSeat {
+                        seat_no: 2,
+                        player_name: "Villain".into(),
+                        starting_stack: stack_bb * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::default(),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                    pd_model::RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb),
+                ],
+                boards: Default::default(),
+                rake_units: 0,
+                jackpot_units: 0,
+                splash_dropped_units: 0,
+                splash_fee_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                raw_text: raw_text.into(),
+            }
+        };
+
+        {
+            let mut db = Database::open_or_create(&db_path).unwrap();
+            let h1 = pd_model::canonicalize_and_verify(
+                mk(
+                    "C1",
+                    "7001",
+                    1_797_500_000,
+                    GameFormat::MysteryBounty,
+                    18_800,
+                    Currency::Cny,
+                    100,
+                    "PokerStars Hand #1: Tournament #7001, ¥188 MYSTER¥ Millions Hold'em No Limit",
+                ),
+                1,
+                1,
+            )
+            .unwrap();
+            let h2 = pd_model::canonicalize_and_verify(
+                mk(
+                    "C2",
+                    "7001",
+                    1_797_500_100,
+                    GameFormat::MysteryBounty,
+                    18_800,
+                    Currency::Cny,
+                    300,
+                    "PokerStars Hand #2: Tournament #7001, ¥188 MYSTER¥ Millions Hold'em No Limit\nVillain wins the ¥100.00 bounty for eliminating MixHero",
+                ),
+                2,
+                1,
+            )
+            .unwrap();
+            let h3 = pd_model::canonicalize_and_verify(
+                mk(
+                    "U1",
+                    "7002",
+                    1_797_500_200,
+                    GameFormat::Mtt,
+                    2_200,
+                    Currency::Usd,
+                    100,
+                    "PokerStars Hand #3: Tournament #7002, $22 MTT Hold'em No Limit",
+                ),
+                3,
+                1,
+            )
+            .unwrap();
+            db.ingest_hands(r"E:\db\wpt", vec![h1, h2, h3], vec![]).unwrap();
+        }
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: Some(db_path),
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, cfg_path).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        state.set_bound_port(addr.port());
+        let app = build_router(state);
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let p_res = http_request(addr, "GET", "/api/players?q=MixHero", None).await;
+        assert_eq!(p_res.status, 200);
+        let pid = p_res.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        let post_graph = |filter: serde_json::Value| {
+            let body = serde_json::json!({
+                "subject": { "kind": "player", "player_id": pid },
+                "filter": filter,
+            });
+            async move { http_request(addr, "POST", "/api/players/graph", Some(&body)).await }
+        };
+
+        let g_cny = post_graph(serde_json::json!({ "buyin_currencies": ["cny"] })).await;
+        assert_eq!(g_cny.status, 200);
+        assert_eq!(g_cny.json()["total_hands"], 2);
+
+        let g_usd = post_graph(serde_json::json!({ "buyin_currencies": ["USD"] })).await;
+        assert_eq!(g_usd.status, 200);
+        assert_eq!(g_usd.json()["total_hands"], 1);
+
+        let g_pre = post_graph(serde_json::json!({ "mystery_bounty_phase": "pre_bounty" })).await;
+        assert_eq!(g_pre.status, 200);
+        assert_eq!(g_pre.json()["total_hands"], 1);
+
+        let g_act = post_graph(serde_json::json!({ "mystery_bounty_phase": "active" })).await;
+        assert_eq!(g_act.status, 200);
+        assert_eq!(g_act.json()["total_hands"], 1);
+
+        let g_stage = post_graph(serde_json::json!({ "min_stage_x": 2.0 })).await;
+        assert_eq!(g_stage.status, 200);
+        assert_eq!(g_stage.json()["total_hands"], 1);
+
+        let e_body = serde_json::json!({
+            "subject": { "kind": "player", "player_id": pid },
+            "stat_id": "VPIP",
+            "filter": { "buyin_currencies": ["cny"] },
+            "limit": 1,
+            "offset": 0,
+        });
+        let e_cny = http_request(addr, "POST", "/api/stats/inspect", Some(&e_body)).await;
+        assert_eq!(e_cny.status, 200);
+        assert_eq!(e_cny.json()["stat"]["opps"], 2);
 
         srv_handle.abort();
     }

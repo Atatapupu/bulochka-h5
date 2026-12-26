@@ -3572,6 +3572,7 @@ pub fn is_supported_mtt_nlh_format(hand: &HandRec) -> bool {
             | GameFormat::BlastSpin
             | GameFormat::Satellite
             | GameFormat::BattleRoyale
+            | GameFormat::RocketDash
     ) {
         return false;
     }
@@ -10718,7 +10719,13 @@ fn refine_mtt_format_from_eval(
         for d in &ev.decisions {
             if let Some(ref tt) = d.tournament_type {
                 let lo = tt.trim().to_ascii_lowercase();
-                if lo.contains("mystery") {
+                if lo.contains("rocket dash") {
+                    return GameFormat::RocketDash;
+                }
+                if lo.contains("mystery")
+                    || lo.contains("myster¥")
+                    || lo.contains("myster￥")
+                {
                     return GameFormat::MysteryBounty;
                 }
                 if lo.contains("battle") && matches!(room, Room::GGPoker | Room::Unknown) {

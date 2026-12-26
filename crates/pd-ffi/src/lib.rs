@@ -876,11 +876,29 @@ fn resolve_subject_from_val(db: &Database, obj: &Value) -> Result<Subject, Strin
 
 fn parse_optional_query(obj: &Value) -> Result<QueryFilter, String> {
     match obj.get("query").or_else(|| obj.get("filter")).filter(|v| !v.is_null()) {
-        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-            format!(
-                "invalid query JSON: {e} (allowed keys: rooms, game_types ['Nlh'|'Plo4'|'Plo5'|'Plo6'|'ShortDeck'], game_formats, min_bb_units, max_bb_units, min_buyin_cents, max_buyin_cents, only_unknown_buyin, min_timestamp_utc, max_timestamp_utc, min_table_max, max_table_max, min_players, max_players, positions, stack_filters, allin_mode, exclude_walks, only_with_hole_cards, board_texture_all/any/none, hand_flags_all/none)"
-            )
-        }),
+        Some(v) => {
+            let q: QueryFilter = serde_json::from_value(v.clone()).map_err(|e| {
+                format!(
+                    "invalid query JSON: {e} (allowed keys: rooms, game_types ['Nlh'|'Plo4'|'Plo5'|'Plo6'|'ShortDeck'], game_formats, battle_royale_stages, min_stage_x, max_stage_x, mystery_bounty_phase ['pre_bounty'|'active'], min_bb_units, max_bb_units, min_buyin_cents, max_buyin_cents, only_unknown_buyin, buyin_currencies, min_timestamp_utc, max_timestamp_utc, min_table_max, max_table_max, min_players, max_players, positions, stack_filters, allin_mode, exclude_walks, only_with_hole_cards, board_texture_all/any/none, hand_flags_all/none)"
+                )
+            })?;
+            if let Some(lo) = q.min_stage_x {
+                if !lo.is_finite() || lo < 0.0 {
+                    return Err("invalid query: min_stage_x must be finite and >= 0".to_string());
+                }
+            }
+            if let Some(hi) = q.max_stage_x {
+                if !hi.is_finite() || hi < 0.0 {
+                    return Err("invalid query: max_stage_x must be finite and >= 0".to_string());
+                }
+            }
+            if let (Some(lo), Some(hi)) = (q.min_stage_x, q.max_stage_x) {
+                if lo > hi {
+                    return Err("invalid query: min_stage_x must be <= max_stage_x".to_string());
+                }
+            }
+            Ok(q)
+        }
         None => Ok(QueryFilter::new()),
     }
 }
@@ -5602,7 +5620,7 @@ mod tests {
                 req_str(serde_json::json!({ "config_path": cfg_s })).as_ptr(),
             ));
             assert_eq!(cat0["ok"], true, "catalog failed: {cat0}");
-            assert_eq!(cat0["numeric_fields"].as_array().unwrap().len(), 82);
+            assert_eq!(cat0["numeric_fields"].as_array().unwrap().len(), 87);
             let cat0_stats = cat0["stats"].as_array().unwrap();
             assert_eq!(
                 cat0_stats.len(),
@@ -7651,5 +7669,34 @@ Total pot $1.00 | Rake $0
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v50122_parse_optional_query_validates_stage_x_and_mystery_phase() {
+        let ok_q = serde_json::json!({
+            "query": {
+                "game_formats": ["MysteryBounty", "RocketDash"],
+                "min_stage_x": 1.5,
+                "max_stage_x": 5.0,
+                "mystery_bounty_phase": "pre_bounty",
+                "buyin_currencies": ["usd", "cny"]
+            }
+        });
+        let q = parse_optional_query(&ok_q).expect("valid query");
+        assert_eq!(q.min_stage_x, Some(1.5));
+        assert_eq!(q.max_stage_x, Some(5.0));
+        assert_eq!(
+            q.mystery_bounty_phase,
+            Some(pd_model::MysteryBountyPhase::PreBounty)
+        );
+        assert_eq!(
+            q.buyin_currencies,
+            vec![pd_model::Currency::Usd, pd_model::Currency::Cny]
+        );
+
+        let bad_neg = serde_json::json!({ "query": { "min_stage_x": -0.5 } });
+        assert!(parse_optional_query(&bad_neg).is_err());
+        let bad_inv = serde_json::json!({ "query": { "min_stage_x": 6.0, "max_stage_x": 2.0 } });
+        assert!(parse_optional_query(&bad_inv).is_err());
     }
 }

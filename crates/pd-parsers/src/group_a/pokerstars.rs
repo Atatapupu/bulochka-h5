@@ -877,6 +877,13 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         GameFormat::Cash
     };
     if format == GameFormat::Mtt
+        && !has_bounty
+        && is_tournament
+        && pd_model::raw_text_has_bounty_elim_award(raw_hand)
+    {
+        format = GameFormat::MysteryBounty;
+    }
+    if format == GameFormat::Mtt
         && is_pokerstars_spin_and_go(
             room,
             rest,

@@ -912,6 +912,7 @@ pub fn enrich_chunk_from_summaries(
                         | GameFormat::Sng
                         | GameFormat::BlastSpin
                         | GameFormat::Flipout
+                        | GameFormat::RocketDash
                 ) || (sf == GameFormat::BattleRoyale && ch.hand_rec.room_id == Room::GGPoker as u8)
                 {
                     ch.hand_rec.format = sf as u8;

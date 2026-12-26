@@ -57,6 +57,9 @@ function hasUserFilterCriteria(f: FilterSpec | null): boolean {
     f.min_players != null ||
     f.max_players != null ||
     (f.battle_royale_stages && f.battle_royale_stages.length > 0) ||
+    f.min_stage_x != null ||
+    f.max_stage_x != null ||
+    f.mystery_bounty_phase != null ||
     (f.positions && f.positions.length > 0) ||
     (f.stack_filters && f.stack_filters.length > 0) ||
     (f.allin_mode && f.allin_mode !== 'strict') ||

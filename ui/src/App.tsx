@@ -30,6 +30,7 @@ import type {
   HandListPager,
   HandPreviewItemDto,
   ImportJobStatus,
+  MysteryBountyPhase,
   OpenHandFn,
   Room,
   StatCatalogItem,
@@ -340,6 +341,9 @@ export const App: React.FC = () => {
   const [playersMin, setPlayersMin] = useState<string>('');
   const [playersMax, setPlayersMax] = useState<string>('');
   const [brStages, setBrStages] = useState<BattleRoyaleStage[]>([]);
+  const [stageMinX, setStageMinX] = useState<string>('');
+  const [stageMaxX, setStageMaxX] = useState<string>('');
+  const [mysteryPhase, setMysteryPhase] = useState<MysteryBountyPhase | ''>('');
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   const setDateRange = useCallback((next: DateRangeSpec) => {
@@ -618,6 +622,9 @@ export const App: React.FC = () => {
         setPlayersMin('');
         setPlayersMax('');
         setBrStages([]);
+        setStageMinX('');
+        setStageMaxX('');
+        setMysteryPhase('');
         const info = await api.activateDatabase(path);
         if (activateDbSeqRef.current !== seq) return;
         activeDbUuidRef.current = info?.db_uuid ?? activeDbUuidRef.current;
@@ -1354,6 +1361,8 @@ export const App: React.FC = () => {
           return 'Flipout';
         case 'battle_royale':
           return 'Battle Royale';
+        case 'rocket_dash':
+          return 'Rocket Dash';
         default:
           return fmt.toUpperCase();
       }
@@ -1522,11 +1531,35 @@ export const App: React.FC = () => {
     [formatFilter, dbGameFormats]
   );
 
+  const isMysteryScope = useMemo(
+    () =>
+      formatFilter === 'mystery_bounty' ||
+      (formatFilter === '' &&
+        dbGameFormats.length === 1 &&
+        dbGameFormats[0].game_format === 'mystery_bounty'),
+    [formatFilter, dbGameFormats]
+  );
+
+  const isTournamentStageScope = !isCashOnlyScope && !isSpinScope && dbGameFormats.length > 0;
+
   useEffect(() => {
     if (!isBattleRoyaleScope && brStages.length > 0) {
       setBrStages([]);
     }
   }, [isBattleRoyaleScope, brStages.length]);
+
+  useEffect(() => {
+    if (!isMysteryScope && mysteryPhase !== '') {
+      setMysteryPhase('');
+    }
+  }, [isMysteryScope, mysteryPhase]);
+
+  useEffect(() => {
+    if (!isTournamentStageScope && (stageMinX !== '' || stageMaxX !== '')) {
+      setStageMinX('');
+      setStageMaxX('');
+    }
+  }, [isTournamentStageScope, stageMinX, stageMaxX]);
 
   const activeFilter: FilterSpec | null = useMemo(() => {
     const f: FilterSpec = {
@@ -1589,6 +1622,23 @@ export const App: React.FC = () => {
     if (isBattleRoyaleScope && brStages.length > 0 && brStages.length < 3) {
       f.battle_royale_stages = brStages;
     }
+    if (isTournamentStageScope) {
+      const parseStageVal = (raw: string): number | null => {
+        const t = raw.trim().replace(',', '.');
+        if (!t) return null;
+        const n = Number(t);
+        return Number.isFinite(n) && n >= 0 ? n : null;
+      };
+      const loSx = parseStageVal(stageMinX);
+      const hiSx = parseStageVal(stageMaxX);
+      if (loSx != null || hiSx != null) {
+        f.min_stage_x = loSx != null && hiSx != null ? Math.min(loSx, hiSx) : (loSx ?? undefined);
+        f.max_stage_x = loSx != null && hiSx != null ? Math.max(loSx, hiSx) : (hiSx ?? undefined);
+      }
+    }
+    if (isMysteryScope && mysteryPhase) {
+      f.mystery_bounty_phase = mysteryPhase;
+    }
     return f;
   }, [
     roomFilter,
@@ -1600,6 +1650,8 @@ export const App: React.FC = () => {
     allinMode,
     isCashOnlyScope,
     isBattleRoyaleScope,
+    isMysteryScope,
+    isTournamentStageScope,
     buyinMinUsd,
     buyinMaxUsd,
     onlyUnknownBuyin,
@@ -1610,6 +1662,9 @@ export const App: React.FC = () => {
     playersMin,
     playersMax,
     brStages,
+    stageMinX,
+    stageMaxX,
+    mysteryPhase,
   ]);
 
   const activeFilterChips = useMemo(() => {
@@ -1750,6 +1805,43 @@ export const App: React.FC = () => {
         clear: () => setBrStages([]),
       });
     }
+    if (isTournamentStageScope) {
+      const parseStageVal = (raw: string): number | null => {
+        const t = raw.trim().replace(',', '.');
+        if (!t) return null;
+        const n = Number(t);
+        return Number.isFinite(n) && n >= 0 ? n : null;
+      };
+      const loSx = parseStageVal(stageMinX);
+      const hiSx = parseStageVal(stageMaxX);
+      if (loSx != null || hiSx != null) {
+        const minVal = loSx != null && hiSx != null ? Math.min(loSx, hiSx) : loSx;
+        const maxVal = loSx != null && hiSx != null ? Math.max(loSx, hiSx) : hiSx;
+        chips.push({
+          key: 'stage_x',
+          label:
+            minVal != null && maxVal != null
+              ? tr(`Стадия ${minVal}–${maxVal}×`, `Stage ${minVal}–${maxVal}×`)
+              : minVal != null
+                ? tr(`Стадия ≥ ${minVal}×`, `Stage ≥ ${minVal}×`)
+                : tr(`Стадия ≤ ${maxVal}×`, `Stage ≤ ${maxVal}×`),
+          clear: () => {
+            setStageMinX('');
+            setStageMaxX('');
+          },
+        });
+      }
+    }
+    if (isMysteryScope && mysteryPhase) {
+      chips.push({
+        key: 'mystery_phase',
+        label:
+          mysteryPhase === 'pre_bounty'
+            ? tr('Mystery: До баунти', 'Mystery: Pre-bounty')
+            : tr('Mystery: Баунти-стадия', 'Mystery: Bounty active'),
+        clear: () => setMysteryPhase(''),
+      });
+    }
     return chips;
   }, [
     roomFilter,
@@ -1759,6 +1851,8 @@ export const App: React.FC = () => {
     allinMode,
     isCashOnlyScope,
     isBattleRoyaleScope,
+    isMysteryScope,
+    isTournamentStageScope,
     buyinMinUsd,
     buyinMaxUsd,
     onlyUnknownBuyin,
@@ -1769,6 +1863,9 @@ export const App: React.FC = () => {
     playersMin,
     playersMax,
     brStages,
+    stageMinX,
+    stageMaxX,
+    mysteryPhase,
     lang,
     tr,
     setDateRange,
@@ -1888,6 +1985,9 @@ export const App: React.FC = () => {
     setPlayersMin('');
     setPlayersMax('');
     setBrStages([]);
+    setStageMinX('');
+    setStageMaxX('');
+    setMysteryPhase('');
   };
 
   const targetPlayerId =
@@ -3159,6 +3259,100 @@ export const App: React.FC = () => {
                     />
                   </div>
                 </div>
+
+                {isTournamentStageScope ? (
+                  <div className="form-row" data-testid="global-stage-x-filter">
+                    <label>{tr('Стадия турнира (× старт)', 'Tournament stage (× start)')}</label>
+                    <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto minmax(0, 1fr)', alignItems: 'center', gap: '8px' }}>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.5"
+                        className="pd-input sm"
+                        data-testid="global-stage-x-min"
+                        aria-label={tr('Мин. стадия (× старт)', 'Min stage (× start)')}
+                        placeholder={tr('от, ×', 'min ×')}
+                        value={stageMinX}
+                        onChange={(e) => setStageMinX(e.target.value)}
+                        style={{ width: '100%', minWidth: 0 }}
+                      />
+                      <span style={{ color: 'var(--text-muted)' }}>–</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.5"
+                        className="pd-input sm"
+                        data-testid="global-stage-x-max"
+                        aria-label={tr('Макс. стадия (× старт)', 'Max stage (× start)')}
+                        placeholder={tr('до, ×', 'max ×')}
+                        value={stageMaxX}
+                        onChange={(e) => setStageMaxX(e.target.value)}
+                        style={{ width: '100%', minWidth: 0 }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+                      {(
+                        [
+                          { key: 'early', label: '≤2×', lo: '', hi: '2' },
+                          { key: 'mid', label: '2–5×', lo: '2', hi: '5' },
+                          { key: 'deep', label: '5–15×', lo: '5', hi: '15' },
+                          { key: 'late', label: '15×+', lo: '15', hi: '' },
+                        ] as const
+                      ).map((p) => {
+                        const isActive = stageMinX === p.lo && stageMaxX === p.hi;
+                        return (
+                          <button
+                            key={p.key}
+                            type="button"
+                            className={`pd-btn xs ${isActive ? 'active' : ''}`}
+                            data-testid={`global-stage-x-chip-${p.key}`}
+                            aria-pressed={isActive}
+                            onClick={() => {
+                              if (isActive) {
+                                setStageMinX('');
+                                setStageMaxX('');
+                              } else {
+                                setStageMinX(p.lo);
+                                setStageMaxX(p.hi);
+                              }
+                            }}
+                          >
+                            {p.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+
+                {isMysteryScope ? (
+                  <div className="form-row" data-testid="global-mystery-phase-filter">
+                    <label>{tr('Фаза Mystery', 'Mystery phase')}</label>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {(
+                        [
+                          { key: 'all', val: '' as const, ru: 'Все', en: 'All' },
+                          { key: 'pre_bounty', val: 'pre_bounty' as const, ru: 'До баунти', en: 'Pre-bounty' },
+                          { key: 'active', val: 'active' as const, ru: 'Баунти-стадия', en: 'Bounty active' },
+                        ] as const
+                      ).map((opt) => {
+                        const isActive = mysteryPhase === opt.val;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            className={`pd-btn xs ${isActive ? 'active' : ''}`}
+                            data-testid={`global-mystery-phase-chip-${opt.key}`}
+                            aria-pressed={isActive}
+                            onClick={() => setMysteryPhase(opt.val)}
+                          >
+                            {tr(opt.ru, opt.en)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
 
                 {isBattleRoyaleScope ? (
                   <div className="form-row" data-testid="global-br-stage-filter">

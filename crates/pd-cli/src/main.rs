@@ -179,7 +179,7 @@ enum Commands {
         player: String,
         #[arg(long)]
         room: Option<String>,
-        /// Optional game format filter (e.g. mtt, pko, mystery_bounty, satellite, flipout, battle_royale).
+        /// Optional game format filter (e.g. mtt, pko, mystery_bounty, satellite, flipout, battle_royale, rocket_dash).
         #[arg(long)]
         format: Option<String>,
         /// Minimum tournament buy-in in USD (e.g. 11.0).
@@ -354,6 +354,7 @@ fn parse_cli_format_opt(raw: Option<&str>) -> Result<Option<GameFormat>> {
         "satellite" | "sat" => GameFormat::Satellite,
         "flipout" => GameFormat::Flipout,
         "battle_royale" | "battleroyale" | "br" => GameFormat::BattleRoyale,
+        "rocket_dash" | "rocketdash" | "rocket_dash_10bb" => GameFormat::RocketDash,
         other => bail!("unknown format '{other}'"),
     };
     Ok(Some(f))
@@ -1352,10 +1353,10 @@ async fn main() -> Result<()> {
         Commands::BackfillFormats { db, json } => {
             ensure_existing_pddb(&db)?;
             let mut db_h = Database::open_or_create(&db)?;
+            let t_rep = db_h.backfill_tournament_hashes()?;
             let h_rep = db_h.backfill_hand_headers_with_source(
                 pd_parsers::tournament_meta::reclassify_raw_header_with_source,
             )?;
-            let t_rep = db_h.backfill_tournament_hashes()?;
             let stored_sums = db_h.list_tournament_summaries()?;
             if !stored_sums.is_empty() {
                 let _ = db_h.apply_tournament_summaries_to_segments(&stored_sums)?;

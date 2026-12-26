@@ -100,6 +100,42 @@ pub mod hand_flags {
     pub const BUYIN_KNOWN: u32 = 1 << 13;
     pub const ALLIN_EV_CONFLICTING_POT: u32 = 1 << 14;
     pub const ALLIN_EV_TOO_MANY_PLAYERS: u32 = 1 << 15;
+    /// Set on hands where at least one bounty elimination payout line occurred (e.g. Mystery Bounty active phase).
+    pub const HAS_BOUNTY_ELIM: u32 = 1 << 16;
+}
+
+#[inline]
+fn contains_bytes_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+/// Returns `true` if a single hand-history line announces a bounty elimination award
+/// (ignoring chat lines containing `" said, "`).
+#[inline]
+pub fn line_has_bounty_elim_award(line: &str) -> bool {
+    if line.contains(" said, ") {
+        return false;
+    }
+    let bytes = line.as_bytes();
+    contains_bytes_ascii_ci(bytes, b"bounty for eliminating")
+        && (contains_bytes_ascii_ci(bytes, b"wins ") || contains_bytes_ascii_ci(bytes, b"win "))
+}
+
+/// Fast whole-hand check for bounty elimination payout lines (exits on a single byte scan for >99% of hands).
+#[inline]
+pub fn raw_text_has_bounty_elim_award(raw: &str) -> bool {
+    if !contains_bytes_ascii_ci(raw.as_bytes(), b"bounty for eliminating") {
+        return false;
+    }
+    raw.lines().any(line_has_bounty_elim_award)
 }
 
 /// Seat/PlayerHand position & quick-filter bitflags (`u64`).

@@ -36,9 +36,12 @@ export type GameFormat =
   | 'allin_or_fold'
   | 'satellite'
   | 'flipout'
-  | 'battle_royale';
+  | 'battle_royale'
+  | 'rocket_dash';
 
 export type BattleRoyaleStage = 'rush' | 'flipout' | 'mystery_ft';
+
+export type MysteryBountyPhase = 'pre_bounty' | 'active';
 
 export type Currency = 'chips' | 'usd' | 'eur' | 'gbp' | 'usdt' | 'cny' | 'cad' | 'brl' | 'rub' | 'other';
 
@@ -97,6 +100,9 @@ export interface FilterSpec {
   game_types?: GameType[];
   game_formats?: GameFormat[];
   battle_royale_stages?: BattleRoyaleStage[];
+  min_stage_x?: number | null;
+  max_stage_x?: number | null;
+  mystery_bounty_phase?: MysteryBountyPhase | null;
   min_bb?: number | null;
   max_bb?: number | null;
   min_level?: number | null;

@@ -395,6 +395,7 @@ pub enum GameFormat {
     Satellite = 8,
     Flipout = 9,
     BattleRoyale = 10,
+    RocketDash = 11,
 }
 
 impl GameFormat {
@@ -409,6 +410,7 @@ impl GameFormat {
                 | Self::Satellite
                 | Self::Flipout
                 | Self::BattleRoyale
+                | Self::RocketDash
         )
     }
 
@@ -441,7 +443,34 @@ impl GameFormat {
             8 => Self::Satellite,
             9 => Self::Flipout,
             10 => Self::BattleRoyale,
+            11 => Self::RocketDash,
             _ => Self::Cash,
+        }
+    }
+}
+
+/// Canonical Mystery Bounty tournament phase relative to the first bounty elimination payout.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MysteryBountyPhase {
+    PreBounty = 1,
+    Active = 2,
+}
+
+impl MysteryBountyPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PreBounty => "pre_bounty",
+            Self::Active => "active",
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::PreBounty),
+            2 => Some(Self::Active),
+            _ => None,
         }
     }
 }
@@ -496,15 +525,25 @@ impl BattleRoyaleStage {
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum Currency {
+    #[serde(alias = "chips", alias = "CHIPS")]
     Chips = 0,
+    #[serde(alias = "usd", alias = "USD", alias = "$", alias = "us$", alias = "US$")]
     Usd = 1,
+    #[serde(alias = "eur", alias = "EUR", alias = "€")]
     Eur = 2,
+    #[serde(alias = "gbp", alias = "GBP", alias = "£")]
     Gbp = 3,
+    #[serde(alias = "usdt", alias = "USDT", alias = "cpcc", alias = "CPCC", alias = "₮")]
     Usdt = 4,
+    #[serde(alias = "cny", alias = "CNY", alias = "rmb", alias = "RMB", alias = "¥", alias = "￥")]
     Cny = 5,
+    #[serde(alias = "cad", alias = "CAD", alias = "c$", alias = "C$", alias = "ca$", alias = "CA$")]
     Cad = 6,
+    #[serde(alias = "brl", alias = "BRL", alias = "r$", alias = "R$")]
     Brl = 7,
+    #[serde(alias = "rub", alias = "RUB", alias = "rur", alias = "RUR", alias = "₽")]
     Rub = 8,
+    #[serde(alias = "other", alias = "OTHER")]
     Other = 255,
 }
 
@@ -527,6 +566,30 @@ impl Currency {
             8 => Self::Rub,
             255 => Self::Other,
             _ => Self::Chips,
+        }
+    }
+
+    #[inline]
+    pub const fn mask_bit(self) -> u16 {
+        match self {
+            Self::Other => 1u16 << 15,
+            _ => 1u16 << ((self as u8) & 15),
+        }
+    }
+
+    pub fn from_str_ci(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "chips" => Some(Self::Chips),
+            "usd" | "$" | "us$" => Some(Self::Usd),
+            "eur" | "€" => Some(Self::Eur),
+            "gbp" | "£" => Some(Self::Gbp),
+            "usdt" | "cpcc" | "₮" => Some(Self::Usdt),
+            "cny" | "rmb" | "¥" | "￥" => Some(Self::Cny),
+            "cad" | "c$" | "ca$" => Some(Self::Cad),
+            "brl" | "r$" => Some(Self::Brl),
+            "rub" | "rur" | "₽" => Some(Self::Rub),
+            "other" => Some(Self::Other),
+            _ => None,
         }
     }
 

@@ -2809,6 +2809,21 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
         let scale = UNIT_SCALE as f64;
         let compiled_qf = qf.compile(&subject);
         let need_dec_stacks = !compiled_qf.decision_stack_filters.is_empty();
+        let tombstoned = db.tombstoned_uploads();
+        let has_tombstones = !tombstoned.is_empty();
+        let cancel_cb = || client_cancelled.load(Ordering::Relaxed);
+        let sm_ctx = pd_stats::resolve_export_stage_mystery_ctx(
+            db,
+            &subject,
+            &compiled_qf,
+            &tombstoned,
+            Some(&cancel_cb),
+        )
+        .map_err(|e| match e {
+            pd_stats::StatsError::Cancelled => ApiError::cancelled("player graph cancelled by client"),
+            other => ApiError::internal(format!("stage/mystery context error: {other}")),
+        })?;
+        let need_events = need_dec_stacks || sm_ctx.has_stage_x();
         let is_pool_mode = matches!(&subject, Subject::AllPlayers | Subject::RoomFilter(_));
         let has_ev_overlays = db.has_live_ev_overlays();
         let ev_backfill_pending = db.has_ev_overlay_backfill_pending();
@@ -2873,8 +2888,6 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
             // applies card overlays, attributes per-seat rake/splash when seat-filtered, merges
             // overlapping chronological segment clusters, and uses adaptive min/max decimation so
             // finely-filtered pools NEVER collapse to 1–2 points!
-            let tombstoned = db.tombstoned_uploads();
-            let has_tombstones = !tombstoned.is_empty();
 
             // Chronologically order segments by `min_timestamp_utc`
             let mut seg_order: Vec<usize> = (0..db.segments().len()).collect();
@@ -2897,11 +2910,14 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                 || compiled_qf.min_buyin_cents.is_some()
                 || compiled_qf.max_buyin_cents.is_some()
                 || compiled_qf.only_unknown_buyin
+                || compiled_qf.buyin_currency_mask != 0
+                || sm_ctx.has_stage_x()
+                || sm_ctx.has_mystery_phase()
                 || compiled_qf.min_table_max.is_some()
                 || compiled_qf.max_table_max.is_some()
                 || compiled_qf.min_players.is_some()
                 || compiled_qf.max_players.is_some()
-                || need_dec_stacks;
+                || need_events;
             let adaptive_decimation = !is_pool_mode || has_fine_filter;
 
             // Pass 1: count matching hands via O(1) segment-header fast-path ONLY for coarse pool queries
@@ -3052,6 +3068,9 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                 .filter(|&si| {
                     let hdr = segments[si].header();
                     if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                        return false;
+                    }
+                    if sm_ctx.has_stage_x() && !segments[si].has_tournament_hashes() {
                         return false;
                     }
                     compiled_qf.segment_may_match(hdr) && !segments[si].hands().is_empty()
@@ -3317,10 +3336,18 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                                 overlays.apply_hand(&mut hand_buf, &mut rec);
                             }
                             let eff_hand = if apply_overlays { &hand_buf } else { hand };
-                            if !compiled_qf.matches_hand(eff_hand, &rec) {
+                            if !compiled_qf.matches_hand(eff_hand, &rec)
+                                || !pd_stats::hand_passes_mystery_phase(
+                                    &sm_ctx,
+                                    seg,
+                                    eff_hand,
+                                    rec.hand_local_idx,
+                                    &compiled_qf,
+                                )
+                            {
                                 return;
                             }
-                            if need_dec_stacks {
+                            if need_events {
                                 seg_pending.push(rec);
                             } else {
                                 push_nonpool_delta(eff_hand, &rec);
@@ -3384,7 +3411,7 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                             }
                         }
                     }
-                    if need_dec_stacks && !seg_pending.is_empty() {
+                    if need_events && !seg_pending.is_empty() {
                         let is_v2 = seg.is_v2();
                         seg_pending.sort_unstable_by_key(|r| r.hand_local_idx);
                         let mut ev_buf: Vec<EventV2Rec> = Vec::new();
@@ -3413,12 +3440,23 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                                 &mut cur_blk,
                                 &mut ev_buf,
                             )?;
-                            if pd_stats::hand_matches_decision_stacks(
-                                eff_hand,
-                                &rec,
-                                events,
-                                &compiled_qf,
-                            ) {
+                            let dec_ok = !need_dec_stacks
+                                || pd_stats::hand_matches_decision_stacks(
+                                    eff_hand,
+                                    &rec,
+                                    events,
+                                    &compiled_qf,
+                                );
+                            let stage_ok = !sm_ctx.has_stage_x()
+                                || pd_stats::hand_passes_stage_x(
+                                    &sm_ctx,
+                                    seg,
+                                    eff_hand,
+                                    &rec,
+                                    events,
+                                    &compiled_qf,
+                                );
+                            if dec_ok && stage_ok {
                                 push_nonpool_delta(eff_hand, &rec);
                             }
                         }
@@ -3445,7 +3483,7 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                         a.sd_units = a.sd_units.saturating_add(rec.net_units);
                     }
                 };
-                if need_dec_stacks {
+                if need_events {
                     let is_v2 = seg.is_v2();
                     let mut pending: Vec<pd_model::PlayerHandRec> = Vec::new();
                     let mut corrupt_err: Option<ApiError> = None;
@@ -3472,7 +3510,15 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                                 overlays.apply_hand(&mut hand_buf, &mut rec);
                             }
                             let eff_hand = if apply_overlays { &hand_buf } else { hand };
-                            if compiled_qf.matches_hand(eff_hand, &rec) {
+                            if compiled_qf.matches_hand(eff_hand, &rec)
+                                && pd_stats::hand_passes_mystery_phase(
+                                    &sm_ctx,
+                                    seg,
+                                    eff_hand,
+                                    rec.hand_local_idx,
+                                    &compiled_qf,
+                                )
+                            {
                                 pending.push(rec);
                             }
                         }
@@ -3505,7 +3551,23 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                             &mut cur_blk,
                             &mut ev_buf,
                         )?;
-                        if pd_stats::hand_matches_decision_stacks(eff_hand, &rec, events, &compiled_qf) {
+                        let dec_ok = !need_dec_stacks
+                            || pd_stats::hand_matches_decision_stacks(
+                                eff_hand,
+                                &rec,
+                                events,
+                                &compiled_qf,
+                            );
+                        let stage_ok = !sm_ctx.has_stage_x()
+                            || pd_stats::hand_passes_stage_x(
+                                &sm_ctx,
+                                seg,
+                                eff_hand,
+                                &rec,
+                                events,
+                                &compiled_qf,
+                            );
+                        if dec_ok && stage_ok {
                             accum_rec(&rec);
                         }
                     }
@@ -3534,7 +3596,15 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                                 overlays.apply_hand(&mut hand_buf, &mut rec);
                             }
                             let eff_hand = if apply_overlays { &hand_buf } else { hand };
-                            if compiled_qf.matches_hand(eff_hand, &rec) {
+                            if compiled_qf.matches_hand(eff_hand, &rec)
+                                && pd_stats::hand_passes_mystery_phase(
+                                    &sm_ctx,
+                                    seg,
+                                    eff_hand,
+                                    rec.hand_local_idx,
+                                    &compiled_qf,
+                                )
+                            {
                                 accum_rec(&rec);
                             }
                         }
@@ -3876,6 +3946,9 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
             if !compiled_qf.segment_may_match(hdr) {
                 continue;
             }
+            if sm_ctx.has_stage_x() && !seg.has_tournament_hashes() {
+                continue;
+            }
             let hands = seg.hands();
             let t_hashes = seg.tournament_hashes_slice();
             let mut seg_pending: Vec<pd_model::PlayerHandRec> = Vec::new();
@@ -3971,10 +4044,18 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                         overlays.apply_hand(&mut hand_buf, &mut rec);
                     }
                     let eff_hand = if apply_overlays { &hand_buf } else { hand };
-                    if !compiled_qf.matches_hand(eff_hand, &rec) {
+                    if !compiled_qf.matches_hand(eff_hand, &rec)
+                        || !pd_stats::hand_passes_mystery_phase(
+                            &sm_ctx,
+                            seg,
+                            eff_hand,
+                            rec.hand_local_idx,
+                            &compiled_qf,
+                        )
+                    {
                         return;
                     }
-                    if need_dec_stacks {
+                    if need_events {
                         seg_pending.push(rec);
                     } else {
                         push_matched_rec(eff_hand, &rec);
@@ -4037,7 +4118,7 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                     }
                 }
             }
-            if need_dec_stacks && !seg_pending.is_empty() {
+            if need_events && !seg_pending.is_empty() {
                 let is_v2 = seg.is_v2();
                 seg_pending.sort_unstable_by_key(|r| r.hand_local_idx);
                 let mut ev_buf: Vec<EventV2Rec> = Vec::new();
@@ -4066,7 +4147,23 @@ pub(crate) fn compute_player_graph_sync_with_threshold(
                         &mut cur_blk,
                         &mut ev_buf,
                     )?;
-                    if pd_stats::hand_matches_decision_stacks(eff_hand, &rec, events, &compiled_qf) {
+                    let dec_ok = !need_dec_stacks
+                        || pd_stats::hand_matches_decision_stacks(
+                            eff_hand,
+                            &rec,
+                            events,
+                            &compiled_qf,
+                        );
+                    let stage_ok = !sm_ctx.has_stage_x()
+                        || pd_stats::hand_passes_stage_x(
+                            &sm_ctx,
+                            seg,
+                            eff_hand,
+                            &rec,
+                            events,
+                            &compiled_qf,
+                        );
+                    if dec_ok && stage_ok {
                         push_matched_rec(eff_hand, &rec);
                     }
                 }

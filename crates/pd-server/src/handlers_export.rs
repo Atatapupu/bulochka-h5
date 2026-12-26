@@ -407,24 +407,39 @@ impl VychitkaDbMatcher {
         hand_uid: u64,
         dedup_key: u64,
         cf: &CompiledFilter,
+        sm_ctx: &pd_stats::ExportStageMysteryCtx,
         hand: &pd_model::HandRec,
         players: &[pd_model::PlayerHandRec],
     ) -> ApiResult<Option<u64>> {
         let need_player_or_dec =
             cf.has_player_level_filters() || cf.has_decision_stack_filter();
+        let need_stage_x = sm_ctx.has_stage_x();
+        let seat_passes = |p: &pd_model::PlayerHandRec| -> ApiResult<bool> {
+            if need_player_or_dec && !export_hand_matches_filter(seg, hand, p, cf)? {
+                return Ok(false);
+            }
+            if need_stage_x
+                && !seg.try_with_hand_events(hand, |evs| {
+                    pd_stats::hand_passes_stage_x(sm_ctx, seg, hand, p, evs, cf)
+                })?
+            {
+                return Ok(false);
+            }
+            Ok(true)
+        };
         if let Some(&pid) = self.local_uid_best_pid.get(&hand_uid) {
             if let Some(p) = players.iter().find(|r| r.player_id == pid) {
-                if !need_player_or_dec || export_hand_matches_filter(seg, hand, p, cf)? {
+                if seat_passes(p)? {
                     return Ok(Some(pid));
                 }
-            } else if !need_player_or_dec {
+            } else if !need_player_or_dec && !need_stage_x {
                 return Ok(Some(pid));
             }
         }
         if dedup_key != 0 {
             if let Some(nicks) = self.cab_by_dedup.get(&dedup_key) {
                 for p in players {
-                    if need_player_or_dec && !export_hand_matches_filter(seg, hand, p, cf)? {
+                    if !seat_passes(p)? {
                         continue;
                     }
                     let pname = db.player_name(p.player_id).map(|(_, n)| n);
@@ -862,6 +877,13 @@ fn build_export_plan_with_qf(
             });
         let cf = qf.compile(&subject);
         let tombstoned = db.tombstoned_uploads();
+        let sm_ctx = pd_stats::resolve_export_stage_mystery_ctx(
+            &db,
+            &subject,
+            &cf,
+            tombstoned,
+            Some(is_cancelled),
+        )?;
         let overlays = db.card_overlay_view();
         let touches_mutable_flags = ((cf.hand_flags_all | cf.hand_flags_none)
             & pd_stats::CompiledFilter::EV_OVERLAY_MUTABLE_HAND_FLAGS)
@@ -890,6 +912,9 @@ fn build_export_plan_with_qf(
             if !cf.matches_hand_header(&hand_buf) {
                 continue;
             }
+            if !pd_stats::hand_passes_mystery_phase(&sm_ctx, seg, &hand_buf, local_idx, &cf) {
+                continue;
+            }
             let mut players = seg.try_hand_players_cached(local_idx, &mut hp_blk_cache)?;
             for p in &players {
                 db.validate_player_room_cached(
@@ -903,6 +928,7 @@ fn build_export_plan_with_qf(
             if target_members.is_some()
                 || cf.has_player_level_filters()
                 || cf.has_decision_stack_filter()
+                || sm_ctx.has_stage_x()
             {
                 for p in &mut players {
                     overlays.apply_hand(&mut hand_buf, p);
@@ -914,7 +940,13 @@ fn build_export_plan_with_qf(
                             ms.iter().any(|m| m.matches_timestamp(hand_buf.timestamp_utc))
                         })
                     });
-                    if member_ok && export_hand_matches_filter(seg, &hand_buf, p, &cf)? {
+                    if member_ok
+                        && export_hand_matches_filter(seg, &hand_buf, p, &cf)?
+                        && (!sm_ctx.has_stage_x()
+                            || seg.try_with_hand_events(&hand_buf, |evs| {
+                                pd_stats::hand_passes_stage_x(&sm_ctx, seg, &hand_buf, p, evs, &cf)
+                            })?)
+                    {
                         matched_pid = Some(p.player_id);
                         break;
                     }
@@ -1029,6 +1061,13 @@ fn build_export_plan_with_qf(
     let mut items: Vec<DbMatchItem> = Vec::new();
     let mut count = 0u64;
     let tombstoned = db.tombstoned_uploads();
+    let sm_ctx = pd_stats::resolve_export_stage_mystery_ctx(
+        &db,
+        &subject,
+        &cf,
+        tombstoned,
+        Some(is_cancelled),
+    )?;
     let overlays = db.card_overlay_view();
     let has_card_overlays = db.has_overlays();
     let touches_mutable_flags = ((cf.hand_flags_all | cf.hand_flags_none)
@@ -1053,6 +1092,9 @@ fn build_export_plan_with_qf(
             if !cf.segment_may_match(hdr) {
                 continue;
             }
+            if sm_ctx.has_stage_x() && !seg.has_tournament_hashes() {
+                continue;
+            }
             let hands = seg.hands();
             for (m, player_name) in &member_names {
                 if seg.checked_player_csr_entry_for_scan(m.player_id)?.is_none() {
@@ -1072,6 +1114,13 @@ fn build_export_plan_with_qf(
                             return false;
                         };
                         m.matches_timestamp(hand.timestamp_utc)
+                            && pd_stats::hand_passes_mystery_phase(
+                                &sm_ctx,
+                                seg,
+                                hand,
+                                raw_rec.hand_local_idx,
+                                &cf,
+                            )
                             && cf.matches_hand_pre_overlay(hand, raw_rec)
                     },
                 )?;
@@ -1092,9 +1141,11 @@ fn build_export_plan_with_qf(
                     if cf.only_with_hole_cards && rec.hole_len == 0 {
                         continue;
                     }
-                    if cf.has_decision_stack_filter()
+                    if (cf.has_decision_stack_filter() || sm_ctx.has_stage_x())
                         && !seg.try_with_hand_events(&hand_buf, |evs| {
-                            pd_stats::hand_matches_decision_stacks(&hand_buf, &rec, evs, &cf)
+                            (!cf.has_decision_stack_filter()
+                                || pd_stats::hand_matches_decision_stacks(&hand_buf, &rec, evs, &cf))
+                                && pd_stats::hand_passes_stage_x(&sm_ctx, seg, &hand_buf, &rec, evs, &cf)
                         })?
                     {
                         continue;
@@ -1132,6 +1183,7 @@ fn build_export_plan_with_qf(
         let has_tombstones = !tombstoned.is_empty();
         let need_players = cf.has_player_level_filters()
             || cf.has_decision_stack_filter()
+            || sm_ctx.has_stage_x()
             || vychitka_matcher.is_some();
         let mut all_hp_blk_cache = HashMap::new();
         let mut all_room_cache: HashMap<u64, u8> = HashMap::new();
@@ -1143,6 +1195,9 @@ fn build_export_plan_with_qf(
             if !cf.segment_may_match(hdr) {
                 continue;
             }
+            if sm_ctx.has_stage_x() && !seg.has_tournament_hashes() {
+                continue;
+            }
             let hands = seg.hands();
             let single_room = hands
                 .first()
@@ -1152,7 +1207,7 @@ fn build_export_plan_with_qf(
                 if let Some(_rid) = single_room {
                     let _ = seg.checked_hand_players_index()?;
                     seg.ensure_all_player_hands_valid_streaming()?;
-                    for hand in hands {
+                    for (idx, hand) in hands.iter().enumerate() {
                         if has_tombstones && tombstoned.contains(&hand.upload_id) {
                             continue;
                         }
@@ -1165,6 +1220,15 @@ fn build_export_plan_with_qf(
                             if !cf.matches_hand_header(&hand_buf) {
                                 continue;
                             }
+                        }
+                        if !pd_stats::hand_passes_mystery_phase(
+                            &sm_ctx,
+                            seg,
+                            &hand_buf,
+                            idx as u32,
+                            &cf,
+                        ) {
+                            continue;
                         }
                         if !track_seen || seen_uids.insert(hand.hand_uid) {
                             count += 1;
@@ -1194,6 +1258,9 @@ fn build_export_plan_with_qf(
                 if !cf.matches_hand_header(&hand_buf) {
                     continue;
                 }
+                if !pd_stats::hand_passes_mystery_phase(&sm_ctx, seg, &hand_buf, idx as u32, &cf) {
+                    continue;
+                }
                 let mut players = seg.try_hand_players_cached(idx as u32, &mut all_hp_blk_cache)?;
                 for p in &players {
                     db.validate_player_room_cached(
@@ -1214,6 +1281,7 @@ fn build_export_plan_with_qf(
                             hand_buf.hand_uid,
                             hand_buf.dedup_key,
                             &cf,
+                            &sm_ctx,
                             &hand_buf,
                             &players,
                         )? else {
@@ -1223,7 +1291,12 @@ fn build_export_plan_with_qf(
                     } else {
                         let mut matched_pid = None;
                         for p in &players {
-                            if export_hand_matches_filter(seg, &hand_buf, p, &cf)? {
+                            if export_hand_matches_filter(seg, &hand_buf, p, &cf)?
+                                && (!sm_ctx.has_stage_x()
+                                    || seg.try_with_hand_events(&hand_buf, |evs| {
+                                        pd_stats::hand_passes_stage_x(&sm_ctx, seg, &hand_buf, p, evs, &cf)
+                                    })?)
+                            {
                                 matched_pid = Some(p.player_id);
                                 break;
                             }

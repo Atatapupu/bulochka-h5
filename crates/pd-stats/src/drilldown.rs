@@ -483,10 +483,41 @@ where
         _ => None,
     };
     let global_filter = query.compile(subject);
+    if global_filter.impossible {
+        return Ok(HandDrilldownResult {
+            stat_id: stat_id.to_string(),
+            set,
+            minus_stat_id: minus_stat.map(|(id, _)| id.to_string()),
+            resolved_dependency_stats: target_plain_ids,
+            total_count: 0,
+            total_is_lower_bound: false,
+            limit,
+            offset,
+            hands: Vec::new(),
+            ev_pending,
+        });
+    }
     let tombstoned = load_tombstoned_set(db)?;
     let has_tombstones = !tombstoned.is_empty();
     let has_overlays = db_has_live_overlays(db);
     let cancel_flag = AtomicBool::new(false);
+    let cancel_opt: Option<&(dyn Fn() -> bool + Sync)> = Some(is_cancelled);
+    let stage_base = crate::stage_filter::resolve_stage_base_stacks(
+        db,
+        subject,
+        global_filter.min_stage_x,
+        global_filter.max_stage_x,
+        &tombstoned,
+        cancel_opt,
+    )?;
+    let stage_base_ref = stage_base.as_ref();
+    let mystery_starts = crate::stage_filter::resolve_mystery_bounty_starts(
+        db,
+        global_filter.mystery_bounty_phase,
+        &tombstoned,
+        cancel_opt,
+    )?;
+    let mystery_starts_ref = mystery_starts.as_deref();
 
     let basis = filter.sizing_basis.unwrap_or(SizingBasis::AmountToPot);
     let check_decision_subfilters = |hand: &HandRec,
@@ -746,6 +777,7 @@ where
                            hand: &HandRec,
                            player: &PlayerHandRec,
                            events: &[EventV2Rec],
+                           seat_bounties: Option<&[pd_model::Units; 16]>,
                            scratch: &mut HandScratch|
      -> Option<DrilldownEntry> {
         if !global_filter.matches_hand(hand, player) {
@@ -759,7 +791,7 @@ where
         if filter.has_combo_filter() && !filter.matches_combo(combo_169) {
             return None;
         }
-        scratch.replay_with_opts(hand, player, events, replay_opts);
+        scratch.replay_with_opts_and_bounties(hand, player, events, replay_opts, seat_bounties);
 
         let mut matched_target: Option<(
             usize,
@@ -943,6 +975,9 @@ where
                                 break;
                             }
                         }
+                        if stage_base_ref.is_some() && !seg.has_tournament_hashes() {
+                            continue;
+                        }
                         let seg_id = seg.header().segment_id;
                         let hands = seg.hands();
                         let seg_pruned = AtomicBool::new(false);
@@ -966,6 +1001,15 @@ where
                                     return false;
                                 }
                                 if hand.board_lens[0] < req_min_board {
+                                    return false;
+                                }
+                                if !crate::stage_filter::passes_mystery_phase_filter(
+                                    mystery_starts_ref,
+                                    seg,
+                                    hand,
+                                    raw_rec.hand_local_idx,
+                                    &global_filter,
+                                ) {
                                     return false;
                                 }
                                 if let Some(cut) = seg_cut {
@@ -1041,6 +1085,19 @@ where
                             }
                             recs.dedup_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
                         }
+                        let csr_bounties = if batch.needs_opp_bounty {
+                            crate::stage_filter::build_csr_hand_bounties(
+                                seg,
+                                &recs,
+                                has_tombstones,
+                                &tombstoned,
+                                &cancel_flag,
+                                is_cancelled,
+                            )?
+                        } else {
+                            None
+                        };
+                        let csr_bounties_ref = csr_bounties.as_ref();
                         let target = (recs.len() / 64).clamp(128, 1_024);
                         let mut ranges: Vec<(usize, usize)> = Vec::new();
                         let mut s = 0usize;
@@ -1111,9 +1168,33 @@ where
                                             let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
                                                 poll_cancel(&cancel_flag, is_cancelled)
                                             })?;
-                                            if let Some(entry) =
-                                                eval_hand_entry(seg_id, eff_hand, &rec, ev_slice, &mut scratch)
-                                            {
+                                            if stage_base_ref.is_some() {
+                                                let avg_st = crate::stage_filter::compute_avg_table_stack_units(&rec, ev_slice);
+                                                if !crate::stage_filter::passes_stage_x_filter(
+                                                    stage_base_ref,
+                                                    seg,
+                                                    eff_hand,
+                                                    &rec,
+                                                    avg_st,
+                                                    &global_filter,
+                                                ) {
+                                                    continue;
+                                                }
+                                            }
+                                            let hand_bounties = crate::stage_filter::csr_hand_bounties(
+                                                batch.needs_opp_bounty,
+                                                eff_hand,
+                                                csr_bounties_ref,
+                                                raw_rec.hand_local_idx,
+                                            );
+                                            if let Some(entry) = eval_hand_entry(
+                                                seg_id,
+                                                eff_hand,
+                                                &rec,
+                                                ev_slice,
+                                                hand_bounties,
+                                                &mut scratch,
+                                            ) {
                                                 local.push(entry);
                                             }
                                         }
@@ -1166,6 +1247,9 @@ where
                                                 return Ok((local, local_pruned, scratch, ev_buf));
                                             }
                                         }
+                                        if stage_base_ref.is_some() && !seg.has_tournament_hashes() {
+                                            return Ok((local, local_pruned, scratch, ev_buf));
+                                        }
                                         let seg_id = seg.header().segment_id;
                                         let hands = seg.hands();
                                         let seg_pruned = AtomicBool::new(false);
@@ -1189,6 +1273,15 @@ where
                                                     return false;
                                                 }
                                                 if hand.board_lens[0] < req_min_board {
+                                                    return false;
+                                                }
+                                                if !crate::stage_filter::passes_mystery_phase_filter(
+                                                    mystery_starts_ref,
+                                                    seg,
+                                                    hand,
+                                                    raw_rec.hand_local_idx,
+                                                    &global_filter,
+                                                ) {
                                                     return false;
                                                 }
                                                 if let Some(cut) = wave_cut {
@@ -1259,6 +1352,19 @@ where
                                                 (r.hand_local_idx, r.player_id, r.seat_idx)
                                             });
                                         }
+                                        let csr_bounties = if batch.needs_opp_bounty {
+                                            crate::stage_filter::build_csr_hand_bounties(
+                                                seg,
+                                                &recs,
+                                                has_tombstones,
+                                                &tombstoned,
+                                                &cancel_flag,
+                                                is_cancelled,
+                                            )?
+                                        } else {
+                                            None
+                                        };
+                                        let csr_bounties_ref = csr_bounties.as_ref();
                                         let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
                                         for (idx_r, raw_rec) in recs.into_iter().enumerate() {
                                             if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
@@ -1301,9 +1407,33 @@ where
                                             let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
                                                 poll_cancel(&cancel_flag, is_cancelled)
                                             })?;
-                                            if let Some(entry) =
-                                                eval_hand_entry(seg_id, eff_hand, &rec, ev_slice, &mut scratch)
-                                            {
+                                            if stage_base_ref.is_some() {
+                                                let avg_st = crate::stage_filter::compute_avg_table_stack_units(&rec, ev_slice);
+                                                if !crate::stage_filter::passes_stage_x_filter(
+                                                    stage_base_ref,
+                                                    seg,
+                                                    eff_hand,
+                                                    &rec,
+                                                    avg_st,
+                                                    &global_filter,
+                                                ) {
+                                                    continue;
+                                                }
+                                            }
+                                            let hand_bounties = crate::stage_filter::csr_hand_bounties(
+                                                batch.needs_opp_bounty,
+                                                eff_hand,
+                                                csr_bounties_ref,
+                                                raw_rec.hand_local_idx,
+                                            );
+                                            if let Some(entry) = eval_hand_entry(
+                                                seg_id,
+                                                eff_hand,
+                                                &rec,
+                                                ev_slice,
+                                                hand_bounties,
+                                                &mut scratch,
+                                            ) {
                                                 local.push(entry);
                                             }
                                         }
@@ -1346,6 +1476,9 @@ where
                     continue;
                 }
                 if !global_filter.segment_may_match(hdr) {
+                    continue;
+                }
+                if stage_base_ref.is_some() && !seg.has_tournament_hashes() {
                     continue;
                 }
                 let seg_cut = if exact_top_k { cutoff_ts } else { None };
@@ -1395,6 +1528,15 @@ where
                                         if hand.board_lens[0] < req_min_board {
                                             continue;
                                         }
+                                        if !crate::stage_filter::passes_mystery_phase_filter(
+                                            mystery_starts_ref,
+                                            seg,
+                                            hand,
+                                            h_idx as u32,
+                                            &global_filter,
+                                        ) {
+                                            continue;
+                                        }
                                         if let Some(cut) = seg_cut {
                                             if hand.timestamp_utc < cut {
                                                 local_pruned = true;
@@ -1403,6 +1545,21 @@ where
                                         }
                                         let p_start = hp_offsets[h_idx] as usize;
                                         let p_end = hp_offsets[h_idx + 1] as usize;
+                                        let need_b_here = batch.needs_opp_bounty && hand.has_bounty();
+                                        let mut hand_bounties_arr = [0i64; 16];
+                                        if need_b_here {
+                                            for &bp in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
+                                                if let Some(br) = players_buf.get(bp as usize) {
+                                                    if !(has_tombstones && tombstoned.contains(&br.upload_id))
+                                                        && br.seat_idx < 16
+                                                        && br.bounty_units > 0
+                                                    {
+                                                        hand_bounties_arr[br.seat_idx as usize] = br.bounty_units;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let pool_bounties_here = need_b_here.then_some(&hand_bounties_arr);
                                         for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
                                             let Some(&raw_rec) = players_buf.get(pos as usize) else {
                                                 continue;
@@ -1479,9 +1636,27 @@ where
                                                 let re = rs.saturating_add(hand.event_count as usize);
                                                 ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
                                             };
-                                            if let Some(entry) =
-                                                eval_hand_entry(seg_id, eff_hand, &rec, ev_slice, &mut scratch)
-                                            {
+                                            if stage_base_ref.is_some() {
+                                                let avg_st = crate::stage_filter::compute_avg_table_stack_units(&rec, ev_slice);
+                                                if !crate::stage_filter::passes_stage_x_filter(
+                                                    stage_base_ref,
+                                                    seg,
+                                                    eff_hand,
+                                                    &rec,
+                                                    avg_st,
+                                                    &global_filter,
+                                                ) {
+                                                    continue;
+                                                }
+                                            }
+                                            if let Some(entry) = eval_hand_entry(
+                                                seg_id,
+                                                eff_hand,
+                                                &rec,
+                                                ev_slice,
+                                                pool_bounties_here,
+                                                &mut scratch,
+                                            ) {
                                                 local.push(entry);
                                             }
                                         }
@@ -1508,6 +1683,17 @@ where
                         Some(&cancel_flag),
                         &mut players_buf_reuse,
                     )?;
+                    let seg_bounties = if batch.needs_opp_bounty {
+                        crate::stage_filter::build_pool_seg_bounties(
+                            seg,
+                            has_tombstones,
+                            &tombstoned,
+                            &cancel_flag,
+                            is_cancelled,
+                        )?
+                    } else {
+                        None
+                    };
                     for (idx_r, &raw_rec) in players_buf_reuse[..players_len].iter().enumerate() {
                         if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
                             return Err(StatsError::Cancelled);
@@ -1523,6 +1709,15 @@ where
                                 pruned_any = true;
                                 continue;
                             }
+                        }
+                        if !crate::stage_filter::passes_mystery_phase_filter(
+                            mystery_starts_ref,
+                            seg,
+                            hand,
+                            raw_rec.hand_local_idx,
+                            &global_filter,
+                        ) {
+                            continue;
                         }
                         if has_overlays {
                             if !global_filter.matches_hand_pre_overlay(hand, &raw_rec) {
@@ -1546,8 +1741,27 @@ where
                         if (need_hole_cards || global_filter.only_with_hole_cards) && rec.hole_len == 0 {
                             continue;
                         }
+                        let hand_bounties = crate::stage_filter::seg_hand_bounties(
+                            batch.needs_opp_bounty,
+                            eff_hand,
+                            seg_bounties.as_deref(),
+                            rec.hand_local_idx,
+                        );
                         let maybe = seg.with_hand_events(eff_hand, |events| {
-                            eval_hand_entry(seg_id, eff_hand, &rec, events, &mut scratch)
+                            if stage_base_ref.is_some() {
+                                let avg_st = crate::stage_filter::compute_avg_table_stack_units(&rec, events);
+                                if !crate::stage_filter::passes_stage_x_filter(
+                                    stage_base_ref,
+                                    seg,
+                                    eff_hand,
+                                    &rec,
+                                    avg_st,
+                                    &global_filter,
+                                ) {
+                                    return None;
+                                }
+                            }
+                            eval_hand_entry(seg_id, eff_hand, &rec, events, hand_bounties, &mut scratch)
                         });
                         if let Some(entry) = maybe {
                             entries.push(entry);
@@ -1873,11 +2087,31 @@ where
     let n_slots = plain_defs.len();
     let batch = CompiledBatch::compile(&plain_defs);
     let global_filter = query.compile(subject);
+    if global_filter.impossible {
+        return Ok(out);
+    }
     let tombstoned = load_tombstoned_set(db)?;
     let has_tombstones = !tombstoned.is_empty();
     let has_overlays = db_has_live_overlays(db);
     let overlays = db.card_overlay_view();
     let cancel_flag = AtomicBool::new(false);
+    let cancel_opt: Option<&(dyn Fn() -> bool + Sync)> = Some(is_cancelled);
+    let stage_base = crate::stage_filter::resolve_stage_base_stacks(
+        db,
+        subject,
+        global_filter.min_stage_x,
+        global_filter.max_stage_x,
+        &tombstoned,
+        cancel_opt,
+    )?;
+    let stage_base_ref = stage_base.as_ref();
+    let mystery_starts = crate::stage_filter::resolve_mystery_bounty_starts(
+        db,
+        global_filter.mystery_bounty_phase,
+        &tombstoned,
+        cancel_opt,
+    )?;
+    let mystery_starts_ref = mystery_starts.as_deref();
 
     if let Some(members) = subject.explicit_members() {
         if members.is_empty() {
@@ -1889,6 +2123,8 @@ where
                 &members,
                 &batch,
                 &global_filter,
+                stage_base_ref,
+                mystery_starts_ref,
                 &tombstoned,
                 has_tombstones,
                 &overlays,
@@ -1913,11 +2149,16 @@ where
     let mut remaining_slots = n_slots;
     let mut scratch = HandScratch::new();
     let mut fired = vec![0u32; n_slots];
+    let mut line_cache = vec![0u32; batch.cached_lines.len()];
     let mut epoch = 0u32;
     let mut accs = vec![crate::StatAccumulator::default(); n_slots];
     let mut prev_actions = vec![0u64; n_slots];
 
-    let mut visit = |hand: &HandRec, player: &PlayerHandRec, events: &[EventV2Rec]| -> bool {
+    let mut visit = |hand: &HandRec,
+                     player: &PlayerHandRec,
+                     events: &[EventV2Rec],
+                     seat_bounties: Option<&[pd_model::Units; 16]>|
+     -> bool {
         if remaining_slots == 0 {
             return true;
         }
@@ -1927,18 +2168,21 @@ where
         epoch = epoch.wrapping_add(1);
         if epoch == 0 {
             fired.fill(0);
+            line_cache.fill(0);
             epoch = 1;
         }
         for s in 0..n_slots {
             prev_actions[s] = accs[s].actions;
         }
-        batch.eval_hand_into(
+        batch.eval_hand_into_cached_with_bounties(
             hand,
             player,
             events,
             &global_filter,
+            seat_bounties,
             &mut scratch,
             &mut fired,
+            &mut line_cache,
             epoch,
             &mut accs,
         );
@@ -1977,6 +2221,8 @@ where
                     &members,
                     &room_checker,
                     &global_filter,
+                    stage_base_ref,
+                    mystery_starts_ref,
                     &tombstoned,
                     has_tombstones,
                     &cancel_flag,
@@ -1984,6 +2230,19 @@ where
                 else {
                     continue;
                 };
+                let csr_bounties = if batch.needs_opp_bounty {
+                    crate::stage_filter::build_csr_hand_bounties(
+                        seg,
+                        &recs,
+                        has_tombstones,
+                        &tombstoned,
+                        &cancel_flag,
+                        is_cancelled,
+                    )?
+                } else {
+                    None
+                };
+                let csr_bounties_ref = csr_bounties.as_ref();
                 let hands = seg.hands();
                 let mut cursor = EventCursor::new(seg, &mut ev_buf, None);
                 for (idx_r, raw_rec) in recs.into_iter().enumerate() {
@@ -2008,16 +2267,37 @@ where
                     if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                         continue;
                     }
-                    let ev_slice: &[EventV2Rec] =
-                        if hand.event_count > 0 && batch.hand_needs_replay_for_hand(eff_hand, &rec, &global_filter) {
-                            cursor.read(raw_rec.hand_local_idx, || {
-                                poll_cancel(&cancel_flag, is_cancelled)
-                            })?
-                        } else {
-                            &[]
-                        };
+                    let ev_slice: &[EventV2Rec] = if hand.event_count > 0
+                        && (stage_base_ref.is_some()
+                            || batch.hand_needs_replay_for_hand(eff_hand, &rec, &global_filter))
+                    {
+                        cursor.read(raw_rec.hand_local_idx, || {
+                            poll_cancel(&cancel_flag, is_cancelled)
+                        })?
+                    } else {
+                        &[]
+                    };
+                    if stage_base_ref.is_some() {
+                        let avg_st = crate::stage_filter::compute_avg_table_stack_units(&rec, ev_slice);
+                        if !crate::stage_filter::passes_stage_x_filter(
+                            stage_base_ref,
+                            seg,
+                            eff_hand,
+                            &rec,
+                            avg_st,
+                            &global_filter,
+                        ) {
+                            continue;
+                        }
+                    }
+                    let hand_bounties = crate::stage_filter::csr_hand_bounties(
+                        batch.needs_opp_bounty,
+                        eff_hand,
+                        csr_bounties_ref,
+                        raw_rec.hand_local_idx,
+                    );
                     inspected += 1;
-                    done = visit(eff_hand, &rec, ev_slice);
+                    done = visit(eff_hand, &rec, ev_slice, hand_bounties);
                     if done || inspected >= max_hands_inspected {
                         break 'outer;
                     }
@@ -2038,6 +2318,9 @@ where
                     continue;
                 }
                 if !global_filter.segment_may_match(hdr) {
+                    continue;
+                }
+                if stage_base_ref.is_some() && !seg.has_tournament_hashes() {
                     continue;
                 }
                 let hands = seg.hands();
@@ -2068,6 +2351,15 @@ where
                             if has_tombstones && tombstoned.contains(&hand.upload_id) {
                                 continue;
                             }
+                            if !crate::stage_filter::passes_mystery_phase_filter(
+                                mystery_starts_ref,
+                                seg,
+                                hand,
+                                h_idx as u32,
+                                &global_filter,
+                            ) {
+                                continue;
+                            }
                             let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
                                 &[]
                             } else {
@@ -2077,6 +2369,21 @@ where
                             };
                             let p_start = hp_offsets[h_idx] as usize;
                             let p_end = hp_offsets[h_idx + 1] as usize;
+                            let need_b_here = batch.needs_opp_bounty && hand.has_bounty();
+                            let mut hand_bounties_arr = [0i64; 16];
+                            if need_b_here {
+                                for &bp in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
+                                    if let Some(br) = players_buf.get(bp as usize) {
+                                        if !(has_tombstones && tombstoned.contains(&br.upload_id))
+                                            && br.seat_idx < 16
+                                            && br.bounty_units > 0
+                                        {
+                                            hand_bounties_arr[br.seat_idx as usize] = br.bounty_units;
+                                        }
+                                    }
+                                }
+                            }
+                            let hand_bounties = need_b_here.then_some(&hand_bounties_arr);
                             for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
                                 let Some(&raw_rec) = players_buf.get(pos as usize) else {
                                     continue;
@@ -2106,8 +2413,21 @@ where
                                 if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                                     continue;
                                 }
+                                if stage_base_ref.is_some() {
+                                    let avg_st = crate::stage_filter::compute_avg_table_stack_units(&rec, ev_slice);
+                                    if !crate::stage_filter::passes_stage_x_filter(
+                                        stage_base_ref,
+                                        seg,
+                                        eff_hand,
+                                        &rec,
+                                        avg_st,
+                                        &global_filter,
+                                    ) {
+                                        continue;
+                                    }
+                                }
                                 inspected += 1;
-                                done = visit(eff_hand, &rec, ev_slice);
+                                done = visit(eff_hand, &rec, ev_slice, hand_bounties);
                                 if done || inspected >= max_hands_inspected {
                                     break 'pool;
                                 }
@@ -2135,6 +2455,8 @@ fn collect_seg_member_sample_recs(
     members: &[AliasMember],
     room_checker: &MemberRoomChecker,
     global_filter: &CompiledFilter,
+    stage_base: Option<&crate::stage_filter::StageBaseStacks>,
+    mystery_starts: Option<&HashMap<(u8, u64), (i64, u64)>>,
     tombstoned: &HashSet<u32>,
     has_tombstones: bool,
     cancel_flag: &AtomicBool,
@@ -2144,6 +2466,9 @@ fn collect_seg_member_sample_recs(
         return Ok(None);
     }
     if !global_filter.segment_may_match(hdr) {
+        return Ok(None);
+    }
+    if stage_base.is_some() && !seg.has_tournament_hashes() {
         return Ok(None);
     }
     let mut seg_members: Vec<(u64, Option<i64>, Option<i64>)> = Vec::new();
@@ -2179,6 +2504,15 @@ fn collect_seg_member_sample_recs(
                 return false;
             }
             if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                return false;
+            }
+            if !crate::stage_filter::passes_mystery_phase_filter(
+                mystery_starts,
+                seg,
+                hand,
+                raw_rec.hand_local_idx,
+                global_filter,
+            ) {
                 return false;
             }
             if let Some(lo) = min_ts {
@@ -2222,6 +2556,8 @@ fn member_sample_hits_in_segment<F>(
     room_checker: &MemberRoomChecker,
     batch: &CompiledBatch,
     global_filter: &CompiledFilter,
+    stage_base: Option<&crate::stage_filter::StageBaseStacks>,
+    mystery_starts: Option<&HashMap<(u8, u64), (i64, u64)>>,
     tombstoned: &HashSet<u32>,
     has_tombstones: bool,
     overlays: &pd_storage::CardOverlayView<'_>,
@@ -2248,6 +2584,8 @@ where
         members,
         room_checker,
         global_filter,
+        stage_base,
+        mystery_starts,
         tombstoned,
         has_tombstones,
         cancel_flag,
@@ -2258,12 +2596,26 @@ where
     if max_hands == 0 {
         return Ok(out);
     }
+    let csr_bounties = if batch.needs_opp_bounty {
+        crate::stage_filter::build_csr_hand_bounties(
+            seg,
+            &recs,
+            has_tombstones,
+            tombstoned,
+            cancel_flag,
+            is_cancelled,
+        )?
+    } else {
+        None
+    };
+    let csr_bounties_ref = csr_bounties.as_ref();
 
     let hands = seg.hands();
     let mut ev_buf: Vec<EventV2Rec> = Vec::new();
     let mut cursor = EventCursor::new(seg, &mut ev_buf, None);
     let mut scratch = HandScratch::new();
     let mut fired = vec![0u32; n_slots];
+    let mut line_cache = vec![0u32; batch.cached_lines.len()];
     let mut epoch = 0u32;
     let mut accs = vec![crate::StatAccumulator::default(); n_slots];
     let mut prev_actions = vec![0u64; n_slots];
@@ -2292,32 +2644,56 @@ where
         if global_filter.only_with_hole_cards && rec.hole_len == 0 {
             continue;
         }
-        let ev_slice: &[EventV2Rec] =
-            if hand.event_count > 0 && batch.hand_needs_replay_for_hand(eff_hand, &rec, global_filter) {
-                cursor.read(raw_rec.hand_local_idx, || {
-                    poll_cancel(cancel_flag, is_cancelled)
-                })?
-            } else {
-                &[]
-            };
+        let ev_slice: &[EventV2Rec] = if hand.event_count > 0
+            && (stage_base.is_some()
+                || batch.hand_needs_replay_for_hand(eff_hand, &rec, global_filter))
+        {
+            cursor.read(raw_rec.hand_local_idx, || {
+                poll_cancel(cancel_flag, is_cancelled)
+            })?
+        } else {
+            &[]
+        };
+        if stage_base.is_some() {
+            let avg_st = crate::stage_filter::compute_avg_table_stack_units(&rec, ev_slice);
+            if !crate::stage_filter::passes_stage_x_filter(
+                stage_base,
+                seg,
+                eff_hand,
+                &rec,
+                avg_st,
+                global_filter,
+            ) {
+                continue;
+            }
+        }
         let k = out.inspected;
         out.inspected += 1;
         if global_filter.matches_hand(eff_hand, &rec) {
             epoch = epoch.wrapping_add(1);
             if epoch == 0 {
                 fired.fill(0);
+                line_cache.fill(0);
                 epoch = 1;
             }
             for s in 0..n_slots {
                 prev_actions[s] = accs[s].actions;
             }
-            batch.eval_hand_into(
+            let hand_bounties = crate::stage_filter::csr_hand_bounties(
+                batch.needs_opp_bounty,
+                eff_hand,
+                csr_bounties_ref,
+                raw_rec.hand_local_idx,
+            );
+            batch.eval_hand_into_cached_with_bounties(
                 eff_hand,
                 &rec,
                 ev_slice,
                 global_filter,
+                hand_bounties,
                 &mut scratch,
                 &mut fired,
+                &mut line_cache,
                 epoch,
                 &mut accs,
             );
@@ -2347,6 +2723,8 @@ fn collect_member_samples_parallel<F>(
     members: &[AliasMember],
     batch: &CompiledBatch,
     global_filter: &CompiledFilter,
+    stage_base: Option<&crate::stage_filter::StageBaseStacks>,
+    mystery_starts: Option<&HashMap<(u8, u64), (i64, u64)>>,
     tombstoned: &HashSet<u32>,
     has_tombstones: bool,
     overlays: &pd_storage::CardOverlayView<'_>,
@@ -2388,6 +2766,8 @@ where
                         &room_checker,
                         batch,
                         global_filter,
+                        stage_base,
+                        mystery_starts,
                         tombstoned,
                         has_tombstones,
                         overlays,
