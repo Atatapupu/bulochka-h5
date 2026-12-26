@@ -14,9 +14,9 @@ pub use canonicalize::{canonicalize_and_verify, CanonicalHand, CanonicalPlayer};
 pub use card::{BoardSet, Card, HoleCards, NO_CARD};
 pub use event::{ev_flags, ratio_bp, ActionKind, RawEvent, SizingBases, Street};
 pub use hand::{
-    compute_tournament_hash, hand_flags, line_has_bounty_elim_award, pf_flags,
-    raw_text_has_bounty_elim_award, EV_NET_UNITS_PENDING, HandAccounting, Position,
-    QuarantineReason, RawParsedHand, RawSeat,
+    compute_tournament_hash, hand_flags, is_gg_hidden_id, line_has_bounty_elim_award, pf_flags,
+    raw_text_has_bounty_elim_award, winamax_tournament_id, EV_NET_UNITS_PENDING, HandAccounting,
+    Position, QuarantineReason, RawParsedHand, RawSeat,
 };
 pub use room::{
     compute_hand_dedup_key, parse_units, units_from_f64, units_to_f64, BattleRoyaleStage,

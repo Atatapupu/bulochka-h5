@@ -4,14 +4,14 @@ use crate::handlers_db::{
     apply_hero_rename_to_chunk, push_hero_nick_preset, sanitize_hero_rename_nick,
 };
 use crate::importer::{
-    stream_process_paths_with_dedup_in_dir, DbImportTmpGuard, ImportLiveObserver,
+    stream_process_paths_with_dedup_and_rename_in_dir, DbImportTmpGuard, ImportLiveObserver,
 };
 use crate::state::AppState;
 use axum::extract::{Path as AxumPath, State};
 use axum::Json;
 use pd_storage::{IngestOptions, SETTING_AUTO_IMPORT_CONFIG, SETTING_AUTO_IMPORT_SEEN};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -89,6 +89,21 @@ pub struct FolderRuntimeStats {
     pub cards_merged: u64,
     pub files_processed: u64,
     pub last_error: Option<String>,
+    /// Hands of this folder that the active database keeps under a hidden GG id. Not an error: the
+    /// files count as imported.
+    pub notice: Option<String>,
+    /// What `notice` is made from, by database uuid.
+    #[serde(skip)]
+    pub hidden_seats: HashMap<String, BTreeMap<String, pd_storage::HiddenSeats>>,
+}
+
+impl FolderRuntimeStats {
+    fn refresh_notice(&mut self, db_uuid: &str) {
+        self.notice = self
+            .hidden_seats
+            .get(db_uuid)
+            .map(|seats| crate::importer::hidden_seat_warnings(seats).join(". "));
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -358,7 +373,7 @@ fn is_watchable_hand_file(path: &Path) -> bool {
     }
     matches!(
         Path::new(&lower).extension().and_then(|e| e.to_str()),
-        Some("txt" | "xml" | "hh" | "log" | "zip" | "rar" | "7z" | "gz")
+        Some("txt" | "xml" | "hh" | "log" | "ots" | "zip" | "rar" | "7z" | "gz")
     )
 }
 
@@ -650,6 +665,11 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
         .read()
         .map(|db| (db.fast_live_hand_count(), db.db_uuid().to_string()))
         .unwrap_or_else(|_| (state.get_cached_db_hands(&active_db_path), String::new()));
+    if let Ok(mut st) = state.auto_import.status.lock() {
+        for entry in st.folder_stats.values_mut() {
+            entry.refresh_notice(&active_db_uuid);
+        }
+    }
     let now = now_unix_secs();
     let debounce = if force_immediate {
         0
@@ -815,7 +835,10 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
         let shutdown_chunk = Arc::clone(&shutdown_flag);
         let job_cancel_chunk = Arc::clone(&job_cancel);
 
-        let stream_res = stream_process_paths_with_dedup_in_dir(
+        let rename_gg_hero = rename_hero
+            .as_deref()
+            .is_some_and(|n| !n.is_empty() && !n.eq_ignore_ascii_case("hero"));
+        let stream_res = stream_process_paths_with_dedup_and_rename_in_dir(
             &src_paths,
             folder.store_raw_text,
             BACKGROUND_IMPORT_THREADS,
@@ -826,6 +849,7 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             None,
             Some(dedup_handle),
             &collector,
+            rename_gg_hero,
             move |_| {
                 if shutdown_prog.load(Ordering::Relaxed) {
                     job_cancel_prog.store(true, Ordering::Relaxed);
@@ -980,6 +1004,14 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                             entry.hands_deduped += receipt.hands_deduped;
                             entry.cards_merged += receipt.cards_merged;
                             entry.last_error = first_warn;
+                            for (player, seats) in receipt.hidden_seats {
+                                let known = entry
+                                    .hidden_seats
+                                    .entry(active_db_uuid.clone())
+                                    .or_default();
+                                known.entry(player).or_default().merge(seats);
+                            }
+                            entry.refresh_notice(&active_db_uuid);
                             if receipt.hands_inserted > 0 || receipt.cards_merged > 0 {
                                 entry.last_import_at = Some(imported_now);
                             }
@@ -1162,14 +1194,24 @@ fn build_status_response(state: &AppState) -> AutoImportStatusResponse {
         .map(|s| s.clone())
         .unwrap_or_default();
     status.scanning = state.auto_import.scanning.load(Ordering::SeqCst);
+    let (active_db_path, active_db_uuid) = match state.active_db() {
+        Ok((p, db_arc)) => {
+            let uuid = db_arc
+                .read()
+                .map(|db| db.db_uuid().to_string())
+                .unwrap_or_default();
+            (
+                Some(strip_windows_unc_prefix_str(&p.display().to_string())),
+                uuid,
+            )
+        }
+        Err(_) => (None, String::new()),
+    };
     for f in &config.folders {
         let entry = status.folder_stats.entry(f.id.clone()).or_default();
         entry.exists = Path::new(f.path.trim()).is_dir();
+        entry.refresh_notice(&active_db_uuid);
     }
-    let active_db_path = state
-        .active_db()
-        .ok()
-        .map(|(p, _)| strip_windows_unc_prefix_str(&p.display().to_string()));
     AutoImportStatusResponse {
         config,
         status,

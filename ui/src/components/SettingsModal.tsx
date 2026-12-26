@@ -1417,7 +1417,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
               <input
                 type="checkbox"
-                checked={updDisplay?.auto_check_updates ?? true}
+                checked={updDisplay?.auto_check_updates ?? false}
                 disabled={updBusy === 'prefs'}
                 onChange={(e) => void handleToggleAutoCheckUpdates(e.target.checked)}
               />

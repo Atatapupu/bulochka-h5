@@ -417,14 +417,14 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     try {
       const res = await api.pickFiles({
         title: tr(
-          'Выбрать файлы или архивы рук (.txt, .xml, .zip, .rar, .7z, .gz)',
-          'Choose hand history files or archives (.txt, .xml, .zip, .rar, .7z, .gz)'
+          'Выбрать файлы или архивы рук (.txt, .xml, .ots, .zip, .rar, .7z, .gz)',
+          'Choose hand history files or archives (.txt, .xml, .ots, .zip, .rar, .7z, .gz)'
         ),
         multiple: true,
         filters: [
           {
             name: tr('Истории рук и архивы', 'Hand Histories & Archives'),
-            extensions: ['txt', 'xml', 'zip', 'rar', '7z', 'gz', 'hh', 'log'],
+            extensions: ['txt', 'xml', 'ots', 'zip', 'rar', '7z', 'gz', 'hh', 'log'],
           },
         ],
       });
@@ -1254,6 +1254,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     fontSize: 12,
                     display: 'grid',
                     gap: 3,
+                    maxHeight: 180,
+                    overflowY: 'auto',
                   }}
                 >
                   {visibleJob.warnings.slice(0, 5).map((w, idx) => (

@@ -545,6 +545,9 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
                     {fs?.last_error && !missing ? (
                       <div style={{ fontSize: 11, color: 'var(--bad)' }}>{fs.last_error}</div>
                     ) : null}
+                    {fs?.notice ? (
+                      <div style={{ fontSize: 11, color: 'var(--accent)', maxHeight: 90, overflowY: 'auto' }}>{fs.notice}</div>
+                    ) : null}
                   </div>
                 </div>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4, flex: 'none' }}>

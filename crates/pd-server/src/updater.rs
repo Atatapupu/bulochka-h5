@@ -102,7 +102,8 @@ pub struct UpdateStatusDto {
     pub current_version: String,
     pub repo: String,
     pub key_configured: bool,
-    pub auto_check_updates: bool,
+    /// `None` until the user has answered: the UI asks and sends nothing to the network before that.
+    pub auto_check_updates: Option<bool>,
     pub status: String,
     pub latest_version: Option<String>,
     pub published_at: Option<String>,
@@ -338,14 +339,13 @@ fn updates_dir(state: &AppState) -> PathBuf {
         .join("updates")
 }
 
-fn read_auto_check_pref(state: &AppState) -> bool {
+fn read_auto_check_pref(state: &AppState) -> Option<bool> {
     state
         .global_config
         .lock()
         .ok()
         .and_then(|cfg| cfg.get_setting(SETTING_AUTO_CHECK_UPDATES).ok().flatten())
         .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "false" | "0" | "no"))
-        .unwrap_or(true)
 }
 
 fn build_status_dto(state: &AppState, st: &UpdaterState) -> UpdateStatusDto {

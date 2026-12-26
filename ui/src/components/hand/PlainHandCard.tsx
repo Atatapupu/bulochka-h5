@@ -6,7 +6,6 @@ import { useI18n } from '../../i18n';
 import {
   actionColor,
   actionLabelRu,
-  currencySymbol,
   fmtBb,
   fmtDate,
   fmtMoney,
@@ -23,8 +22,10 @@ import {
 import {
   buildHandContextMeta,
   copyHandRawToClipboard,
+  fmtKnockout,
   getHandIdentityKey,
   getHandRawSource,
+  knockoutHint,
 } from '../../utils/handText';
 import { CardRow } from '../CardTile';
 
@@ -97,13 +98,6 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
 
   const isTournament = isTournamentFormatKey(hand.format);
   const chipCurrency = isTournament ? 'chips' : hand.currency;
-  const bountySym =
-    hand.currency && hand.currency !== 'chips'
-      ? hand.currency_symbol || currencySymbol(hand.currency) || (hand.currency === 'other' ? '' : '$')
-      : hand.currency_symbol && !/^(chips|t|)$/i.test(hand.currency_symbol.trim())
-        ? hand.currency_symbol
-        : '$';
-  const fmtBounty = (b: number) => `${bountySym}${b.toFixed(2)}`;
 
   const contextMeta = useMemo(() => buildHandContextMeta(hand, lang), [hand, lang]);
   const stakesHeader = `${hand.sb}/${hand.bb}${hand.ante > 0 ? ` (ante ${hand.ante})` : ''} ${gameTypeLabel(hand.game_type)}`;
@@ -209,7 +203,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
         s.live_stats && s.live_stats.vpip_pct != null && s.live_stats.pfr_pct != null
           ? ` · ${Math.round(s.live_stats.vpip_pct)}/${Math.round(s.live_stats.pfr_pct)}`
           : '';
-      const ko = s.bounty > 0 ? ` KO ${fmtBounty(s.bounty)}` : '';
+      const ko = s.bounty > 0 ? ` KO ${fmtKnockout(hand, s)}` : '';
       lines.push({
         text: `${formatPositionLabel(s.position).padEnd(5)} ${dispName(s.player_name).slice(0, 18).padEnd(19)} ${fmtMoney(
           s.starting_stack,
@@ -440,6 +434,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
                   {fmtMoney(s.starting_stack, chipCurrency)}
                   {s.bounty > 0 ? (
                     <span
+                      title={knockoutHint(hand, s, tr)}
                       style={{
                         marginLeft: 5,
                         fontSize: 11,
@@ -447,7 +442,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
                         color: 'var(--accent)',
                       }}
                     >
-                      {fmtBounty(s.bounty)}
+                      {fmtKnockout(hand, s)}
                     </span>
                   ) : null}
                 </span>

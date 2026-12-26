@@ -36,7 +36,7 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
 
 - Core application, `.pddb` storage, stat compiler, popup evaluation, Anti-Fraud, and the offline Python SDK run **100% locally with zero telemetry**.
 - Outbound HTTPS traffic happens only on explicit user action:
-  - checking or downloading signed releases from `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `bulochka.gg`, or `updates.bulochka.gg`;
+  - checking for signed releases (on request, or on startup if you agreed to it) or downloading them from `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `bulochka.gg`, or `updates.bulochka.gg`;
   - connecting an optional [bulochka.gg](https://bulochka.gg) account for AI hand evaluation, study-set cloud sync, or publishing/liking popups in the free Community Popup Catalog (browsing and installing catalog popups works without an account, and presigned download URLs are fetched without forwarding bearer credentials).
 
 ---

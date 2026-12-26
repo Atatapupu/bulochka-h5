@@ -188,6 +188,7 @@ export const App: React.FC = () => {
   const [pendingStudySetId, setPendingStudySetId] = useState<string | null>(null);
   const [pendingVychitkaMode, setPendingVychitkaMode] = useState<'mistakes' | 'study' | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateStatusDto | null>(null);
+  const [updatePromptBusy, setUpdatePromptBusy] = useState(false);
 
   const lastFocusBulochkaSyncRef = useRef<number>(0);
   const refreshBulochkaStatus = useCallback(async (forceRefresh = false) => {
@@ -956,6 +957,26 @@ export const App: React.FC = () => {
       void tick();
     },
     [stopCompactPolling, notify, refreshDatabases]
+  );
+
+  const answerUpdateCheckQuestion = useCallback(
+    async (check: boolean) => {
+      setUpdatePromptBusy(true);
+      try {
+        setUpdateInfo(await api.setUpdatePreferences(check));
+        if (check) setUpdateInfo(await api.checkForUpdates());
+      } catch (err: unknown) {
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось сохранить настройку', 'Failed to save update setting')
+        );
+      } finally {
+        setUpdatePromptBusy(false);
+      }
+    },
+    [notify]
   );
 
   const handleStartCompactJob = useCallback(async () => {
@@ -3541,6 +3562,41 @@ export const App: React.FC = () => {
             </button>
             <button type="button" className="pd-btn xs ghost" onClick={() => setOpeningDb(null)}>
               <X size={12} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* No update request leaves the machine until the user has answered this once */}
+      {updateInfo?.key_configured && updateInfo.auto_check_updates == null ? (
+        <div
+          className="pd-active-filters"
+          role="status"
+          data-testid="update-opt-in-banner"
+          style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}
+        >
+          <span style={{ fontSize: 12, minWidth: 0, flex: '1 1 260px' }}>
+            {tr(
+              'Проверять обновления при запуске? Запрос уйдёт на bulochka.gg, а если он не отвечает — на github.com. Ответ можно поменять в настройках.',
+              'Check for updates on startup? The request goes to bulochka.gg, or to github.com if that does not respond. You can change the answer in Settings.'
+            )}
+          </span>
+          <div style={{ display: 'inline-flex', gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="pd-btn xs"
+              disabled={updatePromptBusy}
+              onClick={() => void answerUpdateCheckQuestion(true)}
+            >
+              {tr('Проверять', 'Check')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs ghost"
+              disabled={updatePromptBusy}
+              onClick={() => void answerUpdateCheckQuestion(false)}
+            >
+              {tr('Не проверять', "Don't check")}
             </button>
           </div>
         </div>

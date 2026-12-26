@@ -30,9 +30,9 @@ use pd_parsers::archive::{
 use pd_parsers::tournament_meta::{
     extract_tournament_title_from_raw, parse_ps_winner_summary, ParsedTournamentSummary,
 };
-use pd_storage::{seat_exposed_bit, DedupReadHandle, TournamentSummaryRecord};
+use pd_storage::{seat_exposed_bit, DedupReadHandle, HiddenSeats, TournamentSummaryRecord};
 use serde::Serialize;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -552,6 +552,7 @@ fn process_one_raw_hand_with_dedup_and_obs(
     dedup: Option<&DedupReadHandle>,
     source_hint: pd_parsers::SourceFormatHint,
     observer: Option<&dyn ImportLiveObserver>,
+    rename_gg_hero: bool,
 ) -> WorkerHandOutcome {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         match pd_parsers::parse_hand_auto(raw_text) {
@@ -594,7 +595,16 @@ fn process_one_raw_hand_with_dedup_and_obs(
                                 incoming_any_mask |= seat_exposed_bit(s.seat_no);
                             }
                         }
-                        if prefilter.can_fast_skip_duplicate(dkey, incoming_any_mask) {
+                        let has_named_gg_hero = raw_hand.room == Room::GGPoker
+                            && raw_hand.seats.iter().any(|s| {
+                                s.is_hero
+                                    && !s.player_name.is_empty()
+                                    && (rename_gg_hero
+                                        || !s.player_name.eq_ignore_ascii_case("hero"))
+                            });
+                        if !has_named_gg_hero
+                            && prefilter.can_fast_skip_duplicate(dkey, incoming_any_mask)
+                        {
                             return WorkerHandOutcome::FastDeduped(raw_hand.room.as_str());
                         }
                     }
@@ -666,6 +676,7 @@ pub fn process_hand_chunk_with_progress(
         None,
         pd_parsers::SourceFormatHint::None,
         None,
+        false,
     );
     (ok, q)
 }
@@ -682,6 +693,7 @@ fn process_hand_chunk_full(
     source_hints: Option<&[pd_parsers::SourceFormatHint]>,
     default_hint: pd_parsers::SourceFormatHint,
     observer: Option<&dyn ImportLiveObserver>,
+    rename_gg_hero: bool,
 ) -> (
     Vec<CanonicalHand>,
     Vec<(String, String, QuarantineReason)>,
@@ -724,6 +736,7 @@ fn process_hand_chunk_full(
                 prefilter,
                 source_hint,
                 obs_ref,
+                rename_gg_hero,
             ) {
                 WorkerHandOutcome::Canonical(ch) => {
                     canonical.push(ch);
@@ -1112,6 +1125,23 @@ impl ImportLiveObserver for NoopObserver {
     fn on_warning(&self, _msg: String) {}
 }
 
+/// One line per player whose cards were added to stored hands while the seat kept its hidden GG
+/// id. Without it "duplicates 2, cards merged 2" reads as a complete merge. All ids are listed, in
+/// the form that the alias editor takes.
+pub fn hidden_seat_warnings(hidden_seats: &BTreeMap<String, HiddenSeats>) -> Vec<String> {
+    hidden_seats
+        .iter()
+        .map(|(player, seats)| {
+            let ids: Vec<&str> = seats.ids.iter().map(String::as_str).collect();
+            format!(
+                "Ник «{player}» не подставлен в уже сохранённые раздачи: карты дописаны (раздач: {}), но место в них осталось под скрытым номером GG, и в статистику «{player}» они не входят. Чтобы их учесть, импортируйте эти файлы в отдельную базу или добавьте в алиас игрока номера (рум GGPoker): {}",
+                seats.hands,
+                ids.join(", "),
+            )
+        })
+        .collect()
+}
+
 /// Result of a chunk flush callback supplied by the caller (`pd-server` or `pd-cli`).
 #[derive(Clone, Debug, Default)]
 pub struct ChunkFlushStats {
@@ -1137,6 +1167,7 @@ struct WorkerBatchSink<'a> {
     fast_deduped_rooms: Option<&'a Arc<Mutex<BTreeSet<String>>>>,
     dedup: Option<&'a DedupReadHandle>,
     cancel: &'a Arc<AtomicBool>,
+    rename_gg_hero: bool,
     local_ok: Vec<CanonicalHand>,
     local_q: Vec<(String, String, QuarantineReason)>,
     local_live_pending: u64,
@@ -1156,6 +1187,7 @@ impl<'a> WorkerBatchSink<'a> {
         fast_deduped_rooms: Option<&'a Arc<Mutex<BTreeSet<String>>>>,
         dedup: Option<&'a DedupReadHandle>,
         cancel: &'a Arc<AtomicBool>,
+        rename_gg_hero: bool,
     ) -> Self {
         Self {
             tx,
@@ -1166,6 +1198,7 @@ impl<'a> WorkerBatchSink<'a> {
             fast_deduped_rooms,
             dedup,
             cancel,
+            rename_gg_hero,
             local_ok: Vec::with_capacity(WORKER_LOCAL_BATCH_HANDS),
             local_q: Vec::new(),
             local_live_pending: 0,
@@ -1187,6 +1220,7 @@ impl<'a> WorkerBatchSink<'a> {
             self.dedup,
             source_hint,
             Some(self.observer),
+            self.rename_gg_hero,
         ) {
             WorkerHandOutcome::Canonical(ch) => {
                 self.local_ok.push(ch);
@@ -1301,7 +1335,8 @@ fn process_non_external_file_in_worker(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let file_hint = pd_parsers::detect_source_format_hint(&file_path.to_string_lossy());
+    let file_name = file_path.to_string_lossy();
+    let file_hint = pd_parsers::detect_source_format_hint(&file_name);
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut entry_errors: Vec<(String, String)> = Vec::new();
     let mut saw_summary_file = false;
@@ -1431,7 +1466,7 @@ fn process_non_external_file_in_worker(
                 |h| sink.push_raw_hand_with_hint(&h, file_hint),
                 |s| {
                     saw_summary_file = true;
-                    observer.on_tournament_summary(s);
+                    observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name));
                 },
             )
         }
@@ -1448,7 +1483,7 @@ fn process_non_external_file_in_worker(
             |h| sink.push_raw_hand_with_hint(&h, file_hint),
             |s| {
                 saw_summary_file = true;
-                observer.on_tournament_summary(s);
+                observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name));
             },
         );
         if read_buf.capacity() > MAX_RETAINED_READ_BUF_BYTES {
@@ -1470,7 +1505,7 @@ fn process_non_external_file_in_worker(
             |h| sink.push_raw_hand_with_hint(&h, file_hint),
             |s| {
                 saw_summary_file = true;
-                observer.on_tournament_summary(s);
+                observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name));
             },
         )
     };
@@ -1513,6 +1548,7 @@ fn process_single_large_file_parallel(
     cancel: &Arc<AtomicBool>,
     observer: &dyn ImportLiveObserver,
     tx: &std::sync::mpsc::SyncSender<WorkerBatch>,
+    rename_gg_hero: bool,
 ) -> io::Result<()> {
     const STREAM_PAR_BATCH: usize = 16_384;
     let lower = file_path
@@ -1520,7 +1556,8 @@ fn process_single_large_file_parallel(
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let file_hint = pd_parsers::detect_source_format_hint(&file_path.to_string_lossy());
+    let file_name = file_path.to_string_lossy();
+    let file_hint = pd_parsers::detect_source_format_hint(&file_name);
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut raw_buf: Vec<String> = Vec::with_capacity(STREAM_PAR_BATCH);
     let mut raw_hints: Vec<pd_parsers::SourceFormatHint> = Vec::new();
@@ -1546,6 +1583,7 @@ fn process_single_large_file_parallel(
             hints_slice,
             file_hint,
             Some(observer),
+            rename_gg_hero,
         );
         if !rooms.is_empty() {
             if let Ok(mut g) = fast_deduped_rooms.lock() {
@@ -1705,7 +1743,7 @@ fn process_single_large_file_parallel(
             split_hands_and_summaries_stream(
                 gz,
                 |h| push_hand(h, None),
-                |s| observer.on_tournament_summary(s),
+                |s| observer.on_tournament_summary(s.with_buyin_from_file_name(&file_name)),
             )
         }
     } else {
@@ -1758,6 +1796,7 @@ fn process_extracted_archive_files(
     tx: &std::sync::mpsc::SyncSender<WorkerBatch>,
     observer: &dyn ImportLiveObserver,
     depth: u8,
+    rename_gg_hero: bool,
 ) -> io::Result<()> {
     if inner_files.is_empty() || depth > 4 {
         if archive_file_size > 0 && !cancel.load(Ordering::Relaxed) {
@@ -1787,6 +1826,7 @@ fn process_extracted_archive_files(
             Some(fast_deduped_rooms),
             dedup.map(Arc::as_ref),
             cancel,
+            rename_gg_hero,
         );
         for (p, sz) in inner_files {
             if cancel.load(Ordering::Relaxed) || sink.stopped {
@@ -1838,6 +1878,7 @@ fn process_extracted_archive_files(
                                 tx,
                                 observer,
                                 depth + 1,
+                                rename_gg_hero,
                             ) {
                                 if e.kind() == io::ErrorKind::Interrupted && cancel.load(Ordering::Relaxed) {
                                     return Err(e);
@@ -1925,6 +1966,7 @@ fn process_extracted_archive_files(
                         Some(fast_deduped_rooms),
                         dedup.map(Arc::as_ref),
                         cancel,
+                        rename_gg_hero,
                     );
                     loop {
                         if cancel.load(Ordering::Relaxed) || sink.stopped {
@@ -1987,6 +2029,7 @@ fn process_extracted_archive_files(
                                             tx,
                                             observer,
                                             depth + 1,
+                                            rename_gg_hero,
                                         ) {
                                             if e.kind() == io::ErrorKind::Interrupted
                                                 && cancel.load(Ordering::Relaxed)
@@ -2260,6 +2303,47 @@ pub fn stream_process_paths_with_dedup_in_dir<FChunk, FFile>(
     fast_deduped_counter: Option<Arc<AtomicU64>>,
     dedup: Option<Arc<DedupReadHandle>>,
     observer: &dyn ImportLiveObserver,
+    on_file_progress: FFile,
+    on_chunk: FChunk,
+) -> anyhow::Result<(bool, u64, Vec<String>)>
+where
+    FFile: FnMut(&StreamProgress),
+    FChunk: FnMut(
+        Vec<CanonicalHand>,
+        Vec<(String, String, QuarantineReason)>,
+        &StreamProgress,
+    ) -> anyhow::Result<()>,
+{
+    stream_process_paths_with_dedup_and_rename_in_dir(
+        paths,
+        store_raw_text,
+        threads,
+        extract_base_dir,
+        cancel,
+        bytes_read_counter,
+        live_hands_counter,
+        fast_deduped_counter,
+        dedup,
+        observer,
+        false,
+        on_file_progress,
+        on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stream_process_paths_with_dedup_and_rename_in_dir<FChunk, FFile>(
+    paths: &[PathBuf],
+    store_raw_text: bool,
+    threads: usize,
+    extract_base_dir: Option<&Path>,
+    cancel: Arc<AtomicBool>,
+    bytes_read_counter: Arc<AtomicU64>,
+    live_hands_counter: Option<Arc<AtomicU64>>,
+    fast_deduped_counter: Option<Arc<AtomicU64>>,
+    dedup: Option<Arc<DedupReadHandle>>,
+    observer: &dyn ImportLiveObserver,
+    rename_gg_hero: bool,
     mut on_file_progress: FFile,
     mut on_chunk: FChunk,
 ) -> anyhow::Result<(bool, u64, Vec<String>)>
@@ -2377,6 +2461,7 @@ where
                             &cancel_p,
                             observer,
                             &tx_p,
+                            rename_gg_hero,
                         )
                     }));
                     let effective = match run_res {
@@ -2439,6 +2524,7 @@ where
                         Some(&fd_r),
                         dedup_w.as_deref(),
                         &cancel_w,
+                        rename_gg_hero,
                     );
 
                     loop {
@@ -2563,6 +2649,7 @@ where
                                                     &tx_w,
                                                     observer,
                                                     0,
+                                                    rename_gg_hero,
                                                 ) {
                                                     if e.kind() == io::ErrorKind::Interrupted
                                                         && cancel_w.load(Ordering::Relaxed)
@@ -3108,6 +3195,14 @@ impl ImportJobHandle {
             if dto.warnings.len() < 20 && !dto.warnings.contains(&msg) {
                 dto.warnings.push(msg);
             }
+        }
+    }
+
+    /// Goes before the warnings about files: the card shows only the first few.
+    pub fn report_hidden_seats(&self, hidden_seats: &BTreeMap<String, HiddenSeats>) {
+        if let Ok(mut dto) = self.inner.lock() {
+            dto.warnings
+                .splice(0..0, hidden_seat_warnings(hidden_seats));
         }
     }
 
