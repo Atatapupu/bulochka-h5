@@ -200,11 +200,10 @@ fn find_inline_fee_keyword(rest: &str) -> Option<&'static str> {
 fn take_leading_amount(words: &mut std::str::SplitWhitespace<'_>) -> Option<Units> {
     let delimiters = ['(', ')', ',', '|', ']'];
     let first = words.next()?.trim_matches(delimiters);
-    let amount = match first {
-        "$" | "€" | "£" | "₽" | "¥" | "₮" | "US$" | "CA$" | "AU$" | "NZ$" | "C$" | "R$" => {
-            words.next()?.trim_matches(delimiters)
-        }
-        _ => first,
+    let amount = if crate::is_standalone_currency_prefix(first) {
+        words.next()?.trim_matches(delimiters)
+    } else {
+        first
     };
     let cleaned = amount.trim_end_matches(|c: char| {
         matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '|')

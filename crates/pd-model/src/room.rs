@@ -19,9 +19,326 @@ pub fn units_to_f64(u: Units) -> f64 {
     (u as f64) / (UNIT_SCALE as f64)
 }
 
-/// Exact integer parsing of decimal string like `"1,234.50"`, `"$0.25"`, `"₮12.5"`, `"R$55"`, `"C$22"`.
-/// Strips thousands commas, currency prefixes/symbols (`$`, `€`, `£`, `¥`, `₮`, `₽`, `R$`, `C$`),
-/// UTF-8 mojibake (`Â¥`, `â‚¬`, `Â£`), and whitespace.
+/// Returns `true` for any Unicode General Category `Sc` currency sign (covering
+/// `$`, `€`, `£`, `¥`, `￥`, `₽`, `₮`, `₴`, `₸`, `₺`, `₹`, `₩`, `₪`, `₫`, `฿`, `₱`, `₾`,
+/// `֏`, `₼`, `₦`, `₿`, `₵`, `₡`, `₲`, `₭`, `₨`, etc.) in O(1).
+#[inline]
+pub const fn is_currency_symbol(ch: char) -> bool {
+    matches!(
+        ch,
+        '$' | '¢'
+            | '£'
+            | '¤'
+            | '¥'
+            | '֏'
+            | '؋'
+            | '߾'
+            | '߿'
+            | '৲'
+            | '৳'
+            | '৻'
+            | '૱'
+            | '௹'
+            | '฿'
+            | '៛'
+            | '\u{20A0}'..='\u{20CF}'
+            | '꠸'
+            | '﷼'
+            | '﹩'
+            | '＄'
+            | '￠'
+            | '￡'
+            | '￥'
+            | '￦'
+            | '\u{11FDD}'..='\u{11FE0}'
+            | '\u{1E2FF}'
+            | '\u{1ECB0}'
+    )
+}
+
+/// Returns `true` for currency symbols that map directly to a dedicated [`Currency`] variant.
+#[inline]
+pub const fn is_listed_currency_symbol(ch: char) -> bool {
+    matches!(ch, '$' | '€' | '£' | '¥' | '￥' | '₮' | '₽')
+}
+
+/// Returns `true` for known ISO 4217 world fiat codes and common poker crypto codes (case-insensitive),
+/// strictly excluding poker table/position keywords (`BTN`, `ALL`, `TOP`, `POT`, `BET`, `MAX`, etc.).
+#[inline]
+pub fn is_known_iso_currency_code(tok: &str) -> bool {
+    matches!(
+        tok.trim().to_ascii_uppercase().as_str(),
+        "USD"
+            | "EUR"
+            | "GBP"
+            | "CNY"
+            | "RMB"
+            | "CAD"
+            | "BRL"
+            | "RUB"
+            | "RUR"
+            | "USDT"
+            | "USDC"
+            | "CPCC"
+            | "CHP"
+            | "UAH"
+            | "KZT"
+            | "TRY"
+            | "PLN"
+            | "SEK"
+            | "NOK"
+            | "DKK"
+            | "ISK"
+            | "CHF"
+            | "CZK"
+            | "HUF"
+            | "RON"
+            | "BGN"
+            | "HRK"
+            | "RSD"
+            | "BYN"
+            | "GEL"
+            | "AMD"
+            | "AZN"
+            | "KGS"
+            | "UZS"
+            | "TJS"
+            | "MDL"
+            | "INR"
+            | "JPY"
+            | "KRW"
+            | "AUD"
+            | "NZD"
+            | "MXN"
+            | "HKD"
+            | "SGD"
+            | "TWD"
+            | "ZAR"
+            | "ILS"
+            | "PHP"
+            | "THB"
+            | "VND"
+            | "MYR"
+            | "IDR"
+            | "ARS"
+            | "CLP"
+            | "COP"
+            | "PEN"
+            | "UYU"
+            | "CRC"
+            | "DOP"
+            | "GTQ"
+            | "JMD"
+            | "TTD"
+            | "AED"
+            | "SAR"
+            | "QAR"
+            | "KWD"
+            | "BHD"
+            | "OMR"
+            | "EGP"
+            | "NGN"
+            | "KES"
+            | "MAD"
+            | "PKR"
+            | "BDT"
+            | "LKR"
+            | "NPR"
+            | "BTC"
+            | "MBTC"
+            | "ETH"
+            | "SOL"
+            | "TON"
+            | "TRX"
+            | "LTC"
+            | "DOGE"
+    )
+}
+
+/// Returns `true` for an uppercase ISO/crypto code that has no dedicated [`Currency`] variant
+/// (i.e. resolves to [`Currency::Other`]).
+#[inline]
+pub fn is_unlisted_iso_currency_upper(tok: &str) -> bool {
+    let t = tok.trim();
+    t.len() >= 3
+        && t.bytes().all(|b| b.is_ascii_uppercase())
+        && is_known_iso_currency_code(t)
+        && !matches!(
+            t,
+            "USD" | "EUR" | "GBP" | "CNY" | "RMB" | "CAD" | "BRL" | "RUB" | "RUR" | "USDT" | "USDC"
+                | "CPCC" | "CHP"
+        )
+}
+
+const MULTI_CHAR_CURRENCY_PREFIXES: &[&str] = &[
+    "mBTC", "USDT", "USDC", "CPCC", "CHP", "zł", "Kč", "kr.", "kr", "Ft", "lei", "лв.", "лв",
+    "Br", "Fr.", "S/", "Rs.", "Rs", "Rp", "RM", "Bs.", "Bs",
+];
+
+const MULTI_CHAR_CURRENCY_SUFFIXES: &[&str] = &[
+    "zł", "Kč", "kr.", "kr", "Ft", "lei", "лв.", "лв", "Fr.",
+];
+
+#[inline]
+fn is_known_dollar_prefix(prefix: &str) -> bool {
+    if matches!(
+        prefix.to_ascii_uppercase().as_str(),
+        "US" | "CA" | "AU" | "NZ" | "R" | "C"
+    ) {
+        return true;
+    }
+    prefix.bytes().all(|b| b.is_ascii_uppercase())
+        && matches!(
+            prefix,
+            "A" | "S"
+                | "HK"
+                | "MX"
+                | "NT"
+                | "SG"
+                | "TW"
+                | "AR"
+                | "ARS"
+                | "CLP"
+                | "COP"
+                | "COL"
+                | "RD"
+                | "TT"
+                | "JM"
+                | "EC"
+                | "BZ"
+                | "FJ"
+                | "BR"
+                | "LR"
+                | "NA"
+                | "ZW"
+                | "WS"
+                | "BN"
+                | "BM"
+                | "BB"
+                | "BS"
+                | "KY"
+                | "SR"
+                | "GY"
+                | "SB"
+                | "U"
+                | "N"
+                | "J"
+                | "Z"
+                | "B"
+        )
+}
+
+/// Returns `true` when `tok` is a standalone currency prefix token (e.g. `"$"`, `"₴"`, `"US$"`,
+/// `"A$"`, `"MX$"`, `"zł"`, `"Kč"`, `"kr"`, `"CHF"`, `"PLN"`).
+pub fn is_standalone_currency_prefix(tok: &str) -> bool {
+    let t = tok.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let mut chars = t.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if is_currency_symbol(ch) {
+            return true;
+        }
+    }
+    if let Some(prefix) = t.strip_suffix('$') {
+        if is_known_dollar_prefix(prefix) {
+            return true;
+        }
+    }
+    if MULTI_CHAR_CURRENCY_PREFIXES.contains(&t) {
+        return true;
+    }
+    t.len() == 3 && t.bytes().all(|b| b.is_ascii_uppercase()) && is_known_iso_currency_code(t)
+}
+
+/// Strip a single leading currency marker (`US$`, `MX$`, `A$`, `R$`, `C$`, any Unicode `Sc` sign,
+/// common multi-char prefix like `zł`/`Kč`/`kr`/`Fr.`, or uppercase 3-letter ISO code followed by
+/// digits or space+digits). Rejects doubled symbols like `$$10` and `US$$10`.
+pub fn strip_leading_currency(s: &str) -> Option<(&str, &str)> {
+    if s.is_empty() {
+        return None;
+    }
+    // 1. Known dollar prefixes (`US$`, `CA$`, `AU$`, `NZ$`, `R$`, `C$` case-insensitive,
+    //    plus uppercase world prefixes like `A$`, `MX$`, `HK$`, `ARS$`) — rejects `bad$2`.
+    let bytes = s.as_bytes();
+    for plen in [3usize, 2, 1] {
+        if bytes.len() > plen + 1
+            && bytes[plen] == b'$'
+            && s.get(..plen).is_some_and(is_known_dollar_prefix)
+        {
+            let rest = &s[plen + 1..];
+            if rest.chars().next().is_some_and(|c| !is_currency_symbol(c)) {
+                return Some((&s[..plen + 1], rest));
+            }
+            return None;
+        }
+    }
+    // 2. Multi-char world currency prefixes when followed by a digit or space+digit
+    for &pfx in MULTI_CHAR_CURRENCY_PREFIXES {
+        if let Some(rest) = s.strip_prefix(pfx) {
+            let trimmed = rest.trim_start_matches([' ', '\u{00a0}']);
+            if trimmed.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                return Some((pfx, rest));
+            }
+        }
+    }
+    // 3. Uppercase 3-letter ISO code when followed by a digit or space+digit
+    if bytes.len() > 3
+        && bytes[..3].iter().all(|b| b.is_ascii_uppercase())
+        && is_known_iso_currency_code(&s[..3])
+    {
+        let rest = &s[3..];
+        let trimmed = rest.trim_start_matches([' ', '\u{00a0}']);
+        if trimmed.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+            return Some((&s[..3], rest));
+        }
+    }
+    // 4. Single Unicode currency symbol (never doubled, preserving `$$10 == None`)
+    let mut chars = s.chars();
+    if let Some(ch) = chars.next() {
+        if is_currency_symbol(ch) {
+            let rest = &s[ch.len_utf8()..];
+            if !rest.is_empty() && rest.chars().next().is_some_and(|c| !is_currency_symbol(c)) {
+                return Some((&s[..ch.len_utf8()], rest));
+            }
+        }
+    }
+    None
+}
+
+/// Strip a single trailing currency suffix (`zł`, `Kč`, `kr.`, `kr`, `Ft`, `lei`, `лв.`, `лв`,
+/// `Fr.`, or a single Unicode `Sc` sign) when preceded by a digit (optionally separated by spaces).
+pub fn strip_trailing_currency(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_end_matches([' ', '\u{00a0}']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    for &sfx in MULTI_CHAR_CURRENCY_SUFFIXES {
+        if let Some(head) = trimmed.strip_suffix(sfx) {
+            let head_trim = head.trim_end_matches([' ', '\u{00a0}']);
+            if head_trim.bytes().last().is_some_and(|b| b.is_ascii_digit()) {
+                return Some((head, sfx));
+            }
+        }
+    }
+    if let Some(ch) = trimmed.chars().next_back() {
+        if is_currency_symbol(ch) {
+            let cut = trimmed.len() - ch.len_utf8();
+            let head = &trimmed[..cut];
+            let head_trim = head.trim_end_matches([' ', '\u{00a0}']);
+            if head_trim.bytes().last().is_some_and(|b| b.is_ascii_digit()) {
+                return Some((head, &trimmed[cut..]));
+            }
+        }
+    }
+    None
+}
+
+/// Exact integer parsing of decimal string like `"1,234.50"`, `"$0.25"`, `"₮12.5"`, `"R$55"`, `"C$22"`,
+/// `"₴4900.00"`, `"₸237.50"`, `"₺10.00"`, `"zł50.00"`, `"CHF 25.00"`.
+/// Strips thousands commas, currency prefixes/symbols (any Unicode `Sc` sign, `XX$`, ISO/multi-char
+/// markers), UTF-8 mojibake (`Â¥`, `â‚¬`, `Â£`), and whitespace.
 pub fn parse_units(raw: &str) -> Option<Units> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -50,14 +367,26 @@ pub fn parse_units(raw: &str) -> Option<Units> {
         s = rest.trim_start();
     }
     let mut saw_leading_currency = false;
-    for prefix in ["US$", "CA$", "AU$", "NZ$", "R$", "C$"] {
-        if s.len() > prefix.len()
-            && s.get(..prefix.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-        {
-            s = &s[prefix.len()..];
-            saw_leading_currency = true;
-            break;
+    if let Some((_, rest)) = strip_leading_currency(s) {
+        s = rest;
+        saw_leading_currency = true;
+        if !saw_sign {
+            let trimmed_rest = s.trim_start();
+            if let Some(after_sign) = trimmed_rest.strip_prefix('-') {
+                neg = true;
+                saw_sign = true;
+                s = after_sign.trim_start();
+            } else if let Some(after_sign) = trimmed_rest.strip_prefix('+') {
+                saw_sign = true;
+                s = after_sign.trim_start();
+            }
+        }
+    }
+    let mut prestripped_trailing_currency = false;
+    if !saw_leading_currency {
+        if let Some((head, _)) = strip_trailing_currency(s) {
+            s = head;
+            prestripped_trailing_currency = true;
         }
     }
 
@@ -213,8 +542,8 @@ pub fn parse_units(raw: &str) -> Option<Units> {
                 digits_since_int_comma = 0;
                 saw_thousands_comma = true;
             }
-            '$' | '€' | '£' | '¥' | '₮' | '₽' => {
-                if saw_trailing_currency {
+            ch if is_currency_symbol(ch) => {
+                if saw_trailing_currency || prestripped_trailing_currency {
                     return None;
                 }
                 if !saw_digit {
@@ -298,10 +627,11 @@ pub enum Room {
     Pokerdom = 15,
     XPoker = 16,
     VBet = 17,
+    AutopilotPoker = 18,
 }
 
 impl Room {
-    pub const MAX_VALID_ID: u8 = 17;
+    pub const MAX_VALID_ID: u8 = 18;
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -323,6 +653,7 @@ impl Room {
             Self::Pokerdom => "pokerdom",
             Self::XPoker => "xpoker",
             Self::VBet => "vbet",
+            Self::AutopilotPoker => "autopilotpoker",
         }
     }
 
@@ -345,6 +676,7 @@ impl Room {
             15 => Self::Pokerdom,
             16 => Self::XPoker,
             17 => Self::VBet,
+            18 => Self::AutopilotPoker,
             _ => Self::Unknown,
         }
     }

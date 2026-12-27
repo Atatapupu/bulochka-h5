@@ -651,9 +651,8 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
             >
               {isTournament
                 ? tr('Фиш', 'Ch')
-                : hand.currency === 'other'
-                  ? tr('Деньги', 'Cash')
-                  : hand.currency_symbol || '$'}
+                : hand.currency_symbol ||
+                  (hand.currency === 'other' ? tr('Деньги', 'Cash') : '$')}
             </button>
             <button
               type="button"

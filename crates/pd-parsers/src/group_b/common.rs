@@ -91,12 +91,29 @@ pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
 /// `true` when `s` has an upper-case unlisted ISO code in currency context
 /// (standalone currency string, or adjacent to a numeric/stakes token outside `'...'` table names).
 fn has_unlisted_currency_marker(s: &str) -> bool {
-    let is_unlisted_iso = |tok: &str| {
-        matches!(
-            tok,
-            "SEK" | "NOK" | "DKK" | "PLN" | "CHF" | "CZK" | "HUF" | "RON" | "BGN" | "UAH"
-                | "KZT" | "INR" | "JPY" | "KRW" | "AUD" | "NZD" | "MXN" | "HKD" | "SGD" | "ZAR"
-        )
+    let is_unlisted_iso = pd_model::is_unlisted_iso_currency_upper;
+    let is_unlisted_dollar_prefix = |tok: &str| -> bool {
+        if let Some((pfx, _)) = pd_model::strip_leading_currency(tok) {
+            if pfx.ends_with('$')
+                && pfx.len() >= 2
+                && !matches!(pfx.to_ascii_uppercase().as_str(), "US$" | "CA$" | "C$" | "R$")
+            {
+                return true;
+            }
+            if matches!(
+                pfx,
+                "zł" | "Kč" | "kr." | "kr" | "Ft" | "lei" | "лв." | "лв" | "Br" | "Fr." | "S/"
+                    | "Rs." | "Rs" | "Rp" | "RM" | "Bs." | "Bs" | "mBTC"
+            ) {
+                return true;
+            }
+        }
+        if let Some((_, sfx)) = pd_model::strip_trailing_currency(tok) {
+            if matches!(sfx, "zł" | "Kč" | "kr." | "kr" | "Ft" | "lei" | "лв." | "лв" | "Fr.") {
+                return true;
+            }
+        }
+        false
     };
     let trimmed = s.trim();
     if is_unlisted_iso(trimmed) {
@@ -108,7 +125,8 @@ fn has_unlisted_currency_marker(s: &str) -> bool {
             && stripped.chars().any(|c| c.is_ascii_digit())
             && stripped.chars().all(|c| {
                 c.is_ascii_digit()
-                    || matches!(c, '.' | ',' | '/' | '+' | '(' | ')' | '$' | '€' | '£' | '¥' | '₽' | '₮')
+                    || matches!(c, '.' | ',' | '/' | '+' | '(' | ')')
+                    || pd_model::is_currency_symbol(c)
             })
     };
 
@@ -145,23 +163,66 @@ fn has_unlisted_currency_marker(s: &str) -> bool {
         }
     }
 
+    // Any unlisted Unicode currency symbol (`₴`, `₸`, `₺`, `₹`, `₩`, `₪`, `₫`, `฿`, `₱`, `₾`, ...)
+    // outside single-quoted table names maps immediately to `Currency::Other`.
+    if unquoted
+        .chars()
+        .any(|c| pd_model::is_currency_symbol(c) && !pd_model::is_listed_currency_symbol(c))
+    {
+        return true;
+    }
+
+    let is_unlisted_standalone_marker = |tok: &str| -> bool {
+        matches!(
+            tok,
+            "zł" | "Kč" | "kr." | "kr" | "Ft" | "lei" | "лв." | "лв" | "Fr." | "Br" | "S/"
+                | "Rs." | "Rs" | "Rp" | "RM" | "Bs." | "Bs" | "mBTC"
+        )
+    };
+    let is_amt_word = |w: &str| -> bool {
+        is_numeric_amount_token(w)
+            || w.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ':'))
+                .split('/')
+                .any(|seg| {
+                    let st = seg.trim();
+                    !st.is_empty() && parse_units(st).is_some()
+                })
+    };
+
     let words: Vec<&str> = unquoted.split_whitespace().collect();
     for (idx, &w) in words.iter().enumerate() {
+        let tok_trim = w.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ':'));
+        let has_slash_marker = tok_trim.split('/').any(|seg| {
+            let st = seg.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']'));
+            is_unlisted_dollar_prefix(st) || is_unlisted_standalone_marker(st)
+        });
+        let prev_is_amt = (idx > 0 && is_amt_word(words[idx - 1]))
+            || (idx >= 2
+                && is_unlisted_standalone_marker(
+                    words[idx - 1]
+                        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ':')),
+                )
+                && is_amt_word(words[idx - 2]));
+        let next_is_amt = idx + 1 < words.len() && is_amt_word(words[idx + 1]);
+        if has_slash_marker
+            && (tok_trim.split('/').any(|seg| {
+                is_unlisted_dollar_prefix(
+                    seg.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']')),
+                )
+            }) || prev_is_amt
+                || next_is_amt
+                || is_amt_word(tok_trim))
+        {
+            return true;
+        }
         let clean = w.trim_matches(|c: char| !c.is_ascii_alphabetic());
         if clean.is_empty() || !is_unlisted_iso(clean) {
             continue;
         }
         // Attached digits directly inside the same whitespace token (e.g. `100SEK`, `RUB50/100`)
-        let raw_clean = w.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ':'));
-        if raw_clean.len() > clean.len()
-            && raw_clean
-                .chars()
-                .any(|c| c.is_ascii_digit())
-        {
+        if tok_trim.len() > clean.len() && tok_trim.chars().any(|c| c.is_ascii_digit()) {
             return true;
         }
-        let prev_is_amt = idx > 0 && is_numeric_amount_token(words[idx - 1]);
-        let next_is_amt = idx + 1 < words.len() && is_numeric_amount_token(words[idx + 1]);
         if prev_is_amt || next_is_amt {
             return true;
         }
@@ -410,15 +471,11 @@ pub fn parse_buyin_cents(s: &str) -> (i32, i32) {
 
 /// Returns `true` when `s` carries an explicit currency symbol or ISO currency code.
 pub fn slice_has_currency_marker(s: &str) -> bool {
-    if s.chars().any(|c| matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽')) {
+    if s.chars().any(pd_model::is_currency_symbol) {
         return true;
     }
-    s.split(|c: char| !c.is_ascii_alphabetic()).any(|tok| {
-        matches!(
-            tok.to_ascii_uppercase().as_str(),
-            "USD" | "EUR" | "GBP" | "CNY" | "RMB" | "CAD" | "BRL" | "USDT"
-        )
-    })
+    s.split(|c: char| !c.is_ascii_alphabetic())
+        .any(pd_model::is_known_iso_currency_code)
 }
 
 /// Parse blinds (and optional ante) from a parenthesized expression like
@@ -483,8 +540,23 @@ fn parse_blinds_inner(inner: &str) -> Option<(Units, Units, Units)> {
 
     // Split at the slashes first: exports use both "$1/$2" and "$1 / $2".
     // Preserve the ante/sb/bb ordering for three amounts.
+    let take_sb_tok = |s: &str| -> Option<Units> {
+        let mut rev = s.split_whitespace().rev();
+        let last = rev.next()?;
+        if pd_model::is_standalone_currency_prefix(last)
+            || pd_model::is_known_iso_currency_code(last)
+            || matches!(last, "zł" | "Kč" | "kr." | "kr" | "Ft" | "lei" | "лв." | "лв" | "Fr.")
+        {
+            if let Some(prev) = rev.next() {
+                if let Some(u) = parse_units(prev) {
+                    return Some(u);
+                }
+            }
+        }
+        parse_units(last)
+    };
     let mut parts = main_part.split('/');
-    let first = parse_units(parts.next()?.split_whitespace().next_back()?)?;
+    let first = take_sb_tok(parts.next()?)?;
     let second = parts.next()?;
     let (sb, last) = if let Some(third) = parts.next() {
         if parts.next().is_some() {
@@ -1052,6 +1124,23 @@ pub fn parse_ps_like_hand(
         GameFormat::Cash
     };
     if is_tournament
+        && final_format == GameFormat::Mtt
+        && !has_seat_bounty
+        && bounty_pool_cents == 0
+    {
+        let total_start_chips: i128 = seats.iter().map(|s| s.starting_stack.max(0) as i128).sum();
+        if crate::tournament_meta::is_pokerstars_spin_and_go(
+            room,
+            format_title,
+            &table_name,
+            table_max,
+            tournament_id.as_deref(),
+            total_start_chips,
+        ) {
+            final_format = GameFormat::BlastSpin;
+        }
+    }
+    if is_tournament
         && !has_seat_bounty
         && final_format == GameFormat::Mtt
         && pd_model::raw_text_has_bounty_elim_award(raw_hand)
@@ -1195,9 +1284,20 @@ fn parse_ps_seat_line(line: &str) -> Option<RawSeat> {
     let mut bounty: Units = 0;
     if let Some(bpos) = tail.to_ascii_lowercase().find("bounty") {
         let before_b = tail[..bpos].trim().trim_start_matches(',');
-        if let Some(tok) = before_b.split_whitespace().last() {
+        let mut rev = before_b.split_whitespace().rev();
+        if let Some(tok) = rev.next() {
             if let Some(u) = parse_units(tok) {
                 bounty = u;
+            } else if let Some(prev) = rev.next() {
+                if let Some(u) = parse_units(&format!("{prev} {tok}")) {
+                    bounty = u;
+                } else if pd_model::is_standalone_currency_prefix(tok)
+                    || pd_model::is_known_iso_currency_code(tok)
+                {
+                    if let Some(u) = parse_units(prev) {
+                        bounty = u;
+                    }
+                }
             }
         }
     }
@@ -1645,46 +1745,11 @@ fn is_standalone_currency_prefix(tok: &str) -> bool {
         .strip_prefix('-')
         .or_else(|| tok.strip_prefix('+'))
         .unwrap_or(tok);
-    matches!(
-        t,
-        "$" | "€"
-            | "£"
-            | "₽"
-            | "¥"
-            | "₮"
-            | "US$"
-            | "CA$"
-            | "AU$"
-            | "NZ$"
-            | "C$"
-            | "R$"
-    )
+    pd_model::is_standalone_currency_prefix(t)
 }
 
 fn is_known_iso_currency(tok: &str) -> bool {
-    tok.eq_ignore_ascii_case("USD")
-        || tok.eq_ignore_ascii_case("EUR")
-        || tok.eq_ignore_ascii_case("GBP")
-        || tok.eq_ignore_ascii_case("RUB")
-        || tok.eq_ignore_ascii_case("CNY")
-        || tok.eq_ignore_ascii_case("RMB")
-        || tok.eq_ignore_ascii_case("CAD")
-        || tok.eq_ignore_ascii_case("AUD")
-        || tok.eq_ignore_ascii_case("NZD")
-        || tok.eq_ignore_ascii_case("BRL")
-        || tok.eq_ignore_ascii_case("JPY")
-        || tok.eq_ignore_ascii_case("KRW")
-        || tok.eq_ignore_ascii_case("INR")
-        || tok.eq_ignore_ascii_case("MXN")
-        || tok.eq_ignore_ascii_case("PLN")
-        || tok.eq_ignore_ascii_case("CZK")
-        || tok.eq_ignore_ascii_case("SEK")
-        || tok.eq_ignore_ascii_case("NOK")
-        || tok.eq_ignore_ascii_case("DKK")
-        || tok.eq_ignore_ascii_case("CHF")
-        || tok.eq_ignore_ascii_case("CHP")
-        || tok.eq_ignore_ascii_case("USDT")
-        || tok.eq_ignore_ascii_case("USDC")
+    pd_model::is_known_iso_currency_code(tok)
 }
 
 fn strip_optional_trailing_iso_code(s: &str) -> &str {
@@ -1733,15 +1798,11 @@ fn token_starts_monetary_or_paren(tok: &str) -> bool {
         }
         t = a;
     }
-    matches!(
-        t.chars().next(),
-        Some('$' | '€' | '£' | '₽' | '¥' | '₮' | '0'..='9')
-    ) || t.starts_with("US$")
-        || t.starts_with("CA$")
-        || t.starts_with("AU$")
-        || t.starts_with("NZ$")
-        || t.starts_with("C$")
-        || t.starts_with("R$")
+    t.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit() || pd_model::is_currency_symbol(c))
+        || pd_model::is_standalone_currency_prefix(t)
+        || pd_model::strip_leading_currency(t).is_some()
 }
 
 fn consume_trailing_currency_or_iso(norm: &str, mut end: usize, has_curr: bool) -> usize {
@@ -1851,7 +1912,7 @@ fn parse_direct_monetary_or_paren_amount(
             .trim_end()
             .chars()
             .next_back()
-            .is_some_and(|c| matches!(c, '$' | '€' | '£' | '₽' | '¥' | '₮'));
+            .is_some_and(pd_model::is_currency_symbol);
 
     if is_standalone_currency_prefix(&buf) {
         if stopped {
@@ -1880,7 +1941,7 @@ fn parse_direct_monetary_or_paren_amount(
                 .trim_end()
                 .chars()
                 .next_back()
-                .is_some_and(|c| matches!(c, '$' | '€' | '£' | '₽' | '¥' | '₮'));
+                .is_some_and(pd_model::is_currency_symbol);
     }
 
     while !stopped && !has_decimal_or_trailing_curr {
@@ -1905,9 +1966,7 @@ fn parse_direct_monetary_or_paren_amount(
             let after_d = &n_tok[d_len..];
             let valid_group_tail = d_len == 3
                 && !after_d.is_empty()
-                && (after_d
-                    .chars()
-                    .all(|c| matches!(c, '$' | '€' | '£' | '₽' | '¥' | '₮'))
+                && (after_d.chars().all(pd_model::is_currency_symbol)
                     || after_d.starts_with('.')
                     || after_d.starts_with(','));
             if valid_group_tail {
@@ -2586,7 +2645,7 @@ pub(super) fn split_stack_bounty(inside: &str) -> (&str, Option<&str>) {
     let Some((first, rest)) = inside.split_once(',') else {
         return (inside, None);
     };
-    let boundary = |c: char| c.is_whitespace() || matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽');
+    let boundary = |c: char| c.is_whitespace() || pd_model::is_currency_symbol(c);
     for (i, _) in inside.match_indices(',') {
         let (stack, tail) = (&inside[..i], &inside[i + 1..]);
         if stack.ends_with(boundary) || tail.starts_with(boundary) {

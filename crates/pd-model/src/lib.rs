@@ -19,8 +19,10 @@ pub use hand::{
     Position, QuarantineReason, RawParsedHand, RawSeat,
 };
 pub use room::{
-    compute_hand_dedup_key, parse_units, units_from_f64, units_to_f64, BattleRoyaleStage,
-    Currency, GameFormat, GameType, MysteryBountyPhase, Room, Units, UNIT_SCALE,
+    compute_hand_dedup_key, is_currency_symbol, is_known_iso_currency_code,
+    is_listed_currency_symbol, is_standalone_currency_prefix, is_unlisted_iso_currency_upper,
+    parse_units, strip_leading_currency, strip_trailing_currency, units_from_f64, units_to_f64,
+    BattleRoyaleStage, Currency, GameFormat, GameType, MysteryBountyPhase, Room, Units, UNIT_SCALE,
 };
 
 #[cfg(test)]

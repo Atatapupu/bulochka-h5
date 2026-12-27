@@ -64,3 +64,5 @@ pub const XPOKER: PsLikeRoomParser =
     PsLikeRoomParser::new(Room::XPoker, "XPK_", "XPoker Hand #");
 pub const VBET: PsLikeRoomParser =
     PsLikeRoomParser::new(Room::VBet, "VBET_", "VBet Hand #");
+pub const AUTOPILOTPOKER: PsLikeRoomParser =
+    PsLikeRoomParser::new(Room::AutopilotPoker, "Autopilot-", "AutopilotPoker Hand #");

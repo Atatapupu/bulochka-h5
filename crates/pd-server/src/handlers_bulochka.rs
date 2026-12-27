@@ -2632,7 +2632,7 @@ fn mirror_parsed_mistakes_to_global_cabinet(
     Ok((nicks, cab_total))
 }
 
-const ALL_ROOMS: [Room; 18] = [
+const ALL_ROOMS: [Room; 19] = [
     Room::PokerStars,
     Room::GGPoker,
     Room::CoinPoker,
@@ -2650,6 +2650,7 @@ const ALL_ROOMS: [Room; 18] = [
     Room::Pokerdom,
     Room::XPoker,
     Room::VBet,
+    Room::AutopilotPoker,
     Room::Unknown,
 ];
 
@@ -2796,6 +2797,8 @@ pub(crate) fn parse_remote_room(room_str: Option<&str>) -> Option<Room> {
         Some(Room::XPoker)
     } else if r.contains("vbet") {
         Some(Room::VBet)
+    } else if r.contains("autopilot") {
+        Some(Room::AutopilotPoker)
     } else {
         None
     }
@@ -3909,7 +3912,14 @@ where
         .unwrap_or_else(Utc::now);
     let ts_utc = dt.format("%Y/%m/%d %H:%M:%S UTC");
     let cash_cur = Currency::from_u8(h.currency);
-    let (cash_sym, cash_iso) = crate::handlers_hands::cash_currency_ps(cash_cur);
+    let (cash_sym_owned, cash_iso_owned) = crate::handlers_hands::export_currency_label_from_raw(
+        cash_cur,
+        (!stored.raw_text.is_empty()).then_some(stored.raw_text.as_str()),
+        None,
+        false,
+    );
+    let cash_sym = cash_sym_owned.as_str();
+    let cash_iso = cash_iso_owned.as_str();
     let fmt_amt = |units: i64| -> String {
         if is_cash {
             fmt_cash_ps(units, cash_sym)
@@ -3941,9 +3951,14 @@ where
         } else {
             (h.bb_units / 2).max(1)
         };
+        let cash_iso_tail = if cash_iso.is_empty() {
+            String::new()
+        } else {
+            format!(" {cash_iso}")
+        };
         let _ = writeln!(
             &mut out,
-            "PokerStars Hand #{ps_hand_id}: Hold'em No Limit ({}/{} {cash_iso}) - {ts_utc}",
+            "PokerStars Hand #{ps_hand_id}: Hold'em No Limit ({}/{}{cash_iso_tail}) - {ts_utc}",
             fmt_cash_ps(sb_safe, cash_sym),
             fmt_cash_ps(h.bb_units.max(1), cash_sym),
         );
@@ -3978,12 +3993,40 @@ where
         ) || (h.flags & hand_flags::HAS_PKO) != 0
             || h.bounty_pool_cents > 0;
         let bi_cur = Currency::from_u8(h.buyin_currency);
-        let (bi_sym, bi_iso) = crate::handlers_hands::cash_currency_ps(bi_cur);
-        let buyin_clause = if h.buyin_cents > 0 {
+        let raw_buyin_opt = (!stored.raw_text.is_empty()).then(|| {
+            pd_parsers::tournament_meta::extract_tournament_buyin_raw_from_raw(
+                Room::from_u8(h.room_id),
+                &stored.raw_text,
+            )
+        }).flatten();
+        let (bi_sym_owned, bi_iso_owned) = crate::handlers_hands::export_currency_label_from_raw(
+            bi_cur,
+            (!stored.raw_text.is_empty()).then_some(stored.raw_text.as_str()),
+            raw_buyin_opt.as_deref(),
+            true,
+        );
+        let bi_sym = bi_sym_owned.as_str();
+        let bi_iso = bi_iso_owned.as_str();
+        let buyin_clause = if let Some(ref bi_raw) = raw_buyin_opt {
+            if bi_iso.is_empty()
+                || bi_raw
+                    .to_ascii_uppercase()
+                    .contains(&bi_iso.to_ascii_uppercase())
+            {
+                format!("{bi_raw} ")
+            } else {
+                format!("{bi_raw} {bi_iso} ")
+            }
+        } else if h.buyin_cents > 0 {
             let total = h.buyin_cents as i64;
             let rake = total / 10;
             let rest = total - rake;
             let cs = |c: i64| format!("{bi_sym}{}.{:02}", c / 100, c % 100);
+            let iso_tail = if bi_iso.is_empty() {
+                String::new()
+            } else {
+                format!(" {bi_iso}")
+            };
             if is_pko {
                 let bounty = if h.bounty_pool_cents > 0 && (h.bounty_pool_cents as i64) < total {
                     (h.bounty_pool_cents as i64).min(rest)
@@ -3991,9 +4034,9 @@ where
                     rest / 2
                 };
                 let prize = rest - bounty;
-                format!("{}+{}+{} {bi_iso} ", cs(prize), cs(bounty), cs(rake))
+                format!("{}+{}+{}{iso_tail} ", cs(prize), cs(bounty), cs(rake))
             } else {
-                format!("{}+{} {bi_iso} ", cs(rest), cs(rake))
+                format!("{}+{}{iso_tail} ", cs(rest), cs(rake))
             }
         } else if h.buyin_is_known() {
             "Freeroll ".to_string()
@@ -5881,6 +5924,7 @@ fn vychitka_h2n_mtt_room_prefix(room: Room) -> Option<&'static str> {
         Room::Pokerdom => Some("Pokerdom"),
         Room::XPoker => Some("XPoker"),
         Room::VBet => Some("VBet"),
+        Room::AutopilotPoker => Some("AutopilotPoker"),
         Room::PokerStars | Room::Unknown => None,
     }
 }
@@ -5903,6 +5947,7 @@ fn vychitka_cash_room_header_prefix(room: Room) -> Option<&'static str> {
         Room::Pokerdom => Some("Pokerdom "),
         Room::XPoker => Some("XPoker "),
         Room::VBet => Some("VBet "),
+        Room::AutopilotPoker => Some("AutopilotPoker "),
         Room::PokerStars | Room::Unknown => None,
     }
 }
@@ -23287,6 +23332,48 @@ Seat 1: HeroEur (small blind) collected 600";
         assert!(
             !ps_out.contains("$22.50 bounty"),
             "EUR PKO bounty must NOT render $:\n{ps_out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5124_cash_other_currency_export_preserves_symbol_and_iso() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_vychitka_uah_cash_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("uah_cash.pddb");
+        let mut db = Database::open_or_create(&db_path).expect("open db");
+        let uah_raw = "\
+AutopilotPoker Hand #8800000000000002:  Hold'em No Limit (₴5.00/₴10.00 UAH) - 2026/12/26 19:01:24 ET
+Table 'Autopilot-UAH-1000' 6-max Seat #1 is the button
+Seat 1: HeroUah (₴1000.00 in chips)
+Seat 2: OppUah (₴1000.00 in chips)
+HeroUah: posts small blind ₴5.00
+OppUah: posts big blind ₴10.00
+*** HOLE CARDS ***
+Dealt to HeroUah [As Kd]
+HeroUah: folds
+Uncalled bet (₴5.00) returned to OppUah
+OppUah collected ₴10.00 from pot
+*** SUMMARY ***
+Total pot ₴10.00 | Rake ₴0.00";
+        let (canon, quar) = crate::importer::process_hand_chunk(vec![uah_raw.into()], true, 1);
+        assert!(quar.is_empty(), "quar={quar:?}");
+        db.ingest_hands("uah_cash.txt", canon, quar).expect("ingest");
+        let stored = db.get_hand_by_uid(1).unwrap().unwrap();
+        let pid = db.resolve_player_id(Room::AutopilotPoker, "HeroUah").unwrap().unwrap();
+        let (_id, _nick, ps_out) =
+            format_hand_as_ps_tournament_utc(&db, &stored, pid).expect("format UAH cash");
+        assert!(
+            ps_out.contains("(₴5/₴10 UAH)"),
+            "UAH cash export must preserve real currency and ISO:\n{ps_out}"
+        );
+        assert!(
+            !ps_out.contains("($5/$10 USD)") && !ps_out.contains("($5.00/$10.00 USD)"),
+            "UAH cash export must NOT downgrade to USD:\n{ps_out}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

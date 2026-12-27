@@ -217,7 +217,7 @@ pub struct HandDetailResponse {
     pub game_type: &'static str,
     pub format: &'static str,
     pub currency: &'static str,
-    pub currency_symbol: &'static str,
+    pub currency_symbol: String,
     pub timestamp_utc: i64,
     pub table_max: u8,
     pub n_players: u8,
@@ -229,7 +229,7 @@ pub struct HandDetailResponse {
     pub buyin_cents: i32,
     pub bounty_pool_cents: i32,
     pub buyin_currency: &'static str,
-    pub buyin_currency_symbol: &'static str,
+    pub buyin_currency_symbol: String,
     pub buyin_usd_cents: i32,
     pub buyin_known: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -270,9 +270,197 @@ fn knockout_units(room: Room, fmt: GameFormat, bounty: Units) -> Units {
     }
     const CENT: Units = UNIT_SCALE / 100;
     match (room, fmt) {
-        (Room::PokerStars, GameFormat::Pko) => (bounty / CENT + 1) / 2 * CENT,
+        (Room::PokerStars | Room::AutopilotPoker, GameFormat::Pko) => {
+            (bounty / CENT + 1) / 2 * CENT
+        }
         _ => bounty,
     }
+}
+
+/// Extract a display currency symbol/prefix (e.g. `"₴"`, `"₸"`, `"₺"`, `"zł"`, `"CHF "`, `"SEK "`)
+/// from raw hand text ONLY when `Currency` is `Other` or a tournament buy-in is unknown/unlisted.
+fn extract_currency_symbol_from_raw(
+    raw_text: &str,
+    buyin_raw: Option<&str>,
+    is_tournament: bool,
+) -> String {
+    let extract_marker = |frag: &str| -> Option<String> {
+        let trimmed = frag.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        for (byte_idx, ch) in trimmed.char_indices() {
+            if pd_model::is_currency_symbol(ch) {
+                if ch == '$' {
+                    let prefix = &trimmed[..byte_idx];
+                    let letters: String = prefix
+                        .chars()
+                        .rev()
+                        .take_while(|c| c.is_ascii_alphabetic())
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    if (1..=3).contains(&letters.len()) {
+                        return Some(format!("{letters}$"));
+                    }
+                }
+                return Some(ch.to_string());
+            }
+        }
+        for tok in trimmed.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '+' | '/')) {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Some((pfx, _)) = pd_model::strip_leading_currency(t) {
+                let needs_space = pfx.bytes().last().is_some_and(|b| b.is_ascii_alphabetic());
+                return Some(if needs_space {
+                    format!("{pfx} ")
+                } else {
+                    pfx.to_string()
+                });
+            }
+            if let Some((_, sfx)) = pd_model::strip_trailing_currency(t) {
+                let needs_space = sfx.bytes().last().is_some_and(|b| b.is_ascii_alphabetic());
+                return Some(if needs_space {
+                    format!("{sfx} ")
+                } else {
+                    sfx.to_string()
+                });
+            }
+            if pd_model::is_standalone_currency_prefix(t) {
+                let needs_space = t.bytes().last().is_some_and(|b| b.is_ascii_alphabetic());
+                return Some(if needs_space {
+                    format!("{t} ")
+                } else {
+                    t.to_string()
+                });
+            }
+        }
+        None
+    };
+
+    if is_tournament {
+        for line in raw_text.lines().take(15) {
+            let t = line.trim();
+            if t.starts_with("Seat ") && t.to_ascii_lowercase().contains("bounty") {
+                if let Some(open) = t.rfind('(') {
+                    if let Some((_, after_comma)) = t[open..].split_once(',') {
+                        if let Some(m) = extract_marker(after_comma) {
+                            return m;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(bi) = buyin_raw {
+            if let Some(m) = extract_marker(bi) {
+                return m;
+            }
+        }
+        return String::new();
+    }
+
+    if let Some(header) = raw_text.lines().next() {
+        if let Some((_, _, _, slice)) = pd_parsers::parse_blinds_paren_with_slice(header) {
+            if let Some(m) = extract_marker(slice) {
+                return m;
+            }
+        }
+    }
+    String::new()
+}
+
+/// Extract explicit immediate knockout payouts from raw lines like
+/// `Valeriya wins ₽107.82 for eliminating Hero and their own bounty increases by ₽107.82`.
+fn extract_explicit_eliminations_from_raw(raw_text: &str) -> Vec<(String, Units)> {
+    if !raw_text.contains(" for eliminating ") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in raw_text.lines() {
+        let t = line.trim();
+        let Some((left, right)) = t.split_once(" for eliminating ") else {
+            continue;
+        };
+        let Some((_, amt_part)) = left.rsplit_once(" wins ") else {
+            continue;
+        };
+        let amt_clean = amt_part.trim().strip_prefix("the ").unwrap_or(amt_part.trim());
+        let amt_units = pd_model::parse_units(amt_clean).or_else(|| {
+            let mut it = amt_clean.split_whitespace();
+            let first = it.next()?;
+            if pd_model::is_standalone_currency_prefix(first) {
+                pd_model::parse_units(it.next()?)
+            } else {
+                pd_model::parse_units(first)
+            }
+        });
+        let Some(amt) = amt_units.filter(|&u| u > 0) else {
+            continue;
+        };
+        let victim = right
+            .split_once(" and their ")
+            .or_else(|| right.split_once(" and "))
+            .map_or(right, |(v, _)| v)
+            .trim()
+            .trim_end_matches('.');
+        if !victim.is_empty() {
+            out.push((victim.to_string(), amt));
+        }
+    }
+    out
+}
+
+pub(crate) fn export_currency_label_from_raw(
+    c: Currency,
+    raw_text: Option<&str>,
+    buyin_raw: Option<&str>,
+    is_tournament: bool,
+) -> (String, String) {
+    if c != Currency::Other && !(is_tournament && c == Currency::Chips) {
+        let (s, iso) = cash_currency_ps(c);
+        return (s.to_string(), iso.to_string());
+    }
+    let Some(raw) = raw_text.filter(|s| !s.is_empty()) else {
+        return if c == Currency::Chips {
+            let (s, iso) = cash_currency_ps(c);
+            (s.to_string(), iso.to_string())
+        } else {
+            (String::new(), String::new())
+        };
+    };
+    let sym = extract_currency_symbol_from_raw(raw, buyin_raw, is_tournament);
+    let iso = {
+        let scan_slice = if is_tournament {
+            buyin_raw.unwrap_or_else(|| raw.lines().next().unwrap_or(""))
+        } else {
+            raw.lines()
+                .next()
+                .and_then(|h| pd_parsers::parse_blinds_paren_with_slice(h).map(|(_, _, _, s)| s))
+                .unwrap_or("")
+        };
+        scan_slice
+            .split(|ch: char| !ch.is_ascii_alphabetic())
+            .find(|tok| {
+                if is_tournament && c == Currency::Chips {
+                    tok.len() >= 3
+                        && tok.bytes().all(|b| b.is_ascii_uppercase())
+                        && pd_model::is_known_iso_currency_code(tok)
+                } else {
+                    pd_model::is_unlisted_iso_currency_upper(tok)
+                }
+            })
+            .map(|tok| tok.to_string())
+            .unwrap_or_default()
+    };
+    if c == Currency::Chips && sym.is_empty() && iso.is_empty() {
+        let (s, fallback_iso) = cash_currency_ps(c);
+        return (s.to_string(), fallback_iso.to_string());
+    }
+    (sym, iso)
 }
 
 fn action_slug_and_color(action: ActionKind, is_allin: bool) -> (&'static str, &'static str) {
@@ -575,7 +763,12 @@ fn build_hand_detail_core(
     let game_type = GameType::from_u8(h.game_type);
     let format = GameFormat::from_u8(h.format);
     let currency = Currency::from_u8(h.currency);
-    let sym = currency_symbol(currency);
+    let sym_owned: String = if currency == Currency::Other {
+        extract_currency_symbol_from_raw(&raw_text, None, false)
+    } else {
+        currency_symbol(currency).to_string()
+    };
+    let sym: &str = sym_owned.as_str();
     let is_chips = currency == Currency::Chips || format.is_tournament();
     let bb_units = h.bb_units.max(1);
     let bb_f = bb_units as f64;
@@ -607,6 +800,11 @@ fn build_hand_detail_core(
     let mut seats: Vec<HandSeatDto> = Vec::with_capacity(resolved_players.len());
     let mut has_explicit_target = false;
     let target_nick_trimmed = target_nick.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_elims = if format.is_tournament() {
+        extract_explicit_eliminations_from_raw(&raw_text)
+    } else {
+        Vec::new()
+    };
 
     for (p, name, live_stats) in resolved_players {
         let pos = Position::from_u8(canonical_table_position(h, &p));
@@ -627,6 +825,11 @@ fn build_hand_detail_core(
         let ev_net_bb = (p.ev_net_units as f64) / bb_f;
         let idx = seats.len();
         seat_by_idx.insert(p.seat_idx, idx);
+        let ko_units = explicit_elims
+            .iter()
+            .find(|(victim, _)| victim == &name || victim.eq_ignore_ascii_case(name.trim()))
+            .map(|&(_, amt)| amt)
+            .unwrap_or_else(|| knockout_units(room, GameFormat::from_u8(h.format), p.bounty_units));
         seats.push(HandSeatDto {
             seat_idx: p.seat_idx,
             seat_no: p.seat_no,
@@ -636,11 +839,7 @@ fn build_hand_detail_core(
             starting_stack: units_to_f64(p.starting_stack),
             starting_stack_bb: (p.starting_stack as f64) / bb_f,
             bounty: units_to_f64(p.bounty_units),
-            knockout: units_to_f64(knockout_units(
-                room,
-                GameFormat::from_u8(h.format),
-                p.bounty_units,
-            )),
+            knockout: units_to_f64(ko_units),
             hole_cards,
             net: units_to_f64(p.net_units),
             net_bb,
@@ -1265,10 +1464,17 @@ fn build_hand_detail_core(
         } else {
             (None, None, None, 0)
         };
-    let has_raw_text = !raw_text.is_empty();
-    let raw_text_opt = if has_raw_text { Some(raw_text) } else { None };
     let bi_cur = Currency::from_u8(h.buyin_currency);
     let bi_known = format.is_tournament() && h.buyin_is_known();
+    let buyin_currency_sym: String = if bi_known && bi_cur != Currency::Other {
+        currency_symbol(bi_cur).to_string()
+    } else if format.is_tournament() {
+        extract_currency_symbol_from_raw(&raw_text, tournament_buyin_raw.as_deref(), true)
+    } else {
+        String::new()
+    };
+    let has_raw_text = !raw_text.is_empty();
+    let raw_text_opt = if has_raw_text { Some(raw_text) } else { None };
 
     Ok(HandDetailResponse {
         hand_uid: h.hand_uid,
@@ -1278,7 +1484,7 @@ fn build_hand_detail_core(
         game_type: game_type_str(game_type),
         format: game_format_str(format),
         currency: currency_str(currency),
-        currency_symbol: sym,
+        currency_symbol: sym_owned,
         timestamp_utc: h.timestamp_utc,
         table_max: h.table_max,
         n_players: h.n_players,
@@ -1294,11 +1500,7 @@ fn build_hand_detail_core(
         } else {
             "chips"
         },
-        buyin_currency_symbol: if bi_known {
-            currency_symbol(bi_cur)
-        } else {
-            ""
-        },
+        buyin_currency_symbol: buyin_currency_sym,
         buyin_usd_cents: if bi_known { h.buyin_usd_cents() } else { 0 },
         buyin_known: bi_known,
         tournament_id,
@@ -3253,6 +3455,7 @@ pub fn format_raw_hh_with_options(
                 tour_id,
                 &seat_name,
                 deal_seat,
+                (!raw.is_empty()).then_some(raw),
             );
         }
     }
@@ -3371,6 +3574,7 @@ pub fn build_export_hh_with_options(
         tour_id,
         &seat_name,
         deal_seat,
+        (!stored.raw_text.is_empty()).then_some(stored.raw_text.as_str()),
     )
 }
 
@@ -3384,13 +3588,27 @@ fn synthesize_ps_hh_core(
     tour_id: u64,
     seat_name: &HashMap<u8, String>,
     deal_seat: Option<&PlayerHandRec>,
+    raw_text: Option<&str>,
 ) -> String {
     let game_type = GameType::from_u8(h.game_type);
     let format = GameFormat::from_u8(h.format);
     let currency = Currency::from_u8(h.currency);
     let is_tournament = format.is_tournament() || h.buyin_cents > 0;
     let is_chips = is_tournament || currency == Currency::Chips;
-    let (cash_sym, cash_iso) = cash_currency_ps(currency);
+    let raw_buyin_opt = if is_tournament {
+        raw_text.and_then(|r| {
+            pd_parsers::tournament_meta::extract_tournament_buyin_raw_from_raw(
+                Room::from_u8(h.room_id),
+                r,
+            )
+        })
+    } else {
+        None
+    };
+    let (cash_sym_owned, cash_iso_owned) =
+        export_currency_label_from_raw(currency, raw_text, raw_buyin_opt.as_deref(), false);
+    let cash_sym = cash_sym_owned.as_str();
+    let cash_iso = cash_iso_owned.as_str();
 
     let game_label = match game_type {
         GameType::Nlh => "Hold'em No Limit",
@@ -3417,8 +3635,21 @@ fn synthesize_ps_hh_core(
         let lvl = roman_level_ps(h.tournament_level.max(1));
         let is_pko = h.has_bounty();
         let bi_cur = Currency::from_u8(h.buyin_currency);
-        let (bi_sym, bi_iso) = cash_currency_ps(bi_cur);
-        let buyin_clause = if h.buyin_cents > 0 {
+        let (bi_sym_owned, bi_iso_owned) =
+            export_currency_label_from_raw(bi_cur, raw_text, raw_buyin_opt.as_deref(), true);
+        let bi_sym = bi_sym_owned.as_str();
+        let bi_iso = bi_iso_owned.as_str();
+        let buyin_clause = if let Some(ref bi_raw) = raw_buyin_opt {
+            if bi_iso.is_empty()
+                || bi_raw
+                    .to_ascii_uppercase()
+                    .contains(&bi_iso.to_ascii_uppercase())
+            {
+                format!("{bi_raw} ")
+            } else {
+                format!("{bi_raw} {bi_iso} ")
+            }
+        } else if h.buyin_cents > 0 {
             // Split in integer cents so re-import always sums back to h.buyin_cents cleanly.
             let total = h.buyin_cents as i64;
             let rake = total / 10;
@@ -3426,12 +3657,26 @@ fn synthesize_ps_hh_core(
             let cs = |c: i64| format!("{bi_sym}{}.{:02}", c / 100, c % 100);
             if is_pko {
                 let half = rest / 2;
-                format!("{}+{}+{} {bi_iso} ", cs(half), cs(rest - half), cs(rake))
+                let iso_tail = if bi_iso.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {bi_iso}")
+                };
+                format!("{}+{}+{}{iso_tail} ", cs(half), cs(rest - half), cs(rake))
             } else {
-                format!("{}+{} {bi_iso} ", cs(rest), cs(rake))
+                let iso_tail = if bi_iso.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {bi_iso}")
+                };
+                format!("{}+{}{iso_tail} ", cs(rest), cs(rake))
             }
         } else if h.buyin_is_known() {
-            format!("Freeroll {bi_iso} ")
+            if bi_iso.is_empty() {
+                "Freeroll ".to_string()
+            } else {
+                format!("Freeroll {bi_iso} ")
+            }
         } else {
             String::new()
         };
@@ -3446,7 +3691,7 @@ fn synthesize_ps_hh_core(
             "Table '{tour_id} 1' {table_max}-max Seat #{btn_seat_no} is the button"
         );
     } else {
-        let cash_tag = if currency == Currency::Chips {
+        let cash_tag = if currency == Currency::Chips || cash_iso.is_empty() {
             String::new()
         } else {
             format!(" {cash_iso}")
@@ -3463,7 +3708,13 @@ fn synthesize_ps_hh_core(
         );
     }
 
-    let (bounty_sym, _) = cash_currency_ps(Currency::from_u8(h.buyin_currency));
+    let (bounty_sym_owned, _) = export_currency_label_from_raw(
+        Currency::from_u8(h.buyin_currency),
+        raw_text,
+        raw_buyin_opt.as_deref(),
+        true,
+    );
+    let bounty_sym = bounty_sym_owned.as_str();
     for p in players_sorted {
         let nm = seat_name
             .get(&p.seat_idx)
@@ -4001,6 +4252,185 @@ Total pot 400 | Rake 0
         assert_eq!(
             knockout_units(Room::PokerStars, GameFormat::MysteryBounty, 135_000),
             135_000
+        );
+        // AutopilotPoker PKO uses the same half-bounty immediate knockout payout rule.
+        assert_eq!(
+            knockout_units(Room::AutopilotPoker, GameFormat::Pko, 2_367_100),
+            1_183_600
+        );
+        assert_eq!(
+            knockout_units(Room::AutopilotPoker, GameFormat::Pko, 2_149_300),
+            1_074_700
+        );
+
+        // AutopilotPoker live currency symbols for RUB, UAH, KZT, PLN, CHF cash & PKO.
+        for (sym, code, expected_sym, is_rub) in [
+            ("₽", "RUB", "₽", true),
+            ("₴", "UAH", "₴", false),
+            ("₸", "KZT", "₸", false),
+            ("zł", "PLN", "zł", false),
+            ("CHF ", "CHF", "CHF ", false),
+        ] {
+            let cash = detail(&canonical(&format!(
+                "AutopilotPoker Hand #7743903093000001:  Hold'em No Limit ({sym}5.00/{sym}10.00 {code}) - 2026/12/26 19:01:24 ET\n\
+Table 'Autopilot-{code}-1000' 6-max Seat #1 is the button\n\
+Seat 1: Hero ({sym}1000.00 in chips)\n\
+Seat 2: Opp ({sym}1000.00 in chips)\n\
+Hero: posts small blind {sym}5.00\n\
+Opp: posts big blind {sym}10.00\n\
+*** HOLE CARDS ***\n\
+Dealt to Hero [As Kd]\n\
+Hero: folds\n\
+Uncalled bet ({sym}5.00) returned to Opp\n\
+Opp collected {sym}10.00 from pot\n\
+*** SUMMARY ***\n\
+Total pot {sym}10.00 | Rake {sym}0.00\n"
+            )));
+            assert_eq!(cash["room"], "autopilotpoker");
+            assert_eq!(cash["currency"], if is_rub { "rub" } else { "other" }, "{code}");
+            assert_eq!(cash["currency_symbol"], expected_sym, "{code}");
+
+            let pko_raw = format!(
+                "AutopilotPoker Hand #7171739252000001: Tournament #3355930525, {sym}237.50+{sym}237.50+{sym}25.00 {code} Hold'em No Limit - Level I (50/100) - 2026/12/26 19:00:15 ET\n\
+Table '3355930525 1' 6-max Seat #1 is the button\n\
+Seat 1: Hero (10000 in chips, {sym}236.71 bounty)\n\
+Seat 2: Opp (10000 in chips, {sym}236.71 bounty)\n\
+Hero: posts small blind 50\n\
+Opp: posts big blind 100\n\
+*** HOLE CARDS ***\n\
+Dealt to Hero [As Kd]\n\
+Hero: folds\n\
+Uncalled bet (50) returned to Opp\n\
+Opp collected 100 from pot\n\
+*** SUMMARY ***\n\
+Total pot 100 | Rake 0\n"
+            );
+            let pko_ch = canonical(&pko_raw);
+            let pko = detail(&pko_ch);
+            assert_eq!(pko["room"], "autopilotpoker");
+            assert_eq!(pko["format"], "pko");
+            assert_eq!(pko["buyin_currency_symbol"], expected_sym, "{code} pko");
+            assert_eq!(pko["seats"][0]["bounty"], 236.71, "{code} pko bounty");
+            assert_eq!(pko["seats"][0]["knockout"], 118.36, "{code} pko knockout");
+            let pko_players: Vec<_> = pko_ch.players.iter().map(|p| p.rec).collect();
+            let mut pko_names = HashMap::new();
+            for p in &pko_ch.players {
+                pko_names.insert(p.rec.seat_idx, p.player_name.clone());
+            }
+            let pko_exp = synthesize_ps_hh_core(
+                &pko_ch.hand_rec,
+                &pko_ch.events,
+                &pko_players,
+                &pko_players,
+                7171739252000001,
+                3355930525,
+                &pko_names,
+                pko_players.first(),
+                Some(&pko_raw),
+            );
+            assert!(
+                pko_exp.contains(&format!("{sym}237.50+{sym}237.50+{sym}25.00 {code}")),
+                "exported {code} PKO must keep exact buyin + ISO:\n{pko_exp}"
+            );
+            assert!(
+                pko_exp.contains(&format!("{expected_sym}236.71 bounty")),
+                "exported {code} PKO bounty must keep real currency:\n{pko_exp}"
+            );
+            if !is_rub {
+                assert!(
+                    !pko_exp.contains(" USD") && !pko_exp.contains("$236.71 bounty"),
+                    "exported {code} PKO must NOT downgrade to USD/$:\n{pko_exp}"
+                );
+            }
+        }
+
+        // Explicit elimination payout wins over 50% fallback (real AutopilotPoker #7171739252000025).
+        let elim_raw = "\
+AutopilotPoker Hand #7171739252000025: Tournament #3355930525, ₽237.50+₽237.50+₽25.00 RUB Hold'em No Limit - Level IV (150/300) - 2026/12/26 19:00:16 ET
+Table '3355930525 1' 6-max Seat #1 is the button
+Seat 1: Hero (3607 in chips, ₽214.93 bounty)
+Seat 2: Valeriya (15047 in chips, ₽214.93 bounty)
+Hero: posts small blind 150
+Valeriya: posts big blind 300
+*** HOLE CARDS ***
+Dealt to Hero [Ah Qs]
+Hero: raises 3457 to 3607 and is all-in
+Valeriya: calls 3307
+*** FLOP *** [8s 3d 7c]
+*** TURN *** [8s 3d 7c] [7s]
+*** RIVER *** [8s 3d 7c 7s] [Qc]
+*** SHOW DOWN ***
+Hero: shows [Ah Qs]
+Valeriya: shows [Kh Kd]
+Valeriya collected 7214 from pot
+Valeriya wins ₽107.82 for eliminating Hero and their own bounty increases by ₽107.82
+*** SUMMARY ***
+Total pot 7214 | Rake 0
+Board [8s 3d 7c 7s Qc]
+Seat 1: Hero (button) showed [Ah Qs] and lost
+Seat 2: Valeriya (big blind) showed [Kh Kd] and won (7214)
+";
+        let elim_ch = canonical(elim_raw);
+        let elim_d = detail(&elim_ch);
+        assert_eq!(elim_d["seats"][0]["bounty"], 214.93);
+        assert_eq!(elim_d["seats"][0]["knockout"], 107.82);
+        assert_eq!(elim_d["seats"][1]["knockout"], 107.47);
+        // Synthetic PS export preserves exact buy-in breakdown and real currency (never USD/225+225+50).
+        let raw_players: Vec<_> = elim_ch.players.iter().map(|p| p.rec).collect();
+        let mut seat_name = HashMap::new();
+        for p in &elim_ch.players {
+            seat_name.insert(p.rec.seat_idx, p.player_name.clone());
+        }
+        let exported_pko = synthesize_ps_hh_core(
+            &elim_ch.hand_rec,
+            &elim_ch.events,
+            &raw_players,
+            &raw_players,
+            7171739252000025,
+            3355930525,
+            &seat_name,
+            raw_players.first(),
+            Some(elim_raw),
+        );
+        assert!(
+            exported_pko.contains("₽237.50+₽237.50+₽25.00 RUB"),
+            "exported PKO must preserve exact breakdown: {exported_pko}"
+        );
+        let uah_raw = "\
+AutopilotPoker Hand #8800000000000001:  Hold'em No Limit (₴5.00/₴10.00 UAH) - 2026/12/26 19:01:24 ET
+Table 'Autopilot-UAH-1000' 6-max Seat #1 is the button
+Seat 1: Hero (₴1000.00 in chips)
+Seat 2: Opp (₴1000.00 in chips)
+Hero: posts small blind ₴5.00
+Opp: posts big blind ₴10.00
+*** HOLE CARDS ***
+Dealt to Hero [As Kd]
+Hero: folds
+Uncalled bet (₴5.00) returned to Opp
+Opp collected ₴10.00 from pot
+*** SUMMARY ***
+Total pot ₴10.00 | Rake ₴0.00
+";
+        let uah_ch = canonical(uah_raw);
+        let uah_players: Vec<_> = uah_ch.players.iter().map(|p| p.rec).collect();
+        let mut uah_names = HashMap::new();
+        for p in &uah_ch.players {
+            uah_names.insert(p.rec.seat_idx, p.player_name.clone());
+        }
+        let exported_uah = synthesize_ps_hh_core(
+            &uah_ch.hand_rec,
+            &uah_ch.events,
+            &uah_players,
+            &uah_players,
+            8800000000000001,
+            0,
+            &uah_names,
+            uah_players.first(),
+            Some(uah_raw),
+        );
+        assert!(
+            exported_uah.contains("(₴5.00/₴10.00 UAH)"),
+            "exported UAH cash must keep real currency: {exported_uah}"
         );
 
         // Winamax does not write how a bounty is split: show what the file says.

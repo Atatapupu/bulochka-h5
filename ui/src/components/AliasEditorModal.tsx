@@ -26,6 +26,7 @@ export const ALIAS_ROOM_OPTIONS = [
   { value: 'pokerdom', label: 'Pokerdom' },
   { value: 'xpoker', label: 'XPoker' },
   { value: 'vbet', label: 'VBet' },
+  { value: 'autopilotpoker', label: 'AutopilotPoker' },
 ];
 
 interface DraftMember {

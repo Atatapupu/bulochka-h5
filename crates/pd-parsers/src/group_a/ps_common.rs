@@ -363,7 +363,12 @@ pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
     if is_tournament {
         return Currency::Chips;
     }
-    if s.contains("JPY") {
+    if s.contains("JPY")
+        || s.chars()
+            .any(|c| pd_model::is_currency_symbol(c) && !pd_model::is_listed_currency_symbol(c))
+        || s.split(|c: char| !c.is_ascii_alphabetic())
+            .any(pd_model::is_unlisted_iso_currency_upper)
+    {
         return Currency::Other;
     }
     if s.contains('₮') || s.contains("CPCC") || s.contains("USDT") {
@@ -769,12 +774,11 @@ pub fn consume_leading_units(s: &str) -> Option<(Units, &str)> {
     let delimiters = ['(', ')', ',', '|', ']'];
     let (s1, e1) = next_ws_span(s, 0)?;
     let first = s[s1..e1].trim_matches(delimiters);
-    let (amount, end_pos) = match first {
-        "$" | "€" | "£" | "₽" | "¥" | "₮" | "US$" | "CA$" | "AU$" | "NZ$" | "C$" | "R$" => {
-            let (s2, e2) = next_ws_span(s, e1)?;
-            (s[s2..e2].trim_matches(delimiters), e2)
-        }
-        _ => (first, e1),
+    let (amount, end_pos) = if pd_model::is_standalone_currency_prefix(first) {
+        let (s2, e2) = next_ws_span(s, e1)?;
+        (s[s2..e2].trim_matches(delimiters), e2)
+    } else {
+        (first, e1)
     };
     let cleaned = amount.trim_end_matches(|c: char| {
         matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '|')
@@ -787,11 +791,10 @@ fn take_amount(words: &mut std::str::SplitWhitespace<'_>) -> Option<Units> {
     let delimiters = ['(', ')', ',', '|', ']'];
     let first = words.next()?.trim_matches(delimiters);
     // Currency and amount can be separated by a space, including NBSP.
-    let amount = match first {
-        "$" | "€" | "£" | "₽" | "¥" | "₮" | "US$" | "CA$" | "AU$" | "NZ$" | "C$" | "R$" => {
-            words.next()?.trim_matches(delimiters)
-        }
-        _ => first,
+    let amount = if pd_model::is_standalone_currency_prefix(first) {
+        words.next()?.trim_matches(delimiters)
+    } else {
+        first
     };
     let cleaned = amount.trim_end_matches(|c: char| {
         matches!(c, '.' | ',' | ';' | ':' | ')' | ']' | '|')
@@ -858,65 +861,15 @@ pub fn parse_stakes_parens(inside: &str) -> Option<(Units, Units, Units)> {
             continue;
         }
         let tl = t.to_ascii_lowercase();
-        let is_cur_word = matches!(
-            tl.as_str(),
-            "usd"
-                | "eur"
-                | "gbp"
-                | "cad"
-                | "cny"
-                | "brl"
-                | "rub"
-                | "usdt"
-                | "usdc"
-                | "chp"
-                | "try"
-                | "php"
-                | "mxn"
-                | "nzd"
-                | "huf"
-                | "ron"
-                | "uah"
-                | "kr"
-                | "bgn"
-                | "hrk"
-                | "rsd"
-                | "ars"
-                | "clp"
-                | "cop"
-                | "pen"
-                | "thb"
-                | "vnd"
-                | "myr"
-                | "sgd"
-                | "hkd"
-                | "twd"
-                | "zar"
-                | "ils"
-                | "aed"
-                | "sek"
-                | "czk"
-                | "aud"
-                | "chf"
-                | "pln"
-                | "dkk"
-                | "nok"
-                | "inr"
-                | "jpy"
-                | "krw"
-                | "play"
-                | "money"
-                | "chips"
-                | "cap"
-                | "real"
-                | "sc"
-                | "gc"
-        );
-        let has_cur_amt = (t.starts_with(['$', '€', '£', '¥', '₮', '₽'])
-            || t.ends_with(['$', '€', '£', '¥', '₮', '₽'])
-            || tl.starts_with("us$")
-            || tl.starts_with("c$")
-            || tl.starts_with("r$"))
+        let is_cur_word = pd_model::is_known_iso_currency_code(t)
+            || matches!(
+                tl.as_str(),
+                "kr" | "play" | "money" | "chips" | "cap" | "real" | "sc" | "gc"
+            );
+        let has_cur_amt = (t.starts_with(pd_model::is_currency_symbol)
+            || t.ends_with(pd_model::is_currency_symbol)
+            || pd_model::strip_leading_currency(t).is_some()
+            || pd_model::strip_trailing_currency(t).is_some())
             && parse_units(t).is_some();
         if !is_cur_word && !has_cur_amt {
             return None;
@@ -976,8 +929,7 @@ pub fn validate_collect_tail_after_amount(after_amt: &str) -> Result<(), Quarant
     }
     if t.contains('|')
         || t.contains(';')
-        || t.chars()
-            .any(|c| matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽'))
+        || t.chars().any(pd_model::is_currency_symbol)
     {
         return Err(QuarantineReason::ParseError(format!(
             "collect line contains unexpected trailing fee or monetary clause `{t}`"
@@ -1761,7 +1713,7 @@ pub fn parse_summary_pot_line(line: &str) -> (Option<Units>, Units, Units, Units
 pub(crate) fn is_converted_room_table(table_name: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "WPN_", "IP_", "CHC_", "WPT_", "WPTG_", "PKNG_", "CGG_", "SPMA_",
-        "PPP_", "PDOM_", "XPK_", "VBET_",
+        "PPP_", "PDOM_", "XPK_", "VBET_", "Autopilot-",
     ];
     PREFIXES.iter().any(|prefix| {
         table_name.as_bytes().get(..prefix.len())
@@ -1863,10 +1815,8 @@ pub fn detect_unknown_actor_collect_or_cashout(
         let r = rest.trim_start();
         if r.starts_with(|c: char| {
             c.is_ascii_digit()
-                || matches!(
-                    c,
-                    '$' | '€' | '£' | '¥' | '₮' | '₽' | '(' | '[' | '-' | '+' | '\u{2212}'
-                )
+                || pd_model::is_currency_symbol(c)
+                || matches!(c, '(' | '[' | '-' | '+' | '\u{2212}')
         }) || contains_ascii_ci(r, b"from pot")
             || contains_ascii_ci(r, b"from side")
             || contains_ascii_ci(r, b"from main")
@@ -2187,13 +2137,10 @@ fn token_looks_monetary(tok: &str) -> bool {
     }
     let first = t.chars().next().unwrap_or('\0');
     first.is_ascii_digit()
-        || matches!(first, '+' | '-' | '$' | '€' | '£' | '₽' | '¥' | '₮')
-        || t.starts_with("US$")
-        || t.starts_with("CA$")
-        || t.starts_with("AU$")
-        || t.starts_with("NZ$")
-        || t.starts_with("C$")
-        || t.starts_with("R$")
+        || matches!(first, '+' | '-')
+        || pd_model::is_currency_symbol(first)
+        || pd_model::is_standalone_currency_prefix(t)
+        || pd_model::strip_leading_currency(t).is_some()
 }
 
 fn is_known_cashout_connector_word(tok: &str) -> bool {

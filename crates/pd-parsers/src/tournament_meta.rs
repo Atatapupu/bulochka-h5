@@ -142,54 +142,53 @@ fn resolve_buyin_currency(
 }
 
 #[inline]
+fn token_has_unlisted_currency_marker(tok: &str) -> bool {
+    if tok
+        .chars()
+        .any(|c| pd_model::is_currency_symbol(c) && !pd_model::is_listed_currency_symbol(c))
+    {
+        return true;
+    }
+    if let Some((pfx, _)) = pd_model::strip_leading_currency(tok) {
+        if pfx.ends_with('$')
+            && pfx.len() >= 2
+            && !matches!(pfx.to_ascii_uppercase().as_str(), "US$" | "CA$" | "C$" | "R$")
+        {
+            return true;
+        }
+        if matches!(
+            pfx,
+            "zł" | "Kč" | "kr." | "kr" | "Ft" | "lei" | "лв." | "лв" | "Br" | "Fr." | "S/"
+                | "Rs." | "Rs" | "Rp" | "RM" | "Bs." | "Bs" | "mBTC"
+        ) {
+            return true;
+        }
+        if pd_model::is_unlisted_iso_currency_upper(pfx) {
+            return true;
+        }
+    }
+    if let Some((_, sfx)) = pd_model::strip_trailing_currency(tok) {
+        if matches!(sfx, "zł" | "Kč" | "kr." | "kr" | "Ft" | "lei" | "лв." | "лв" | "Fr.") {
+            return true;
+        }
+    }
+    pd_model::is_unlisted_iso_currency_upper(tok)
+}
+
+#[inline]
 fn token_has_currency_marker(tok: &str) -> bool {
-    let lo = tok.to_ascii_lowercase();
-    tok.contains('$')
-        || tok.contains('€')
-        || tok.contains('£')
-        || tok.contains('¥')
-        || tok.contains('₮')
-        || tok.contains('₽')
-        || lo == "usd"
-        || lo == "eur"
-        || lo == "gbp"
-        || lo == "cny"
-        || lo == "rmb"
-        || lo == "cad"
-        || lo == "brl"
-        || lo == "rub"
-        || lo == "usdt"
-        || lo == "cpcc"
+    tok.chars().any(pd_model::is_currency_symbol)
+        || pd_model::is_known_iso_currency_code(tok)
+        || pd_model::strip_leading_currency(tok).is_some()
+        || pd_model::strip_trailing_currency(tok).is_some()
 }
 
 #[inline]
 fn is_unsupported_iso_code(code: &str) -> bool {
-    if code.len() != 3 {
-        return false;
-    }
-    matches!(
-        code.to_ascii_uppercase().as_str(),
-        "AUD"
-            | "MXN"
-            | "INR"
-            | "SEK"
-            | "NOK"
-            | "DKK"
-            | "PLN"
-            | "CHF"
-            | "CZK"
-            | "HUF"
-            | "RON"
-            | "BGN"
-            | "UAH"
-            | "KZT"
-            | "KRW"
-            | "NZD"
-            | "HKD"
-            | "SGD"
-            | "ZAR"
-            | "JPY"
-    )
+    code.len() >= 3
+        && code.bytes().all(|b| b.is_ascii_alphabetic())
+        && detect_iso_currency(code).is_none()
+        && pd_model::is_known_iso_currency_code(code)
 }
 
 #[inline]
@@ -479,7 +478,10 @@ fn parse_additive_sequence(
             .filter_map(|p| parse_units(p).map(|u| u / 100))
             .collect();
         if parsed.len() == parts_str.len() && parsed.iter().all(|&v| v >= 0) {
-            if (has_sym || allow_bare_numbers) && (next_unsupported || glued_unsupported) {
+            let has_unlisted_sym = parts_str.iter().any(|p| token_has_unlisted_currency_marker(p));
+            if (has_sym || allow_bare_numbers)
+                && (next_unsupported || glued_unsupported || has_unlisted_sym)
+            {
                 return AmountParse::Unsupported;
             }
             if !has_cur && !allow_bare_numbers {
@@ -519,7 +521,9 @@ fn parse_additive_sequence(
                     .filter_map(|p| parse_units(p).map(|u| u / 100))
                     .collect();
                 if parsed.len() == parts_str.len() && parsed.iter().all(|&v| v >= 0) {
-                    if (has_sym || allow_bare_numbers) && next_unsupported {
+                    let has_unlisted_sym =
+                        parts_str.iter().any(|p| token_has_unlisted_currency_marker(p));
+                    if (has_sym || allow_bare_numbers) && (next_unsupported || has_unlisted_sym) {
                         return AmountParse::Unsupported;
                     }
                     if !has_cur && !allow_bare_numbers {
@@ -580,10 +584,13 @@ fn parse_single_amount(
         }
 
         let sym_cur = detect_symbol_currency(numeric_clean);
+        let has_unlisted_sym = token_has_unlisted_currency_marker(numeric_clean);
         let next_tok = toks.get(idx + 1).map(|t| clean_amount_token(t));
         let next_unsupported = next_tok.is_some_and(is_unsupported_iso_code);
         let next_iso = next_tok.and_then(detect_iso_currency);
-        if (sym_cur.is_some() || allow_bare_numbers) && (next_unsupported || glued_unsupported) {
+        if (sym_cur.is_some() || has_unlisted_sym || allow_bare_numbers)
+            && (next_unsupported || glued_unsupported || has_unlisted_sym)
+        {
             if parse_units(numeric_clean).is_some_and(|u| u >= 0) {
                 return AmountParse::Unsupported;
             }
@@ -681,9 +688,7 @@ fn parse_guarantee_or_buyin_single_units(t: &str, require_marker_or_km: bool) ->
                     break;
                 }
             }
-            let prefix = prefix.trim_start_matches(|c: char| {
-                matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽')
-            });
+            let prefix = prefix.trim_start_matches(pd_model::is_currency_symbol);
             let valid_num = !prefix.is_empty()
                 && prefix.chars().any(|c| c.is_ascii_digit())
                 && prefix
@@ -1225,7 +1230,7 @@ pub fn is_pokerstars_spin_and_go(
     tournament_id: Option<&str>,
     total_start_chips: i128,
 ) -> bool {
-    if room != Room::PokerStars || table_max != 3 {
+    if !matches!(room, Room::PokerStars | Room::AutopilotPoker) || table_max != 3 {
         return false;
     }
     let Some(tid) = tournament_id.map(str::trim).filter(|t| !t.is_empty()) else {
@@ -1413,11 +1418,36 @@ pub fn extract_tournament_buyin_raw_from_raw(room: Room, raw_text: &str) -> Opti
         let compact = compact_price_spacing(l);
         let scope = trim_title_at_game_or_level(&compact);
         let (candidate, _) = split_before_satellite_target(scope);
-        let toks: Vec<&str> = candidate.split_whitespace().collect();
+        let raw_toks: Vec<&str> = candidate.split_whitespace().collect();
+        // Keep spaced currency prefixes attached to their numeric term (`kr 237.50+kr 237.50+kr 25.00`,
+        // `CHF 237.50+CHF 237.50+CHF 25.00`) so splitting on whitespace never severs the prefix.
+        let mut toks: Vec<Cow<'_, str>> = Vec::with_capacity(raw_toks.len());
+        let mut ri = 0usize;
+        while ri < raw_toks.len() {
+            let mut cur = Cow::Borrowed(raw_toks[ri]);
+            while ri + 1 < raw_toks.len() {
+                let cur_clean = clean_amount_token(&cur);
+                let tail = cur_clean.rsplit('+').next().unwrap_or(cur_clean);
+                let next_clean = clean_amount_token(raw_toks[ri + 1]);
+                if pd_model::is_standalone_currency_prefix(tail)
+                    && next_clean
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_digit())
+                {
+                    cur = Cow::Owned(format!("{cur} {}", raw_toks[ri + 1]));
+                    ri += 1;
+                } else {
+                    break;
+                }
+            }
+            toks.push(cur);
+            ri += 1;
+        }
 
-        // 1. Glued additive (`$9.72+$9.72+$2.16`, `9€+9€+2€`)
-        for (idx, &raw_tok) in toks.iter().enumerate() {
-            let clean = clean_amount_token(raw_tok);
+        // 1. Glued additive (`$9.72+$9.72+$2.16`, `9€+9€+2€`, `kr 237.50+kr 237.50+kr 25.00`)
+        for (idx, raw_tok) in toks.iter().enumerate() {
+            let clean = clean_amount_token(raw_tok.as_ref());
             if !clean.contains('+') || clean.starts_with('+') || clean.ends_with('+') {
                 continue;
             }
@@ -1430,14 +1460,18 @@ pub fn extract_tournament_buyin_raw_from_raw(room: Room, raw_text: &str) -> Opti
             }
             let next_iso = toks
                 .get(idx + 1)
-                .map(|t| clean_amount_token(t))
-                .filter(|t| detect_iso_currency(t).is_some());
+                .map(|t| clean_amount_token(t.as_ref()))
+                .filter(|t| detect_iso_currency(t).is_some() || is_unsupported_iso_code(t));
             let has_cur = parts.iter().any(|p| token_has_currency_marker(p)) || next_iso.is_some();
             if !has_cur {
                 continue;
             }
-            let has_sym = parts.iter().any(|p| detect_symbol_currency(p).is_some());
-            let expr = if has_sym {
+            let has_sym = parts
+                .iter()
+                .any(|p| detect_symbol_currency(p).is_some() || token_has_unlisted_currency_marker(p));
+            let expr = if let Some(iso) = next_iso.filter(|i| is_unsupported_iso_code(i)) {
+                format!("{clean} {iso}")
+            } else if has_sym {
                 clean.to_string()
             } else if let Some(iso) = next_iso {
                 format!("{clean} {iso}")
@@ -1452,30 +1486,39 @@ pub fn extract_tournament_buyin_raw_from_raw(room: Room, raw_text: &str) -> Opti
         // 2. Spaced additive (`18€ + 2€`, `$9.72 + $9.72 + $2.16`)
         let mut i = 0usize;
         while i + 2 < toks.len() {
-            if toks[i + 1] == "+" {
+            if toks[i + 1].as_ref() == "+" {
                 let mut end = i + 2;
-                let mut parts = vec![clean_amount_token(toks[i]), clean_amount_token(toks[i + 2])];
-                while end + 2 < toks.len() && toks[end + 1] == "+" && parts.len() < 3 {
-                    parts.push(clean_amount_token(toks[end + 2]));
+                let mut parts = vec![
+                    clean_amount_token(toks[i].as_ref()),
+                    clean_amount_token(toks[i + 2].as_ref()),
+                ];
+                while end + 2 < toks.len() && toks[end + 1].as_ref() == "+" && parts.len() < 3 {
+                    parts.push(clean_amount_token(toks[end + 2].as_ref()));
                     end += 2;
                 }
                 if parts.iter().all(|p| parse_units(p).is_some()) {
                     let next_iso = toks
                         .get(end + 1)
-                        .map(|t| clean_amount_token(t))
-                        .filter(|t| detect_iso_currency(t).is_some());
+                        .map(|t| clean_amount_token(t.as_ref()))
+                        .filter(|t| detect_iso_currency(t).is_some() || is_unsupported_iso_code(t));
                     let has_cur =
                         parts.iter().any(|p| token_has_currency_marker(p)) || next_iso.is_some();
                     if has_cur {
-                        let has_sym = parts.iter().any(|p| detect_symbol_currency(p).is_some());
+                        let has_sym = parts.iter().any(|p| {
+                            detect_symbol_currency(p).is_some()
+                                || token_has_unlisted_currency_marker(p)
+                        });
                         let joined = parts.join("+");
-                        let expr = if has_sym {
-                            joined
-                        } else if let Some(iso) = next_iso {
-                            format!("{joined} {iso}")
-                        } else {
-                            joined
-                        };
+                        let expr =
+                            if let Some(iso) = next_iso.filter(|i| is_unsupported_iso_code(i)) {
+                                format!("{joined} {iso}")
+                            } else if has_sym {
+                                joined
+                            } else if let Some(iso) = next_iso {
+                                format!("{joined} {iso}")
+                            } else {
+                                joined
+                            };
                         if !is_zero_additive_buyin(&expr) {
                             return Some(expr);
                         }
@@ -1687,8 +1730,8 @@ pub fn seat_line_has_bounty(line: &str) -> bool {
         let inner = &after_open[..close];
         let inner_lo = inner.trim_start().to_ascii_lowercase();
         let starts_amount = inner.trim_start().starts_with(|c: char| {
-            c.is_ascii_digit() || matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽')
-        });
+            c.is_ascii_digit() || pd_model::is_currency_symbol(c)
+        }) || pd_model::strip_leading_currency(inner.trim_start()).is_some();
         if (inner_lo.contains("bounty") || inner_lo.contains("recompensa"))
             && (inner_lo.contains("in chips") || inner_lo.contains("en fichas") || starts_amount)
         {
@@ -1950,7 +1993,9 @@ pub fn reclassify_raw_header_with_source(
                     has_seat_bounty,
                     pb.bounty_pool_cents,
                 );
-                if fmt == GameFormat::Mtt && room == Room::PokerStars {
+                if fmt == GameFormat::Mtt
+                    && matches!(room, Room::PokerStars | Room::AutopilotPoker)
+                {
                     if let Some((tbl_name, tmax, _)) = parse_ps_table_line(line1) {
                         if tmax == 3 {
                             let chip_sum: i128 = trimmed
@@ -2006,7 +2051,7 @@ pub fn reclassify_raw_header_with_source(
                     known: true,
                 };
             }
-        } else if room == Room::PokerStars
+        } else if matches!(room, Room::PokerStars | Room::AutopilotPoker)
             && new_fmt == GameFormat::Mtt
             && matches!(
                 existing_fmt,
@@ -2841,15 +2886,10 @@ fn parse_leading_place(tok: &str) -> Option<u32> {
 
 fn is_single_money_token(s: &str) -> bool {
     let mut t = s.trim();
-    for prefix in ["US$", "CA$", "AU$", "NZ$", "R$", "C$"] {
-        if t.len() > prefix.len()
-            && t.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
-        {
-            t = &t[prefix.len()..];
-            break;
-        }
+    if let Some((_, rest)) = pd_model::strip_leading_currency(t) {
+        t = rest;
     }
-    let mark = |c: char| matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽' | ' ' | '\u{00a0}');
+    let mark = |c: char| pd_model::is_currency_symbol(c) || matches!(c, ' ' | '\u{00a0}');
     let t = t.trim_matches(mark);
     let (int_part, frac) = match t.split_once('.') {
         Some((i, f)) => (i, Some(f)),
@@ -3250,6 +3290,8 @@ fn map_pt4_site_to_room(site: &str) -> Option<Room> {
         Some(Room::ClubGG)
     } else if lo.contains("pokerdom") {
         Some(Room::Pokerdom)
+    } else if lo.contains("autopilot") {
+        Some(Room::AutopilotPoker)
     } else {
         None
     }

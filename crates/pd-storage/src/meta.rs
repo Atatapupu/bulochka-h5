@@ -265,6 +265,7 @@ pub fn parse_room_str(s: &str) -> Option<Room> {
         "pokerdom" | "pdom" => Some(Room::Pokerdom),
         "xpoker" | "x-poker" | "xpk" => Some(Room::XPoker),
         "vbet" => Some(Room::VBet),
+        "autopilotpoker" | "autopilot" => Some(Room::AutopilotPoker),
         "unknown" => Some(Room::Unknown),
         _ => None,
     }

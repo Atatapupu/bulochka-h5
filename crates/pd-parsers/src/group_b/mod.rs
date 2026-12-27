@@ -27,6 +27,7 @@ pub fn parsers() -> Vec<Box<dyn RoomParser>> {
         Box::new(ps_rooms::POKERDOM),
         Box::new(ps_rooms::XPOKER),
         Box::new(ps_rooms::VBET),
+        Box::new(ps_rooms::AUTOPILOTPOKER),
         Box::new(suprema::SupremaAndH2n4Parser),
     ]
 }

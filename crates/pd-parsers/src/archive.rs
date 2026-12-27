@@ -980,7 +980,7 @@ fn detect_text_boundary_hint(
             }
         }
         b'A' => {
-            if line.starts_with("ACR Hand #") {
+            if line.starts_with("ACR Hand #") || line.starts_with("AutopilotPoker Hand #") {
                 return Some((BoundaryKind::Standard, None));
             }
         }
@@ -1033,6 +1033,7 @@ const EMBEDDED_ROOM_HASH_PREFIXES: &[&str] = &[
     "PokerStars Game ",
     "Winning Poker Network Hand ",
     "Chico Network Hand ",
+    "AutopilotPoker Hand ",
     "SportsBetting Hand ",
     "SupremaPoker Hand ",
     "TigerGaming Hand ",
