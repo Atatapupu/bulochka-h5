@@ -7,23 +7,29 @@ use crate::dto::{
     SubjectSpec,
 };
 use crate::error::{ApiError, ApiResult};
+#[cfg(feature = "cloud")]
 use crate::handlers_bulochka::{
     bulochka_nick_matches_strict, bulochka_nick_matches_strict_excluding,
     cabinet_scope_key_from_state, candidate_dedup_keys_for_remote_hand, collect_other_seat_nicks,
     parse_remote_room,
 };
-use crate::handlers_hands::{
-    build_export_hh_with_options, format_raw_hh_with_options, ExportHhOptions,
-};
+#[cfg(feature = "cloud")]
+use crate::handlers_hands::format_raw_hh_with_options;
+use crate::handlers_hands::{build_export_hh_with_options, ExportHhOptions};
 use crate::state::{AppState, CancelOnDrop, ExportJobHandle, ExportJobStatusDto};
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, Utc};
+#[cfg(feature = "cloud")]
 use pd_model::{pf_flags, Room};
-use pd_stats::query::{CompiledFilter, QueryFilter};
-use pd_storage::{BulochkaCabinetMistakeRecord, Database};
+#[cfg(feature = "cloud")]
+use pd_stats::query::QueryFilter;
+use pd_stats::query::CompiledFilter;
+#[cfg(feature = "cloud")]
+use pd_storage::BulochkaCabinetMistakeRecord;
+use pd_storage::Database;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -195,6 +201,7 @@ struct DbMatchItem {
     timestamp_utc: i64,
 }
 
+#[cfg(feature = "cloud")]
 struct CabinetMatchItem {
     remote_hand_id: String,
     hero_nick: String,
@@ -213,6 +220,7 @@ enum ExportPlan {
         db_path: PathBuf,
         db_arc: Arc<std::sync::RwLock<Database>>,
     },
+    #[cfg(feature = "cloud")]
     Cabinet {
         items: Vec<CabinetMatchItem>,
         subject_label: String,
@@ -239,6 +247,7 @@ impl ExportPlan {
     fn len(&self) -> u64 {
         match self {
             Self::Db { items, .. } => items.len() as u64,
+            #[cfg(feature = "cloud")]
             Self::Cabinet { items, .. } => items.len() as u64,
             Self::CountOnly { count, .. } => *count,
         }
@@ -247,7 +256,9 @@ impl ExportPlan {
     fn db_path(&self) -> Option<&PathBuf> {
         match self {
             Self::Db { db_path, .. } => Some(db_path),
-            Self::Cabinet { .. } | Self::CountOnly { .. } => None,
+            #[cfg(feature = "cloud")]
+            Self::Cabinet { .. } => None,
+            Self::CountOnly { .. } => None,
         }
     }
 
@@ -282,6 +293,7 @@ impl ExportPlan {
                 db_uuid.clone(),
                 db_snapshot_sig.clone(),
             ),
+            #[cfg(feature = "cloud")]
             Self::Cabinet {
                 subject_label,
                 has_vychitka_evals,
@@ -328,6 +340,7 @@ fn normalize_zone_param(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
+#[cfg(feature = "cloud")]
 struct VychitkaDbMatcher {
     local_uids_for_pid: HashMap<u64, HashSet<u64>>,
     local_uid_best_pid: HashMap<u64, u64>,
@@ -335,6 +348,7 @@ struct VychitkaDbMatcher {
     want_hero_nick: Option<String>,
 }
 
+#[cfg(feature = "cloud")]
 impl VychitkaDbMatcher {
     fn is_empty_eval_store(&self) -> bool {
         self.local_uid_best_pid.is_empty() && self.cab_by_dedup.is_empty()
@@ -471,6 +485,7 @@ impl VychitkaDbMatcher {
     }
 }
 
+#[cfg(feature = "cloud")]
 fn build_vychitka_db_matcher(
     state: &AppState,
     db: &Database,
@@ -561,6 +576,7 @@ fn build_vychitka_db_matcher(
     })
 }
 
+#[cfg(feature = "cloud")]
 fn db_has_any_vychitka_evals(state: &AppState, db: &Database, player_scope: Option<&str>) -> bool {
     if db
         .list_bulochka_hand_evals_for_players(None, Some("all"), None, None, false, false, 1, 0)
@@ -578,6 +594,12 @@ fn db_has_any_vychitka_evals(state: &AppState, db: &Database, player_scope: Opti
         .is_some_and(|st| st.has_any_evals(scope.as_deref()))
 }
 
+#[cfg(not(feature = "cloud"))]
+fn db_has_any_vychitka_evals(_state: &AppState, _db: &Database, _player_scope: Option<&str>) -> bool {
+    false
+}
+
+#[cfg(feature = "cloud")]
 fn cabinet_matches_optional_filter(
     rec: &BulochkaCabinetMistakeRecord,
     rooms_filter: &[Room],
@@ -661,6 +683,24 @@ fn build_export_plan_with_qf(
         ExportPlanLimit::Full | ExportPlanLimit::CountOnly => None,
     };
 
+    #[cfg(not(feature = "cloud"))]
+    {
+        let has_vychitka_filter = mode == ExportSourceMode::Cabinet
+            || normalize_zone_param(req.vychitka_zone.as_deref()).is_some()
+            || req.vychitka_street.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || req.vychitka_topic.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || req.vychitka_hero_nick.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || req.vychitka_player.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || req.vychitka_only_unreviewed
+            || req.vychitka_only_starred;
+        if has_vychitka_filter {
+            return Err(ApiError::bad_request(
+                "Vychitka / cloud cabinet export is disabled in Offline edition",
+            ));
+        }
+    }
+
+    #[cfg(feature = "cloud")]
     if mode == ExportSourceMode::Cabinet {
         let scope_key = cabinet_scope_key_from_state(state, req.vychitka_player.as_deref())?;
         let label = match req
@@ -1023,6 +1063,7 @@ fn build_export_plan_with_qf(
 
     let zone_opt = normalize_zone_param(req.vychitka_zone.as_deref());
     let members = subject.explicit_members();
+    #[cfg(feature = "cloud")]
     let vychitka_matcher = if let Some(zone) = zone_opt {
         let hero_pids: Option<Vec<u64>> = members
             .as_ref()
@@ -1055,6 +1096,8 @@ fn build_export_plan_with_qf(
     } else {
         None
     };
+    #[cfg(not(feature = "cloud"))]
+    let _ = zone_opt;
 
     let track_seen = !count_only || members.as_ref().is_some_and(|m| m.len() > 1);
     let mut seen_uids: HashSet<u64> = HashSet::new();
@@ -1097,6 +1140,8 @@ fn build_export_plan_with_qf(
             }
             let hands = seg.hands();
             for (m, player_name) in &member_names {
+                #[cfg(not(feature = "cloud"))]
+                let _ = player_name;
                 if seg.checked_player_csr_entry_for_scan(m.player_id)?.is_none() {
                     continue;
                 }
@@ -1150,6 +1195,7 @@ fn build_export_plan_with_qf(
                     {
                         continue;
                     }
+                    #[cfg(feature = "cloud")]
                     if let Some(ref vm) = vychitka_matcher {
                         let is_hero = (rec.preflop_flags & pf_flags::IS_HERO) != 0;
                         if !vm.matches_player_hand(
@@ -1184,7 +1230,12 @@ fn build_export_plan_with_qf(
         let need_players = cf.has_player_level_filters()
             || cf.has_decision_stack_filter()
             || sm_ctx.has_stage_x()
-            || vychitka_matcher.is_some();
+            || {
+                #[cfg(feature = "cloud")]
+                { vychitka_matcher.is_some() }
+                #[cfg(not(feature = "cloud"))]
+                { false }
+            };
         let mut all_hp_blk_cache = HashMap::new();
         let mut all_room_cache: HashMap<u64, u8> = HashMap::new();
         'all_seg: for seg in db.segments() {
@@ -1274,6 +1325,7 @@ fn build_export_plan_with_qf(
                     for p in &mut players {
                         overlays.apply_hand(&mut hand_buf, p);
                     }
+                    #[cfg(feature = "cloud")]
                     if let Some(ref vm) = vychitka_matcher {
                         let Some(pid) = vm.find_matching_seat_for_hand(
                             &db,
@@ -1289,6 +1341,25 @@ fn build_export_plan_with_qf(
                         };
                         Some(pid)
                     } else {
+                        let mut matched_pid = None;
+                        for p in &players {
+                            if export_hand_matches_filter(seg, &hand_buf, p, &cf)?
+                                && (!sm_ctx.has_stage_x()
+                                    || seg.try_with_hand_events(&hand_buf, |evs| {
+                                        pd_stats::hand_passes_stage_x(&sm_ctx, seg, &hand_buf, p, evs, &cf)
+                                    })?)
+                            {
+                                matched_pid = Some(p.player_id);
+                                break;
+                            }
+                        }
+                        let Some(pid) = matched_pid else {
+                            continue;
+                        };
+                        Some(pid)
+                    }
+                    #[cfg(not(feature = "cloud"))]
+                    {
                         let mut matched_pid = None;
                         for p in &players {
                             if export_hand_matches_filter(seg, &hand_buf, p, &cf)?
@@ -1510,6 +1581,7 @@ where
     };
 
     match plan {
+        #[cfg(feature = "cloud")]
         ExportPlan::Cabinet { items, .. } => {
             for (idx, item) in items.iter().enumerate() {
                 if (idx & 63) == 0 && is_cancelled() {
@@ -2291,6 +2363,7 @@ pub async fn dialog_reveal_path(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "cloud")]
     #[test]
     fn v5089_round2_vychitka_db_matcher_rejects_villain_and_accepts_alias() {
         let dir = std::env::temp_dir().join(format!(

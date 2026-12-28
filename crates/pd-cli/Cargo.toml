@@ -8,6 +8,10 @@ build = "build.rs"
 name = "pokerdesk"
 path = "src/main.rs"
 
+[features]
+default = ["cloud"]
+cloud = ["pd-server/cloud"]
+
 [dependencies]
 pd-model = { path = "../pd-model" }
 pd-equity = { path = "../pd-equity" }
@@ -16,7 +20,7 @@ pd-storage = { path = "../pd-storage" }
 pd-stats = { path = "../pd-stats" }
 pd-h2n = { path = "../pd-h2n" }
 pd-antifraud = { path = "../pd-antifraud" }
-pd-server = { path = "../pd-server" }
+pd-server = { path = "../pd-server", default-features = false }
 clap.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true

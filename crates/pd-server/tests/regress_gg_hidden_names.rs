@@ -1,3 +1,4 @@
+#![cfg(feature = "cloud")]
 //! Two watch folders, two players of one GG table, each with "replace Hero with my nick". The
 //! second folder's hands are duplicates: the import summary must say that the second player's
 //! name did not reach the stored hands.

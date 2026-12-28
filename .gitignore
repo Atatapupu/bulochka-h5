@@ -9,6 +9,7 @@
 *.log
 ui/node_modules/
 ui/dist/
+ui/dist-offline/
 dist/ui/
 dist/*.exe
 dist/*.dll

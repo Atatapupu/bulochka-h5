@@ -2654,109 +2654,9 @@ const ALL_ROOMS: [Room; 19] = [
     Room::Unknown,
 ];
 
-/// Extracts the original room hand ID (matching `bulochka.gg` `HAND_RE = /^[\w-]{1,40}$/`) from raw hand text
-/// so uploads from Hand2Note 5 share exact `hand_id` identity with school auto-uploads & web uploads (zero duplicate flags!).
-pub(crate) fn extract_room_hand_id_from_raw(raw_text: &str) -> Option<String> {
-    if raw_text.trim().is_empty() {
-        return None;
-    }
-    trait TakeIdChars {
-        fn take_while_id_chars(&self) -> String;
-    }
-    impl TakeIdChars for str {
-        fn take_while_id_chars(&self) -> String {
-            self.chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-                .collect()
-        }
-    }
-    let clean_token = |raw: &str| -> Option<String> {
-        let tok: String = raw
-            .trim()
-            .trim_start_matches('#')
-            .take_while_id_chars();
-        let tok = tok.trim_end_matches('.').to_string();
-        if !tok.is_empty() && tok.len() <= 40 && tok.chars().any(|c| c.is_ascii_digit()) {
-            Some(tok)
-        } else {
-            None
-        }
-    };
-
-    let line_limit = if raw_text
-        .trim_start_matches('\u{feff}')
-        .trim_start()
-        .starts_with('<')
-    {
-        120
-    } else {
-        15
-    };
-    for line in raw_text.lines().filter(|l| !l.trim().is_empty()).take(line_limit) {
-        let l = line.trim().trim_start_matches('\u{feff}');
-        let l_low = l.to_ascii_lowercase();
-
-        // Winamax `HandId: #...` / `HandId:#...`
-        if let Some(pos) = l_low.find("handid:") {
-            let rest = l[pos + "handid:".len()..].trim_start_matches([' ', ':', '#']);
-            if let Some(id) = clean_token(rest) {
-                return Some(id);
-            }
-        }
-        // PokerStars / GGPoker / WPN `Hand #...`
-        if let Some(pos) = l_low.find("hand #") {
-            if let Some(id) = clean_token(&l[pos + "hand #".len()..]) {
-                return Some(id);
-            }
-        }
-        // 888poker `#Game No : ...`
-        if let Some(pos) = l_low.find("game no") {
-            let rest = l[pos + "game no".len()..].trim_start_matches([' ', ':', '#']);
-            if let Some(id) = clean_token(rest) {
-                return Some(id);
-            }
-        }
-        // PartyPoker / 888 `Hand History for Game 123456`
-        if let Some(pos) = l_low.find("hand history for game ") {
-            let rest = l[pos + "hand history for game ".len()..].trim_start_matches([' ', ':', '#']);
-            if let Some(id) = clean_token(rest) {
-                return Some(id);
-            }
-        }
-        // Generic `Game #...` / `GAME #...`
-        if let Some(pos) = l_low.find("game #") {
-            if let Some(id) = clean_token(&l[pos + "game #".len()..]) {
-                return Some(id);
-            }
-        }
-        // ClubGG `ROUND #ID:`
-        if let Some(pos) = l_low.find("round #") {
-            if let Some(id) = clean_token(&l[pos + "round #".len()..]) {
-                return Some(id);
-            }
-        }
-        // ClubGG banner `==== ID ====`
-        if l.starts_with("====") && l.ends_with("====") && l.len() > 8 {
-            let inner = l.trim_matches('=').trim();
-            if let Some(id) = clean_token(inner) {
-                return Some(id);
-            }
-        }
-        // iPoker XML `gamecode="..."` or `gamecode='...'`
-        for marker in ["gamecode=\"", "gamecode='"] {
-            if let Some(pos) = l_low.find(marker) {
-                let quote = marker.as_bytes()[marker.len() - 1] as char;
-                let rest = &l[pos + marker.len()..];
-                if let Some(end) = rest.find(quote) {
-                    if let Some(id) = clean_token(&rest[..end]) {
-                        return Some(id);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
+pub(crate) use crate::handlers_hands::{
+    extract_room_hand_id_from_raw, resolve_target_player_for_hand,
+};
 
 pub(crate) fn parse_remote_room(room_str: Option<&str>) -> Option<Room> {
     let r = room_str?.trim().to_ascii_lowercase();
@@ -6296,54 +6196,6 @@ fn compute_hand_eligibility(
         can_ask,
         reason,
     }
-}
-
-pub(crate) fn resolve_target_player_for_hand_with_alias_pids(
-    stored: &StoredHand,
-    target_player_id: Option<u64>,
-    alias_pids: Option<&HashSet<u64>>,
-) -> Option<u64> {
-    if let Some(pid) = target_player_id.filter(|&p| p > 0) {
-        if stored.players.iter().any(|p| p.player_id == pid) {
-            return Some(pid);
-        }
-    }
-    if let Some(pids) = alias_pids.filter(|s| !s.is_empty()) {
-        // Prefer IS_HERO alias member with hole cards, then hole cards, then IS_HERO, then any seated member.
-        if let Some(p) = stored
-            .players
-            .iter()
-            .find(|p| pids.contains(&p.player_id) && (p.preflop_flags & pf_flags::IS_HERO) != 0 && p.hole_len >= 2)
-            .or_else(|| stored.players.iter().find(|p| pids.contains(&p.player_id) && p.hole_len >= 2))
-            .or_else(|| stored.players.iter().find(|p| pids.contains(&p.player_id) && (p.preflop_flags & pf_flags::IS_HERO) != 0))
-            .or_else(|| stored.players.iter().find(|p| pids.contains(&p.player_id)))
-        {
-            return Some(p.player_id);
-        }
-    }
-    None
-}
-
-pub(crate) fn resolve_target_player_for_hand(
-    state: &AppState,
-    db: &Database,
-    stored: &StoredHand,
-    target_player_id: Option<u64>,
-    alias_id: Option<i64>,
-) -> Option<u64> {
-    let resolved_alias = if target_player_id
-        .filter(|&p| p > 0)
-        .is_some_and(|pid| stored.players.iter().any(|p| p.player_id == pid))
-    {
-        None
-    } else if let Some(aid) = alias_id.filter(|&a| a > 0) {
-        resolve_hero_pids(state, db, &SubjectSpec::Alias { alias_id: aid })
-            .ok()
-            .map(|(pids, _, _)| pids.into_iter().collect::<HashSet<u64>>())
-    } else {
-        None
-    };
-    resolve_target_player_for_hand_with_alias_pids(stored, target_player_id, resolved_alias.as_ref())
 }
 
 pub async fn get_hand_bulochka_state(

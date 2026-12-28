@@ -8,8 +8,9 @@ name = "pokerdesk"
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["desktop-server"]
+default = ["desktop-server", "cloud"]
 desktop-server = ["dep:pd-server", "dep:axum", "dep:tokio", "dep:rusqlite"]
+cloud = ["pd-server?/cloud"]
 
 [dependencies]
 pd-model = { path = "../pd-model" }
@@ -19,7 +20,7 @@ pd-storage = { path = "../pd-storage" }
 pd-stats = { path = "../pd-stats" }
 pd-h2n = { path = "../pd-h2n" }
 pd-antifraud = { path = "../pd-antifraud" }
-pd-server = { path = "../pd-server", optional = true }
+pd-server = { path = "../pd-server", optional = true, default-features = false }
 serde_json.workspace = true
 axum = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }

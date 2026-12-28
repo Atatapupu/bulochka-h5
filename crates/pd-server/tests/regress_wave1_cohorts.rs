@@ -1,4 +1,5 @@
 use axum::extract::{Query, State};
+#[cfg(feature = "cloud")]
 use axum::http::StatusCode;
 use axum::Json;
 use pd_model::canonicalize_and_verify;
@@ -13,8 +14,10 @@ use pd_server::handlers_research::{
 };
 use pd_server::handlers_stats::{upsert_custom_stat, UpsertCustomStatRequest};
 use pd_server::state::{AppState, ServerConfig};
+#[cfg(feature = "cloud")]
 use pd_server::updater::launch_installer;
 use std::path::PathBuf;
+#[cfg(feature = "cloud")]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -339,16 +342,19 @@ async fn v5091_evict_idle_inactive_dbs_and_updater_single_flight() {
     );
 
     // Updater single-flight guard returns 409 Conflict when busy and resets cleanly on error.
-    state.update_launch_in_progress.store(true, Ordering::Release);
-    let conflict_err = launch_installer(State(state.clone())).await.unwrap_err();
-    assert_eq!(conflict_err.status, StatusCode::CONFLICT);
-    state.update_launch_in_progress.store(false, Ordering::Release);
-    let bad_req = launch_installer(State(state.clone())).await.unwrap_err();
-    assert_eq!(bad_req.status, StatusCode::BAD_REQUEST);
-    assert!(
-        !state.update_launch_in_progress.load(Ordering::Acquire),
-        "single-flight flag must reset cleanly after early error"
-    );
+    #[cfg(feature = "cloud")]
+    {
+        state.update_launch_in_progress.store(true, Ordering::Release);
+        let conflict_err = launch_installer(State(state.clone())).await.unwrap_err();
+        assert_eq!(conflict_err.status, StatusCode::CONFLICT);
+        state.update_launch_in_progress.store(false, Ordering::Release);
+        let bad_req = launch_installer(State(state.clone())).await.unwrap_err();
+        assert_eq!(bad_req.status, StatusCode::BAD_REQUEST);
+        assert!(
+            !state.update_launch_in_progress.load(Ordering::Acquire),
+            "single-flight flag must reset cleanly after early error"
+        );
+    }
 
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);

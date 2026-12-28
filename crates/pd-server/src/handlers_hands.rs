@@ -1,6 +1,6 @@
 use crate::dto::{
     currency_str, currency_symbol, format_utc_timestamp, game_format_str, game_type_display,
-    game_type_str, street_str,
+    game_type_str, resolve_subject_global, street_str, SubjectSpec,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::handlers_players::{quick_stats_for_player_game_cancellable, ReplayerQuickStats};
@@ -12,7 +12,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use pd_equity::classify::board_bits;
 use pd_model::{
-    ev_flags, hand_flags, pf_flags, ratio_bp, units_to_f64, ActionKind, CanonicalHand, Card,
+    ev_flags, hand_flags, pf_flags, ratio_bp, units_to_f64, ActionKind, Card,
     Currency, EventV2Rec, GameFormat, GameType, HandRec, PlayerHandRec, Position, Room, Street,
     Units, UNIT_SCALE,
 };
@@ -23,6 +23,165 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+/// Extracts the original room hand ID from raw hand text (shared by Hand Viewer, export, and cloud sync).
+pub(crate) fn extract_room_hand_id_from_raw(raw_text: &str) -> Option<String> {
+    if raw_text.trim().is_empty() {
+        return None;
+    }
+    trait TakeIdChars {
+        fn take_while_id_chars(&self) -> String;
+    }
+    impl TakeIdChars for str {
+        fn take_while_id_chars(&self) -> String {
+            self.chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                .collect()
+        }
+    }
+    let clean_token = |raw: &str| -> Option<String> {
+        let tok: String = raw
+            .trim()
+            .trim_start_matches('#')
+            .take_while_id_chars();
+        let tok = tok.trim_end_matches('.').to_string();
+        if !tok.is_empty() && tok.len() <= 40 && tok.chars().any(|c| c.is_ascii_digit()) {
+            Some(tok)
+        } else {
+            None
+        }
+    };
+
+    let line_limit = if raw_text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with('<')
+    {
+        120
+    } else {
+        15
+    };
+    for line in raw_text.lines().filter(|l| !l.trim().is_empty()).take(line_limit) {
+        let l = line.trim().trim_start_matches('\u{feff}');
+        let l_low = l.to_ascii_lowercase();
+
+        // Winamax `HandId: #...` / `HandId:#...`
+        if let Some(pos) = l_low.find("handid:") {
+            let rest = l[pos + "handid:".len()..].trim_start_matches([' ', ':', '#']);
+            if let Some(id) = clean_token(rest) {
+                return Some(id);
+            }
+        }
+        // PokerStars / GGPoker / WPN `Hand #...`
+        if let Some(pos) = l_low.find("hand #") {
+            if let Some(id) = clean_token(&l[pos + "hand #".len()..]) {
+                return Some(id);
+            }
+        }
+        // 888poker `#Game No : ...`
+        if let Some(pos) = l_low.find("game no") {
+            let rest = l[pos + "game no".len()..].trim_start_matches([' ', ':', '#']);
+            if let Some(id) = clean_token(rest) {
+                return Some(id);
+            }
+        }
+        // PartyPoker / 888 `Hand History for Game 123456`
+        if let Some(pos) = l_low.find("hand history for game ") {
+            let rest = l[pos + "hand history for game ".len()..].trim_start_matches([' ', ':', '#']);
+            if let Some(id) = clean_token(rest) {
+                return Some(id);
+            }
+        }
+        // Generic `Game #...` / `GAME #...`
+        if let Some(pos) = l_low.find("game #") {
+            if let Some(id) = clean_token(&l[pos + "game #".len()..]) {
+                return Some(id);
+            }
+        }
+        // ClubGG `ROUND #ID:`
+        if let Some(pos) = l_low.find("round #") {
+            if let Some(id) = clean_token(&l[pos + "round #".len()..]) {
+                return Some(id);
+            }
+        }
+        // ClubGG banner `==== ID ====`
+        if l.starts_with("====") && l.ends_with("====") && l.len() > 8 {
+            let inner = l.trim_matches('=').trim();
+            if let Some(id) = clean_token(inner) {
+                return Some(id);
+            }
+        }
+        // iPoker XML `gamecode="..."` or `gamecode='...'`
+        for marker in ["gamecode=\"", "gamecode='"] {
+            if let Some(pos) = l_low.find(marker) {
+                let quote = marker.as_bytes()[marker.len() - 1] as char;
+                let rest = &l[pos + marker.len()..];
+                if let Some(end) = rest.find(quote) {
+                    if let Some(id) = clean_token(&rest[..end]) {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_target_player_for_hand_with_alias_pids(
+    stored: &StoredHand,
+    target_player_id: Option<u64>,
+    alias_pids: Option<&HashSet<u64>>,
+) -> Option<u64> {
+    if let Some(pid) = target_player_id.filter(|&p| p > 0) {
+        if stored.players.iter().any(|p| p.player_id == pid) {
+            return Some(pid);
+        }
+    }
+    if let Some(pids) = alias_pids.filter(|s| !s.is_empty()) {
+        // Prefer IS_HERO alias member with hole cards, then hole cards, then IS_HERO, then any seated member.
+        if let Some(p) = stored
+            .players
+            .iter()
+            .find(|p| pids.contains(&p.player_id) && (p.preflop_flags & pf_flags::IS_HERO) != 0 && p.hole_len >= 2)
+            .or_else(|| stored.players.iter().find(|p| pids.contains(&p.player_id) && p.hole_len >= 2))
+            .or_else(|| stored.players.iter().find(|p| pids.contains(&p.player_id) && (p.preflop_flags & pf_flags::IS_HERO) != 0))
+            .or_else(|| stored.players.iter().find(|p| pids.contains(&p.player_id)))
+        {
+            return Some(p.player_id);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_target_player_for_hand(
+    state: &AppState,
+    db: &Database,
+    stored: &StoredHand,
+    target_player_id: Option<u64>,
+    alias_id: Option<i64>,
+) -> Option<u64> {
+    let resolved_alias = if target_player_id
+        .filter(|&p| p > 0)
+        .is_some_and(|pid| stored.players.iter().any(|p| p.player_id == pid))
+    {
+        None
+    } else if let Some(aid) = alias_id.filter(|&a| a > 0) {
+        resolve_subject_global(state, db, &SubjectSpec::Alias { alias_id: aid })
+            .ok()
+            .and_then(|(subj, _)| match subj {
+                pd_stats::query::Subject::Alias { members, .. } => Some(
+                    members
+                        .into_iter()
+                        .map(|m| m.player_id)
+                        .collect::<HashSet<u64>>(),
+                ),
+                _ => None,
+            })
+    } else {
+        None
+    };
+    resolve_target_player_for_hand_with_alias_pids(stored, target_player_id, resolved_alias.as_ref())
+}
 
 #[derive(Deserialize)]
 pub struct GetHandQuery {
@@ -583,7 +742,7 @@ pub async fn get_hand(
         let eff_target_pid = if alias_id.is_some()
             || target_pid.is_some_and(|pid| !stored.players.iter().any(|p| p.player_id == pid))
         {
-            crate::handlers_bulochka::resolve_target_player_for_hand(
+            resolve_target_player_for_hand(
                 &state_cl,
                 &db,
                 &stored,
@@ -602,6 +761,7 @@ pub async fn get_hand(
 }
 
 /// Builds full visual/plain replayer payload from a `.pddb` `StoredHand` using live DB stats.
+#[cfg(feature = "cloud")]
 pub(crate) fn build_hand_detail_from_stored(
     db: &Database,
     stored: &StoredHand,
@@ -641,6 +801,7 @@ fn resolve_seat_quick_stats(
     }
 }
 
+#[cfg(feature = "cloud")]
 pub(crate) fn build_hand_detail_from_stored_with_state(
     db: &Database,
     stored: &StoredHand,
@@ -711,8 +872,10 @@ fn build_hand_detail_from_stored_with_cancel(
     )
 }
 
-/// Builds full visual/plain replayer payload directly from a parsed `CanonicalHand`
+#[cfg(any(test, feature = "cloud"))]
+use pd_model::CanonicalHand;
 /// without requiring any open `.pddb` database (used by global Vychitka Cabinet playback).
+#[cfg(any(test, feature = "cloud"))]
 pub(crate) fn build_hand_detail_from_canonical(
     ch: &CanonicalHand,
     target_nick: Option<&str>,
@@ -1447,7 +1610,7 @@ fn build_hand_detail_core(
     }
 
     let plain_text = plain_lines.join("\n");
-    let room_hand_id = crate::handlers_bulochka::extract_room_hand_id_from_raw(&raw_text);
+    let room_hand_id = extract_room_hand_id_from_raw(&raw_text);
     let (tournament_id, tournament_title, tournament_buyin_raw, tournament_level) =
         if format.is_tournament() {
             let tid = pd_parsers::tournament_meta::extract_tournament_id_from_raw(room, &raw_text);
@@ -1732,7 +1895,7 @@ pub async fn batch_hand_summaries(
         let mut focus_pids: Vec<u64> = Vec::with_capacity(uids.len());
         for stored in batch.into_iter().flatten() {
             let resolved_pid =
-                crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
+                resolve_target_player_for_hand_with_alias_pids(
                     &stored,
                     target_pid,
                     alias_pids.as_ref(),
@@ -2871,6 +3034,7 @@ pub async fn open_popup_window(
     }))
 }
 
+#[cfg(feature = "cloud")]
 #[derive(Deserialize, Default)]
 #[serde(default)]
 pub struct OpenBulochkaAskWindowApiRequest {
@@ -2886,6 +3050,7 @@ pub struct OpenBulochkaAskWindowApiRequest {
     pub title: Option<String>,
 }
 
+#[cfg(feature = "cloud")]
 pub async fn open_bulochka_ask_window(
     State(state): State<Arc<AppState>>,
     Json(req): Json<OpenBulochkaAskWindowApiRequest>,
@@ -4808,7 +4973,7 @@ Seat 8: tuktuk1 (button) folded on the Pre-Flop";
         let mut focus_pids = Vec::new();
         let mut resolved = Vec::new();
         for stored in batch.into_iter().flatten() {
-            let rp = crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
+            let rp = resolve_target_player_for_hand_with_alias_pids(
                 &stored,
                 None,
                 Some(&alias_pids),
@@ -4830,7 +4995,7 @@ Seat 8: tuktuk1 (button) folded on the Pre-Flop";
         let mut expected = Vec::new();
         for &uid in &uids {
             if let Some(s) = db.get_hand_by_uid(uid).unwrap() {
-                let rp = crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
+                let rp = resolve_target_player_for_hand_with_alias_pids(
                     &s,
                     None,
                     Some(&alias_pids),

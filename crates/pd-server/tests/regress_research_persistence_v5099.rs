@@ -1,3 +1,4 @@
+#![cfg(feature = "cloud")]
 //! Regression tests for v5.0.99 report persistence, instant snapshot save (`POST /api/research/runs`),
 //! fast summary listing (`list_research_run_summaries`), auto-save on heavy runs, antifraud clear-tail
 //! trimming, O(1) pots top-hands cache enrichment, and `is_stale` database snapshot staleness tracking.

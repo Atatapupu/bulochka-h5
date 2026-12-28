@@ -1,0 +1,300 @@
+name: Build Bulochka-h5 Offline MSI
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'offline-v*'
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  build-offline-msi:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      DOTNET_ROLL_FORWARD: Major
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Rust (x86_64-pc-windows-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          targets: x86_64-pc-windows-gnu
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "h2n5-win-offline-v1"
+          save-if: "false"
+          cache-workspace-crates: true
+          workspaces: |
+            crates/pd-desktop -> ../../target
+            crates/pd-installer
+
+      - name: Ensure MinGW-w64 & windres on PATH
+        shell: pwsh
+        run: |
+          if (-not (Get-Command windres -ErrorAction SilentlyContinue)) {
+            $candidates = @(
+              "C:\ProgramData\mingw64\mingw64\bin",
+              "C:\msys64\mingw64\bin"
+            )
+            foreach ($dir in $candidates) {
+              if (Test-Path (Join-Path $dir "windres.exe")) {
+                $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                $env:PATH = "$dir;$env:PATH"
+                break
+              }
+            }
+          }
+          gcc --version
+          windres --version
+          dlltool --version
+
+      - name: Install WiX Toolset v5.0.2 (MS-RL)
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          wix --version
+
+      - name: Configure reproducible path remapping
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $userProfile = $env:USERPROFILE
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $userProfile ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $userProfile ".rustup" }
+          $remap = @(
+            "--remap-path-prefix=$userProfile=/user"
+            "--remap-path-prefix=$($userProfile -replace '\\','/')=/user"
+            "--remap-path-prefix=$rustupHome=/rustup"
+            "--remap-path-prefix=$($rustupHome -replace '\\','/')=/rustup"
+            "--remap-path-prefix=$cargoHome=/cargo"
+            "--remap-path-prefix=$($cargoHome -replace '\\','/')=/cargo"
+            "--remap-path-prefix=$root=/src"
+            "--remap-path-prefix=$($root -replace '\\','/')=/src"
+          ) -join [char]0x1F
+          "CARGO_ENCODED_RUSTFLAGS=$remap" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Dependency tree air-gap audit
+        shell: pwsh
+        run: |
+          $banned = 'reqwest|hyper-tls|native-tls|rustls|ed25519'
+          $cliHits = cargo tree --no-default-features -p pd-cli -e normal | Select-String -Pattern $banned
+          $ffiHits = cargo tree --no-default-features --features desktop-server -p pd-ffi -e normal | Select-String -Pattern $banned
+          Write-Host "PD_CLI_BAD=$(@($cliHits).Count) PD_FFI_BAD=$(@($ffiHits).Count)"
+          if (@($cliHits).Count -gt 0 -or @($ffiHits).Count -gt 0) {
+            $cliHits
+            $ffiHits
+            throw "Forbidden network/updater crate detected in offline dependency graph"
+          }
+
+      - name: Run offline Rust tests
+        shell: pwsh
+        run: |
+          $sharedTarget = Join-Path (Get-Location).Path "target"
+          $env:CARGO_TARGET_DIR = $sharedTarget
+          $env:CARGO_PROFILE_DEV_DEBUG = "0"
+          $env:CARGO_PROFILE_TEST_DEBUG = "0"
+          cargo build -j 4 --no-default-features --features desktop-server -p pd-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --no-default-features -j 4 -p pd-server -p pd-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --no-default-features --features desktop-server -j 4 -p pd-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prevPath = $env:PATH
+          $env:PATH = "$sharedTarget\debug;$prevPath"
+          try {
+            cargo test -j 4 --manifest-path crates/pd-desktop/Cargo.toml --features offline
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            $env:PATH = $prevPath
+          }
+          Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+          cargo test -j 4 --manifest-path crates/pd-installer/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build offline UI assets & verify zero cloud strings
+        shell: pwsh
+        run: |
+          Push-Location ui
+          npm ci
+          $env:VITE_OFFLINE_EDITION = '1'
+          npx vite build --outDir dist-offline
+          $rc = $LASTEXITCODE
+          Remove-Item Env:VITE_OFFLINE_EDITION -ErrorAction SilentlyContinue
+          Pop-Location
+          if ($rc -ne 0) { exit $rc }
+          New-Item -ItemType Directory -Force -Path dist/ui | Out-Null
+          if (Test-Path dist/ui/dist) { Remove-Item dist/ui/dist -Recurse -Force }
+          Copy-Item ui/dist-offline dist/ui/dist -Recurse -Force
+          $hits = Get-ChildItem dist/ui/dist/index.html, dist/ui/dist/assets/* -File |
+            Select-String -Pattern 'bulochka\.gg|api\.github\.com|github\.com|r2\.cloudflarestorage\.com|/api/bulochka|/api/updates|/api/popups/catalog|/api/windows/bulochka-ask|Atatapupu/bulochka-h5'
+          if (@($hits).Count -gt 0) {
+            $hits | Select-Object -First 20 Filename,LineNumber
+            throw "Forbidden cloud string detected in offline UI bundle"
+          }
+          Write-Host "OFFLINE_UI_AUDIT_OK"
+
+      - name: Build offline Windows binaries
+        shell: pwsh
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim()
+          Write-Host "Building Bulochka-h5 Offline MSI v$ver"
+
+          $sharedTarget = Join-Path (Get-Location).Path "target"
+          $env:CARGO_TARGET_DIR = $sharedTarget
+          cargo build --release -j 4 --no-default-features --features desktop-server -p pd-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -j 4 --no-default-features -p pd-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -j 4 --manifest-path crates/pd-desktop/Cargo.toml --features offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+          cargo build --release -j 4 --manifest-path crates/pd-installer/Cargo.toml --bin pd-pack
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\pokerdesk.dll dist\pokerdesk.dll -Force
+          Copy-Item target\release\pokerdesk.exe dist\pokerdesk.exe -Force
+          Copy-Item target\release\Bulochka-h5.exe "dist\Bulochka-h5.exe" -Force
+          $wv2Dll = Get-ChildItem -Path "target\release\build" -Recurse -Filter "WebView2Loader.dll" |
+            Where-Object { $_.FullName -match '\\out\\x64\\WebView2Loader\.dll$' } |
+            Sort-Object LastWriteTime -Descending |
+            Select-Object -First 1
+          if (-not $wv2Dll) { throw "WebView2Loader.dll not found" }
+          Copy-Item $wv2Dll.FullName dist\WebView2Loader.dll -Force
+          $info = (Get-Item "dist\Bulochka-h5.exe").VersionInfo
+          if ($info.ProductName -ne 'Bulochka-h5 Offline' -or $info.ProductVersion -ne $ver -or $info.FileVersion -ne "$ver.0") {
+            throw "Expected Bulochka-h5 Offline $ver. Found $($info.ProductName) $($info.ProductVersion), file $($info.FileVersion)"
+          }
+
+      - name: Verify offline launcher PE imports and manifest
+        shell: python
+        run: |
+          import struct
+          data = open(r"dist\Bulochka-h5.exe", "rb").read()
+          e_lfanew = struct.unpack_from("<I", data, 0x3c)[0]
+          n_sec = struct.unpack_from("<H", data, e_lfanew + 6)[0]
+          opt_sz = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+          opt_off = e_lfanew + 24
+          sec_off = opt_off + opt_sz
+          secs = []
+          for i in range(n_sec):
+              vsize, va, rsize, roff = struct.unpack_from("<IIII", data, sec_off + i * 40 + 8)
+              secs.append((va, vsize, roff, rsize))
+          def rva_to_off(rva):
+              for va, vsize, roff, rsize in secs:
+                  if va <= rva < va + max(vsize, rsize):
+                      return roff + (rva - va)
+              return None
+          def read_cstr(off):
+              end = data.index(b"\x00", off)
+              return data[off:end].decode("latin1", errors="replace")
+          imp_rva, _ = struct.unpack_from("<II", data, opt_off + 120)
+          all_imps = {}
+          if imp_rva:
+              off = rva_to_off(imp_rva)
+              while True:
+                  orig_first, _, _, name_rva, first = struct.unpack_from("<IIIII", data, off)
+                  if orig_first == 0 and name_rva == 0:
+                      break
+                  dll = read_cstr(rva_to_off(name_rva)).lower()
+                  toff = rva_to_off(orig_first or first)
+                  funcs = []
+                  while True:
+                      val = struct.unpack_from("<Q", data, toff)[0]
+                      if val == 0:
+                          break
+                      funcs.append(f"ord:{val & 0xffff}" if val & (1 << 63) else read_cstr(rva_to_off(val) + 2))
+                      toff += 8
+                  all_imps.setdefault(dll, []).extend(funcs)
+                  off += 20
+          rsrc_rva, _ = struct.unpack_from("<II", data, opt_off + 128)
+          res_types = []
+          if rsrc_rva:
+              roff = rva_to_off(rsrc_rva)
+              n_named, n_id = struct.unpack_from("<HH", data, roff + 12)
+              for i in range(n_named + n_id):
+                  name_or_id, _ = struct.unpack_from("<II", data, roff + 16 + i * 8)
+                  if not (name_or_id & 0x80000000):
+                      res_types.append(name_or_id)
+          pd_imps = all_imps.get("pokerdesk.dll", [])
+          assert len(pd_imps) == 8, f"Expected 8 pokerdesk.dll imports, got {pd_imps}"
+          assert "webview2loader.dll" in all_imps, "Missing webview2loader.dll import"
+          assert "ws2_32.dll" not in all_imps, "Unexpected ws2_32.dll import"
+          banned = [
+              "ShellExecuteW",
+              "LoadLibraryExW",
+              "OpenProcess",
+              "QueryFullProcessImageNameW",
+              "IsDebuggerPresent",
+              "UnhandledExceptionFilter",
+              "RegOpenKeyExW",
+              "RegQueryValueExW",
+              "OutputDebugStringA",
+              "OutputDebugStringW",
+          ]
+          for sym in banned:
+              hits = [d for d, fs in all_imps.items() if sym in fs]
+              assert not hits, f"Unexpected banned import {sym} from {hits}"
+          assert 24 in res_types, f"Missing RT_MANIFEST (type 24); res_types={res_types}"
+          assert b"asInvoker" in data, "Missing asInvoker manifest marker"
+          print(f"OFFLINE_PE_VERIFY_OK bytes={len(data)} pokerdesk_imports={len(pd_imps)} res_types={res_types}")
+
+      - name: Stage and build Offline MSI & SHA256SUMS-Offline
+        shell: pwsh
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim()
+          $root = (Get-Location).Path
+          $stageDir = Join-Path $root "crates\pd-installer\msi_stage"
+          $icoOut = Join-Path $root "crates\pd-installer\hand2note5.ico"
+          $appFilesWxs = Join-Path $root "crates\pd-installer\AppFiles.wxs"
+          $mainWxs = Join-Path $root "crates\pd-installer\msi\BulochkaOffline.wxs"
+          $msiOut = Join-Path $root "dist\Bulochka-h5-Offline-Setup-$ver.msi"
+
+          & crates\pd-installer\target\release\pd-pack.exe --msi-stage $root $stageDir $icoOut $appFilesWxs --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          wix build -arch x64 -pdbtype none `
+            -d "AppVersion=$ver" `
+            -d "StageDir=$stageDir" `
+            -d "IconPath=$icoOut" `
+            -o $msiOut $mainWxs $appFilesWxs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          wix msi validate -sice ICE91 $msiOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $msiBytes = (Get-Item -LiteralPath $msiOut).Length
+          Write-Host "OFFLINE_MSI_BYTES=$msiBytes"
+          $h = (Get-FileHash $msiOut -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h  Bulochka-h5-Offline-Setup-$ver.msi" | Out-File -FilePath "dist\SHA256SUMS-Offline.txt" -Encoding ascii
+
+      - name: Attest Offline MSI build provenance (SLSA)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/Bulochka-h5-Offline-Setup-*.msi
+            dist/SHA256SUMS-Offline.txt
+
+      - name: Upload offline release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bulochka-h5-offline-windows-msi
+          path: |
+            dist/Bulochka-h5-Offline-Setup-*.msi
+            dist/SHA256SUMS-Offline.txt

@@ -190,6 +190,39 @@ pub fn default_global_config_path() -> PathBuf {
     PathBuf::from("Hand2Note5_config.sqlite")
 }
 
+/// Default isolated config database path for `Bulochka-h5 Offline`
+/// (`%LOCALAPPDATA%\Bulochka-h5 Offline\config.sqlite` on Windows).
+pub fn default_offline_config_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local)
+                .join("Bulochka-h5 Offline")
+                .join("config.sqlite");
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            return PathBuf::from(roaming)
+                .join("Bulochka-h5 Offline")
+                .join("config.sqlite");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg)
+                .join("bulochka-h5-offline")
+                .join("config.sqlite");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("bulochka-h5-offline")
+                .join("config.sqlite");
+        }
+    }
+    PathBuf::from("BulochkaH5Offline_config.sqlite")
+}
+
 const CONFIG_SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS popups (
     popup_id          INTEGER PRIMARY KEY AUTOINCREMENT,

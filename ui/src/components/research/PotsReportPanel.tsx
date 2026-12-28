@@ -24,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatSaveResearchError } from '../../api/client';
+import { IS_OFFLINE_BUILD, isOfflineEdition } from '../../config/edition';
 import { BulochkaBadgeGroup } from '../bulochka/BulochkaBadgeGroup';
 import type {
   BulochkaBadgeRecord,
@@ -796,7 +797,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const handsBulUidsKey = useMemo(() => handsBulUids.join(','), [handsBulUids]);
 
   useEffect(() => {
-    if (!dbKey || !handsBulUidsKey) {
+    if (IS_OFFLINE_BUILD || isOfflineEdition() || !dbKey || !handsBulUidsKey) {
       setHandsBulBadges({});
       return;
     }
@@ -4926,7 +4927,7 @@ function applyStageBoundsToPayload(
                   </button>
                 ) : null}
 
-                {bulochkaStatus?.connected && (onOpenStudySet || onSendHandsToVychitka) && handsItems.length > 0 ? (
+                {!IS_OFFLINE_BUILD && !isOfflineEdition() && bulochkaStatus?.connected && (onOpenStudySet || onSendHandsToVychitka) && handsItems.length > 0 ? (
                   <button
                     type="button"
                     className="pd-btn xs"

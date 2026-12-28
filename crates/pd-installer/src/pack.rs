@@ -38,6 +38,18 @@ const FORBIDDEN_BYTE_MARKERS: &[&[u8]] = &[
     b"h2n5-signing-secret-",
 ];
 
+const FORBIDDEN_OFFLINE_MARKERS: &[&str] = &[
+    "bulochka.gg",
+    "api.github.com",
+    "github.com/Atatapupu/bulochka-h5",
+    "r2.cloudflarestorage.com",
+    "/api/bulochka",
+    "/api/updates",
+    "/api/popups/catalog",
+    "/api/windows/bulochka-ask",
+    "reqwest",
+];
+
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
@@ -167,7 +179,43 @@ fn collect_dir_recursive(
     Ok(())
 }
 
-fn audit_whitelist(entries: &[(String, PathBuf)]) -> Result<(), String> {
+fn scan_lowercased_stream_offline(rel: &str, encoding: &str, buf: &[u8]) -> Result<(), String> {
+    for marker in FORBIDDEN_OFFLINE_MARKERS {
+        let low = marker.to_ascii_lowercase();
+        if contains_subslice(buf, low.as_bytes()) {
+            return Err(format!(
+                "OFFLINE AIRGAP BLOCKED: forbidden marker '{marker}' ({encoding}) found inside '{rel}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn scan_bytes_for_offline_leaks(rel: &str, bytes: &[u8]) -> Result<(), String> {
+    let ascii_low: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
+    scan_lowercased_stream_offline(rel, "ascii/utf8", &ascii_low)?;
+
+    for offset in [0usize, 1usize] {
+        if bytes.len() <= offset + 1 {
+            continue;
+        }
+        let u16_ascii: Vec<u8> = bytes[offset..]
+            .chunks_exact(2)
+            .map(|pair| {
+                if pair[1] == 0 && pair[0] < 0x80 {
+                    pair[0].to_ascii_lowercase()
+                } else {
+                    0
+                }
+            })
+            .collect();
+        scan_lowercased_stream_offline(rel, "utf16le", &u16_ascii)?;
+    }
+
+    Ok(())
+}
+
+fn audit_whitelist(entries: &[(String, PathBuf)], offline: bool) -> Result<(), String> {
     for (rel, src) in entries {
         let low_rel = rel.to_ascii_lowercase();
         let low_name = src
@@ -186,6 +234,9 @@ fn audit_whitelist(entries: &[(String, PathBuf)]) -> Result<(), String> {
         let bytes = fs::read(src)
             .map_err(|e| format!("audit read '{}': {e}", src.display()))?;
         scan_bytes_for_leaks(rel, &bytes)?;
+        if offline {
+            scan_bytes_for_offline_leaks(rel, &bytes)?;
+        }
     }
     Ok(())
 }
@@ -213,6 +264,7 @@ fn collect_clean_app_files(
     root: &Path,
     uninstaller: Option<&Path>,
     loader: WebView2Loader,
+    offline: bool,
 ) -> Vec<(String, PathBuf)> {
     let dist = root.join("dist");
     let mut files = desktop_binaries(&dist, loader);
@@ -250,7 +302,7 @@ fn collect_clean_app_files(
         }
     }
 
-    if let Err(err) = audit_whitelist(&files) {
+    if let Err(err) = audit_whitelist(&files, offline) {
         eprintln!("{err}");
         std::process::exit(1);
     }
@@ -274,8 +326,13 @@ fn fnv1a_64_seeded(seed: u64, data: &[u8]) -> u64 {
 }
 
 /// Computes a deterministic RFC-4122-shaped GUID for a staged MSI component.
-fn deterministic_msi_guid(rel: &str) -> String {
-    let key = format!("hand2note5-msi-comp:{rel}");
+fn deterministic_msi_guid(rel: &str, offline: bool) -> String {
+    let prefix = if offline {
+        "bulochka-h5-offline-msi-comp"
+    } else {
+        "hand2note5-msi-comp"
+    };
+    let key = format!("{prefix}:{rel}");
     let h1 = fnv1a_64_seeded(0xcbf2_9ce4_8422_2325, key.as_bytes());
     let h2 = fnv1a_64_seeded(0x9e37_79b9_7f4a_7c15, key.as_bytes());
     let mut b = [0u8; 16];
@@ -347,7 +404,22 @@ fn write_dir_tree_xml(out: &mut String, children: &BTreeMap<String, MsiDirNode>,
 }
 
 /// Emits a zero-ICE38/ICE64 declarative WiX v5 fragment for all non-EXE payload files.
-fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
+fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path, offline: bool) {
+    let reg_files_key = if offline {
+        "Software\\BulochkaH5Offline\\Files"
+    } else {
+        "Software\\Hand2Note5\\Files"
+    };
+    let clean_stale_guid = if offline {
+        "D4A8B2E6-9F13-4C57-8B2D-3E7A1F6C9042"
+    } else {
+        "C8F1A4B2-6D93-5E17-8A4C-91F0B2D3E4A5"
+    };
+    let cleanup_subdirs_guid = if offline {
+        "E7C1F5A9-2B48-4D63-9A0E-5C8B2D4F6173"
+    } else {
+        "A2C4E6F8-1357-49BD-9ACE-2468ACE01357"
+    };
     let mut dir_tree: BTreeMap<String, MsiDirNode> = BTreeMap::new();
     let mut all_dirs: BTreeSet<(usize, String, String)> = BTreeSet::new();
 
@@ -391,7 +463,7 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
         };
         let comp_id = msi_id("Comp", rel);
         let file_id = msi_id("File", rel);
-        let guid = deterministic_msi_guid(rel);
+        let guid = deterministic_msi_guid(rel, offline);
         let win_rel = xml_escape(&rel.replace('/', "\\"));
         let companion_attr = if rel == "WebView2Loader.dll" {
             ""
@@ -400,12 +472,13 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
         };
         let _ = writeln!(
             xml,
-            "      <Component Id=\"{comp_id}\" Directory=\"{target_dir}\" Guid=\"{guid}\">\n        <File Id=\"{file_id}\" Source=\"$(var.StageDir)\\{win_rel}\" KeyPath=\"no\"{companion_attr} />\n        <RegistryValue Root=\"HKCU\" Key=\"Software\\Hand2Note5\\Files\" Name=\"{comp_id}\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>"
+            "      <Component Id=\"{comp_id}\" Directory=\"{target_dir}\" Guid=\"{guid}\">\n        <File Id=\"{file_id}\" Source=\"$(var.StageDir)\\{win_rel}\" KeyPath=\"no\"{companion_attr} />\n        <RegistryValue Root=\"HKCU\" Key=\"{reg_files_key}\" Name=\"{comp_id}\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>"
         );
     }
 
-    xml.push_str(
-        "      <Component Id=\"CleanStaleOnInstallComponent\" Directory=\"INSTALLFOLDER\" Guid=\"C8F1A4B2-6D93-5E17-8A4C-91F0B2D3E4A5\" Condition=\"NOT Installed\">\n",
+    let _ = writeln!(
+        xml,
+        "      <Component Id=\"CleanStaleOnInstallComponent\" Directory=\"INSTALLFOLDER\" Guid=\"{clean_stale_guid}\" Condition=\"NOT Installed\">"
     );
     if let Some((_, _, assets_dir_id)) = all_dirs.iter().find(|(_, rel, _)| rel == "ui/dist/assets") {
         let _ = writeln!(
@@ -413,12 +486,19 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
             "        <RemoveFile Id=\"RmStaleUiAssets\" Directory=\"{assets_dir_id}\" Name=\"*\" On=\"install\" />"
         );
     }
-    xml.push_str(
-        "        <RemoveFile Id=\"RmLegacyUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Hand2Note 5.exe\" On=\"install\" />\n        <RemoveFile Id=\"RmLegacyHand2Note5Exe\" Directory=\"INSTALLFOLDER\" Name=\"Hand2Note 5.exe\" On=\"install\" />\n        <RemoveFile Id=\"RmLegacyBulochkaUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Bulochka-h5.exe\" On=\"install\" />\n        <RemoveFile Id=\"RmLegacyManifest\" Directory=\"INSTALLFOLDER\" Name=\"install_manifest.txt\" On=\"install\" />\n        <RegistryValue Root=\"HKCU\" Key=\"Software\\Hand2Note5\\Files\" Name=\"CleanStaleOnInstall\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>\n",
+    if !offline {
+        xml.push_str(
+            "        <RemoveFile Id=\"RmLegacyUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Hand2Note 5.exe\" On=\"install\" />\n        <RemoveFile Id=\"RmLegacyHand2Note5Exe\" Directory=\"INSTALLFOLDER\" Name=\"Hand2Note 5.exe\" On=\"install\" />\n        <RemoveFile Id=\"RmLegacyBulochkaUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Bulochka-h5.exe\" On=\"install\" />\n",
+        );
+    }
+    let _ = writeln!(
+        xml,
+        "        <RemoveFile Id=\"RmLegacyManifest\" Directory=\"INSTALLFOLDER\" Name=\"install_manifest.txt\" On=\"install\" />\n        <RegistryValue Root=\"HKCU\" Key=\"{reg_files_key}\" Name=\"CleanStaleOnInstall\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>"
     );
 
-    xml.push_str(
-        "      <Component Id=\"CleanupSubdirsComponent\" Directory=\"INSTALLFOLDER\" Guid=\"A2C4E6F8-1357-49BD-9ACE-2468ACE01357\">\n",
+    let _ = writeln!(
+        xml,
+        "      <Component Id=\"CleanupSubdirsComponent\" Directory=\"INSTALLFOLDER\" Guid=\"{cleanup_subdirs_guid}\">"
     );
     for (_, _, dir_id) in all_dirs.iter().rev() {
         let rm_id = format!("Rm_{dir_id}");
@@ -427,8 +507,9 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
             "        <RemoveFolder Id=\"{rm_id}\" Directory=\"{dir_id}\" On=\"uninstall\" />"
         );
     }
-    xml.push_str(
-        "        <RegistryValue Root=\"HKCU\" Key=\"Software\\Hand2Note5\\Files\" Name=\"SubdirCleanup\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>\n    </ComponentGroup>\n  </Fragment>\n</Wix>\n",
+    let _ = writeln!(
+        xml,
+        "        <RegistryValue Root=\"HKCU\" Key=\"{reg_files_key}\" Name=\"SubdirCleanup\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>\n    </ComponentGroup>\n  </Fragment>\n</Wix>"
     );
 
     if let Some(parent) = wxs_out.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -445,8 +526,9 @@ fn run_msi_stage(
     ico_out: &Path,
     wxs_out: &Path,
     loader: WebView2Loader,
+    offline: bool,
 ) {
-    let files = collect_clean_app_files(root, None, loader);
+    let files = collect_clean_app_files(root, None, loader, offline);
     if stage_dir.exists() {
         fs::remove_dir_all(stage_dir).expect("remove existing msi_stage directory");
     }
@@ -474,9 +556,9 @@ fn run_msi_stage(
         panic!("write icon '{}': {e}", ico_out.display());
     });
 
-    generate_app_files_wxs(&files, wxs_out);
+    generate_app_files_wxs(&files, wxs_out, offline);
     println!(
-        "MSI_STAGE_OK files={} raw_bytes={} wxs={}",
+        "MSI_STAGE_OK offline={offline} files={} raw_bytes={} wxs={}",
         files.len(),
         raw_bytes,
         wxs_out.display()
@@ -485,23 +567,32 @@ fn run_msi_stage(
 
 fn main() {
     const MSI_USAGE: &str =
-        "pd-pack --msi-stage <workspace_root> <stage_dir> <ico_out> <wxs_out> [--static-webview2]";
+        "pd-pack --msi-stage <workspace_root> <stage_dir> <ico_out> <wxs_out> [--static-webview2] [--offline]";
     let args: Vec<String> = env::args().collect();
     if args.get(1).map(String::as_str) == Some("--msi-stage") {
-        let loader = match args.len() {
-            6 => WebView2Loader::Dll,
-            7 if args[6] == "--static-webview2" => WebView2Loader::Static,
-            _ => {
-                eprintln!("Usage: {MSI_USAGE}");
-                std::process::exit(2);
+        if args.len() < 6 {
+            eprintln!("Usage: {MSI_USAGE}");
+            std::process::exit(2);
+        }
+        let mut loader = WebView2Loader::Dll;
+        let mut offline = false;
+        for flag in &args[6..] {
+            match flag.as_str() {
+                "--static-webview2" => loader = WebView2Loader::Static,
+                "--offline" => offline = true,
+                _ => {
+                    eprintln!("Unknown flag '{flag}'. Usage: {MSI_USAGE}");
+                    std::process::exit(2);
+                }
             }
-        };
+        }
         run_msi_stage(
             Path::new(&args[2]),
             Path::new(&args[3]),
             Path::new(&args[4]),
             Path::new(&args[5]),
             loader,
+            offline,
         );
         return;
     }
@@ -521,7 +612,7 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(19);
 
-    let files = collect_clean_app_files(&root, Some(&uninstaller), WebView2Loader::Dll);
+    let files = collect_clean_app_files(&root, Some(&uninstaller), WebView2Loader::Dll, false);
 
     let (raw_bytes, compressed_bytes) =
         bundle::pack_files(&files, &output, level).expect("pack_files failed");
@@ -539,7 +630,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::scan_bytes_for_leaks;
+    use super::{scan_bytes_for_leaks, scan_bytes_for_offline_leaks};
 
     #[test]
     fn launcher_linkage_selects_only_the_required_desktop_binaries() {
@@ -608,7 +699,7 @@ mod tests {
             ),
         ];
 
-        super::generate_app_files_wxs(&files, &wxs_path);
+        super::generate_app_files_wxs(&files, &wxs_path, false);
         let xml = std::fs::read_to_string(&wxs_path).unwrap();
 
         let webview_line = xml
@@ -670,8 +761,8 @@ mod tests {
             ("ui/dist/index.html".to_string(), tmp.join("ui/dist/index.html")),
         ];
 
-        super::generate_app_files_wxs(&files_a, &wxs_a);
-        super::generate_app_files_wxs(&files_b, &wxs_b);
+        super::generate_app_files_wxs(&files_a, &wxs_a, false);
+        super::generate_app_files_wxs(&files_b, &wxs_b, false);
         let xml_a = std::fs::read_to_string(&wxs_a).unwrap();
         let xml_b = std::fs::read_to_string(&wxs_b).unwrap();
 
@@ -683,6 +774,45 @@ mod tests {
         let idx_b = xml_b.lines().find(|l| l.contains("ui\\dist\\index.html")).unwrap();
         assert_eq!(idx_a, idx_b);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn offline_airgap_scan_blocks_cloud_markers_ascii_and_utf16le() {
+        assert!(scan_bytes_for_offline_leaks("bundle.js", b"fetch('/api/bulochka/status')").is_err());
+        assert!(scan_bytes_for_offline_leaks("bundle.js", b"https://Bulochka.GG/account").is_err());
+        assert!(scan_bytes_for_offline_leaks("bundle.js", b"/api/popups/catalog").is_err());
+        assert!(scan_bytes_for_offline_leaks("bundle.js", b"/api/updates/check").is_err());
+        let wide: Vec<u8> = "https://api.github.com/repos"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert!(scan_bytes_for_offline_leaks("Bulochka-h5.exe", &wide).is_err());
+        assert!(scan_bytes_for_offline_leaks("bundle.js", b"local sqlite analytics /api/stats/catalog").is_ok());
+    }
+
+    #[test]
+    fn offline_wxs_uses_distinct_guids_and_registry_key() {
+        let tmp = std::env::temp_dir().join(format!("pd_pack_wxs_offline_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wxs_std = tmp.join("std.wxs");
+        let wxs_off = tmp.join("off.wxs");
+        let files = vec![
+            ("Bulochka-h5.exe".to_string(), tmp.join("Bulochka-h5.exe")),
+            ("pokerdesk.dll".to_string(), tmp.join("pokerdesk.dll")),
+            ("ui/dist/index.html".to_string(), tmp.join("ui/dist/index.html")),
+        ];
+        super::generate_app_files_wxs(&files, &wxs_std, false);
+        super::generate_app_files_wxs(&files, &wxs_off, true);
+        let std_xml = std::fs::read_to_string(&wxs_std).unwrap();
+        let off_xml = std::fs::read_to_string(&wxs_off).unwrap();
+        assert!(off_xml.contains(r"Software\BulochkaH5Offline\Files"));
+        assert!(!off_xml.contains(r"Software\Hand2Note5\Files"));
+        assert!(!off_xml.contains("Hand2Note 5.exe"));
+        let std_dll = std_xml.lines().find(|l| l.contains("Id=\"Comp_pokerdesk_dll_")).unwrap();
+        let off_dll = off_xml.lines().find(|l| l.contains("Id=\"Comp_pokerdesk_dll_")).unwrap();
+        assert_ne!(std_dll, off_dll, "offline component GUID must differ from standard MSI");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

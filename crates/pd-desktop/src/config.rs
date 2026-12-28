@@ -183,19 +183,38 @@ pub fn resolve_crash_log_path() -> PathBuf {
 }
 
 fn resolve_app_data_dir(exe_dir: &Path) -> PathBuf {
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let p = PathBuf::from(local).join("Hand2Note 5");
-        if fs::create_dir_all(&p).is_ok() {
-            return p;
+    #[cfg(feature = "offline")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let p = PathBuf::from(local).join("Bulochka-h5 Offline");
+            if fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
         }
-    }
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-        let p = PathBuf::from(xdg).join("hand2note5");
-        if fs::create_dir_all(&p).is_ok() {
-            return p;
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            let p = PathBuf::from(xdg).join("bulochka-h5-offline");
+            if fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
         }
+        return exe_dir.join(".bulochka_h5_offline_data");
     }
-    exe_dir.join(".hand2note5_data")
+    #[cfg(not(feature = "offline"))]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let p = PathBuf::from(local).join("Hand2Note 5");
+            if fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
+        }
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+            let p = PathBuf::from(xdg).join("hand2note5");
+            if fs::create_dir_all(&p).is_ok() {
+                return p;
+            }
+        }
+        exe_dir.join(".hand2note5_data")
+    }
 }
 
 fn is_valid_ui_dist(dir: &Path) -> bool {

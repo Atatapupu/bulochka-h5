@@ -23,6 +23,7 @@ import type {
 } from '../../api/types';
 import type { ActiveSubjectInfo } from '../SubjectPickerModal';
 import { useI18n } from '../../i18n';
+import { IS_OFFLINE_BUILD, isOfflineEdition } from '../../config/edition';
 import {
   fmtBb,
   fmtBuyin,
@@ -716,7 +717,7 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
                     />
                   </div>
                 ) : null}
-                {bulochkaConnected && filteredUids.length > 0 && onSendToVychitka ? (
+                {!IS_OFFLINE_BUILD && !isOfflineEdition() && bulochkaConnected && filteredUids.length > 0 && onSendToVychitka ? (
                   <button
                     type="button"
                     className="pd-btn sm"

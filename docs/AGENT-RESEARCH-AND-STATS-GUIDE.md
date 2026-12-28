@@ -83,6 +83,8 @@
   - `list_custom_stats(category=..., config_path=...)`, `save_custom_stat(stat_id, name=..., kind=..., group=..., plain=..., expression=..., config_path=...)`, `delete_custom_stat(stat_id, config_path=...)`.
   - `list_popups(config_path=...)`, `get_popup(popup_id=..., name=..., config_path=...)`, `save_popup(popup, popup_id=..., overwrite=..., config_path=...)`, `add_stat_to_popup(stat_id, popup_id=..., new_popup_name=..., page_id=..., new_page_title=..., label=..., metric=..., config_path=...)`, `delete_popup(popup_id=..., name=..., config_path=...)`.
 
+- **Lifecycle `pokerdesk.dll` для C-ускорителей / FFI:** кэшируйте `HMODULE` один раз на процесс и не вызывайте `FreeLibrary` на `pokerdesk.dll` (начиная с `v5.0.125`, `pd_open_db` дополнительно закрепляет модуль в памяти через `GET_MODULE_HANDLE_EX_FLAG_PIN`, чтобы случайный `FreeLibrary` не выгрузил Rust TLS/глобальное состояние).
+
 > **Важно про `action_kinds`:** список `["raise", "allin"]` работает как объединение (`OR`) — попадает и рейз, и олл-ин; для фильтра «только олл-ин рейз» используйте `"action_kinds": ["raise"]` + `"only_allin": true`.
 
 ```python

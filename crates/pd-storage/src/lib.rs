@@ -13,7 +13,7 @@ pub use bulochka_cabinet::{
     GlobalEvalBadgeRow,
 };
 pub use config_store::{
-    default_global_config_path, folder_ancestors, normalize_folder_path, parent_folder,
+    default_global_config_path, default_offline_config_path, folder_ancestors, normalize_folder_path, parent_folder,
     remap_folder_prefix, CompressedPopupRow, CustomStatRecord, GlobalConfigStore,
     PopupSummaryRecord, ScriptPresetRecord, SETTING_BULOCHKA_API_KEY, SETTING_BULOCHKA_ASK_EFFORT,
     SETTING_BULOCHKA_ASK_MODEL, SETTING_BULOCHKA_BASE_URL, SETTING_BULOCHKA_INSTALL_ID,

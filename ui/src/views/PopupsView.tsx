@@ -24,6 +24,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
+import { IS_OFFLINE_BUILD, isOfflineEdition } from '../config/edition';
 import type {
   BulochkaStatusDto,
   EvaluatedCellDto,
@@ -3233,22 +3234,24 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                   <span>{tr('Редактировать', 'Edit')}</span>
                 </button>
 
-                <button
-                  type="button"
-                  className="pd-btn xs"
-                  title={tr('Открыть каталог бесплатных попапов сообщества', 'Browse free community popup catalog')}
-                  onClick={() => {
-                    setPopupPickerOpen(false);
-                    setZoomMenuOpen(false);
-                    setMoreMenuOpen(false);
-                    setTabSearchOpen(false);
-                    setCatalogMode('browse');
-                    setCatalogOpen(true);
-                  }}
-                >
-                  <Store size={12} />
-                  <span>{tr('Каталог', 'Catalog')}</span>
-                </button>
+                {!IS_OFFLINE_BUILD && !isOfflineEdition() ? (
+                  <button
+                    type="button"
+                    className="pd-btn xs"
+                    title={tr('Открыть каталог бесплатных попапов сообщества', 'Browse free community popup catalog')}
+                    onClick={() => {
+                      setPopupPickerOpen(false);
+                      setZoomMenuOpen(false);
+                      setMoreMenuOpen(false);
+                      setTabSearchOpen(false);
+                      setCatalogMode('browse');
+                      setCatalogOpen(true);
+                    }}
+                  >
+                    <Store size={12} />
+                    <span>{tr('Каталог', 'Catalog')}</span>
+                  </button>
+                ) : null}
 
                 <button
                   type="button"
@@ -3398,21 +3401,23 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                         {tr('Экспорт попапа (.pdpack.json)', 'Export Popup (.pdpack.json)')}
                       </span>
                     </button>
-                    <button
-                      type="button"
-                      className="pop-menu-item"
-                      disabled={activePopupId == null}
-                      onClick={() => {
-                        closeMoreMenu();
-                        setCatalogMode('publish');
-                        setCatalogOpen(true);
-                      }}
-                    >
-                      <span className="pop-menu-item-left">
-                        <Upload size={13} />
-                        {tr('Опубликовать в каталог…', 'Publish to Catalog…')}
-                      </span>
-                    </button>
+                    {!IS_OFFLINE_BUILD && !isOfflineEdition() ? (
+                      <button
+                        type="button"
+                        className="pop-menu-item"
+                        disabled={activePopupId == null}
+                        onClick={() => {
+                          closeMoreMenu();
+                          setCatalogMode('publish');
+                          setCatalogOpen(true);
+                        }}
+                      >
+                        <span className="pop-menu-item-left">
+                          <Upload size={13} />
+                          {tr('Опубликовать в каталог…', 'Publish to Catalog…')}
+                        </span>
+                      </button>
+                    ) : null}
                     {onOpenSettings ? (
                       <button
                         type="button"
@@ -3610,23 +3615,30 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     </div>
                     <h3>{tr('Попапы не подключены', 'No Popups Installed')}</h3>
                     <p>
-                      {tr(
-                        'Подключите готовый попап из Каталога, импортируйте Hand2Note 3 Config / .pdpack.json или создайте свой. Демо-шаблон содержит 48 базовых статов.',
-                        'Install a community popup from Catalog, import Hand2Note 3 Config / .pdpack.json, or build your own. Basic Demo contains 48 core stats.'
-                      )}
+                      {!IS_OFFLINE_BUILD && !isOfflineEdition()
+                        ? tr(
+                            'Подключите готовый попап из Каталога, импортируйте Hand2Note 3 Config / .pdpack.json или создайте свой. Демо-шаблон содержит 48 базовых статов.',
+                            'Install a community popup from Catalog, import Hand2Note 3 Config / .pdpack.json, or build your own. Basic Demo contains 48 core stats.'
+                          )
+                        : tr(
+                            'Импортируйте Hand2Note 3 Config / .pdpack.json или создайте свой. Демо-шаблон содержит 48 базовых статов.',
+                            'Import Hand2Note 3 Config / .pdpack.json, or build your own. Basic Demo contains 48 core stats.'
+                          )}
                     </p>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center' }}>
-                      <button
-                        type="button"
-                        className="pd-btn gold"
-                        onClick={() => {
-                          setCatalogMode('browse');
-                          setCatalogOpen(true);
-                        }}
-                      >
-                        <Store size={15} />
-                        {tr('Каталог попапов', 'Popup Catalog')}
-                      </button>
+                      {!IS_OFFLINE_BUILD && !isOfflineEdition() ? (
+                        <button
+                          type="button"
+                          className="pd-btn gold"
+                          onClick={() => {
+                            setCatalogMode('browse');
+                            setCatalogOpen(true);
+                          }}
+                        >
+                          <Store size={15} />
+                          {tr('Каталог попапов', 'Popup Catalog')}
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         className="pd-btn"
@@ -3897,28 +3909,30 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       />
 
       {/* Free Community Popup Catalog Modal */}
-      <PopupCatalogModal
-        open={catalogOpen}
-        initialMode={catalogMode}
-        initialPublishPopupId={activePopupId}
-        localPopups={popups}
-        activePopupId={activePopupId}
-        bulochkaStatus={bulochkaStatus}
-        onOpenSettings={onOpenSettings}
-        onClose={() => setCatalogOpen(false)}
-        onInstalled={(installedId) => {
-          void loadPopupList(installedId).then(() => {
-            setLocalPopupRev((v) => v + 1);
-          });
-          onCatalogChanged?.();
-          setCatalogOpen(false);
-        }}
-        onOpenInstalledPopup={(pid) => {
-          setActivePopupId(pid);
-          setCatalogOpen(false);
-        }}
-        onNotify={onNotify}
-      />
+      {!IS_OFFLINE_BUILD && !isOfflineEdition() ? (
+        <PopupCatalogModal
+          open={catalogOpen}
+          initialMode={catalogMode}
+          initialPublishPopupId={activePopupId}
+          localPopups={popups}
+          activePopupId={activePopupId}
+          bulochkaStatus={bulochkaStatus}
+          onOpenSettings={onOpenSettings}
+          onClose={() => setCatalogOpen(false)}
+          onInstalled={(installedId) => {
+            void loadPopupList(installedId).then(() => {
+              setLocalPopupRev((v) => v + 1);
+            });
+            onCatalogChanged?.();
+            setCatalogOpen(false);
+          }}
+          onOpenInstalledPopup={(pid) => {
+            setActivePopupId(pid);
+            setCatalogOpen(false);
+          }}
+          onNotify={onNotify}
+        />
+      ) : null}
 
       {/* Clean Modal Stat Builder (tucked inside ⋯ menu!) */}
       <Modal

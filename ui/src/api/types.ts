@@ -140,6 +140,7 @@ export interface HealthResponse {
   agent_guide_path?: string | null;
   python_sdk_dir?: string | null;
   dll_path?: string | null;
+  offline_edition?: boolean;
 }
 
 export interface BackfillTournamentsResponse {

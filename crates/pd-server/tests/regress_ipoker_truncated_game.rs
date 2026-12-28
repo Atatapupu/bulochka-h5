@@ -1,3 +1,4 @@
+#![cfg(feature = "cloud")]
 //! Every cut iPoker game gets its own quarantine entry, also when several games of one tournament
 //! are cut: their records open with the same `<general>` block.
 

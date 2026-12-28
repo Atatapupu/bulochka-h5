@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import { ApiError, api } from '../../api/client';
+import { IS_OFFLINE_BUILD, getAppBrandName, isOfflineEdition, setRuntimeOfflineEdition } from '../../config/edition';
 import type {
   AliasDto,
   BulochkaStatusDto,
@@ -101,7 +102,7 @@ export async function detachPopupToWindow(opts: {
       db_path: opts.dbPath ?? null,
       zoom: typeof opts.zoom === 'number' ? opts.zoom : null,
       zoom_mode: opts.zoom === 'fit' || opts.zoom === 'fit-width' ? opts.zoom : null,
-      title: `Bulochka-h5 · ${titleLabel}`,
+      title: `${getAppBrandName()} · ${titleLabel}`,
     });
     if (!res.native) {
       const url = `${window.location.origin}/?${res.query}`;
@@ -318,6 +319,7 @@ export const DetachedPopupWindow: React.FC = () => {
   }, []);
 
   const refreshBulochka = useCallback(async (force = false) => {
+    if (IS_OFFLINE_BUILD || isOfflineEdition()) return;
     try {
       const st = await api.bulochkaStatus(force);
       setBulochkaStatus(st);
@@ -329,7 +331,7 @@ export const DetachedPopupWindow: React.FC = () => {
   useEffect(() => {
     const subjectLabelText =
       subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label;
-    document.title = `Bulochka-h5 · ${subjectLabelText}`;
+    document.title = `${getAppBrandName()} · ${subjectLabelText}`;
   }, [subjectInfo, tr]);
 
   useEffect(() => {
@@ -394,6 +396,7 @@ export const DetachedPopupWindow: React.FC = () => {
     try {
       const h = await api.health();
       if (!mountedRef.current) return null;
+      setRuntimeOfflineEdition(IS_OFFLINE_BUILD || Boolean(h.offline_edition));
       setServerOffline(false);
       setHealthDbPath(h.active_db_path);
       const nextUuid = h.active_db_uuid ?? null;
@@ -420,8 +423,10 @@ export const DetachedPopupWindow: React.FC = () => {
     let alive = true;
     void Promise.allSettled([pollHealth(), refreshSubjects()]).finally(() => {
       if (alive) setBootstrapDone(true);
+      if (!IS_OFFLINE_BUILD && !isOfflineEdition()) {
+        void refreshBulochka(false);
+      }
     });
-    void refreshBulochka(false);
     void api
       .getStatsCatalog()
       .then((res) => {

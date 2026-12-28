@@ -12,6 +12,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/icon_gen.rs");
     println!("cargo:rerun-if-changed=../../VERSION");
     println!("cargo:rerun-if-changed=pokerdesk.def");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_OFFLINE");
+    let is_offline = env::var_os("CARGO_FEATURE_OFFLINE").is_some();
 
     // The DLL handshake, CLI, manifest and Explorer must all see the same version.
     let app_ver = include_str!("../../VERSION").trim();
@@ -90,11 +92,26 @@ fn main() {
             .map(|s| PathBuf::from(s.trim()).is_file())
             .unwrap_or(false);
     let embed_manifest = msvc || !gnu_has_default_manifest;
+    let (manifest_name, product_name, internal_name, file_desc) = if is_offline {
+        (
+            "Bulochka.h5.Offline",
+            "Bulochka-h5 Offline",
+            "Bulochka-h5-Offline",
+            "Bulochka-h5 Offline - Air-Gapped Local Poker Analytics",
+        )
+    } else {
+        (
+            "Bulochka.h5",
+            "Bulochka-h5",
+            "Bulochka-h5",
+            "Bulochka-h5 - Local Offline Poker Analytics",
+        )
+    };
     let manifest_rc_line = if embed_manifest {
         let manifest = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="Bulochka.h5" version="{app_ver}.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="{manifest_name}" version="{app_ver}.0" processorArchitecture="*"/>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
@@ -139,11 +156,11 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName",      "Bulochka-h5"
-            VALUE "FileDescription",  "Bulochka-h5 - Local Offline Poker Analytics"
+            VALUE "FileDescription",  "{file_desc}"
             VALUE "FileVersion",      "{app_ver}.0"
-            VALUE "InternalName",     "Bulochka-h5"
+            VALUE "InternalName",     "{internal_name}"
             VALUE "OriginalFilename", "Bulochka-h5.exe"
-            VALUE "ProductName",      "Bulochka-h5"
+            VALUE "ProductName",      "{product_name}"
             VALUE "ProductVersion",   "{app_ver}"
         END
     END

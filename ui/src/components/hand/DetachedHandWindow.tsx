@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ChevronLeft, ChevronRight, Eye, EyeOff, Pin, PinOff, Star } from 'lucide-react';
 import { ApiError, api } from '../../api/client';
+import { IS_OFFLINE_BUILD, getAppBrandName, setRuntimeOfflineEdition } from '../../config/edition';
 import type { HandBookmarkDto, HandDetailResponse } from '../../api/types';
 import { useI18n } from '../../i18n';
 import { initAppZoom } from '../../utils/appZoom';
@@ -46,7 +47,7 @@ export async function detachHandToWindow(opts: {
       unit: opts.unitMode ?? 'bb',
       mask: Boolean(opts.maskNames),
       db_path: opts.dbPath ?? null,
-      title: `Bulochka-h5 · #${opts.handUid}`,
+      title: `${getAppBrandName()} · #${opts.handUid}`,
     });
     if (!res.native) {
       const url = `${window.location.origin}/?${res.query}`;
@@ -219,6 +220,7 @@ export const DetachedHandWindow: React.FC = () => {
   const syncHealthSnapshot = useCallback(async () => {
     try {
       const h = await api.health();
+      setRuntimeOfflineEdition(IS_OFFLINE_BUILD || Boolean(h.offline_edition));
       setHealthDbPath(h.active_db_path);
       const nextUuid = h.active_db_uuid ?? null;
       setHealthDbUuid(nextUuid);
@@ -364,7 +366,7 @@ export const DetachedHandWindow: React.FC = () => {
 
   useEffect(() => {
     if (handUid != null) {
-      document.title = `Bulochka-h5 · #${handUid}`;
+      document.title = `${getAppBrandName()} · #${handUid}`;
     }
   }, [handUid]);
 

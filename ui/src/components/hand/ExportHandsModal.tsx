@@ -15,6 +15,7 @@ import type {
   SubjectSpec,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
+import { IS_OFFLINE_BUILD, isOfflineEdition } from '../../config/edition';
 import {
   BUYIN_QUICK_PRESETS,
   FORMAT_OPTIONS,
@@ -771,6 +772,7 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
               </div>
             ) : null}
 
+            {!IS_OFFLINE_BUILD && !isOfflineEdition() ? (
             <div className="form-row">
               <label>{tr('Зона Вычитки', 'Vychitka zone')}</label>
               <div className="pd-seg" role="group" aria-label={tr('Зона Вычитки', 'Vychitka zone')}>
@@ -800,6 +802,7 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
                 </div>
               ) : null}
             </div>
+            ) : null}
 
             {!isCabinetVychitka ? (
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 7, fontSize: 12.5, cursor: 'pointer' }}>

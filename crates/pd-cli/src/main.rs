@@ -33,8 +33,11 @@ use pd_stats::{
     canonical_table_position, compile_custom_stats_two_pass_with_groups, default_registry,
     query_stat_hands, DrilldownFilter, HandSet, QueryFilter, StatEngine, StatRegistry, Subject,
 };
-use pd_storage::{
-    default_global_config_path, Database, GlobalConfigStore, IngestOptions, PlayerSummaryQuery,
+#[cfg(feature = "cloud")]
+use pd_storage::default_global_config_path;
+#[cfg(not(feature = "cloud"))]
+use pd_storage::default_offline_config_path;
+use pd_storage::{Database, GlobalConfigStore, IngestOptions, PlayerSummaryQuery,
     StoredHand,
 };
 use std::collections::BTreeMap;
@@ -393,7 +396,14 @@ fn resolve_config_sqlite_path(explicit: Option<&Path>) -> PathBuf {
             p.join("config.sqlite")
         }
     } else {
-        default_global_config_path()
+        #[cfg(feature = "cloud")]
+        {
+            default_global_config_path()
+        }
+        #[cfg(not(feature = "cloud"))]
+        {
+            default_offline_config_path()
+        }
     };
     pd_server::state::absolutize_config_path(resolved)
 }

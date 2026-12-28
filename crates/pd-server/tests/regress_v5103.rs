@@ -1,3 +1,4 @@
+#![cfg(feature = "cloud")]
 //! Wave v5.0.103 server regression tests (`A4`, `S01`, `S02`, `S04`, `D-01`, `S08`, `S11`, `S12`, `S14`, `S15`, `S16`, `S17`, `S19`).
 
 use axum::routing::{get, post};

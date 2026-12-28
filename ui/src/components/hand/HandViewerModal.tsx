@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, ExternalLink, Eye, EyeOff, Maximize2, Minimize2, PanelLeftClose, PanelLeftOpen, Sparkles, Star } from 'lucide-react';
 import { api } from '../../api/client';
+import { IS_OFFLINE_BUILD, isOfflineEdition } from '../../config/edition';
 import type {
   BulochkaBadgeRecord,
   BulochkaHandStateResponse,
@@ -365,7 +366,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
 
   // Hydrate Bulochka Vychitka/eval badges for hands in the left browser rail (even offline / cross-DB!)
   useEffect(() => {
-    if (!isOpen || !hasList) return;
+    if (IS_OFFLINE_BUILD || isOfflineEdition() || !isOpen || !hasList) return;
     const uidsToFetch = uniqueHandList.filter((uid) => !fetchedBadgeUidsRef.current.has(uid));
     if (uidsToFetch.length === 0) return;
     const ac = new AbortController();
@@ -463,15 +464,17 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
         setDbMismatchError(false);
         setHand(data);
         setStepIdx(getReplayStartStepIdx(data.steps));
-        // Lightweight local SQLite + cross-DB cabinet check for cached Bulochka eval/asks bound to this DB UUID
-        api
-          .bulochkaHandState(handUid, targetPlayerId, ac.signal, aliasId, data.db_uuid ?? null)
-          .then((st) => {
-            if (!ac.signal.aborted) syncHandStateAndBadge(st);
-          })
-          .catch(() => {
-            // ignore
-          });
+        if (!IS_OFFLINE_BUILD && !isOfflineEdition()) {
+          // Lightweight local SQLite + cross-DB cabinet check for cached Bulochka eval/asks bound to this DB UUID
+          api
+            .bulochkaHandState(handUid, targetPlayerId, ac.signal, aliasId, data.db_uuid ?? null)
+            .then((st) => {
+              if (!ac.signal.aborted) syncHandStateAndBadge(st);
+            })
+            .catch(() => {
+              // ignore
+            });
+        }
       })
       .catch((err: unknown) => {
         if (ac.signal.aborted) return;
@@ -535,10 +538,12 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
         ? viewerFocusSeat.hole_cards.length >= 2
         : hand.seats.some((s) => s.hole_cards.length >= 2))
   );
-  const bulConnected = Boolean(bulochkaStatus?.connected);
-  const hasBulCache = Boolean(bulHandState?.eval || (bulHandState?.asks?.length ?? 0) > 0);
-  const showRightTabs = bulConnected || hasBulCache || rightTab === 'bulochka';
+  const bulConnected = !IS_OFFLINE_BUILD && !isOfflineEdition() && Boolean(bulochkaStatus?.connected);
+  const hasBulCache = !IS_OFFLINE_BUILD && !isOfflineEdition() && Boolean(bulHandState?.eval || (bulHandState?.asks?.length ?? 0) > 0);
+  const showRightTabs = !IS_OFFLINE_BUILD && !isOfflineEdition() && (bulConnected || hasBulCache || rightTab === 'bulochka');
   const showPromoFooterBtn =
+    !IS_OFFLINE_BUILD &&
+    !isOfflineEdition() &&
     !bulConnected &&
     !hasBulCache &&
     isBulochkaNlhWithCards &&
@@ -1602,7 +1607,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                           ) : null}
                         </button>
                       </div>
-                      {bulConnected && bulochkaStatus?.account?.hands_left != null ? (
+                      {!IS_OFFLINE_BUILD && !isOfflineEdition() && bulConnected && bulochkaStatus?.account?.hands_left != null ? (
                         <a
                           href="https://bulochka.gg"
                           target="_blank"
@@ -1617,7 +1622,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                     </div>
                   ) : null}
 
-                  {rightTab === 'bulochka' ? (
+                  {!IS_OFFLINE_BUILD && !isOfflineEdition() && rightTab === 'bulochka' ? (
                     <BulochkaHandPanel
                       hand={hand}
                       dbPath={activeDbPath}

@@ -1,3 +1,4 @@
+#![cfg(feature = "cloud")]
 //! Regression tests for the PokerStars-style hand text exporters: the `raises X to Y` line.
 
 use pd_server::handlers_bulochka::format_hand_as_ps_tournament_utc;

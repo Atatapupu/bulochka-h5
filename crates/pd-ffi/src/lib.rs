@@ -39,7 +39,11 @@ use pd_stats::{
     PlainBuilderSpec, QueryFilter, SizingBasis, StatDef, StatEngine, StatRegistry, StatValueMode,
     Subject, CANONICAL_NUMERIC_FIELDS, CORE_BUILTIN_STAT_IDS,
 };
-use pd_storage::{default_global_config_path, AliasRecord, CustomStatRecord, Database, GlobalConfigStore};
+#[cfg(feature = "cloud")]
+use pd_storage::default_global_config_path;
+#[cfg(not(feature = "cloud"))]
+use pd_storage::default_offline_config_path;
+use pd_storage::{AliasRecord, CustomStatRecord, Database, GlobalConfigStore};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -995,10 +999,50 @@ pub extern "C" fn pd_cancel_token_free(tok: *mut PdCancelToken) {
     });
 }
 
+/// Pin this DLL in the host process's address space once (outside `DllMain` / loader lock)
+/// so an accidental `FreeLibrary` from a third-party C accelerator becomes a safe no-op.
+#[cfg(windows)]
+fn pin_current_dll_once() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x0001;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0004;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleExW(
+            dw_flags: u32,
+            lp_module_name: *const u16,
+            ph_module: *mut *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    static PINNED: AtomicBool = AtomicBool::new(false);
+    if PINNED.load(Ordering::Acquire) {
+        return;
+    }
+    let mut hmod: *mut core::ffi::c_void = ptr::null_mut();
+    // SAFETY: `pin_current_dll_once` is a valid code address inside this module; pinning
+    // increments the module load count permanently so subsequent `FreeLibrary` calls cannot
+    // unmap Rust TLS/global state mid-process. Only mark `PINNED` on success so transient
+    // failure can be retried on a subsequent `pd_open_db`.
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            pin_current_dll_once as *const () as *const u16,
+            &mut hmod,
+        )
+    };
+    if ok != 0 {
+        PINNED.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(not(windows))]
+fn pin_current_dll_once() {}
+
 /// Open (or create when `read_only == 0`) a `.pddb` directory. Returns `NULL` on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_open_db(path: *const c_char, read_only: i32) -> *mut PdDbHandle {
     ffi_guard_ptr("pd_open_db", || {
+        pin_current_dll_once();
         clear_last_error();
         let Some(path_str) = cstr_to_str(path) else {
             set_last_error("pd_open_db: path is null or invalid UTF-8");
@@ -2792,7 +2836,14 @@ fn resolve_config_path_opt(req: Option<&Value>) -> PathBuf {
             }
         }
     }
-    default_global_config_path()
+    #[cfg(feature = "cloud")]
+    {
+        default_global_config_path()
+    }
+    #[cfg(not(feature = "cloud"))]
+    {
+        default_offline_config_path()
+    }
 }
 
 enum PopupSelector<'a> {
@@ -7699,5 +7750,69 @@ Total pot $1.00 | Rake $0
         assert!(parse_optional_query(&bad_neg).is_err());
         let bad_inv = serde_json::json!({ "query": { "min_stage_x": 6.0, "max_stage_x": 2.0 } });
         assert!(parse_optional_query(&bad_inv).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn v5125_pin_current_module_prevents_unload_and_allows_reopen() {
+        const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0004;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleExW(
+                dw_flags: u32,
+                lp_module_name: *const u16,
+                ph_module: *mut *mut core::ffi::c_void,
+            ) -> i32;
+            fn FreeLibrary(h_lib_module: *mut core::ffi::c_void) -> i32;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "pd_ffi_pin_test_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_path = dir.join("pin.pddb");
+        let path_c = CString::new(db_path.to_string_lossy().as_ref()).unwrap();
+
+        let h1 = pd_open_db(path_c.as_ptr(), 0);
+        assert!(!h1.is_null(), "initial pd_open_db failed");
+        pd_close_db(h1);
+
+        let mut mod_before: *mut core::ffi::c_void = ptr::null_mut();
+        let ok_before = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                pin_current_dll_once as *const () as *const u16,
+                &mut mod_before,
+            )
+        };
+        assert_ne!(ok_before, 0, "GetModuleHandleExW before FreeLibrary failed");
+        assert!(!mod_before.is_null());
+
+        // Attempting to release the ref acquired above (and a second pinned ref) must leave the
+        // module mapped and allow reopening the DB in the same process.
+        unsafe {
+            let _ = FreeLibrary(mod_before);
+            let _ = FreeLibrary(mod_before);
+        }
+
+        let mut mod_after: *mut core::ffi::c_void = ptr::null_mut();
+        let ok_after = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                pin_current_dll_once as *const () as *const u16,
+                &mut mod_after,
+            )
+        };
+        assert_ne!(ok_after, 0, "module must remain mapped after FreeLibrary");
+        assert_eq!(mod_before, mod_after);
+        unsafe {
+            let _ = FreeLibrary(mod_after);
+        }
+
+        let h2 = pd_open_db(path_c.as_ptr(), 1);
+        assert!(!h2.is_null(), "reopen pd_open_db after FreeLibrary failed");
+        pd_close_db(h2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

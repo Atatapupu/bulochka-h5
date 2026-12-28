@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronLeft, ChevronRight, Download, ExternalLink, GitCompare, Maximize2, MessageSquare, Minimize2, Sparkles, Star, X } from 'lucide-react';
 import { api } from '../../api/client';
+import { IS_OFFLINE_BUILD, isOfflineEdition } from '../../config/edition';
 import type {
   BulochkaBadgeRecord,
   BulochkaStatusDto,
@@ -722,7 +723,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   const [bulBadges, setBulBadges] = useState<Record<string, BulochkaBadgeRecord>>({});
 
   useEffect(() => {
-    if (!visible || !handUidsKey) {
+    if (IS_OFFLINE_BUILD || isOfflineEdition() || !visible || !handUidsKey) {
       if (!handUidsKey) setBulBadges({});
       return;
     }
@@ -1529,7 +1530,9 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                       <span>{tr('Экспорт', 'Export')}</span>
                     </button>
                   ) : null}
-                  {bulochkaStatus?.connected &&
+                  {!IS_OFFLINE_BUILD &&
+                  !isOfflineEdition() &&
+                  bulochkaStatus?.connected &&
                   isMttNlhFilter &&
                   handUids.length > 0 &&
                   (onOpenStudySet || onSendHandsToVychitka) ? (
@@ -1755,7 +1758,11 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                                             ? 'zone-warn'
                                             : 'zone-ok'
                                       }`}
-                                      title={`Bulochka.gg Вычитка: ${isOk ? 'OK' : b.worst_zone}${b.primary_topic ? ` · ${b.primary_topic}` : ''}`}
+                                      title={
+                                        IS_OFFLINE_BUILD || isOfflineEdition()
+                                          ? undefined
+                                          : `Bulochka.gg Вычитка: ${isOk ? 'OK' : b.worst_zone}${b.primary_topic ? ` · ${b.primary_topic}` : ''}`
+                                      }
                                     >
                                       {isOk ? 'OK' : b.worst_zone}
                                     </span>

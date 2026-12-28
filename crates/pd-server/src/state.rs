@@ -11,9 +11,13 @@ use pd_stats::{
 };
 use pd_stats::pot_report::MttEntriesSummary;
 use pd_storage::{
-    default_global_config_path, BulochkaCabinetStore, Database, GlobalConfigStore, PopupRecord,
-    SETTING_H2N_CONFIG_DIR, SETTING_SIZING_BUCKETS, SETTING_UI_LANGUAGE, SETTING_UI_THEME,
+    Database, GlobalConfigStore, PopupRecord, SETTING_H2N_CONFIG_DIR,
+    SETTING_SIZING_BUCKETS, SETTING_UI_LANGUAGE, SETTING_UI_THEME,
 };
+#[cfg(feature = "cloud")]
+use pd_storage::{default_global_config_path, BulochkaCabinetStore};
+#[cfg(not(feature = "cloud"))]
+pub use pd_storage::default_offline_config_path;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -469,7 +473,14 @@ impl ServerConfig {
                 }
             }
         }
-        absolutize_config_path(default_global_config_path())
+        #[cfg(feature = "cloud")]
+        {
+            absolutize_config_path(default_global_config_path())
+        }
+        #[cfg(not(feature = "cloud"))]
+        {
+            absolutize_config_path(default_offline_config_path())
+        }
     }
 }
 
@@ -584,8 +595,10 @@ pub struct AppState {
     /// Server-wide cooperative shutdown flag checked by manual/auto DB writers and background jobs.
     pub shutting_down: Arc<AtomicBool>,
     /// Per-DB lockout preventing concurrent Bulochka.gg Vychitka uploads (double-click double-charge guard).
+    #[cfg(feature = "cloud")]
     pub active_bulochka_uploads: Mutex<HashSet<PathBuf>>,
     /// Per-study-set cancellation flags for paced `study_all` /evaluate runners.
+    #[cfg(feature = "cloud")]
     pub active_study_cancels:
         Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// Live background database open status surfaced via `GET /api/health`.
@@ -647,28 +660,39 @@ pub struct AppState {
     /// Optional native desktop window host for spawning detached floating OS windows.
     pub window_host: RwLock<Option<Arc<dyn DesktopWindowHost>>>,
     /// Shared rustls HTTP client for optional user-initiated Bulochka.gg API requests.
+    #[cfg(feature = "cloud")]
     pub bulochka_http: reqwest::Client,
     /// Cached latest account summary from `bulochka.gg` (`hands_left`, `credits_balance`, `limits`).
+    #[cfg(feature = "cloud")]
     pub bulochka_account_cache: Mutex<Option<crate::handlers_bulochka::BulochkaAccountDto>>,
     /// Timestamp of the last live `fetch_remote_account` fill so idle sessions auto-refresh after TTL.
+    #[cfg(feature = "cloud")]
     pub bulochka_account_cached_at: Mutex<Option<Instant>>,
     /// Global database-independent Bulochka Vychitka cabinet store (`bulochka_cabinet.sqlite`).
+    #[cfg(feature = "cloud")]
     pub bulochka_cabinet: Mutex<BulochkaCabinetStore>,
     /// One-time guard ensuring known `.pddb` DBs' legacy study sets & `/evaluate` cache migrated globally.
+    #[cfg(feature = "cloud")]
     pub legacy_study_dbs_migrated: AtomicBool,
     /// Blocking mutex serializing one-time legacy study sets migration so concurrent callers wait until it finishes.
+    #[cfg(feature = "cloud")]
     pub legacy_study_migrate_mu: Mutex<()>,
     /// Normalized `db_key`s whose `bulochka_hand_asks` have been verified/migrated to `bulochka_cabinet`.
+    #[cfg(feature = "cloud")]
     pub legacy_ask_migrated_keys: Mutex<HashSet<String>>,
     /// Blocking mutex serializing per-DB `bulochka_hand_asks` migration.
+    #[cfg(feature = "cloud")]
     pub legacy_ask_migrate_mu: Mutex<()>,
     /// Single-flight guard for silent background `bulochka.gg` `raw_text` backfill.
+    #[cfg(feature = "cloud")]
     pub bulochka_backfill_running: AtomicBool,
     /// Background auto-import watch-folders runtime status & scan lock.
     pub auto_import: Arc<crate::handlers_auto_import::AutoImportRuntime>,
     /// Verified signed updates cache (`GET/POST /api/updates/*`).
+    #[cfg(feature = "cloud")]
     pub updater: Mutex<crate::updater::UpdaterState>,
     /// Single-flight guard preventing concurrent `launch_installer` invocations.
+    #[cfg(feature = "cloud")]
     pub update_launch_in_progress: AtomicBool,
     /// Last observed SQLite `PRAGMA data_version` on `global_config` (detects external writes from `pokerdesk.dll`).
     pub last_config_data_version: AtomicI64,
@@ -704,6 +728,7 @@ impl AppState {
         let config_path = absolutize_config_path(config_path);
         let store = GlobalConfigStore::open_or_create(&config_path)?;
         let config_path = absolutize_config_path(config_path);
+        #[cfg(feature = "cloud")]
         let cabinet_store = BulochkaCabinetStore::open_or_create(
             config_path.with_file_name("bulochka_cabinet.sqlite"),
         )?;
@@ -745,7 +770,9 @@ impl AppState {
             active_import_dbs: Arc::new(Mutex::new(HashSet::new())),
             active_db_writers_idle_cv: Arc::new(Condvar::new()),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "cloud")]
             active_bulochka_uploads: Mutex::new(HashSet::new()),
+            #[cfg(feature = "cloud")]
             active_study_cancels: Mutex::new(std::collections::HashMap::new()),
             opening_db: Mutex::new(None),
             opening_db_thread: Mutex::new(None),
@@ -786,22 +813,33 @@ impl AppState {
             inactive_db_failed: Mutex::new(HashMap::new()),
             inactive_db_refresh_thread: Mutex::new(None),
             window_host: RwLock::new(None),
+            #[cfg(feature = "cloud")]
             bulochka_http: reqwest::Client::builder()
                 .user_agent(concat!("Bulochka-h5/", env!("H2N5_APP_VERSION")))
                 .timeout(Duration::from_secs(90))
                 .connect_timeout(Duration::from_secs(12))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
+            #[cfg(feature = "cloud")]
             bulochka_account_cache: Mutex::new(None),
+            #[cfg(feature = "cloud")]
             bulochka_account_cached_at: Mutex::new(None),
+            #[cfg(feature = "cloud")]
             bulochka_cabinet: Mutex::new(cabinet_store),
+            #[cfg(feature = "cloud")]
             legacy_study_dbs_migrated: AtomicBool::new(false),
+            #[cfg(feature = "cloud")]
             legacy_study_migrate_mu: Mutex::new(()),
+            #[cfg(feature = "cloud")]
             legacy_ask_migrated_keys: Mutex::new(HashSet::new()),
+            #[cfg(feature = "cloud")]
             legacy_ask_migrate_mu: Mutex::new(()),
+            #[cfg(feature = "cloud")]
             bulochka_backfill_running: AtomicBool::new(false),
             auto_import: Arc::new(crate::handlers_auto_import::AutoImportRuntime::default()),
+            #[cfg(feature = "cloud")]
             updater: Mutex::new(crate::updater::UpdaterState::default()),
+            #[cfg(feature = "cloud")]
             update_launch_in_progress: AtomicBool::new(false),
             last_config_data_version: AtomicI64::new(initial_config_data_version),
             api_token: RwLock::new(None),
@@ -820,12 +858,15 @@ impl AppState {
                 })?;
         }
 
-        let state_bg = Arc::clone(&state);
-        let _ = std::thread::Builder::new()
-            .name("pd-study-migrate".into())
-            .spawn(move || {
-                crate::handlers_bulochka::ensure_all_known_study_dbs_migrated(&state_bg);
-            });
+        #[cfg(feature = "cloud")]
+        {
+            let state_bg = Arc::clone(&state);
+            let _ = std::thread::Builder::new()
+                .name("pd-study-migrate".into())
+                .spawn(move || {
+                    crate::handlers_bulochka::ensure_all_known_study_dbs_migrated(&state_bg);
+                });
+        }
 
         Ok(state)
     }
@@ -1223,6 +1264,7 @@ impl AppState {
         }
         let _ = self.migrate_legacy_db_popups_if_needed(&db);
         self.migrate_legacy_db_aliases_if_needed(&db, &norm)?;
+        #[cfg(feature = "cloud")]
         let _ = crate::handlers_bulochka::migrate_live_db_study_data_if_needed(self, &db, &norm);
         let canonical_norm = Self::normalize_db_path(&norm);
         crate::importer::cleanup_db_import_tmp(&canonical_norm);
@@ -1327,6 +1369,7 @@ impl AppState {
         self.inactive_db_refresh_cancel
             .store(true, Ordering::Release);
         self.cancel_background_open_db();
+        #[cfg(feature = "cloud")]
         if let Ok(map) = self.active_study_cancels.lock() {
             for flag in map.values() {
                 flag.store(true, Ordering::Release);
@@ -1376,11 +1419,14 @@ impl AppState {
             all_done = false;
         }
         loop {
+            #[cfg(feature = "cloud")]
             let bulochka_busy = self
                 .active_bulochka_uploads
                 .lock()
                 .map(|g| !g.is_empty())
                 .unwrap_or(false);
+            #[cfg(not(feature = "cloud"))]
+            let bulochka_busy = false;
             let delete_busy = self
                 .deleting_dbs
                 .lock()
@@ -1978,6 +2024,7 @@ impl AppState {
         if let Ok(g) = self.active_import_dbs.lock() {
             busy.extend(g.iter().cloned());
         }
+        #[cfg(feature = "cloud")]
         if let Ok(g) = self.active_bulochka_uploads.lock() {
             busy.extend(g.iter().cloned());
         }

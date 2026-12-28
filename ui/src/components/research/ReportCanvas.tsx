@@ -1941,7 +1941,7 @@ const StackedBarsBlockView: React.FC<{
             <span key={idx} className="rep-legend-item">
               <span
                 className="rep-legend-dot"
-                style={{ background: l.color || toneColor(l.tone, 'var(--accent)') }}
+                style={{ backgroundColor: l.color || toneColor(l.tone, 'var(--accent)') }}
               />
               <span>{l.label}</span>
             </span>
@@ -1979,7 +1979,7 @@ const StackedBarsBlockView: React.FC<{
                       className={`rep-sbar-seg ${segUids.length > 0 ? 'clickable' : ''}`}
                       style={{
                         width: `${Math.max(0, segPctNum)}%`,
-                        background: segColor,
+                        backgroundColor: segColor,
                       }}
                       title={`${row.label} · ${seg?.label ?? seg?.key ?? ''}: ${segPctNum.toFixed(1)}%${
                         segUids.length > 0 ? ` (${tr(`клик → ${segUids.length} раздач`, `click → ${segUids.length} hands`)})` : ''

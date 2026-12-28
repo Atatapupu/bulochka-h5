@@ -1,3 +1,4 @@
+#![cfg(feature = "cloud")]
 use pd_equity::classify::enrich_hand;
 use pd_model::canonicalize_and_verify;
 use pd_parsers::parse_hand_auto;

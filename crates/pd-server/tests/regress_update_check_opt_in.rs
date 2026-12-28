@@ -1,3 +1,4 @@
+#![cfg(feature = "cloud")]
 //! README: "Outbound HTTPS traffic happens only on explicit user action". The UI checks for updates on
 //! startup when `auto_check_updates` is true, so a clean install must not say `true` by itself.
 

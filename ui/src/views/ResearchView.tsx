@@ -26,6 +26,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
+import { IS_OFFLINE_BUILD, isOfflineEdition } from '../config/edition';
 import type {
   BulochkaStatusDto,
   FilterSpec,
@@ -215,7 +216,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const [loadedSimilarityRun, setLoadedSimilarityRun] = useState<ResearchRunDetail | null>(null);
 
   useEffect(() => {
-    if (innerTab === 'vychitka' && !vychitkaMounted) {
+    if (!IS_OFFLINE_BUILD && !isOfflineEdition() && innerTab === 'vychitka' && !vychitkaMounted) {
       setVychitkaMounted(true);
     }
     if (innerTab === 'pots' && !potsMounted) {
@@ -249,6 +250,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
 
   useEffect(() => {
     if (pendingInnerTab) {
+      if (pendingInnerTab === 'vychitka' && (IS_OFFLINE_BUILD || isOfflineEdition())) {
+        onConsumedPendingInnerTab?.();
+        return;
+      }
       setInnerTab(pendingInnerTab);
       if (pendingInnerTab === 'vychitka') {
         setVychitkaMounted(true);
@@ -1291,24 +1296,26 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           >
             {tr('Антифрод', 'Anti-Fraud')}
           </button>
-          <button
-            type="button"
-            role="tab"
-            className="res-tab-vychitka"
-            aria-selected={innerTab === 'vychitka'}
-            aria-pressed={innerTab === 'vychitka'}
-            onClick={() => setInnerTab('vychitka')}
-          >
-            <Sparkles
-              size={12}
-              style={{
-                marginRight: 4,
-                color: 'currentColor',
-                verticalAlign: -1,
-              }}
-            />
-            {tr('Вычитка', 'Vychitka')}
-          </button>
+          {!IS_OFFLINE_BUILD && !isOfflineEdition() ? (
+            <button
+              type="button"
+              role="tab"
+              className="res-tab-vychitka"
+              aria-selected={innerTab === 'vychitka'}
+              aria-pressed={innerTab === 'vychitka'}
+              onClick={() => setInnerTab('vychitka')}
+            >
+              <Sparkles
+                size={12}
+                style={{
+                  marginRight: 4,
+                  color: 'currentColor',
+                  verticalAlign: -1,
+                }}
+              />
+              {tr('Вычитка', 'Vychitka')}
+            </button>
+          ) : null}
         </div>
 
         <button
@@ -2421,7 +2428,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       ) : null}
 
       {/* INNER TAB 4 (LAST, GLOWING): Native Bulochka.gg Vychitka (lazy-mounted once, then kept alive for 0ms return!) */}
-      {vychitkaMounted ? (
+      {!IS_OFFLINE_BUILD && !isOfflineEdition() && vychitkaMounted ? (
         <div
           className="pots-tab-slot"
           style={{

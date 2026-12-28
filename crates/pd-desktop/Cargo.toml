@@ -20,6 +20,10 @@ path = "src/main.rs"
 name = "tao_exit"
 harness = false
 
+[features]
+default = []
+offline = []
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

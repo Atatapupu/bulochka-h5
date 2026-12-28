@@ -101,6 +101,15 @@ jobs:
           Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
           cargo test -j 4 --manifest-path crates/pd-installer/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CARGO_TARGET_DIR = $sharedTarget
+          cargo check --no-default-features -j 4 -p pd-server -p pd-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check --no-default-features --features desktop-server -j 4 -p pd-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo check -j 4 --manifest-path crates/pd-desktop/Cargo.toml --features offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --no-default-features -j 4 -p pd-server --lib tests::v5125_offline_edition_health_and_cloud_routes_404 -- --exact
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   build-msi:
     runs-on: windows-latest
@@ -187,7 +196,14 @@ jobs:
           Push-Location ui
           npm ci
           npm run build
+          if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
+          $env:VITE_OFFLINE_EDITION = '1'
+          npx vite build --outDir dist-offline
+          $rc = $LASTEXITCODE
+          Remove-Item Env:VITE_OFFLINE_EDITION -ErrorAction SilentlyContinue
+          if (Test-Path dist-offline) { Remove-Item dist-offline -Recurse -Force }
           Pop-Location
+          if ($rc -ne 0) { exit $rc }
           New-Item -ItemType Directory -Force -Path dist/ui | Out-Null
           if (Test-Path dist/ui/dist) { Remove-Item dist/ui/dist -Recurse -Force }
           Copy-Item ui/dist dist/ui/dist -Recurse -Force

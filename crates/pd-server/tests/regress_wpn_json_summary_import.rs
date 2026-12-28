@@ -1,3 +1,4 @@
+#![cfg(feature = "cloud")]
 //! WPN hands have no buy-in; it comes with the tournament summary, whichever of the two is imported
 //! first. WPN summaries exported by PokerTracker 4 are Open Tournament Summary JSON.
 

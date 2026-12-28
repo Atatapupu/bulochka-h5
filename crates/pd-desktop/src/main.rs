@@ -43,6 +43,11 @@ use webview2_com::ZoomFactorChangedEventHandler;
 #[cfg(windows)]
 use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
+const APP_DISPLAY_NAME: &str = if cfg!(feature = "offline") {
+    "Bulochka-h5 Offline"
+} else {
+    "Bulochka-h5"
+};
 const DEFAULT_WINDOW_WIDTH: f64 = 1480.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 920.0;
 const MIN_WINDOW_WIDTH: f64 = 960.0;
@@ -89,7 +94,11 @@ fn is_external_http_url(uri: &str) -> bool {
 
 impl EmbeddedServer {
     fn start(env: &ResolvedDesktopEnv) -> Result<Self> {
-        Self::start_with_config_path(env, None)
+        #[cfg(feature = "offline")]
+        let default_cfg = env.settings_path.parent().map(|d| d.join("config.sqlite"));
+        #[cfg(not(feature = "offline"))]
+        let default_cfg = None;
+        Self::start_with_config_path(env, default_cfg)
     }
 
     fn start_with_config_path(
@@ -381,15 +390,19 @@ fn build_detached_webview(
         })
         .with_navigation_handler(|uri| {
             if is_external_http_url(&uri) {
+                #[cfg(not(feature = "offline"))]
                 win32::open_external_url(&uri);
                 return false;
             }
             true
         })
         .with_new_window_req_handler(|uri, _features| {
+            #[cfg(not(feature = "offline"))]
             if is_external_http_url(&uri) {
                 win32::open_external_url(&uri);
             }
+            #[cfg(feature = "offline")]
+            let _ = uri;
             NewWindowResponse::Deny
         });
     #[cfg(windows)]
@@ -599,7 +612,7 @@ fn run() -> Result<()> {
                         );
                         eprintln!("[pd-desktop] error: {msg}");
                         #[cfg(windows)]
-                        win32::show_error_dialog("Bulochka-h5 — Ошибка открытия базы", &msg);
+                        win32::show_error_dialog(&format!("{APP_DISPLAY_NAME} — Ошибка открытия базы"), &msg);
                         anyhow::bail!(msg);
                     }
                 }
@@ -660,7 +673,7 @@ fn run() -> Result<()> {
     let taskbar_icon = icon::build_window_icon(64);
 
     let mut window_builder = WindowBuilder::new()
-        .with_title(format!("Bulochka-h5 · v{}", env!("H2N5_APP_VERSION")))
+        .with_title(format!("{APP_DISPLAY_NAME} · v{}", env!("H2N5_APP_VERSION")))
         .with_inner_size(win_size)
         .with_min_inner_size(min_size)
         .with_resizable(true)
@@ -723,15 +736,19 @@ fn run() -> Result<()> {
         })
         .with_navigation_handler(|uri| {
             if is_external_http_url(&uri) {
+                #[cfg(not(feature = "offline"))]
                 win32::open_external_url(&uri);
                 return false;
             }
             true
         })
         .with_new_window_req_handler(|uri, _features| {
+            #[cfg(not(feature = "offline"))]
             if is_external_http_url(&uri) {
                 win32::open_external_url(&uri);
             }
+            #[cfg(feature = "offline")]
+            let _ = uri;
             NewWindowResponse::Deny
         });
 
@@ -1185,7 +1202,7 @@ fn run() -> Result<()> {
                     let msg = format!(
                         "Bulochka-h5 local server stopped unexpectedly / локальный сервер неожиданно остановился:\n\n{reason}\n\nThe application will now close / Приложение будет закрыто."
                     );
-                    win32::show_error_dialog("Bulochka-h5 — Server Stopped", &msg);
+                    win32::show_error_dialog(&format!("{APP_DISPLAY_NAME} — Server Stopped"), &msg);
                     *control_flow = ControlFlow::Exit;
                 }
             }
@@ -1367,7 +1384,7 @@ fn install_crash_diagnostics(crash_log_path: PathBuf) {
                 "Bulochka-h5 v{ver} encountered an internal error / столкнулся с внутренней ошибкой:\n\n{payload}\n({loc})\n\nCrash log saved to / Лог сохранён в:\n{}",
                 log_for_hook.display()
             );
-            win32::show_error_dialog("Bulochka-h5 — Unexpected Error", &msg);
+            win32::show_error_dialog(&format!("{APP_DISPLAY_NAME} — Unexpected Error"), &msg);
         }
     }));
 }
@@ -1378,7 +1395,7 @@ fn main() {
 
     if let Err(err) = run() {
         let msg = format!("{err:#}");
-        win32::show_error_dialog("Bulochka-h5 — Startup Error", &msg);
+        win32::show_error_dialog(&format!("{APP_DISPLAY_NAME} — Startup Error"), &msg);
         std::process::exit(1);
     }
 }

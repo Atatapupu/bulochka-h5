@@ -23,6 +23,7 @@ use std::time::Instant;
 pub struct HealthResponse {
     pub status: &'static str,
     pub version: &'static str,
+    pub offline_edition: bool,
     pub active_db_path: Option<String>,
     pub active_db_hands: u64,
     #[serde(default)]
@@ -105,6 +106,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Health
     Ok(Json(HealthResponse {
         status: "ok",
         version: env!("H2N5_APP_VERSION"),
+        offline_edition: !cfg!(feature = "cloud"),
         active_db_path,
         active_db_hands,
         active_db_uuid,

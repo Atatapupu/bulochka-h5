@@ -4,26 +4,29 @@ pub mod dto;
 pub mod error;
 pub mod handlers_antifraud;
 pub mod handlers_auto_import;
+#[cfg(feature = "cloud")]
 pub mod handlers_bulochka;
 pub mod handlers_db;
 pub mod handlers_export;
 pub mod handlers_hands;
 pub mod handlers_players;
+#[cfg(feature = "cloud")]
 pub mod handlers_popup_catalog;
 pub mod handlers_popups;
 pub mod handlers_research;
 pub mod handlers_stats;
 pub mod importer;
 pub mod state;
+#[cfg(feature = "cloud")]
 pub mod updater;
 
 #[cfg(test)]
 mod regress_starter_popup;
-#[cfg(test)]
+#[cfg(all(test, feature = "cloud"))]
 mod regress_v5078;
-#[cfg(test)]
+#[cfg(all(test, feature = "cloud"))]
 mod regress_v5079;
-#[cfg(test)]
+#[cfg(all(test, feature = "cloud"))]
 mod regress_v5080;
 
 pub use error::{ApiError, ApiResult};
@@ -218,6 +221,13 @@ fn apply_security_headers(headers: &mut axum::http::HeaderMap, dev_origin: Optio
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
+    );
+    #[cfg(not(feature = "cloud"))]
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
+        ),
     );
     if let Some(origin) = dev_origin {
         if let Ok(hv) = HeaderValue::from_str(origin) {
@@ -524,25 +534,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/popups",
             get(handlers_popups::list_popups).post(handlers_popups::create_custom_popup),
         )
-        .route(
-            "/popups/catalog",
-            get(handlers_popup_catalog::list_catalog_popups)
-                .post(handlers_popup_catalog::publish_catalog_popup),
-        )
-        .route(
-            "/popups/catalog/{popup_uid}",
-            get(handlers_popup_catalog::get_catalog_popup)
-                .put(handlers_popup_catalog::update_catalog_popup)
-                .delete(handlers_popup_catalog::delete_catalog_popup),
-        )
-        .route(
-            "/popups/catalog/{popup_uid}/like",
-            post(handlers_popup_catalog::like_catalog_popup),
-        )
-        .route(
-            "/popups/catalog/{popup_uid}/install",
-            post(handlers_popup_catalog::install_catalog_popup),
-        )
         .route("/popups/starter", post(handlers_popups::create_starter_popup))
         .route(
             "/popups/starter-spin",
@@ -641,6 +632,143 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/clipboard/image",
             post(handlers_hands::copy_clipboard_image)
                 .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        // Detached Floating Windows (native OS windows in pd-desktop: hands & popups)
+        .route("/windows/hand", post(handlers_hands::open_hand_window))
+        .route("/windows/popup", post(handlers_hands::open_popup_window))
+        .route(
+            "/windows/zoom",
+            get(handlers_hands::get_window_zoom).post(handlers_hands::set_window_zoom),
+        )
+        .route(
+            "/windows/{window_id}/pin",
+            post(handlers_hands::pin_detached_window),
+        )
+        .route(
+            "/windows/{window_id}/resize",
+            post(handlers_hands::resize_detached_window),
+        )
+        // Research & Scripts Hub (+ shared cross-DB templates, nested folders, native Pots/Spot report)
+        .route("/research", get(handlers_research::list_research_runs))
+        .route(
+            "/research/runs",
+            post(handlers_research::save_research_run)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/research/import",
+            post(handlers_research::import_research_run)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
+        .route(
+            "/research/pots-report",
+            post(handlers_research::compute_pots_report_http),
+        )
+        .route(
+            "/research/pots-report/hands",
+            post(handlers_research::query_pots_report_hands),
+        )
+        .route(
+            "/research/pots-report/hand-uids",
+            post(handlers_research::query_pots_report_hand_uids),
+        )
+        .route(
+            "/research/pots-report/tournament-hands",
+            post(handlers_research::query_pots_report_tournament_hands),
+        )
+        .route(
+            "/research/folders",
+            get(handlers_research::list_research_folders)
+                .post(handlers_research::create_research_folder)
+                .put(handlers_research::rename_research_folder)
+                .delete(handlers_research::delete_research_folder),
+        )
+        .route(
+            "/research/presets",
+            get(handlers_research::list_research_presets)
+                .post(handlers_research::upsert_research_preset),
+        )
+        .route(
+            "/research/presets/{preset_id}",
+            delete(handlers_research::delete_research_preset),
+        )
+        .route(
+            "/research/presets/{preset_id}/folder",
+            patch(handlers_research::move_research_preset_folder),
+        )
+        .route(
+            "/research/presets/{preset_id}/code",
+            get(handlers_research::get_research_preset_code),
+        )
+        .route(
+            "/research/presets/{preset_id}/run",
+            post(handlers_research::run_research_preset),
+        )
+        .route("/research/compare", post(handlers_research::compare_subjects))
+        .route(
+            "/research/spin-report",
+            post(handlers_research::spin_report),
+        )
+        .route(
+            "/research/{run_id}",
+            get(handlers_research::get_research_run).delete(handlers_research::delete_research_run),
+        )
+        .route(
+            "/research/{run_id}/folder",
+            patch(handlers_research::move_research_run_folder),
+        )
+        .route(
+            "/research/{run_id}/export",
+            get(handlers_research::export_research_run),
+        )
+        .route(
+            "/research/run-script",
+            post(handlers_research::run_research_script),
+        )
+        // AntiFraud (Real JSON Profiles Only) & Player Marks
+        .route(
+            "/antifraud/profiles",
+            get(handlers_antifraud::list_antifraud_profiles),
+        )
+        .route("/antifraud/run", post(handlers_antifraud::run_antifraud))
+        .route(
+            "/antifraud/portrait/{player_id}",
+            get(handlers_antifraud::get_player_portrait)
+                .post(handlers_antifraud::post_player_portrait),
+        )
+        .route(
+            "/antifraud/similarity",
+            post(handlers_antifraud::compute_similarity),
+        )
+        .route(
+            "/antifraud/spin-blast-report",
+            post(handlers_antifraud::get_spin_blast_report),
+        )
+        .route(
+            "/marks",
+            get(handlers_antifraud::list_marks).post(handlers_antifraud::upsert_mark),
+        );
+
+    #[cfg(feature = "cloud")]
+    let api = api
+        .route(
+            "/popups/catalog",
+            get(handlers_popup_catalog::list_catalog_popups)
+                .post(handlers_popup_catalog::publish_catalog_popup),
+        )
+        .route(
+            "/popups/catalog/{popup_uid}",
+            get(handlers_popup_catalog::get_catalog_popup)
+                .put(handlers_popup_catalog::update_catalog_popup)
+                .delete(handlers_popup_catalog::delete_catalog_popup),
+        )
+        .route(
+            "/popups/catalog/{popup_uid}/like",
+            post(handlers_popup_catalog::like_catalog_popup),
+        )
+        .route(
+            "/popups/catalog/{popup_uid}/install",
+            post(handlers_popup_catalog::install_catalog_popup),
         )
         // Optional Bulochka.gg Integration (100% user-initiated, local SQLite cache & anti-double-charge)
         .route("/bulochka/status", get(handlers_bulochka::get_status))
@@ -760,124 +888,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/bulochka/study-hands/{eval_key}/ask",
             post(handlers_bulochka::ask_study_hand),
         )
-        // Detached Floating Windows (native OS windows in pd-desktop: hands & popups)
-        .route("/windows/hand", post(handlers_hands::open_hand_window))
-        .route("/windows/popup", post(handlers_hands::open_popup_window))
         .route(
             "/windows/bulochka-ask",
             post(handlers_hands::open_bulochka_ask_window),
-        )
-        .route(
-            "/windows/zoom",
-            get(handlers_hands::get_window_zoom).post(handlers_hands::set_window_zoom),
-        )
-        .route(
-            "/windows/{window_id}/pin",
-            post(handlers_hands::pin_detached_window),
-        )
-        .route(
-            "/windows/{window_id}/resize",
-            post(handlers_hands::resize_detached_window),
-        )
-        // Research & Scripts Hub (+ shared cross-DB templates, nested folders, native Pots/Spot report)
-        .route("/research", get(handlers_research::list_research_runs))
-        .route(
-            "/research/runs",
-            post(handlers_research::save_research_run)
-                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
-        )
-        .route(
-            "/research/import",
-            post(handlers_research::import_research_run)
-                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
-        )
-        .route(
-            "/research/pots-report",
-            post(handlers_research::compute_pots_report_http),
-        )
-        .route(
-            "/research/pots-report/hands",
-            post(handlers_research::query_pots_report_hands),
-        )
-        .route(
-            "/research/pots-report/hand-uids",
-            post(handlers_research::query_pots_report_hand_uids),
-        )
-        .route(
-            "/research/pots-report/tournament-hands",
-            post(handlers_research::query_pots_report_tournament_hands),
-        )
-        .route(
-            "/research/folders",
-            get(handlers_research::list_research_folders)
-                .post(handlers_research::create_research_folder)
-                .put(handlers_research::rename_research_folder)
-                .delete(handlers_research::delete_research_folder),
-        )
-        .route(
-            "/research/presets",
-            get(handlers_research::list_research_presets)
-                .post(handlers_research::upsert_research_preset),
-        )
-        .route(
-            "/research/presets/{preset_id}",
-            delete(handlers_research::delete_research_preset),
-        )
-        .route(
-            "/research/presets/{preset_id}/folder",
-            patch(handlers_research::move_research_preset_folder),
-        )
-        .route(
-            "/research/presets/{preset_id}/code",
-            get(handlers_research::get_research_preset_code),
-        )
-        .route(
-            "/research/presets/{preset_id}/run",
-            post(handlers_research::run_research_preset),
-        )
-        .route("/research/compare", post(handlers_research::compare_subjects))
-        .route(
-            "/research/spin-report",
-            post(handlers_research::spin_report),
-        )
-        .route(
-            "/research/{run_id}",
-            get(handlers_research::get_research_run).delete(handlers_research::delete_research_run),
-        )
-        .route(
-            "/research/{run_id}/folder",
-            patch(handlers_research::move_research_run_folder),
-        )
-        .route(
-            "/research/{run_id}/export",
-            get(handlers_research::export_research_run),
-        )
-        .route(
-            "/research/run-script",
-            post(handlers_research::run_research_script),
-        )
-        // AntiFraud (Real JSON Profiles Only) & Player Marks
-        .route(
-            "/antifraud/profiles",
-            get(handlers_antifraud::list_antifraud_profiles),
-        )
-        .route("/antifraud/run", post(handlers_antifraud::run_antifraud))
-        .route(
-            "/antifraud/portrait/{player_id}",
-            get(handlers_antifraud::get_player_portrait)
-                .post(handlers_antifraud::post_player_portrait),
-        )
-        .route(
-            "/antifraud/similarity",
-            post(handlers_antifraud::compute_similarity),
-        )
-        .route(
-            "/antifraud/spin-blast-report",
-            post(handlers_antifraud::get_spin_blast_report),
-        )
-        .route(
-            "/marks",
-            get(handlers_antifraud::list_marks).post(handlers_antifraud::upsert_mark),
         )
         // Cryptographically Verified User-Initiated Updates (Ed25519 + SHA-256)
         .route("/updates/status", get(updater::get_status))
@@ -888,8 +901,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(updater::launch_installer),
         )
         .route("/updates/open-folder", post(updater::open_updates_folder))
-        .route("/updates/preferences", post(updater::set_preferences))
-        .fallback(api_not_found);
+        .route("/updates/preferences", post(updater::set_preferences));
+
+    let api = api.fallback(api_not_found);
 
     let mut router = Router::new().nest("/api", api).with_state(state.clone());
 
@@ -3064,6 +3078,7 @@ Seat 3: VillBB (big blind) folded before Flop
         srv_handle.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn bulochka_integration_end_to_end_with_mock_upstream() {
         use axum::extract::Path as AxumPath;
@@ -3591,6 +3606,7 @@ Seat 3: VilBB (big blind) folded before Flop
         mock_handle.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn global_aliases_persist_across_restart_cross_db_pack_and_multiroom_vychitka() {
         use axum::extract::Path as AxumPath;
@@ -5138,6 +5154,7 @@ Board [Ac 9h 2d 5s 3c]
         srv_handle.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn bulochka_cabinet_sync_school_dedup_and_missing_hand_import() {
         let mark_pushed: Arc<std::sync::Mutex<Option<serde_json::Value>>> =
@@ -5608,6 +5625,7 @@ Total pot 125 | Rake 0
         srv_handle.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn bulochka_processing_status_foreign_cabinet_guard_and_study_set_e2e() {
         use axum::routing::{get, post};
@@ -6226,6 +6244,7 @@ Board [Ts 7s 2c 4d Jd]
         srv_handle.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn bulochka_global_cabinet_works_across_different_db_and_no_db() {
         let mark_pushed: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
@@ -6655,6 +6674,7 @@ Seat 3: ForeignBB (big blind) folded before Flop
     }
 
     // VYA-2: the pre-upload cabinet refresh must override a stale global cabinet state.
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn vychitka_start_uses_fresh_cabinet_over_stale_global_state() {
         use axum::extract::Path as AxumPath;
@@ -6745,6 +6765,7 @@ Total pot 200 | Rake 0
         assert_eq!(st.json()["hands_sent_total"], 1);
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn bulochka_v5040_upgrade_populates_empty_global_cabinet_despite_legacy_pddb_month_versions() {
         let hand_hero_raw = "\
@@ -7048,6 +7069,7 @@ Seat 3: OppB (big blind) showed [Kc Jc] and won (225)
         srv_handle.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn bulochka_global_study_sets_cross_db_no_db_and_legacy_migration() {
         let eval_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -8995,17 +9017,20 @@ Total pot 125 | Rake 0";
         );
 
         // 7. Non-bulochka external base_url rejected with 400
-        let r_bad_url = http_request(
-            addr,
-            "POST",
-            "/api/bulochka/connect",
-            Some(&serde_json::json!({
-                "api_key": "vyk_test_key_1234567890",
-                "base_url": "https://evil.attacker.com"
-            })),
-        )
-        .await;
-        assert_eq!(r_bad_url.status, 400);
+        #[cfg(feature = "cloud")]
+        {
+            let r_bad_url = http_request(
+                addr,
+                "POST",
+                "/api/bulochka/connect",
+                Some(&serde_json::json!({
+                    "api_key": "vyk_test_key_1234567890",
+                    "base_url": "https://evil.attacker.com"
+                })),
+            )
+            .await;
+            assert_eq!(r_bad_url.status, 400);
+        }
 
         srv_handle.abort();
     }
@@ -9158,6 +9183,8 @@ Total pot 50 | Rake 0
         assert_eq!(rem[0]["alias_id"].as_i64().unwrap(), ids[2]);
 
         // 2. Study folders CRUD + moving a study set across folders
+        #[cfg(feature = "cloud")]
+        {
         {
             let store = state.bulochka_cabinet.lock().unwrap();
             store
@@ -9259,6 +9286,7 @@ Total pot 50 | Rake 0
             .find(|s| s["set_id"] == "study_folder_1")
             .unwrap();
         assert_eq!(s_after["folder"], "");
+        }
 
         // 3. Detached popup window API + 2400x1600 resize clamp
         let pop = http_request(
@@ -9316,6 +9344,7 @@ Total pot 50 | Rake 0
         srv_handle.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn bulochka_section13_cloud_sync_evals_marks_study_sets_and_409_tombstone() {
         use axum::extract::{Path as AxumPath, Query as AxumQuery, RawQuery};
@@ -10127,6 +10156,7 @@ Total pot $1.00 | Rake $0
         srv_handle.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn popup_catalog_browse_publish_gzip_install_r2_sha256_like_update_delete() {
         use axum::body::Bytes;
@@ -11810,6 +11840,7 @@ Total pot 50 | Rake 0
         srv_handle.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn retired_argon_carbon_models_absent_from_defaults_and_normalize_to_neon() {
         let defaults = crate::handlers_bulochka::default_ask_models();
@@ -12312,6 +12343,7 @@ Total pot $2.00 | Rake $0.00
         srv_handle.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn v5051_study_set_mistakes_clean_ok_ordering_and_stale_recovery() {
         use axum::extract::Path as AxPath;
@@ -13106,6 +13138,7 @@ Total pot 100 | Rake 0
         srv_b.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn v5055_spot_preview_and_pots_hand_uids_skip_already_sent_before_applying_limit() {
         let tmp = TempDir::new("v5055_spot_dedup");
@@ -13607,6 +13640,7 @@ Total pot $1.00 | Rake $0.00
         assert_eq!(insp.status, 200);
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn v5057_vychitka_preview_parallel_lazy_events_exact_and_cancellable() {
         let tmp = TempDir::new("pd_server_v5057_vychitka_preview");
@@ -13774,6 +13808,7 @@ Total pot 200 | Rake 0
         assert!(cancelled.is_none());
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn v5058_ggpoker_original_mtt_vychitka_export_multi_collect_and_starter_upgrade() {
         let tmp = TempDir::new("pd_server_v5058_fixes");
@@ -17005,6 +17040,8 @@ Total pot $4.00 | Rake $0
         assert!(parsed_rt.is_ok(), "exported HH must parse cleanly: {:?}\n{hh_text}", parsed_rt.err());
 
         // Also check Bulochka internal exporter (`format_hand_as_ps_tournament_utc_with_names`) on supported MTT hand #2 with Street::Meta
+        #[cfg(feature = "cloud")]
+        {
         {
             let (_p, db_arc) = state_ref.active_db().unwrap();
             let db = db_arc.read().unwrap();
@@ -17069,6 +17106,7 @@ Total pot $4.00 | Rake $0
         )
         .await;
         assert_eq!(vy_filtered.json()["eligible_mtt_nlh"], 0);
+        }
 
         // 7. Dirty summary flag bypasses O(1) summaries
         {
@@ -17657,6 +17695,7 @@ Seat 2: WalkSb (small blind) won ($1.00)
         assert_eq!(dist.stat.actions, 6, "cell distribution must return all 6 walk actions");
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn v5083_unified_ask_memory_cross_silo_migration_and_cloud_sync() {
         use axum::extract::Path as AxumPath;
@@ -18122,6 +18161,7 @@ Seat 2: VillainCross (big blind) showed [Js Qd] and lost";
         mock_srv.abort();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn v5083_open_bulochka_ask_window_route() {
         use crate::state::{DesktopWindowHost, OpenHandWindowRequest};
@@ -18571,6 +18611,69 @@ Seat 2: VillainCross (big blind) showed [Js Qd] and lost";
         let e_cny = http_request(addr, "POST", "/api/stats/inspect", Some(&e_body)).await;
         assert_eq!(e_cny.status, 200);
         assert_eq!(e_cny.json()["stat"]["opps"], 2);
+
+        srv_handle.abort();
+    }
+
+    #[cfg(not(feature = "cloud"))]
+    #[tokio::test]
+    async fn v5125_offline_edition_health_and_cloud_routes_404() {
+        let tmp = TempDir::new("v5125_offline_routes");
+        let (addr, srv_handle) = spawn_test_server(None, tmp.0.join("config.sqlite")).await;
+
+        let h = http_request(addr, "GET", "/api/health", None).await;
+        assert_eq!(h.status, 200);
+        assert_eq!(h.json()["offline_edition"], true);
+        let h_low = h.headers.to_ascii_lowercase();
+        assert!(
+            h_low.contains("content-security-policy:")
+                && h_low.contains("default-src 'self'")
+                && h_low.contains("connect-src 'self'"),
+            "offline build must emit strict CSP header: {h_low}"
+        );
+
+        for (method, path, expected_status) in [
+            ("GET", "/api/bulochka/status", 404),
+            ("GET", "/api/updates/status", 404),
+            // `/popups/catalog` is absent so Axum falls through to `/popups/{id}` (`Path<i64>` -> 400).
+            ("GET", "/api/popups/catalog", 400),
+            ("GET", "/api/popups/catalog/test-uid", 404),
+            ("POST", "/api/windows/bulochka-ask", 404),
+        ] {
+            let body = if method == "POST" {
+                Some(serde_json::json!({}))
+            } else {
+                None
+            };
+            let res = http_request(addr, method, path, body.as_ref()).await;
+            assert_eq!(
+                res.status, expected_status,
+                "{method} {path} returned unexpected status in offline build"
+            );
+        }
+
+        let exp = http_request(
+            addr,
+            "POST",
+            "/api/hands/export/preview",
+            Some(&serde_json::json!({ "source_mode": "cabinet" })),
+        )
+        .await;
+        assert_eq!(exp.status, 400);
+        assert!(
+            !tmp.0.join("bulochka_cabinet.sqlite").exists(),
+            "offline build must not create bulochka_cabinet.sqlite"
+        );
+
+        let off_cfg = state::default_offline_config_path().to_string_lossy().to_ascii_lowercase();
+        assert!(
+            off_cfg.contains("bulochka-h5 offline") || off_cfg.contains("bulochka-h5-offline") || off_cfg.contains("bulochkah5offline"),
+            "offline default config path must be isolated: {off_cfg}"
+        );
+        assert!(
+            !off_cfg.contains("hand2note"),
+            "offline default config path must not point at Hand2Note 5: {off_cfg}"
+        );
 
         srv_handle.abort();
     }

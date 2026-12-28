@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, ApiError } from './api/client';
+import { IS_OFFLINE_BUILD, getAppBrandName, isOfflineEdition, setRuntimeOfflineEdition } from './config/edition';
 import type {
   AliasDto,
   AllInMode,
@@ -192,6 +193,7 @@ export const App: React.FC = () => {
 
   const lastFocusBulochkaSyncRef = useRef<number>(0);
   const refreshBulochkaStatus = useCallback(async (forceRefresh = false) => {
+    if (IS_OFFLINE_BUILD || isOfflineEdition()) return;
     try {
       const st = await api.bulochkaStatus(forceRefresh);
       setBulochkaStatus(st);
@@ -961,6 +963,7 @@ export const App: React.FC = () => {
 
   const answerUpdateCheckQuestion = useCallback(
     async (check: boolean) => {
+      if (IS_OFFLINE_BUILD || isOfflineEdition()) return;
       setUpdatePromptBusy(true);
       try {
         setUpdateInfo(await api.setUpdatePreferences(check));
@@ -1007,15 +1010,31 @@ export const App: React.FC = () => {
     bgSummaryMountedRef.current = true;
     void refreshDatabases();
     void refreshCatalog();
-    void refreshBulochkaStatus(false);
     api
       .health()
       .then((h) => {
+        const offline = IS_OFFLINE_BUILD || Boolean(h.offline_edition);
+        setRuntimeOfflineEdition(offline);
         if (h.version) {
           setAppVersion(h.version);
-          document.title = `Bulochka-h5 · v${h.version}`;
+          document.title = `${getAppBrandName()} · v${h.version}`;
         }
         setAgentGuidePath(h.agent_guide_path ?? null);
+        if (!offline && !IS_OFFLINE_BUILD) {
+          void refreshBulochkaStatus(false);
+          api
+            .getUpdateStatus()
+            .then((st) => {
+              setUpdateInfo(st);
+              if (st.key_configured && st.auto_check_updates) {
+                api
+                  .checkForUpdates()
+                  .then((checked) => setUpdateInfo(checked))
+                  .catch(() => {});
+              }
+            })
+            .catch(() => {});
+        }
         if (h.opening_db_error) {
           setOpeningDb({
             path: null,
@@ -1044,18 +1063,6 @@ export const App: React.FC = () => {
           window.localStorage.setItem(H2N_CONFIG_KEY, dir);
         } catch {
           // ignore
-        }
-      })
-      .catch(() => {});
-    api
-      .getUpdateStatus()
-      .then((st) => {
-        setUpdateInfo(st);
-        if (st.key_configured && st.auto_check_updates) {
-          api
-            .checkForUpdates()
-            .then((checked) => setUpdateInfo(checked))
-            .catch(() => {});
         }
       })
       .catch(() => {});
@@ -2655,11 +2662,11 @@ export const App: React.FC = () => {
       {/* Single Minimalist Top Bar (zoom-aware layout, ZERO overlaps!) */}
       <header ref={topbarRef} className="pd-topbar" data-topbar-mode={topbarMode}>
         <div className="pd-topbar-left">
-          <div className="pd-brand" title={appVersion ? `Bulochka-h5 · v${appVersion}` : 'Bulochka-h5'}>
+          <div className="pd-brand" title={appVersion ? `${getAppBrandName()} · v${appVersion}` : getAppBrandName()}>
             <span className="pd-brand-mark" aria-hidden="true">
               B5
             </span>
-            <span className="pd-brand-text">Bulochka-h5</span>
+            <span className="pd-brand-text">{getAppBrandName()}</span>
           </div>
 
           <div className="pd-db-picker">
@@ -2799,7 +2806,7 @@ export const App: React.FC = () => {
         </div>
 
         {/* ONLY 3 CLEAN TABS */}
-        <nav className="pd-nav" aria-label={tr('Разделы Bulochka-h5', 'Bulochka-h5 sections')}>
+        <nav className="pd-nav" aria-label={tr(`Разделы ${getAppBrandName()}`, `${getAppBrandName()} sections`)}>
           <button
             type="button"
             className="pd-nav-tab"
@@ -3474,7 +3481,7 @@ export const App: React.FC = () => {
             </button>
           </div>
 
-          {updateInfo?.status === 'update_available' && updateInfo.latest_version ? (
+          {!IS_OFFLINE_BUILD && !isOfflineEdition() && updateInfo?.status === 'update_available' && updateInfo.latest_version ? (
             <button
               type="button"
               className="pd-btn xs gold"
@@ -3568,7 +3575,7 @@ export const App: React.FC = () => {
       ) : null}
 
       {/* No update request leaves the machine until the user has answered this once */}
-      {updateInfo?.key_configured && updateInfo.auto_check_updates == null ? (
+      {!IS_OFFLINE_BUILD && !isOfflineEdition() && updateInfo?.key_configured && updateInfo.auto_check_updates == null ? (
         <div
           className="pd-active-filters"
           role="status"
@@ -3699,11 +3706,15 @@ export const App: React.FC = () => {
               numericFields={numericFields}
               h2nConfigPath={h2nConfigPath}
               onChangeH2nConfigPath={setH2nConfigPath}
-              bulochkaStatus={bulochkaStatus}
+              bulochkaStatus={IS_OFFLINE_BUILD || isOfflineEdition() ? null : bulochkaStatus}
               subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
-              onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+              onSendHandsToVychitka={
+                IS_OFFLINE_BUILD || isOfflineEdition()
+                  ? undefined
+                  : (uids, spotLbl) => openVychitkaTab(uids, spotLbl)
+              }
               onOpenExport={setExportModalPreset}
-              onOpenStudySet={openVychitkaStudySet}
+              onOpenStudySet={IS_OFFLINE_BUILD || isOfflineEdition() ? undefined : openVychitkaStudySet}
               onCatalogChanged={() => {
                 void refreshCatalog();
               }}
@@ -3748,21 +3759,25 @@ export const App: React.FC = () => {
               subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
               filter={activeFilter}
               isSpinScope={isSpinScope}
-              bulochkaStatus={bulochkaStatus}
+              bulochkaStatus={IS_OFFLINE_BUILD || isOfflineEdition() ? null : bulochkaStatus}
               pendingInnerTab={pendingResearchTab}
               onConsumedPendingInnerTab={() => setPendingResearchTab(null)}
-              pendingVychitkaHands={pendingVychitkaSpot?.handUids ?? null}
-              pendingVychitkaLabel={pendingVychitkaSpot?.label ?? null}
+              pendingVychitkaHands={IS_OFFLINE_BUILD || isOfflineEdition() ? null : (pendingVychitkaSpot?.handUids ?? null)}
+              pendingVychitkaLabel={IS_OFFLINE_BUILD || isOfflineEdition() ? null : (pendingVychitkaSpot?.label ?? null)}
               onClearPendingVychitka={() => setPendingVychitkaSpot(null)}
-              pendingStudySetId={pendingStudySetId}
-              pendingVychitkaMode={pendingVychitkaMode}
+              pendingStudySetId={IS_OFFLINE_BUILD || isOfflineEdition() ? null : pendingStudySetId}
+              pendingVychitkaMode={IS_OFFLINE_BUILD || isOfflineEdition() ? null : pendingVychitkaMode}
               onConsumedPendingStudySet={() => {
                 setPendingStudySetId(null);
                 setPendingVychitkaMode(null);
               }}
-              onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+              onSendHandsToVychitka={
+                IS_OFFLINE_BUILD || isOfflineEdition()
+                  ? undefined
+                  : (uids, spotLbl) => openVychitkaTab(uids, spotLbl)
+              }
               onOpenExport={setExportModalPreset}
-              onOpenStudySet={openVychitkaStudySet}
+              onOpenStudySet={IS_OFFLINE_BUILD || isOfflineEdition() ? undefined : openVychitkaStudySet}
               onBulochkaChanged={() => void refreshBulochkaStatus(true)}
               onOpenSettings={() => setSettingsOpen(true)}
               onOpenGraph={() => setGraphOpen(true)}

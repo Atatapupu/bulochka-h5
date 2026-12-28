@@ -7,6 +7,7 @@ import './styles/popups.css';
 import './styles/replayer.css';
 import './styles/views.css';
 import './styles/bulochka.css';
+import { IS_OFFLINE_BUILD } from './config/edition';
 import { I18nProvider } from './i18n';
 import { ThemeProvider } from './theme';
 import { App } from './App';
@@ -19,7 +20,7 @@ const popoutMode =
   typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('popout') : null;
 const isDetachedHand = popoutMode === 'hand';
 const isDetachedPopup = popoutMode === 'popup';
-const isDetachedBulochkaAsk = popoutMode === 'bulochka-ask';
+const isDetachedBulochkaAsk = !IS_OFFLINE_BUILD && popoutMode === 'bulochka-ask';
 const rootScopeLabel = isDetachedHand
   ? 'Hand Window'
   : isDetachedPopup

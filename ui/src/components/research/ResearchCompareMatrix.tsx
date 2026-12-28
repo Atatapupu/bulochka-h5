@@ -16,6 +16,7 @@ import {
 import { api, formatSaveResearchError } from '../../api/client';
 import { collectAllGroupNames, matchesMultiTokenSearch, normalizeGroupPath } from '../../utils/listGrouping';
 import { deltaHeatStyle } from './ReportCanvas';
+import { IS_OFFLINE_BUILD, isOfflineEdition } from '../../config/edition';
 import type {
   AliasDto,
   BulochkaStatusDto,
@@ -2419,8 +2420,8 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
               subjectLabel={inspectedCell.subjectLabel}
               filter={inspectedCell.filter}
               catalog={externalCatalog && externalCatalog.length > 0 ? externalCatalog : catalog}
-              bulochkaStatus={bulochkaStatus}
-              onSendHandsToVychitka={onSendHandsToVychitka}
+              bulochkaStatus={IS_OFFLINE_BUILD || isOfflineEdition() ? null : bulochkaStatus}
+              onSendHandsToVychitka={IS_OFFLINE_BUILD || isOfflineEdition() ? undefined : onSendHandsToVychitka}
               onOpenStudySet={onOpenStudySet}
               onNotify={onNotify}
               onClose={() => setInspectedCell(null)}

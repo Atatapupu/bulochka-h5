@@ -3,6 +3,7 @@ import { ArrowLeft, Check, Copy, FileText, Image as ImageIcon, Sparkles } from '
 import { api } from '../../api/client';
 import type { HandDetailResponse, PlainStreetItem } from '../../api/types';
 import { useI18n } from '../../i18n';
+import { IS_OFFLINE_BUILD, isOfflineEdition } from '../../config/edition';
 import {
   actionColor,
   actionLabelRu,
@@ -538,7 +539,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
                         <span className="h2n-act-verb" style={actTint ? { color: actTint } : undefined}>
                           {formatPlainActionRu(item)}
                         </span>
-                        {decDotCls ? (
+                        {!IS_OFFLINE_BUILD && !isOfflineEdition() && decDotCls ? (
                           <span
                             className={`h2n-dec-dot ${decDotCls}`}
                             title={`Bulochka.gg: ${decZone}`}
@@ -673,7 +674,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
           {copiedKey === 'png' ? <Check size={13} /> : <ImageIcon size={13} />}
           PNG
         </button>
-        {showBulochkaPromoBtn && onOpenBulochka ? (
+        {!IS_OFFLINE_BUILD && !isOfflineEdition() && showBulochkaPromoBtn && onOpenBulochka ? (
           <button
             type="button"
             className="pd-btn sm"

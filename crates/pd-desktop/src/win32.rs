@@ -30,13 +30,26 @@ mod imp {
     unsafe extern "system" {
         fn RegisterApplicationRestart(pwzCommandline: *const u16, dwFlags: u32) -> i32;
     }
+    #[cfg(not(feature = "offline"))]
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
     };
+    #[cfg(feature = "offline")]
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass,
+    };
+    #[cfg(not(feature = "offline"))]
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClientRect, GetPropW, GetWindowRect, IsIconic, IsWindowVisible, KillTimer,
         MessageBoxW, PostMessageW, SetForegroundWindow, SetPropW, SetTimer, ShowWindow,
         MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_ENTERSIZEMOVE,
+        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING, WM_NCDESTROY, WM_SIZE, WM_TIMER,
+    };
+    #[cfg(feature = "offline")]
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClientRect, GetPropW, GetWindowRect, IsIconic, IsWindowVisible, KillTimer,
+        MessageBoxW, PostMessageW, SetForegroundWindow, SetPropW, SetTimer, ShowWindow,
+        MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, WM_ENTERSIZEMOVE,
         WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING, WM_NCDESTROY, WM_SIZE, WM_TIMER,
     };
 
@@ -461,11 +474,22 @@ mod imp {
 
     /// Tags the primary window via a unique Win32 window property so a second instance locates it
     /// without calling `OpenProcess` or `QueryFullProcessImageNameW`.
+    const MAIN_WINDOW_PROP_W: &str = if cfg!(feature = "offline") {
+        "BulochkaH5Offline_MainWindow_v1\0"
+    } else {
+        "BulochkaH5_MainWindow_v1\0"
+    };
+    const SINGLE_INSTANCE_MUTEX_NAME: &str = if cfg!(feature = "offline") {
+        "Local\\BulochkaH5Offline_SingleInstance_v1\0"
+    } else {
+        "Local\\Hand2Note5_SingleInstance_v1\0"
+    };
+
     pub fn mark_main_window(hwnd_raw: isize) {
         if hwnd_raw == 0 {
             return;
         }
-        let prop_w: Vec<u16> = "BulochkaH5_MainWindow_v1\0".encode_utf16().collect();
+        let prop_w: Vec<u16> = MAIN_WINDOW_PROP_W.encode_utf16().collect();
         unsafe {
             let _ = SetPropW(hwnd_raw as HWND, prop_w.as_ptr(), 1isize as HANDLE);
         }
@@ -499,7 +523,7 @@ mod imp {
     }
 
     fn is_h2n5_process_hwnd(hwnd: HWND) -> bool {
-        let prop_w: Vec<u16> = "BulochkaH5_MainWindow_v1\0".encode_utf16().collect();
+        let prop_w: Vec<u16> = MAIN_WINDOW_PROP_W.encode_utf16().collect();
         unsafe { !GetPropW(hwnd, prop_w.as_ptr()).is_null() }
     }
 
@@ -538,7 +562,7 @@ mod imp {
     /// If no visible window exists (e.g. previous instance is finishing shutdown during MSI
     /// Restart Manager handoff), retries briefly before giving up.
     pub fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
-        let name_w: Vec<u16> = "Local\\Hand2Note5_SingleInstance_v1\0"
+        let name_w: Vec<u16> = SINGLE_INSTANCE_MUTEX_NAME
             .encode_utf16()
             .collect();
         unsafe {
@@ -575,6 +599,7 @@ mod imp {
 
     /// Opens an external `http://` or `https://` URL in the user's default system browser
     /// via Win32 `ShellExecuteW`. Strictly rejects non-HTTP(S) schemes.
+    #[cfg(not(feature = "offline"))]
     pub fn open_external_url(url: &str) -> bool {
         let trimmed = url.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -594,6 +619,12 @@ mod imp {
             );
             (hinst as isize) > 32
         }
+    }
+
+    #[cfg(feature = "offline")]
+    #[allow(dead_code)]
+    pub fn open_external_url(_url: &str) -> bool {
+        false
     }
 
     /// Returns the usable work area (`rcWork`, excluding taskbar and docked toolbars)
@@ -690,6 +721,7 @@ mod imp {
     pub fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
         Some(SingleInstanceGuard)
     }
+    #[cfg(not(feature = "offline"))]
     pub fn open_external_url(url: &str) -> bool {
         let lower = url.trim().to_ascii_lowercase();
         if !(lower.starts_with("https://") || lower.starts_with("http://")) {
@@ -703,6 +735,11 @@ mod imp {
         {
             std::process::Command::new("xdg-open").arg(url).spawn().is_ok()
         }
+    }
+    #[cfg(feature = "offline")]
+    #[allow(dead_code)]
+    pub fn open_external_url(_url: &str) -> bool {
+        false
     }
     pub fn register_application_restart() -> bool {
         false
@@ -725,11 +762,13 @@ mod imp {
     }
 }
 
+#[cfg(not(feature = "offline"))]
+pub use imp::open_external_url;
 pub use imp::{
     acquire_single_instance_or_focus, apply_dark_titlebar, attach_smooth_resize_subclass,
     install_unhandled_exception_filter, is_shutdown_requested, mark_main_window,
     mark_shutdown_requested,
-    monitor_work_area_for_hwnd, open_external_url, outer_frame_overhead_for_hwnd,
+    monitor_work_area_for_hwnd, outer_frame_overhead_for_hwnd,
     post_deferred_ops, register_application_restart, set_deferred_ops_handler, show_error_dialog,
     system_memory_summary, SingleInstanceGuard,
 };

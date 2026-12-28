@@ -121,6 +121,31 @@ cargo build --release --manifest-path crates/pd-desktop/Cargo.toml
 .\scripts\release.ps1
 ```
 
+### Air-Gapped Offline Edition (`Bulochka-h5 Offline`)
+
+For corporate or air-gapped workstations that require full local analytics (popups, stat builder, research reports, Anti-Fraud, hand replayer, config export, and Python SDK) with **zero outbound internet, updater, catalog, or cloud account code compiled in**:
+
+```powershell
+# 1. Build offline UI (aliases cloud/update/catalog modules out of the bundle)
+Push-Location ui
+$env:VITE_OFFLINE_EDITION = '1'
+npx vite build --outDir dist-offline
+Remove-Item Env:VITE_OFFLINE_EDITION
+Pop-Location
+
+# 2. Build offline FFI DLL, CLI, and native desktop launcher
+cargo build --release --no-default-features --features desktop-server -p pd-ffi
+cargo build --release --no-default-features -p pd-cli
+cargo build --release --manifest-path crates/pd-desktop/Cargo.toml --features offline
+
+# 3. Copy the offline UI bundle to dist/ui/dist (or pass --ui-dir ui/dist-offline)
+New-Item -ItemType Directory -Force -Path dist/ui | Out-Null
+if (Test-Path dist/ui/dist) { Remove-Item dist/ui/dist -Recurse -Force }
+Copy-Item ui/dist-offline dist/ui/dist -Recurse -Force
+```
+
+On GitHub Actions, trigger **[`.github/workflows/build-offline-msi.yml`](.github/workflows/build-offline-msi.yml)** (`workflow_dispatch` or an `offline-v*` tag) to audit the dependency graph (`0` `reqwest`/`rustls`/`ed25519`), verify `Bulochka-h5.exe` (`ws2_32.dll` and `ShellExecuteW` absent), scan all staged files with `pd-pack --msi-stage ... --offline`, and produce `Bulochka-h5-Offline-Setup-<version>.msi` + `SHA256SUMS-Offline.txt`.
+
 ---
 
 ## License
