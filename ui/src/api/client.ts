@@ -148,7 +148,51 @@ function getApiAuthHeaders(): Record<string, string> {
   };
 }
 
+// WebView2 shares six HTTP/1.1 connections to the local server. Database
+// readers can all be waiting for the same import write lock. Keep room for
+// an independent job poll and cancellation, including during app startup.
+const pendingRequests = new Set<() => void>();
+let availableRequests = 4;
+
+function acquireRequest(signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  if (availableRequests > 0) {
+    availableRequests--;
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const start = () => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    };
+    const abort = () => {
+      pendingRequests.delete(start);
+      reject(signal?.reason);
+    };
+    pendingRequests.add(start);
+    signal?.addEventListener('abort', abort, { once: true });
+  });
+}
+
 async function requestJson<T>(
+  path: string,
+  init?: RequestInit & { signal?: AbortSignal }
+): Promise<T> {
+  await acquireRequest(init?.signal);
+  try {
+    return await sendJson<T>(path, init);
+  } finally {
+    const next = pendingRequests.values().next().value;
+    if (next) {
+      pendingRequests.delete(next);
+      next();
+    } else {
+      availableRequests++;
+    }
+  }
+}
+
+async function sendJson<T>(
   path: string,
   init?: RequestInit & { signal?: AbortSignal }
 ): Promise<T> {
@@ -391,7 +435,7 @@ export const api = {
     }),
 
   startImportJob: (path: string, storeRawText = true, paths?: string[], renameHeroTo?: string | null) =>
-    requestJson<ImportJobStartResponse>('/api/import/start', {
+    sendJson<ImportJobStartResponse>('/api/import/start', {
       method: 'POST',
       body: JSON.stringify({
         path,
@@ -401,13 +445,13 @@ export const api = {
       }),
     }),
 
-  listImportJobs: () => requestJson<{ jobs: ImportJobStatus[] }>('/api/import/jobs'),
+  listImportJobs: () => sendJson<{ jobs: ImportJobStatus[] }>('/api/import/jobs'),
 
   getImportJob: (jobId: string, signal?: AbortSignal) =>
-    requestJson<ImportJobStatus>(`/api/import/jobs/${encodeURIComponent(jobId)}`, { signal }),
+    sendJson<ImportJobStatus>(`/api/import/jobs/${encodeURIComponent(jobId)}`, { signal }),
 
   cancelImportJob: (jobId: string) =>
-    requestJson<{ job_id: string; cancelling?: boolean; status?: string }>(
+    sendJson<{ job_id: string; cancelling?: boolean; status?: string }>(
       `/api/import/jobs/${encodeURIComponent(jobId)}/cancel`,
       { method: 'POST' }
     ),
@@ -479,13 +523,13 @@ export const api = {
       method: 'POST',
     }),
 
-  listCompactJobs: () => requestJson<{ jobs: CompactJobStatus[] }>('/api/compact/jobs'),
+  listCompactJobs: () => sendJson<{ jobs: CompactJobStatus[] }>('/api/compact/jobs'),
 
   getCompactJob: (jobId: string, signal?: AbortSignal) =>
-    requestJson<CompactJobStatus>(`/api/compact/jobs/${encodeURIComponent(jobId)}`, { signal }),
+    sendJson<CompactJobStatus>(`/api/compact/jobs/${encodeURIComponent(jobId)}`, { signal }),
 
   cancelCompactJob: (jobId: string) =>
-    requestJson<{ job_id: string; cancelling?: boolean }>(
+    sendJson<{ job_id: string; cancelling?: boolean }>(
       `/api/compact/jobs/${encodeURIComponent(jobId)}/cancel`,
       { method: 'POST' }
     ),
@@ -907,12 +951,12 @@ export const api = {
     }),
 
   getHandsExportJob: (jobId: string, signal?: AbortSignal) =>
-    requestJson<ExportJobStatusDto>(`/api/hands/export/jobs/${encodeURIComponent(jobId)}`, {
+    sendJson<ExportJobStatusDto>(`/api/hands/export/jobs/${encodeURIComponent(jobId)}`, {
       signal,
     }),
 
   cancelHandsExportJob: (jobId: string) =>
-    requestJson<{ job_id: string; cancelling: boolean; status: ExportJobStatusDto }>(
+    sendJson<{ job_id: string; cancelling: boolean; status: ExportJobStatusDto }>(
       `/api/hands/export/jobs/${encodeURIComponent(jobId)}/cancel`,
       { method: 'POST', body: JSON.stringify({}) }
     ),

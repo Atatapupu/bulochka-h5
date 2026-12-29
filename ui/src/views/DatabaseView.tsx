@@ -49,6 +49,13 @@ import { AutoImportCard } from '../components/database/AutoImportCard';
 import { Modal } from '../components/Modal';
 import { PdSelect } from '../components/PdSelect';
 
+function formatImportClock(seconds: number): string {
+  const elapsed = Math.floor(seconds);
+  return [Math.floor(elapsed / 3600), Math.floor(elapsed / 60) % 60, elapsed % 60]
+    .map((part) => String(part).padStart(2, '0'))
+    .join(':');
+}
+
 function parentDirOf(p: string | null | undefined): string {
   const c = cleanPath(p).replace(/[\\/]+$/, '');
   if (!c) return '';
@@ -705,6 +712,32 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   };
 
   const isImportRunning = activeImportJob?.status === 'running';
+  // A batch may take minutes under the write lock. Distinguish a fresh
+  // response with unchanged counters from an unanswered progress request.
+  const [latePoll, setLatePoll] = useState(false);
+  const [unchanged, setUnchanged] = useState(false);
+  useEffect(() => {
+    setLatePoll(false);
+    if (!isImportRunning) return;
+    const timer = window.setTimeout(() => setLatePoll(true), 5000);
+    return () => window.clearTimeout(timer);
+  }, [activeImportJob, isImportRunning]);
+  useEffect(() => {
+    setUnchanged(false);
+    if (!isImportRunning) return;
+    const timer = window.setTimeout(() => setUnchanged(true), 15000);
+    return () => window.clearTimeout(timer);
+  }, [
+    isImportRunning,
+    activeImportJob?.job_id,
+    activeImportJob?.phase,
+    activeImportJob?.bytes_read,
+    activeImportJob?.files_done,
+    activeImportJob?.hands_parsed,
+    activeImportJob?.hands_inserted,
+    activeImportJob?.hands_deduped,
+    activeImportJob?.hands_quarantined,
+  ]);
   const isCompactRunning = activeCompactJob?.status === 'running';
   const isJobRunning = isImportRunning || isCompactRunning;
   const visibleJob = useMemo(() => {
@@ -1165,8 +1198,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                         : tr('Ошибка', 'Error')}
                 </span>
                 {visibleJob.db_path &&
-                activeDbPath &&
-                visibleJob.db_path.toLowerCase() !== activeDbPath.toLowerCase() ? (
+                visibleJob.db_path.toLowerCase() !== activeDbPath?.toLowerCase() ? (
                   <span className="pd-badge" title={cleanPath(visibleJob.db_path)}>
                     {fileBasename(visibleJob.db_path)}
                   </span>
@@ -1181,11 +1213,16 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   </span>
                 ) : null}
                 <span style={{ marginLeft: 'auto', fontWeight: 700, color: 'var(--accent)', fontSize: 13 }}>
-                  {isImportRunning && visibleJob.phase === 'scanning'
-                    ? tr('Сканирование файлов…', 'Scanning files…')
-                    : isImportRunning && visibleJob.phase === 'extracting' && displayedHandsPerSec <= 0
-                      ? `${progressPct != null ? `${progressPct}% · ` : ''}${tr('Распаковка…', 'Extracting…')}`
-                      : `${progressPct != null ? `${progressPct}% · ` : ''}${Math.round(displayedHandsPerSec).toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU')} ${tr('рук/с', 'hands/s')}`}
+                  {progressPct != null && !(isImportRunning && visibleJob.phase === 'scanning') ? `${progressPct}% · ` : ''}
+                  {isImportRunning && latePoll
+                    ? tr('Ждём ответа сервера…', 'Waiting for server…')
+                    : isImportRunning && unchanged
+                      ? tr('Счётчики без изменений', 'Counters unchanged')
+                      : isImportRunning && visibleJob.phase === 'scanning'
+                        ? tr('Сканирование файлов…', 'Scanning files…')
+                        : isImportRunning && visibleJob.phase === 'extracting' && displayedHandsPerSec <= 0
+                          ? tr('Распаковка…', 'Extracting…')
+                          : `${Math.round(displayedHandsPerSec).toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU')} ${tr('рук/с', 'hands/s')}`}
                 </span>
                 {isImportRunning ? (
                   <button
@@ -1232,9 +1269,15 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                 <span>
                   {tr('Размер базы:', 'DB size:')} <b>{fmtBytes(visibleJob.db_size_bytes, lang)}</b>
                 </span>
-                {isImportRunning ? (
+                {isImportRunning && !latePoll && !unchanged ? (
                   <span>
                     {tr('Осталось:', 'ETA:')} <b>{fmtDurationSec(visibleJob.eta_sec)}</b>
+                  </span>
+                ) : null}
+                {isImportRunning ? (
+                  <span>
+                    {tr('Прошло:', 'Elapsed:')}{' '}
+                    <b>{formatImportClock(visibleJob.elapsed_sec)}</b>
                   </span>
                 ) : (
                   <span>
