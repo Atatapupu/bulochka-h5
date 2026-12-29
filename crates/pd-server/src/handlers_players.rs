@@ -133,6 +133,14 @@ pub fn aggregate_all_player_quick_stats_cancellable(
         }
     }
 
+    // The caller holds the database read lock. Scanning every event here would
+    // prevent the importer from committing (or cancelling) its next chunk.
+    if db.has_active_uploads() || db.has_pending_finishes() {
+        return Err(ApiError::conflict(
+            "Player summaries are being updated. Retry after the import finishes.",
+        ));
+    }
+
     // Legacy fallback only when opening an old read-only v1 DB without `player_summary`
     // or when summaries are marked dirty. Propagates corruption errors loudly instead of zeroing.
     let has_ev_overlays = db.has_live_ev_overlays();
@@ -737,6 +745,15 @@ pub async fn list_players(
             });
         }
 
+        // Opening a large interrupted database skips the synchronous summary rebuild.
+        // The UI's automatic limit=1 request must not start an equivalent scan.
+        if db.is_summary_dirty() && db.fast_live_hand_count() > 1_000_000
+            && !db.has_active_uploads() && !db.has_pending_finishes()
+        {
+            return Err(ApiError::conflict(
+                "Player summaries are incomplete. Refresh counters in Databases before listing players.",
+            ));
+        }
         // Legacy or dirty-summary fallback: unbounded filtered SQLite enumeration + propagated errors
         let quick = aggregate_all_player_quick_stats_cancellable(&db, &AtomicBool::new(false))?;
         let raw_players = db.list_all_players_filtered(room_filter, query_needle.as_deref())?;

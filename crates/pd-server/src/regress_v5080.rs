@@ -680,6 +680,74 @@ async fn v5080_vyb103_study_sets_unlimited_list_and_repeating_cursor_guard() {
 }
 
 #[tokio::test]
+async fn player_list_during_import_keeps_committed_hands_on_cancel_and_retry() {
+    use crate::handlers_players::{list_players, ListPlayersQuery};
+
+    let (_g, dir) = temp_test_dir("player_list_import");
+    let path = dir.join("import.pddb");
+    drop(Database::open_or_create(&path).unwrap());
+    let state = new_state(&dir, Some(&path));
+    let db = state.active_db().unwrap().1;
+    let hand = |id| {
+        let text = mk_ps_mtt_hand_text(id, "Hero", id, "As Ah");
+        canonicalize_and_verify(parse_hand_auto(&text).unwrap(), id, 1).unwrap()
+    };
+    let list = |player_id| {
+        list_players(
+            State(state.clone()),
+            Query(ListPlayersQuery {
+                player_id,
+                q: None,
+                room: None,
+                limit: Some(1),
+                offset: None,
+                sort: Some("hands".into()),
+            }),
+        )
+    };
+    let upload = {
+        let mut w = db.write().unwrap();
+        let u = w.begin_streaming_upload("mtt.txt", Default::default()).unwrap();
+        w.append_upload_chunk(u, vec![hand(1)], vec![]).unwrap();
+        u
+    };
+    let first = list(None).await.unwrap().0.players.remove(0);
+    assert_eq!(first.hands, 1);
+    {
+        let mut w = db.write().unwrap();
+        w.append_upload_chunk(upload, vec![hand(2)], vec![]).unwrap();
+        assert!(w.is_summary_dirty());
+    }
+    assert_eq!(list(None).await.err().unwrap().status, 409);
+    assert_eq!(list(Some(first.player_id)).await.unwrap().0.players[0].hands, 2);
+    {
+        let mut w = db.try_write().unwrap();
+        w.cancel_streaming_upload(upload, false).unwrap();
+        assert_eq!(w.fast_live_hand_count(), 2);
+    }
+    assert_eq!(list(None).await.unwrap().0.players[0].hands, 2);
+    drop(db);
+    drop(state);
+    let mut reopened = Database::open_or_create(&path).unwrap();
+    let retry = reopened.ingest_hands("mtt.txt", vec![hand(1), hand(2), hand(3)], vec![]).unwrap();
+    assert_eq!((retry.hands_deduped, retry.hands_inserted), (2, 1));
+    assert_eq!(reopened.fast_live_hand_count(), 3);
+
+    // Simulate interruption after writing the next segment but before publishing it.
+    let u = reopened.begin_streaming_upload("next.txt", Default::default()).unwrap();
+    reopened.append_upload_chunk(u, vec![hand(4)], vec![]).unwrap();
+    reopened.append_upload_chunk(u, vec![hand(5)], vec![]).unwrap();
+    let prep = reopened.prepare_upload_chunk(u, vec![hand(6)], vec![]).unwrap();
+    drop(prep.build_segment().unwrap());
+    drop(reopened);
+    let mut recovered = Database::open_or_create(&path).unwrap();
+    assert_eq!(recovered.fast_live_hand_count(), 5);
+    let retry = recovered.ingest_hands("next.txt", vec![hand(4), hand(5), hand(6)], vec![]).unwrap();
+    assert_eq!((retry.hands_deduped, retry.hands_inserted), (2, 1));
+    assert_eq!(recovered.fast_live_hand_count(), 6);
+}
+
+#[tokio::test]
 async fn v5080_uiv101_bookmark_rollback_stale_exclusion_and_reimport_rebind() {
     let (_g, dir) = temp_test_dir("uiv101");
     let db_dir = dir.join("star.pddb");
