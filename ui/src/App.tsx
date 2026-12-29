@@ -295,6 +295,8 @@ export const App: React.FC = () => {
     kindLabel: tr('Пул', 'Pool'),
   }));
   const [subjectReady, setSubjectReady] = useState(false);
+  const [subjectDeferred, setSubjectDeferred] = useState(false);
+  const subjectDeferredRef = useRef(false);
   const [aliases, setAliases] = useState<AliasDto[]>([]);
   const [aliasFolders, setAliasFolders] = useState<string[]>([]);
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
@@ -312,7 +314,10 @@ export const App: React.FC = () => {
 
   const setSubjectInfo = useCallback(
     (next: ActiveSubjectInfo) => {
+      subjectDeferredRef.current = false;
+      setSubjectDeferred(false);
       setSubjectInfoState(next);
+      setSubjectReady(true);
       if (activeDbPath) {
         persistSubjectForDb(activeDbPath, next);
       }
@@ -697,7 +702,37 @@ export const App: React.FC = () => {
       // Keep active subject valid & fresh if an alias/cohort was edited, renamed, or deleted
       const cur = subjectInfoRef.current;
       let subjectChanged = false;
-      if (cur.spec.kind === 'alias') {
+      if (subjectDeferredRef.current && curDb) {
+        let topConflict = false;
+        const topRes = await api
+          .listPlayers({ limit: 1, sort: 'hands' })
+          .catch((err: unknown) => {
+            if (err instanceof ApiError && err.status === 409) topConflict = true;
+            return { players: [], total: 0 };
+          });
+        if (refreshSubjectsSeqRef.current !== seq || activeDbPathRef.current !== curDb) return;
+        if (!topConflict && subjectDeferredRef.current) {
+          const top = topRes.players[0];
+          const resolved: ActiveSubjectInfo = top
+            ? {
+                spec: { kind: 'player', player_id: top.player_id },
+                label: `${top.name} (${roomLabel(top.room)})`,
+                kindLabel: trRef.current('Игрок', 'Player'),
+                hands: top.hands,
+              }
+            : {
+                spec: { kind: 'all' },
+                label: trRef.current('Вся база', 'All Hands'),
+                kindLabel: trRef.current('Пул', 'Pool'),
+              };
+          subjectDeferredRef.current = false;
+          setSubjectDeferred(false);
+          setSubjectInfoState(resolved);
+          persistSubjectForDb(curDb, resolved);
+          setSubjectReady(true);
+          subjectChanged = true;
+        }
+      } else if (cur.spec.kind === 'alias') {
         const aid = cur.spec.alias_id;
         const found = aRes.aliases.find((a) => a.alias_id === aid);
         if (!found) {
@@ -1209,18 +1244,26 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (!activeDbPath) {
+      subjectDeferredRef.current = false;
+      setSubjectDeferred(false);
       setSubjectReady(dbLoaded && !openingDbPathActive);
       return;
     }
     let cancelled = false;
+    subjectDeferredRef.current = false;
+    setSubjectDeferred(false);
     setSubjectReady(false);
 
     (async () => {
       try {
+        let topPlayersConflict = false;
         const [aRes, cRes, topRes, settingsRes] = await Promise.all([
           api.listAliases().catch(() => ({ aliases: [] as AliasDto[], folders: [] as string[] })),
           api.listCohorts().catch(() => ({ cohorts: [] as CohortDto[], folders: [] as string[] })),
-          api.listPlayers({ limit: 1, sort: 'hands' }).catch(() => ({ players: [], total: 0 })),
+          api.listPlayers({ limit: 1, sort: 'hands' }).catch((err: unknown) => {
+            if (err instanceof ApiError && err.status === 409) topPlayersConflict = true;
+            return { players: [], total: 0 };
+          }),
           api.getSettings().catch(() => null),
         ]);
         if (cancelled) return;
@@ -1306,6 +1349,14 @@ export const App: React.FC = () => {
           };
           setSubjectInfoState(topInfo);
           persistSubjectForDb(activeDbPath, topInfo);
+        } else if (topPlayersConflict) {
+          subjectDeferredRef.current = true;
+          setSubjectDeferred(true);
+          setSubjectInfoState({
+            spec: { kind: 'all' },
+            label: trRef.current('Ожидание сводки…', 'Waiting for summaries…'),
+            kindLabel: trRef.current('Импорт', 'Busy'),
+          });
         } else {
           setSubjectInfoState({
             spec: { kind: 'all' },
@@ -1314,7 +1365,7 @@ export const App: React.FC = () => {
           });
         }
       } finally {
-        if (!cancelled) setSubjectReady(true);
+        if (!cancelled && !subjectDeferredRef.current) setSubjectReady(true);
       }
     })();
 
@@ -2864,7 +2915,7 @@ export const App: React.FC = () => {
         {/* Right: Subject picker pill + Filters popover + RU/EN + Settings */}
         <div className="pd-topbar-right">
           {(() => {
-            const subjectLoading = !dbLoaded || !subjectReady || Boolean(openingDb?.path);
+            const subjectLoading = !dbLoaded || (!subjectReady && !subjectDeferred) || Boolean(openingDb?.path);
             return (
               <button
                 type="button"

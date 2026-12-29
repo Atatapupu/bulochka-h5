@@ -1405,6 +1405,15 @@ pub async fn compute_similarity(
                     .map(|r| r.player_id)
                     .collect()
                 } else {
+                    if db.is_summary_dirty()
+                        && db.fast_live_hand_count() > 1_000_000
+                        && !db.has_active_uploads()
+                        && !db.has_pending_finishes()
+                    {
+                        return Err(ApiError::conflict(
+                            "Player summaries are incomplete. Refresh counters in Databases before scanning.",
+                        ));
+                    }
                     let quick = aggregate_all_player_quick_stats_cancellable(&db, &client_cancelled)?;
                     let mut eligible: Vec<(u64, u64)> = quick
                         .into_iter()

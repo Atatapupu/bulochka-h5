@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, FolderOpen, GitCompare, Play, Save, Search, X } from 'lucide-react';
-import { api, formatSaveResearchError } from '../api/client';
+import { api, ApiError, formatSaveResearchError } from '../api/client';
 import type {
   AntiFraudPortraitResponse,
   AntiFraudProfileSummary,
@@ -2058,7 +2058,10 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       // Fetch unfiltered top-N players by hands so search query NEVER silently truncates Clone Scan!
       const topRes = await api
         .listPlayers({ limit: snapScanLimit, sort: 'hands' }, ac.signal)
-        .catch(() => ({ players: players.slice(0, snapScanLimit), total: players.length }));
+        .catch((err: unknown) => {
+          if (err instanceof ApiError && err.status === 409) throw err;
+          return { players: players.slice(0, snapScanLimit), total: players.length };
+        });
       if (ac.signal.aborted) return;
       const topPool = topRes.players.map((p) => p.player_id);
       if (targetId && !topPool.includes(targetId)) topPool.unshift(targetId);
