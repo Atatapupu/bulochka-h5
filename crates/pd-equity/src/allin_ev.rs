@@ -830,6 +830,203 @@ pub fn build_side_pot_layers(
 }
 
 /// Evaluate payout on a single complete 5-card board across all side-pot layers.
+/// Exact 5..=7-card Short Deck (6+, ranks `6..=A` / card ids `16..52`) evaluator.
+/// Ranking matches `pd_model::pot_layers::eval_short_deck_7`:
+/// Flush (`cat=6`) beats Full House (`cat=5`), Straight (`cat=4`) beats Trips (`cat=3`),
+/// and wheel straight is `A-6-7-8-9` (`hi=7`). Returns `0` if invalid or any card `< 16`.
+#[inline]
+pub(crate) fn straight_high_short_deck(mask: u16) -> i8 {
+    let mut hi = 12i8;
+    while hi >= 8 {
+        let need = 0x1Fu16 << (hi - 4);
+        if (mask & need) == need {
+            return hi;
+        }
+        hi -= 1;
+    }
+    if (mask & 0x10F0) == 0x10F0 {
+        return 7; // A-6-7-8-9 wheel (9-high)
+    }
+    -1
+}
+
+#[inline]
+pub fn eval_short_deck_r4s(cards: &[u8]) -> u32 {
+    if cards.len() < 5 || cards.len() > 7 {
+        return 0;
+    }
+    let mut rcnt = [0u8; 13];
+    let mut scnt = [0u8; 4];
+    let mut smask = [0u16; 4];
+    let mut rmask = 0u16;
+    for &c in cards {
+        if c < 16 || c >= 52 {
+            return 0;
+        }
+        let r = (c >> 2) as usize;
+        let s = (c & 3) as usize;
+        let bit = 1u16 << r;
+        if (smask[s] & bit) != 0 {
+            return 0;
+        }
+        rcnt[r] += 1;
+        scnt[s] += 1;
+        smask[s] |= bit;
+        rmask |= bit;
+    }
+
+    let pack = |cat: u32, k0: u8, k1: u8, k2: u8, k3: u8, k4: u8| -> u32 {
+        (cat << 20)
+            | ((k0 as u32) << 16)
+            | ((k1 as u32) << 12)
+            | ((k2 as u32) << 8)
+            | ((k3 as u32) << 4)
+            | (k4 as u32)
+    };
+
+    let mut flush_suit: Option<usize> = None;
+    for s in 0..4usize {
+        if scnt[s] >= 5 {
+            let sf_hi = straight_high_short_deck(smask[s]);
+            if sf_hi >= 0 {
+                return pack(8, sf_hi as u8, 0, 0, 0, 0);
+            }
+            flush_suit = Some(s);
+            break;
+        }
+    }
+
+    let mut quad = -1i8;
+    let mut trip0 = -1i8;
+    let mut trip1 = -1i8;
+    let mut pair0 = -1i8;
+    let mut pair1 = -1i8;
+    for r in (4..13u8).rev() {
+        match rcnt[r as usize] {
+            4 => quad = r as i8,
+            3 => {
+                if trip0 < 0 {
+                    trip0 = r as i8;
+                } else if trip1 < 0 {
+                    trip1 = r as i8;
+                }
+            }
+            2 => {
+                if pair0 < 0 {
+                    pair0 = r as i8;
+                } else if pair1 < 0 {
+                    pair1 = r as i8;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if quad >= 0 {
+        let mut kicker = 0u8;
+        for r in (4..13u8).rev() {
+            if r as i8 != quad && rcnt[r as usize] > 0 {
+                kicker = r;
+                break;
+            }
+        }
+        return pack(7, quad as u8, kicker, 0, 0, 0);
+    }
+
+    // Short Deck: Flush (cat=6) beats Full House (cat=5)
+    if let Some(fs) = flush_suit {
+        let m = smask[fs];
+        let mut top = [0u8; 5];
+        let mut n = 0usize;
+        for r in (4..13u8).rev() {
+            if (m & (1u16 << r)) != 0 {
+                top[n] = r;
+                n += 1;
+                if n == 5 {
+                    break;
+                }
+            }
+        }
+        return pack(6, top[0], top[1], top[2], top[3], top[4]);
+    }
+
+    if trip0 >= 0 && (trip1 >= 0 || pair0 >= 0) {
+        let fh_pair = if trip1 >= 0 && pair0 >= 0 {
+            trip1.max(pair0)
+        } else if trip1 >= 0 {
+            trip1
+        } else {
+            pair0
+        };
+        return pack(5, trip0 as u8, fh_pair as u8, 0, 0, 0);
+    }
+
+    // Short Deck: Straight (cat=4) beats Trips (cat=3)
+    let st_hi = straight_high_short_deck(rmask);
+    if st_hi >= 0 {
+        return pack(4, st_hi as u8, 0, 0, 0, 0);
+    }
+
+    if trip0 >= 0 {
+        let mut ks = [0u8; 2];
+        let mut n = 0usize;
+        for r in (4..13u8).rev() {
+            if r as i8 != trip0 && rcnt[r as usize] > 0 {
+                ks[n] = r;
+                n += 1;
+                if n == 2 {
+                    break;
+                }
+            }
+        }
+        return pack(3, trip0 as u8, ks[0], ks[1], 0, 0);
+    }
+
+    if pair0 >= 0 && pair1 >= 0 {
+        let mut kicker = 0u8;
+        for r in (4..13u8).rev() {
+            if r as i8 != pair0 && r as i8 != pair1 && rcnt[r as usize] > 0 {
+                kicker = r;
+                break;
+            }
+        }
+        return pack(2, pair0 as u8, pair1 as u8, kicker, 0, 0);
+    }
+
+    if pair0 >= 0 {
+        let mut ks = [0u8; 3];
+        let mut n = 0usize;
+        for r in (4..13u8).rev() {
+            if r as i8 != pair0 && rcnt[r as usize] > 0 {
+                ks[n] = r;
+                n += 1;
+                if n == 3 {
+                    break;
+                }
+            }
+        }
+        return pack(1, pair0 as u8, ks[0], ks[1], ks[2], 0);
+    }
+
+    let mut top = [0u8; 5];
+    let mut n = 0usize;
+    for r in (4..13u8).rev() {
+        if rcnt[r as usize] > 0 {
+            top[n] = r;
+            n += 1;
+            if n == 5 {
+                break;
+            }
+        }
+    }
+    pack(0, top[0], top[1], top[2], top[3], top[4])
+}
+
+#[inline]
+pub(crate) fn eval_short_deck_7_r4s(cards: &[u8; 7]) -> u32 {
+    eval_short_deck_r4s(cards)
+}
+
 fn accumulate_single_board_payout(
     game_type: GameType,
     alive: &[usize],
@@ -847,6 +1044,10 @@ fn accumulate_single_board_payout(
     for (pos, &hole) in hole_cards.iter().enumerate() {
         scores[pos] = if is_plo {
             eval_omaha_r4s_fast(hole, board5)
+        } else if game_type == GameType::ShortDeck {
+            seven[0] = hole[0];
+            seven[1] = hole[1];
+            eval_short_deck_7_r4s(&seven)
         } else {
             seven[0] = hole[0];
             seven[1] = hole[1];
@@ -889,7 +1090,9 @@ fn extract_alive_hole_cards<'a>(
     hand: &'a CanonicalHand,
     alive: &[usize],
     expected_cards: usize,
+    game_type: GameType,
 ) -> Option<(Vec<&'a [u8]>, u64)> {
+    let min_card = if game_type == GameType::ShortDeck { 16 } else { 0 };
     let mut holes = Vec::with_capacity(alive.len());
     let mut dead_mask = 0u64;
     for &seat in alive {
@@ -900,7 +1103,7 @@ fn extract_alive_hole_cards<'a>(
         }
         let slice = &rec.hole_cards[..expected_cards];
         for &c in slice {
-            if c >= 52 {
+            if c < min_card || c >= 52 {
                 return None;
             }
             let bit = 1u64 << c;
@@ -918,9 +1121,7 @@ fn extract_alive_hole_cards<'a>(
 /// hand's realized 1..3 boards and averages them. For clean hands without cashout, matches `total_collected`.
 pub fn eval_realized_payouts(hand: &CanonicalHand, cfg: &AllinEvConfig) -> Option<Vec<f64>> {
     let game_type = GameType::from_u8(hand.hand_rec.game_type);
-    if game_type == GameType::ShortDeck {
-        return None;
-    }
+    let min_card = if game_type == GameType::ShortDeck { 16 } else { 0 };
     let alive: Vec<usize> = hand
         .players
         .iter()
@@ -932,7 +1133,7 @@ pub fn eval_realized_payouts(hand: &CanonicalHand, cfg: &AllinEvConfig) -> Optio
         return None;
     }
     let expected_hole = game_type.hole_card_count() as usize;
-    let (holes, _) = extract_alive_hole_cards(hand, &alive, expected_hole)?;
+    let (holes, _) = extract_alive_hole_cards(hand, &alive, expected_hole, game_type)?;
     let layers = build_side_pot_layers(hand, &alive, cfg);
     if layers.is_empty() {
         return None;
@@ -942,7 +1143,7 @@ pub fn eval_realized_payouts(hand: &CanonicalHand, cfg: &AllinEvConfig) -> Optio
     let mut valid_boards = Vec::with_capacity(n_boards);
     for r in 0..n_boards {
         let b = board_slice(hand, r);
-        if b.len() == 5 && b.iter().all(|&c| c < 52) {
+        if b.len() == 5 && b.iter().all(|&c| c >= min_card && c < 52) {
             let mut b5 = [0u8; 5];
             b5.copy_from_slice(b);
             valid_boards.push(b5);
@@ -996,7 +1197,7 @@ fn eval_board_ev(
 
     // Fast path: 2-way NLH with no extra dead cards -> bit-exact cached preflop HU (`k == 0`)
     // or C11 incremental `eq_equity_exact_w7` for flop C(45,2) / turn 44 cards!
-    if !is_plo && alive.len() == 2 && extra_dead_mask == 0 && matches!(k, 0 | 3 | 4) {
+    if game_type == GameType::Nlh && alive.len() == 2 && extra_dead_mask == 0 && matches!(k, 0 | 3 | 4) {
         let eq_pair = if k == 0 {
             preflop_hu_exact_equity_cached(holes[0][0], holes[0][1], holes[1][0], holes[1][1])
         } else {
@@ -1034,14 +1235,16 @@ fn eval_board_ev(
         }
     }
 
-    // Build remaining deck excluding alive hole cards, known_board, and extra_dead_mask
+    // Build remaining deck excluding alive hole cards, known_board, and extra_dead_mask.
+    // Short Deck uses the exact 36-card deck (`6..=A`, card ids `16..52`).
+    let start_c: u8 = if game_type == GameType::ShortDeck { 16 } else { 0 };
     let mut dead = hole_dead_mask | extra_dead_mask;
     for &c in known_board {
         dead |= 1u64 << c;
     }
     let mut deck = [0u8; 52];
     let mut dlen = 0usize;
-    for c in 0..52u8 {
+    for c in start_c..52u8 {
         if ((dead >> c) & 1) == 0 {
             deck[dlen] = c;
             dlen += 1;
@@ -1068,7 +1271,7 @@ fn eval_board_ev(
 
     // Ultra-fast C11 multiway NLH path: incremental board state + eval_board_plus_hole +
     // zero FFI loop overhead + Lemire fast-range MC (~15-20x faster on 3+ way PKO/MTT all-ins!).
-    if !is_plo && alive.len() >= 2 && alive.len() <= 10 && !layers.is_empty() && layers.len() <= 10 {
+    if game_type == GameType::Nlh && alive.len() >= 2 && alive.len() <= 10 && !layers.is_empty() && layers.len() <= 10 {
         let mut holes_w7 = [0u8; 20];
         for (pos, &h) in holes.iter().enumerate() {
             holes_w7[2 * pos] = r4s_to_w7(h[0]);
@@ -1527,10 +1730,7 @@ pub fn compute_allin_ev_in_place(hand: &mut CanonicalHand) -> bool {
         | hand_flags::ALLIN_EV_CONFLICTING_POT
         | hand_flags::ALLIN_EV_TOO_MANY_PLAYERS);
 
-    let game_type = GameType::from_u8(hand.hand_rec.game_type);
-    if game_type == GameType::ShortDeck {
-        return false;
-    }
+    let _game_type = GameType::from_u8(hand.hand_rec.game_type);
 
     let mut alive_buf = [0usize; 32];
     let n_alive = collect_alive_seats(hand, &mut alive_buf);
@@ -1560,9 +1760,6 @@ pub fn compute_allin_ev_with_config(
         | hand_flags::ALLIN_EV_TOO_MANY_PLAYERS);
 
     let game_type = GameType::from_u8(hand.hand_rec.game_type);
-    if game_type == GameType::ShortDeck {
-        return AllinEvOutcome::skipped(hand, EvMethod::UnsupportedGame, 0, 0);
-    }
 
     let mut alive_buf = [0usize; 32];
     let n_alive = collect_alive_seats(hand, &mut alive_buf);
@@ -1615,7 +1812,7 @@ pub fn compute_allin_ev_with_config(
     };
 
     let expected_hole = game_type.hole_card_count() as usize;
-    let Some((holes, hole_dead_mask)) = extract_alive_hole_cards(hand, alive, expected_hole)
+    let Some((holes, hole_dead_mask)) = extract_alive_hole_cards(hand, alive, expected_hole, game_type)
     else {
         return AllinEvOutcome::skipped(hand, EvMethod::MissingCards, allin_board_len, n_alive);
     };

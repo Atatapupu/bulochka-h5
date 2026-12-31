@@ -29,10 +29,31 @@ pub fn canonical_table_position_parts(
     }
 }
 
+#[inline]
+fn is_short_deck_btn_blind_hand(hand: &HandRec, player: &PlayerHandRec) -> bool {
+    hand.game_type == GameType::ShortDeck as u8
+        && hand.sb_units == 0
+        && (player.preflop_flags & pf_flags::SB_ON_BTN) == 0
+}
+
+#[inline]
+fn canonical_sd_btn_blind_position(raw_position: u8, n_players: u8) -> u8 {
+    let m = n_players.saturating_sub(1);
+    match (m, Position::from_u8(raw_position)) {
+        (4, Position::Utg) => Position::Utg2 as u8,
+        (5, Position::Utg) => Position::Utg1 as u8,
+        (5, Position::Utg1) => Position::Utg2 as u8,
+        _ => raw_position,
+    }
+}
+
 /// Normalize `PlayerHandRec::position` backwards from BTN for 7/8-max tables (`m = 4` -> `UTG+2`,
 /// `m = 5` -> `UTG+1, UTG+2`) while preserving `BTN` on HU tables for visual table rendering.
 #[inline]
 pub fn canonical_table_position(hand: &HandRec, player: &PlayerHandRec) -> u8 {
+    if is_short_deck_btn_blind_hand(hand, player) {
+        return canonical_sd_btn_blind_position(player.position, hand.n_players);
+    }
     canonical_table_position_parts(
         player.position,
         hand.n_players,
@@ -43,10 +64,14 @@ pub fn canonical_table_position(hand: &HandRec, player: &PlayerHandRec) -> u8 {
 
 /// Normalize `PlayerHandRec::position` to canonical `hh888` seat naming:
 /// - HU (`n_players == 2`): button / SB poster is labeled `Position::Sb` (excluded from `OPEN_LIMP_NO_SB`, counted in `RFI_SB`).
+/// - Short Deck button-blind (`sb_units == 0`, no `SB_ON_BTN`): keeps `BTN` / `CO` without mapping `BTN -> SB`.
 /// - 7/8-max (and 6/7-max dead-SB): non-blind seats are named backwards from BTN (`CO, HJ, LJ, UTG+2, UTG+1, UTG`),
 ///   so `m = 4` maps `Utg -> Utg2` and `m = 5` maps `Utg -> Utg1, Utg1 -> Utg2`.
 #[inline]
 pub fn canonical_hero_position(hand: &HandRec, player: &PlayerHandRec) -> u8 {
+    if is_short_deck_btn_blind_hand(hand, player) {
+        return canonical_sd_btn_blind_position(player.position, hand.n_players);
+    }
     let pos = player.position;
     if hand.n_players == 2 && pos == Position::Btn as u8 {
         return Position::Sb as u8;

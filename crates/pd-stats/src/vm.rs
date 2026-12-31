@@ -4,9 +4,10 @@ use crate::query::{
     Subject,
 };
 use pd_equity::classify::{
-    classify_hand, classify_omaha_made, omaha_draws, unpack_draws, unpack_hand_class,
-    unpack_postflop_category, OmahaMade,
+    classify_hand, classify_omaha_made, classify_short_deck_hand, omaha_draws, unpack_draws,
+    unpack_hand_class, unpack_postflop_category, OmahaMade,
 };
+use pd_equity::eval_short_deck_r4s;
 use pd_equity::ffi::{eval_cards, score_category};
 use pd_equity::plo::eval_omaha_best_combo;
 use pd_model::{
@@ -3098,6 +3099,7 @@ impl CompiledPred {
                     bstack.push(
                         ctx.scratch.vpip
                             || (ctx.player.position != Position::Bb as u8
+                                && (ctx.player.preflop_flags & pf_flags::BB_ON_BTN) == 0
                                 && ctx.scratch.hero_line_matches(
                                     Street::Preflop,
                                     StreetLineMatch::StartsWithCheck,
@@ -3416,12 +3418,16 @@ fn h2n_rank_bit_3rd(r: u8, base_shift: u32) -> u64 {
 }
 
 #[inline]
-fn h2n_pair_dist(a: u8, b: u8) -> u8 {
+fn h2n_pair_dist_for_game(a: u8, b: u8, is_short_deck: bool) -> u8 {
     let hi = a.max(b);
     let lo = a.min(b);
     let d = hi - lo;
     if hi == 12 {
-        d.min(lo + 1)
+        if is_short_deck && lo >= 4 {
+            d.min(lo - 3)
+        } else {
+            d.min(lo + 1)
+        }
     } else {
         d
     }
@@ -3431,6 +3437,7 @@ fn eval_h2n_flop_board_mask(hand: &HandRec, mask: u64) -> bool {
     if mask == 0 || hand.board_lens[0] < 3 {
         return false;
     }
+    let is_short_deck = hand.game_type == GameType::ShortDeck as u8;
     let c0 = Card(hand.boards[0]);
     let c1 = Card(hand.boards[1]);
     let c2 = Card(hand.boards[2]);
@@ -3475,7 +3482,11 @@ fn eval_h2n_flop_board_mask(hand: &HandRec, mask: u64) -> bool {
     if r[0] > r[1] && r[1] > r[2] {
         let mut span = r[0] - r[2];
         if r[0] == 12 {
-            span = span.min(r[1] + 1);
+            if is_short_deck && r[2] >= 4 {
+                span = span.min(r[1] - 3);
+            } else {
+                span = span.min(r[1] + 1);
+            }
         }
         match span {
             2 => bits |= 1 << 6, // AllThreeCardsInARow
@@ -3487,7 +3498,7 @@ fn eval_h2n_flop_board_mask(hand: &HandRec, mask: u64) -> bool {
     let pairs = [(r[0], r[1]), (r[1], r[2]), (r[0], r[2])];
     for &(a, b) in &pairs {
         if a != b {
-            let d = h2n_pair_dist(a, b);
+            let d = h2n_pair_dist_for_game(a, b, is_short_deck);
             if d == 1 {
                 bits |= 1 << 9; // AnyTwoCardsAreConnected
             } else if d == 2 {
@@ -3545,6 +3556,7 @@ fn eval_h2n_turn_board_mask(hand: &HandRec, mask: u64) -> bool {
     if mask == 0 || hand.board_lens[0] < 4 {
         return false;
     }
+    let is_short_deck = hand.game_type == GameType::ShortDeck as u8;
     let cards = [
         Card(hand.boards[0]),
         Card(hand.boards[1]),
@@ -3609,7 +3621,11 @@ fn eval_h2n_turn_board_mask(hand: &HandRec, mask: u64) -> bool {
     if max_rc == 1 {
         let mut span = sr[0] - sr[3];
         if sr[0] == 12 {
-            span = span.min(sr[1] + 1);
+            if is_short_deck && sr[3] >= 4 {
+                span = span.min(sr[1] - 3);
+            } else {
+                span = span.min(sr[1] + 1);
+            }
         }
         if span == 3 {
             bits |= 1 << 7; // AllFourCardsInRow
@@ -3622,7 +3638,7 @@ fn eval_h2n_turn_board_mask(hand: &HandRec, mask: u64) -> bool {
     }
     'gap: for i in 0..4 {
         for j in (i + 1)..4 {
-            if sr[i] != sr[j] && h2n_pair_dist(sr[i], sr[j]) <= 2 {
+            if sr[i] != sr[j] && h2n_pair_dist_for_game(sr[i], sr[j], is_short_deck) <= 2 {
                 bits |= 1 << 10; // AtLeast2CardsWith1Gap
                 break 'gap;
             }
@@ -3678,6 +3694,7 @@ fn eval_h2n_river_board_mask(hand: &HandRec, mask: u64) -> bool {
     if mask == 0 || hand.board_lens[0] < 5 {
         return false;
     }
+    let is_short_deck = hand.game_type == GameType::ShortDeck as u8;
     let cards = [
         Card(hand.boards[0]),
         Card(hand.boards[1]),
@@ -3752,12 +3769,17 @@ fn eval_h2n_river_board_mask(hand: &HandRec, mask: u64) -> bool {
         bits |= 1 << 6; // ThirdCardToFlush
     }
 
-    // Straights on 5-card board (include wheel bit at 0 -> shifted mask with Ace at bit 0)
-    let wmask: u16 = (r_mask << 1) | ((r_mask >> 12) & 1);
+    // Straights on 5-card board: in Short Deck mirror Ace (bit 12) at bit 3 for A-6-7-8-9;
+    // in NLH shift left and mirror Ace at bit 0 for A-2-3-4-5.
+    let (wmask, lo5_start, lo5_end, lo4_end) = if is_short_deck {
+        (((r_mask & 0x1FF0) | (((r_mask >> 12) & 1) << 3)), 3u32, 8u32, 9u32)
+    } else {
+        (((r_mask << 1) | ((r_mask >> 12) & 1)), 0u32, 9u32, 10u32)
+    };
     let mut has_5 = false;
     let mut has_4_row = false;
     let mut has_4_in_5 = false;
-    for lo in 0..=9u32 {
+    for lo in lo5_start..=lo5_end {
         let win5 = (wmask >> lo) & 0x1F;
         let pc = win5.count_ones();
         if pc == 5 {
@@ -3766,7 +3788,7 @@ fn eval_h2n_river_board_mask(hand: &HandRec, mask: u64) -> bool {
             has_4_in_5 = true;
         }
     }
-    for lo in 0..=10u32 {
+    for lo in lo5_start..=lo4_end {
         if ((wmask >> lo) & 0x0F).count_ones() == 4 {
             has_4_row = true;
         }
@@ -3825,20 +3847,26 @@ fn eval_h2n_river_board_mask(hand: &HandRec, mask: u64) -> bool {
     true
 }
 
-/// Extract `(cat, p1, p2)` for board/7-card participation check matching `h2nmask.cjs::participates`.
+/// Extract `(cat, p1, p2, sc)` for board/7-card participation check matching `h2nmask.cjs::participates`.
+/// For Short Deck (`is_short_deck`), Flush=`6` > FullHouse=`5`, Straight=`4` > Trips=`3`.
 #[inline]
-fn extract_cat_and_pairs(cards: &[Card]) -> (u8, u8, u8, u32) {
+fn extract_cat_and_pairs_for_game(cards: &[Card], is_short_deck: bool) -> (u8, u8, u8, u32) {
     let mut cnt = [0u8; 13];
     for &c in cards {
         cnt[c.rank() as usize] += 1;
     }
-    let sc = if cards.len() >= 5 {
-        eval_cards(cards)
-    } else {
-        0
-    };
-    let cat = if cards.len() >= 5 {
-        score_category(sc)
+    let (cat, sc) = if cards.len() >= 5 {
+        if is_short_deck {
+            let mut raw = [0u8; 7];
+            for (i, &c) in cards.iter().enumerate() {
+                raw[i] = c.0;
+            }
+            let s = eval_short_deck_r4s(&raw[..cards.len()]);
+            ((((s >> 20) & 0x0F) as u8), s)
+        } else {
+            let s = eval_cards(cards);
+            (score_category(s), s)
+        }
     } else {
         let mut max_c = 0u8;
         let mut pairs = 0u8;
@@ -3850,18 +3878,20 @@ fn extract_cat_and_pairs(cards: &[Card]) -> (u8, u8, u8, u32) {
                 pairs += 1;
             }
         }
-        match (max_c, pairs) {
+        let c_id = match (max_c, pairs) {
             (4, _) => 7,
-            (3, 1) => 6,
+            (3, 1) => if is_short_deck { 5 } else { 6 },
             (3, _) => 3,
             (2, 2) => 2,
             (2, _) => 1,
             _ => 0,
-        }
+        };
+        (c_id, 0)
     };
+    let fh_cat = if is_short_deck { 5 } else { 6 };
     let mut p1 = 0u8;
     let mut p2 = 0u8;
-    if cat == 6 {
+    if cat == fh_cat {
         // Full house: highest trips rank + highest remaining rank with count >= 2
         for r in (0..13u8).rev() {
             if cnt[r as usize] >= 3 {
@@ -3958,8 +3988,12 @@ fn eval_h2n_hand_mask(hand: &HandRec, player: &PlayerHandRec, street: Street, ma
     let u1 = if n_uniq > 1 { uniq[1] } else { u0 };
     let b_min = uniq[n_uniq - 1];
 
-    let (cat7, p1_7, p2_7, sc7) = extract_cat_and_pairs(aslice);
-    let (cat_b, p1_b, p2_b, sc_b) = extract_cat_and_pairs(bslice);
+    let is_short_deck = game_type == GameType::ShortDeck;
+    let (cat7, p1_7, p2_7, sc7) = extract_cat_and_pairs_for_game(aslice, is_short_deck);
+    let (cat_b, p1_b, p2_b, sc_b) = extract_cat_and_pairs_for_game(bslice, is_short_deck);
+    if is_short_deck && need_board == 5 && (sc7 == 0 || sc_b == 0) {
+        return false;
+    }
     let exact_board_eq = need_board == 5 && sc7 == sc_b;
     let beats_board = if need_board == 5 {
         sc7 > sc_b
@@ -3967,16 +4001,19 @@ fn eval_h2n_hand_mask(hand: &HandRec, player: &PlayerHandRec, street: Street, ma
         cat7 > cat_b || (cat7 == cat_b && (p1_7 > p1_b || (p1_7 == p1_b && p2_7 > p2_b)))
     };
 
+    let flush_cat = if is_short_deck { 6 } else { 5 };
+    let fh_cat = if is_short_deck { 5 } else { 6 };
+
     let participates = if exact_board_eq {
         false
     } else if cat7 != cat_b {
         cat7 > cat_b
+    } else if cat7 == 4 || cat7 == flush_cat || cat7 == 8 {
+        beats_board
+    } else if cat7 == fh_cat || cat7 == 2 {
+        p1_7 != p1_b || p2_7 != p2_b
     } else {
-        match cat7 {
-            4 | 5 | 8 => beats_board,
-            6 | 2 => p1_7 != p1_b || p2_7 != p2_b,
-            _ => false,
-        }
+        false
     };
 
     // Exact H2N3 Air hierarchy (proven in `h2nmask.cjs::air` V.air='h2')
@@ -4008,8 +4045,9 @@ fn eval_h2n_hand_mask(hand: &HandRec, player: &PlayerHandRec, street: Street, ma
         }
     } else {
         // Non-air: check Weak (`LowPair = 1<<10`, `PocketLowPair = 1<<17`) per `h2nmask.cjs::weakAdd`
-        let hero_sf = matches!(cat7, 4 | 5 | 8) && beats_board;
-        if !hero_sf && (pocket || participates) {
+        let hero_sf = (cat7 == 4 || cat7 == flush_cat || cat7 == 8) && beats_board;
+        let hero_fh_or_better = is_short_deck && (cat7 == fh_cat || cat7 >= 7) && beats_board;
+        if !hero_sf && !hero_fh_or_better && (pocket || participates) {
             if !pocket {
                 let hit0 = b_cnt[r0 as usize] > 0;
                 let hit1 = b_cnt[r1 as usize] > 0;
@@ -4060,16 +4098,21 @@ fn eval_h2n_hand_mask(hand: &HandRec, player: &PlayerHandRec, street: Street, ma
         }
         if cat7 == 4 && beats_board {
             bits |= 1 << 19; // Straight
-        } else if cat7 == 5 && beats_board {
+        } else if cat7 == flush_cat && beats_board {
             bits |= 1 << 20; // Flush
-        } else if cat7 >= 6 && beats_board {
+        } else if (cat7 == fh_cat || cat7 >= 7) && beats_board {
             bits |= 1 << 21; // FullHouseOrQuads
         }
     }
 
     // Draw bits only if requested (fast skip when mask only checks made/air/weak bits!)
     if (mask & 0x0010_1FC0_0000) != 0 {
-        if let Some(f) = classify_hand(&[h0, h1], bslice) {
+        let feat = if is_short_deck {
+            classify_short_deck_hand([h0, h1], bslice)
+        } else {
+            classify_hand(&[h0, h1], bslice)
+        };
+        if let Some(f) = feat {
             if f.fd {
                 bits |= 1 << 24; // FlushDraw
                 if f.nut_fd {
@@ -6022,12 +6065,17 @@ fn init_pf_rank_from_positions(
     bb_seat: u8,
     hero_seat: u8,
     hero_canon_pos: u8,
+    is_sd_btn_blind: bool,
     pf_rank: &mut [u8; 16],
 ) -> bool {
     if n_players < 2 {
         return false;
     }
-    let first_pf = if n_players == 2 {
+    let first_pf = if is_sd_btn_blind {
+        (0..n_players)
+            .find(|&j| seat_positions[j] == Position::Btn as u8)
+            .map(|btn| (btn + 1) % n_players)
+    } else if n_players == 2 {
         if (bb_seat as usize) < n_players {
             Some(bb_seat as usize)
         } else if (hero_seat as usize) < n_players {
@@ -6747,18 +6795,24 @@ impl MultiSeatScratch {
             {
                 return false;
             }
+            let is_sd_btn_blind = hand.game_type == GameType::ShortDeck as u8 && hand.sb_units == 0;
             let anchor = players
                 .iter()
                 .find(|p| canonical_hero_position(hand, p) != 0)
                 .unwrap_or(&players[0]);
             let anchor_pos = canonical_hero_position(hand, anchor);
             if n_players == 2 {
-                if anchor_pos != Position::Sb as u8 && anchor_pos != Position::Bb as u8 {
+                let valid = if is_sd_btn_blind {
+                    |cp: u8| cp == Position::Btn as u8 || cp == Position::Co as u8
+                } else {
+                    |cp: u8| cp == Position::Sb as u8 || cp == Position::Bb as u8
+                };
+                if !valid(anchor_pos) {
                     return false;
                 }
                 for p in players {
                     let cp = canonical_hero_position(hand, p);
-                    if cp != Position::Sb as u8 && cp != Position::Bb as u8 {
+                    if !valid(cp) {
                         return false;
                     }
                 }
@@ -6772,6 +6826,7 @@ impl MultiSeatScratch {
                 anchor.seat_idx,
                 anchor_pos,
                 dead_sb0,
+                is_sd_btn_blind,
                 &mut self.scratch.seat_positions,
             );
             for p in players {
@@ -6786,6 +6841,7 @@ impl MultiSeatScratch {
                 bb_seat,
                 anchor.seat_idx,
                 anchor_pos,
+                is_sd_btn_blind,
                 &mut pf_rank,
             );
         }
@@ -7168,6 +7224,7 @@ impl HandScratch {
             }
             let (sb_seat, bb_seat) = scan_blind_seats(events);
             let dead_sb = (player.preflop_flags & pf_flags::DEAD_SB_HAND) != 0;
+            let is_sd_btn_blind = hand.game_type == GameType::ShortDeck as u8 && hand.sb_units == 0;
             infer_seat_positions(
                 n_players,
                 sb_seat,
@@ -7175,6 +7232,7 @@ impl HandScratch {
                 hero_seat,
                 hero_canon_pos,
                 dead_sb,
+                is_sd_btn_blind,
                 &mut self.seat_positions,
             );
             pf_rank_valid = init_pf_rank_from_positions(
@@ -7183,6 +7241,7 @@ impl HandScratch {
                 bb_seat,
                 hero_seat,
                 hero_canon_pos,
+                is_sd_btn_blind,
                 &mut pf_rank,
             );
         }
@@ -8151,9 +8210,40 @@ fn infer_seat_positions(
     hero_seat: u8,
     hero_pos: u8,
     dead_sb: bool,
+    is_sd_btn_blind: bool,
     out: &mut [u8; 16],
 ) {
     if n < 2 || n > 16 {
+        return;
+    }
+    const FROM_BTN: [Position; 8] = [
+        Position::Btn,
+        Position::Co,
+        Position::Hj,
+        Position::Lj,
+        Position::Utg2,
+        Position::Utg1,
+        Position::Utg,
+        Position::Ep,
+    ];
+    if is_sd_btn_blind && sb_seat == 0xFF {
+        let btn = if (hero_seat as usize) < n {
+            if let Some(hk) = FROM_BTN.iter().position(|&p| p as u8 == hero_pos) {
+                (hero_seat as usize + hk) % n
+            } else if (bb_seat as usize) < n {
+                bb_seat as usize
+            } else {
+                return;
+            }
+        } else if (bb_seat as usize) < n {
+            bb_seat as usize
+        } else {
+            return;
+        };
+        for k in 0..n {
+            let s = (btn + n - k) % n;
+            out[s] = FROM_BTN[k.min(FROM_BTN.len() - 1)] as u8;
+        }
         return;
     }
     if n == 2 {
@@ -8168,16 +8258,6 @@ fn infer_seat_positions(
         }
         return;
     }
-    const FROM_BTN: [Position; 8] = [
-        Position::Btn,
-        Position::Co,
-        Position::Hj,
-        Position::Lj,
-        Position::Utg2,
-        Position::Utg1,
-        Position::Utg,
-        Position::Ep,
-    ];
     if (bb_seat as usize) < n {
         let bb = bb_seat as usize;
         out[bb] = Position::Bb as u8;
@@ -14766,5 +14846,135 @@ fn eval_ast(
                 eval_ast(else_branch, registry, results, cache, visiting, hit_missing)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod short_deck_vm_tests {
+    use super::*;
+
+    #[test]
+    fn short_deck_hu_and_6max_positions_ip_oop_and_h2n_mask() {
+        // 1) HU Short Deck button-blind keeps BTN/CO and gives BTN highest pf_rank (IP)
+        let mut hand: HandRec = unsafe { std::mem::zeroed() };
+        hand.game_type = GameType::ShortDeck as u8;
+        hand.sb_units = 0;
+        hand.n_players = 2;
+        let mut p_btn: PlayerHandRec = unsafe { std::mem::zeroed() };
+        p_btn.seat_idx = 0;
+        p_btn.position = Position::Btn as u8;
+        p_btn.preflop_flags = pf_flags::HU_TABLE | pf_flags::BB_ON_BTN;
+        let mut p_co: PlayerHandRec = unsafe { std::mem::zeroed() };
+        p_co.seat_idx = 1;
+        p_co.position = Position::Co as u8;
+        p_co.preflop_flags = pf_flags::HU_TABLE;
+        assert_eq!(canonical_hero_position(&hand, &p_btn), Position::Btn as u8);
+        assert_eq!(canonical_hero_position(&hand, &p_co), Position::Co as u8);
+
+        let mut pos = [0u8; 16];
+        infer_seat_positions(2, 0xFF, 0, 0, Position::Btn as u8, false, true, &mut pos);
+        assert_eq!(pos[0], Position::Btn as u8);
+        assert_eq!(pos[1], Position::Co as u8);
+        let mut pf_rank = [0u8; 16];
+        assert!(init_pf_rank_from_positions(&pos, 2, 0, 0, Position::Btn as u8, true, &mut pf_rank));
+        assert_eq!(pf_rank[1], 0); // CO acts first (OOP)
+        assert_eq!(pf_rank[0], 1); // BTN acts last (IP)
+
+        // 2) 6-max Short Deck with extra newly seated PostBb still reconstructs BTN/UTG..CO cleanly
+        let mut pos6 = [0u8; 16];
+        infer_seat_positions(6, 0xFF, 2, 0, Position::Btn as u8, false, true, &mut pos6);
+        assert_eq!(pos6[0], Position::Btn as u8);
+        assert_eq!(pos6[5], Position::Co as u8);
+        assert_eq!(pos6[4], Position::Hj as u8);
+        assert_eq!(pos6[3], Position::Lj as u8);
+        assert_eq!(pos6[2], Position::Utg2 as u8);
+        assert_eq!(pos6[1], Position::Utg1 as u8);
+
+        // 3) H2N mask: Ah 9h on 6h 8s 7d is Straight (bit 19), NOT Air (bit 0) (#2986050090)
+        let c = |s: &str| Card::parse(s).unwrap().0;
+        let mut h_sd: HandRec = unsafe { std::mem::zeroed() };
+        h_sd.game_type = GameType::ShortDeck as u8;
+        h_sd.board_lens[0] = 3;
+        h_sd.boards[0] = c("6h");
+        h_sd.boards[1] = c("8s");
+        h_sd.boards[2] = c("7d");
+        let mut pl: PlayerHandRec = unsafe { std::mem::zeroed() };
+        pl.hole_len = 2;
+        pl.hole_cards[0] = c("Ah");
+        pl.hole_cards[1] = c("9h");
+        assert!(eval_h2n_hand_mask(&h_sd, &pl, Street::Flop, 1 << 19), "Ah9h on 6h8s7d must be Straight");
+        assert!(!eval_h2n_hand_mask(&h_sd, &pl, Street::Flop, 1 << 0), "Ah9h on 6h8s7d must NOT be Air");
+
+        // 4) H2N mask: Short Deck Flush (bit 20) vs Full House (bit 21)
+        let mut h_r: HandRec = unsafe { std::mem::zeroed() };
+        h_r.game_type = GameType::ShortDeck as u8;
+        h_r.board_lens[0] = 5;
+        h_r.boards[0] = c("Kd");
+        h_r.boards[1] = c("Qd");
+        h_r.boards[2] = c("6d");
+        h_r.boards[3] = c("Ks");
+        h_r.boards[4] = c("Kh");
+        let mut pl_fl: PlayerHandRec = unsafe { std::mem::zeroed() };
+        pl_fl.hole_len = 2;
+        pl_fl.hole_cards[0] = c("Ad");
+        pl_fl.hole_cards[1] = c("Jd");
+        assert!(eval_h2n_hand_mask(&h_r, &pl_fl, Street::River, 1 << 20), "SD Flush must set bit 20");
+        assert!(!eval_h2n_hand_mask(&h_r, &pl_fl, Street::River, 1 << 21), "SD Flush must NOT set FH bit 21");
+
+        let mut pl_fh: PlayerHandRec = unsafe { std::mem::zeroed() };
+        pl_fh.hole_len = 2;
+        pl_fh.hole_cards[0] = c("Qs");
+        pl_fh.hole_cards[1] = c("Qc");
+        assert!(eval_h2n_hand_mask(&h_r, &pl_fh, Street::River, 1 << 21), "SD FH must set bit 21");
+        assert!(!eval_h2n_hand_mask(&h_r, &pl_fh, Street::River, 1 << 20), "SD FH must NOT set Flush bit 20");
+
+        // 5) Short Deck H2N board texture masks (#2848948282 flop 76A, turn A876, #2848946143 river 68A79)
+        let mut h_tex: HandRec = unsafe { std::mem::zeroed() };
+        h_tex.game_type = GameType::ShortDeck as u8;
+        h_tex.board_lens[0] = 3;
+        h_tex.boards[0] = c("7d");
+        h_tex.boards[1] = c("6c");
+        h_tex.boards[2] = c("As");
+        assert!(eval_h2n_flop_board_mask(&h_tex, 1 << 6), "SD flop 76A must set AllThreeCardsInARow");
+        assert!(eval_h2n_flop_board_mask(&h_tex, 1 << 9), "SD flop 76A must set AnyTwoCardsAreConnected");
+
+        h_tex.board_lens[0] = 4;
+        h_tex.boards[3] = c("8h");
+        assert!(eval_h2n_turn_board_mask(&h_tex, 1 << 7), "SD turn 76A8 must set AllFourCardsInRow");
+
+        h_tex.board_lens[0] = 5;
+        h_tex.boards[4] = c("9s");
+        assert!(eval_h2n_river_board_mask(&h_tex, 1 << 7), "SD river 68A79 must set StraightOnBoard");
+
+        // 6) Short Deck Full House must NOT also trigger Set or TwoPairs (#2848972036, #2848987908)
+        let mut h_fh1: HandRec = unsafe { std::mem::zeroed() };
+        h_fh1.game_type = GameType::ShortDeck as u8;
+        h_fh1.board_lens[0] = 5;
+        h_fh1.boards[0] = c("7s");
+        h_fh1.boards[1] = c("Jh");
+        h_fh1.boards[2] = c("Ac");
+        h_fh1.boards[3] = c("Th");
+        h_fh1.boards[4] = c("Ad");
+        let mut pl_tt: PlayerHandRec = unsafe { std::mem::zeroed() };
+        pl_tt.hole_len = 2;
+        pl_tt.hole_cards[0] = c("Ts");
+        pl_tt.hole_cards[1] = c("Tc");
+        assert!(eval_h2n_hand_mask(&h_fh1, &pl_tt, Street::River, 1 << 21), "TsTc on 7sJhAcThAd must set FH");
+        assert!(!eval_h2n_hand_mask(&h_fh1, &pl_tt, Street::River, 1 << 35), "TsTc FH must NOT set Set bit 35");
+
+        let mut h_fh2: HandRec = unsafe { std::mem::zeroed() };
+        h_fh2.game_type = GameType::ShortDeck as u8;
+        h_fh2.board_lens[0] = 5;
+        h_fh2.boards[0] = c("As");
+        h_fh2.boards[1] = c("Kc");
+        h_fh2.boards[2] = c("Kd");
+        h_fh2.boards[3] = c("9s");
+        h_fh2.boards[4] = c("Jc");
+        let mut pl_ak: PlayerHandRec = unsafe { std::mem::zeroed() };
+        pl_ak.hole_len = 2;
+        pl_ak.hole_cards[0] = c("Ah");
+        pl_ak.hole_cards[1] = c("Ks");
+        assert!(eval_h2n_hand_mask(&h_fh2, &pl_ak, Street::River, 1 << 21), "AhKs on AsKcKd9sJc must set FH");
+        assert!(!eval_h2n_hand_mask(&h_fh2, &pl_ak, Street::River, 1 << 18), "AhKs FH must NOT set TwoPairs bit 18");
     }
 }

@@ -45,6 +45,10 @@ impl RoomParser for PokerStarsParser {
             || first.starts_with("PokerStars Zoom Hand #")
             || first.starts_with("PokerStars Home Game Hand #")
             || first.starts_with("PokerStars Game #")
+            || first.starts_with("Sisal Hand #")
+            || first.starts_with("Sisal Zoom Hand #")
+            || first.starts_with("Snai Hand #")
+            || first.starts_with("Snai Zoom Hand #")
             || first.starts_with("ClawPoker Hand #");
         if !is_ps_or_claw {
             return false;
@@ -418,7 +422,11 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
                 }
                 continue;
             }
-            if let Some(rest) = act_trim.strip_prefix("posts big blind ") {
+            if let Some(rest) = act_trim
+                .strip_prefix("posts big blind ")
+                .or_else(|| act_trim.strip_prefix("posts button blind "))
+                .or_else(|| act_trim.strip_prefix("posts the button blind "))
+            {
                 if seen_hole_cards && posted_bb_seat[sidx] {
                     continue;
                 }
@@ -986,6 +994,26 @@ fn find_stakes_parens(rest: &str) -> Option<(Units, Units, Units, &str)> {
         if inside.contains('/') {
             if let Some((sb, bb, ante)) = parse_stakes_parens(inside) {
                 return Some((sb, bb, ante, inside));
+            }
+        } else {
+            // PokerStars / Sisal / Snai 6+ Hold'em format:
+            // `(Button Blind €1 - Ante €1  EUR)` (often with U+00A0 NBSP)
+            let norm = inside.replace('\u{00A0}', " ");
+            let lower = norm.to_ascii_lowercase();
+            if let Some(bb_pos) = lower.find("button blind") {
+                let after_bb = norm[bb_pos + "button blind".len()..].trim_start();
+                if let Some(bb_u) = parse_leading_units(after_bb) {
+                    if bb_u > 0 {
+                        let ante_u = lower
+                            .find("ante")
+                            .and_then(|ap| {
+                                let after_a = norm[ap + "ante".len()..].trim_start();
+                                parse_leading_units(after_a)
+                            })
+                            .unwrap_or(bb_u);
+                        return Some((0, bb_u, ante_u, inside));
+                    }
+                }
             }
         }
         scan = &after_open[close + 1..];

@@ -1425,6 +1425,8 @@ fn parse_ps_colon_action(
     if let Some(rest) = clean
         .strip_prefix("posts big blind ")
         .or_else(|| clean.strip_prefix("posts the big blind "))
+        .or_else(|| clean.strip_prefix("posts button blind "))
+        .or_else(|| clean.strip_prefix("posts the button blind "))
     {
         let amt = parse_leading_units(rest)?;
         let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostBb, amt);
@@ -2657,5 +2659,76 @@ pub(super) fn split_stack_bounty(inside: &str) -> (&str, Option<&str>) {
         (first, Some(rest))
     } else {
         (inside, None)
+    }
+}
+
+#[cfg(test)]
+mod short_deck_button_blind_tests {
+    use super::*;
+
+    #[test]
+    fn pokerdom_6plus_parses_button_blind_and_assigns_btn_positions() {
+        let hand_txt = "\
+PokerStars Hand #2848874373: Tournament #66451363221, ₽900+₽450+₽150 RUB 6+ Hold'em No Limit - Level I (0/100) - 2026/08/26 16:02:37 UTC
+Table 'PDOM_66451363221 10' 6-max Seat #3 is the button
+Seat 1: lev_altay (15000 in chips, ₽450 bounty)
+Seat 2: bar_suk74 (22760 in chips, ₽450 bounty)
+Seat 3: rudoy (11570 in chips, ₽450 bounty)
+Seat 4: radolvap8217 (14800 in chips, ₽450 bounty)
+Seat 5: ludowoman (14600 in chips, ₽450 bounty)
+Seat 6: overtime13 (11570 in chips, ₽450 bounty)
+lev_altay: posts the ante 100
+bar_suk74: posts the ante 100
+rudoy: posts the ante 100
+radolvap8217: posts the ante 100
+ludowoman: posts the ante 100
+overtime13: posts the ante 100
+rudoy: posts the button blind 100
+*** HOLE CARDS ***
+Dealt to lev_altay [9h 6h]
+radolvap8217: folds
+ludowoman: raises 100 to 200
+overtime13: raises 600 to 800
+lev_altay: calls 800
+bar_suk74: folds
+rudoy: folds
+ludowoman: calls 600
+*** FLOP *** [7h Kh 7c]
+ludowoman: checks
+overtime13: bets 1023
+lev_altay: raises 13077 to 14100 and is all-in
+ludowoman: folds
+overtime13: calls 9647 and is all-in
+Uncalled bet (3430) returned to lev_altay
+*** TURN *** [7h Kh 7c] [6s]
+*** RIVER *** [7h Kh 7c 6s] [Tc]
+*** SHOW DOWN ***
+lev_altay: shows [9h 6h] (two pair, Sevens and Sixes)
+overtime13: shows [Ad Ks] (two pair, Kings and Sevens)
+overtime13 collected 24440 from pot
+*** SUMMARY ***
+Total pot 24440 | Rake 0
+Board [7h Kh 7c 6s Tc]
+Seat 1: lev_altay showed [9h 6h] and lost with two pair, Sevens and Sixes
+Seat 2: bar_suk74 folded before Flop (didn't bet)
+Seat 3: rudoy (button) folded before Flop
+Seat 4: radolvap8217 folded before Flop (didn't bet)
+Seat 5: ludowoman folded on the Flop
+Seat 6: overtime13 showed [Ad Ks] and won (24440) with two pair, Kings and Sevens";
+        let raw = parse_ps_like_hand(
+            hand_txt,
+            Room::Pokerdom,
+            PsLikeOptions::default(),
+        )
+        .expect("PokerDom 6+ hand must parse with balanced button blind");
+        assert_eq!(raw.game_type, GameType::ShortDeck);
+        assert_eq!(raw.sb_units, 0);
+        assert_eq!(raw.bb_units, 100 * UNIT_SCALE);
+        assert!(
+            raw.events
+                .iter()
+                .any(|e| e.actor_seat == 3 && e.action == ActionKind::PostBb && e.amount == 100 * UNIT_SCALE),
+            "BTN must emit PostBb for button blind"
+        );
     }
 }

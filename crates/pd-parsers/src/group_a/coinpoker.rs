@@ -61,7 +61,9 @@ impl RoomParser for CoinPokerParser {
                     .map(str::trim)
                     .filter(|l| !l.is_empty());
                 if iter.next().is_some_and(|l2| l2.starts_with("Tournament '"))
-                    || ((after_digits.contains(": NLH ") || after_digits.contains(": PLO"))
+                    || ((after_digits.contains(": NLH ")
+                        || after_digits.contains(": PLO")
+                        || after_digits.contains(": SHORT DECK "))
                         && after_digits.contains('(')
                         && (raw_hand.contains('₮')
                             || raw_hand.contains("ALLIN ")
@@ -284,6 +286,7 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
     let mut seat_folded = [false; 16];
     let mut posted_sb_ev: [Option<(usize, Units)>; 16] = [None; 16];
     let mut posted_bb_seat = [false; 16];
+    let mut saw_btb_post = false;
     let mut seen_hole_cards = false;
     let mut rem_stacks: [Units; 16] = [0; 16];
     for (i, s) in seats.iter().enumerate() {
@@ -578,7 +581,16 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
             if let Some(rest) = act_trim
                 .strip_prefix("posts big blind ")
                 .or_else(|| act_trim.strip_prefix("posts auto big blind "))
+                .or_else(|| act_trim.strip_prefix("posts BTB "))
+                .or_else(|| act_trim.strip_prefix("posts button blind "))
+                .or_else(|| act_trim.strip_prefix("posts the button blind "))
             {
+                if act_trim.starts_with("posts BTB ")
+                    || act_trim.starts_with("posts button blind ")
+                    || act_trim.starts_with("posts the button blind ")
+                {
+                    saw_btb_post = true;
+                }
                 if seen_hole_cards && posted_bb_seat[sidx] {
                     continue;
                 }
@@ -1323,6 +1335,13 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
             nlh_ctx.as_ref(),
             false,
         )?;
+    }
+
+    if hdr.game_type == GameType::ShortDeck
+        && saw_btb_post
+        && !events.iter().any(|e| e.action == ActionKind::PostSb)
+    {
+        hdr.sb_units = 0;
     }
 
     Ok(RawParsedHand {

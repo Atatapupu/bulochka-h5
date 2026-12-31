@@ -950,7 +950,8 @@ fn detect_text_boundary_hint(
                                 || after_digits.starts_with(": PLO6 (")
                                 || after_digits.starts_with(": PLO 4 (")
                                 || after_digits.starts_with(": PLO 5 (")
-                                || after_digits.starts_with(": PLO 6 ("))))
+                                || after_digits.starts_with(": PLO 6 (")
+                                || after_digits.starts_with(": SHORT DECK ("))))
                 {
                     return Some((BoundaryKind::Standard, None));
                 }
@@ -965,6 +966,10 @@ fn detect_text_boundary_hint(
             if line.starts_with("Suprema Hand #")
                 || line.starts_with("SupremaPoker Hand #")
                 || line.starts_with("SportsBetting Hand #")
+                || line.starts_with("Sisal Hand #")
+                || line.starts_with("Sisal Zoom Hand #")
+                || line.starts_with("Snai Hand #")
+                || line.starts_with("Snai Zoom Hand #")
             {
                 return Some((BoundaryKind::Standard, None));
             }

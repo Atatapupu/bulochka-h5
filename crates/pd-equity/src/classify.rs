@@ -1,3 +1,4 @@
+use crate::allin_ev::{eval_short_deck_r4s, straight_high_short_deck};
 use crate::ffi::{eval_cards, score_category};
 use crate::plo::eval_omaha_best_combo;
 use pd_model::{CanonicalHand, Card, GameType, Street};
@@ -735,6 +736,210 @@ pub fn classify_omaha_hand(hole: &[Card], board: &[Card]) -> Option<HandFeatures
     })
 }
 
+/// Classify a 2-card Short Deck (6+, ranks `6..=A`) hand on a 3..=5 card board.
+/// Flush (`cat=6`) beats Full House (`cat=5`), Straight (`cat=4`) beats Trips (`cat=3`),
+/// wheel straight is `A-6-7-8-9`, and draws are enumerated strictly over the 36-card deck (`6..=A`).
+pub fn classify_short_deck_hand(hole: [Card; 2], board: &[Card]) -> Option<HandFeatures> {
+    if board.len() < 3 || board.len() > 5 {
+        return None;
+    }
+    if !hole[0].is_valid()
+        || !hole[1].is_valid()
+        || hole[0].rank() < 4
+        || hole[1].rank() < 4
+        || board.iter().any(|c| !c.is_valid() || c.rank() < 4)
+    {
+        return None;
+    }
+
+    let mut all = [0u8; 7];
+    all[0] = hole[0].0;
+    all[1] = hole[1].0;
+    for (i, &c) in board.iter().enumerate() {
+        all[2 + i] = c.0;
+    }
+    let sc = eval_short_deck_r4s(&all[..2 + board.len()]);
+    if sc == 0 {
+        return None;
+    }
+    let cat = ((sc >> 20) & 0x0F) as u8;
+
+    let mut b_cnt = [0u8; 13];
+    let mut b_suit_cnt = [0u8; 4];
+    let mut b_suit_mask = [0u16; 4];
+    let mut b_rank_mask = 0u16;
+    for &c in board {
+        let r = c.rank() as usize;
+        let s = c.suit() as usize;
+        b_cnt[r] += 1;
+        b_suit_cnt[s] += 1;
+        b_suit_mask[s] |= 1u16 << r;
+        b_rank_mask |= 1u16 << r;
+    }
+
+    let mut b_ranks = [0u8; 5];
+    let mut n_b_ranks = 0usize;
+    for r in (4..13u8).rev() {
+        if b_cnt[r as usize] > 0 {
+            b_ranks[n_b_ranks] = r;
+            n_b_ranks += 1;
+        }
+    }
+    let b1 = b_ranks[0];
+    let b2 = if n_b_ranks > 1 { b_ranks[1] as i8 } else { -1 };
+    let b3 = if n_b_ranks > 2 { b_ranks[2] as i8 } else { -1 };
+    let b_min = b_ranks[n_b_ranks - 1];
+
+    let r1 = hole[0].rank();
+    let r2 = hole[1].rank();
+    let s1 = hole[0].suit();
+    let s2 = hole[1].suit();
+    let pocket = r1 == r2;
+    let hi = r1.max(r2);
+    let lo = r1.min(r2);
+    let overcards = u8::from(r1 > b1) + u8::from(r2 > b1);
+    let kicker_strong = |k: u8| k >= 9; // J..A
+
+    let board_plays = if board.len() == 5 {
+        let b5 = [board[0].0, board[1].0, board[2].0, board[3].0, board[4].0];
+        eval_short_deck_r4s(&b5) == sc
+    } else {
+        false
+    };
+
+    let hand_class = if board_plays {
+        match overcards {
+            2 => HandClass::AirTwoOver,
+            1 => HandClass::AirOneOver,
+            _ => HandClass::Air,
+        }
+    } else if cat == 5 || cat >= 7 {
+        HandClass::FullHousePlus
+    } else if cat == 6 {
+        HandClass::Flush
+    } else if cat == 4 {
+        HandClass::Straight
+    } else if pocket && b_cnt[r1 as usize] >= 1 {
+        HandClass::Set
+    } else if !pocket && (b_cnt[r1 as usize] >= 2 || b_cnt[r2 as usize] >= 2) {
+        HandClass::Trips
+    } else if !pocket && b_cnt[r1 as usize] >= 1 && b_cnt[r2 as usize] >= 1 {
+        HandClass::TwoPair
+    } else if pocket {
+        if r1 > b1 {
+            HandClass::Overpair
+        } else if r1 < b_min {
+            HandClass::Underpair
+        } else if (r1 as i8) > b2 {
+            HandClass::SecondPair
+        } else if (r1 as i8) > b3 {
+            HandClass::ThirdPair
+        } else {
+            HandClass::WeakPair
+        }
+    } else if b_cnt[r1 as usize] >= 1 || b_cnt[r2 as usize] >= 1 {
+        let (pr, kick) = if b_cnt[r1 as usize] >= 1 {
+            (r1, r2)
+        } else {
+            (r2, r1)
+        };
+        if pr == b1 {
+            if kicker_strong(kick) {
+                HandClass::TopPairStrongKicker
+            } else {
+                HandClass::TopPairWeakKicker
+            }
+        } else if (pr as i8) == b2 {
+            HandClass::SecondPair
+        } else if (pr as i8) == b3 {
+            HandClass::ThirdPair
+        } else {
+            HandClass::WeakPair
+        }
+    } else {
+        match overcards {
+            2 => HandClass::AirTwoOver,
+            1 => HandClass::AirOneOver,
+            _ => HandClass::Air,
+        }
+    };
+
+    let mut fd = false;
+    let mut nut_fd = false;
+    let mut bdfd = false;
+    let mut straight_ranks = 0u8;
+
+    if board.len() < 5 {
+        for s in 0..4u8 {
+            let hs = u8::from(s1 == s) + u8::from(s2 == s);
+            let bs = b_suit_cnt[s as usize];
+            if hs >= 1 && hs + bs == 4 {
+                fd = true;
+                let mut top = 12i8;
+                while top >= 4 && (b_suit_mask[s as usize] & (1u16 << top)) != 0 {
+                    top -= 1;
+                }
+                if (s1 == s && r1 as i8 == top) || (s2 == s && r2 as i8 == top) {
+                    nut_fd = true;
+                }
+            }
+            if board.len() == 3 && hs >= 1 && hs + bs == 3 {
+                bdfd = true;
+            }
+        }
+        if cat < 4 {
+            let all_rank_mask = b_rank_mask | (1u16 << r1) | (1u16 << r2);
+            for r in 4..13u8 {
+                let bit = 1u16 << r;
+                let player_hi = straight_high_short_deck(all_rank_mask | bit);
+                if player_hi < 0 {
+                    continue;
+                }
+                if board.len() == 4 && straight_high_short_deck(b_rank_mask | bit) >= player_hi {
+                    continue;
+                }
+                straight_ranks += 1;
+            }
+        }
+    }
+
+    let mut nut_blocker = false;
+    for s in 0..4u8 {
+        if b_suit_cnt[s as usize] >= 3 {
+            let mut top = 12i8;
+            while top >= 4 && (b_suit_mask[s as usize] & (1u16 << top)) != 0 {
+                top -= 1;
+            }
+            if (s1 == s && r1 as i8 == top) || (s2 == s && r2 as i8 == top) {
+                nut_blocker = true;
+            }
+        }
+    }
+
+    let oesd = straight_ranks >= 2;
+    let gutshot = straight_ranks == 1;
+    let packed = pack_hand_class(hand_class, fd, oesd, gutshot);
+    let category = hand_class.to_category(fd || oesd || gutshot);
+
+    Some(HandFeatures {
+        hand_class,
+        category,
+        made_cat: cat,
+        overcards,
+        pocket,
+        suited: s1 == s2,
+        hole_hi: hi,
+        hole_lo: lo,
+        fd,
+        nut_fd,
+        bdfd,
+        straight_ranks,
+        nut_blocker,
+        board_plays,
+        packed,
+    })
+}
+
 /// Dispatch hand classification for NLH (2 hole cards) or PLO4/5/6 (4..=6 hole cards).
 pub fn classify_hand(hole: &[Card], board: &[Card]) -> Option<HandFeatures> {
     match hole.len() {
@@ -1160,11 +1365,105 @@ pub fn board_features(board: &[Card]) -> Option<BoardFeatures> {
     })
 }
 
+/// Count single ranks `r` (`4..13`) that complete a 1-card Short Deck straight on the board.
+#[inline]
+pub fn one_card_straights_short_deck(rank_mask: u16) -> u8 {
+    let mut n = 0u8;
+    for r in 4..13u8 {
+        if straight_high_short_deck(rank_mask | (1u16 << r)) >= 0 {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Count unordered Short Deck rank pairs `{a, b}` (`4 <= a < b < 13`) completing a straight with `rank_mask`.
+#[inline]
+pub fn straight_pairs_short_deck(rank_mask: u16) -> u8 {
+    let mut n = 0u8;
+    for a in 4..13u8 {
+        let ma = rank_mask | (1u16 << a);
+        for b in (a + 1)..13u8 {
+            if straight_high_short_deck(ma | (1u16 << b)) >= 0 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Short Deck flop connectivity treating Ace (`12`) as both high (`12`) and low (`3`, below `6`=`4`).
+#[inline]
+fn sd_flop_connectivity(flop: &[Card; 3]) -> u8 {
+    let span_to_conn = |r: [u8; 3]| -> u8 {
+        let mut s = r;
+        s.sort_unstable();
+        if s[0] == s[1] || s[1] == s[2] {
+            return 0;
+        }
+        match s[2] - s[0] {
+            2 => 3,
+            3 => 2,
+            4 => 1,
+            _ => 0,
+        }
+    };
+    let r = [flop[0].rank(), flop[1].rank(), flop[2].rank()];
+    let mut best = span_to_conn(r);
+    if r.contains(&12) {
+        let r_low = [
+            if r[0] == 12 { 3 } else { r[0] },
+            if r[1] == 12 { 3 } else { r[1] },
+            if r[2] == 12 { 3 } else { r[2] },
+        ];
+        best = best.max(span_to_conn(r_low));
+    }
+    best
+}
+
+/// Short Deck scattered test: checks whether the top 2 distinct ranks fit in any 5-rank window
+/// over `6..=A` or the wheel window `A-6-7-8-9` (Ace treated as both `12` and `3`).
+#[inline]
+fn sd_is_scattered(ranks: &[u8]) -> bool {
+    let mut mask = 0u16;
+    for &r in ranks {
+        if (4..13).contains(&r) {
+            mask |= 1u16 << r;
+        }
+    }
+    let mut desc = [0u8; 5];
+    let mut n = 0usize;
+    for r in (4..13u8).rev() {
+        if (mask & (1u16 << r)) != 0 && n < 5 {
+            desc[n] = r;
+            n += 1;
+        }
+    }
+    if n < 2 {
+        return false;
+    }
+    let (a, b) = (desc[0], desc[1]);
+    if a - b <= 4 {
+        return false;
+    }
+    // Wheel window: A (12) + 6..=9 (4..=7) -> Ace as 3 fits within 4 of 6..=9.
+    if a == 12 && b <= 7 {
+        return false;
+    }
+    true
+}
+
 /// Compute the 32-bit `HandRec::board_texture_bits` bitmask for the primary board (`0..=5` cards).
 pub fn compute_board_texture_bits(board: &[Card]) -> u32 {
+    compute_board_texture_bits_for_game(board, GameType::Nlh)
+}
+
+/// Compute the 32-bit `HandRec::board_texture_bits` bitmask aware of Short Deck (36-card) straight rules.
+pub fn compute_board_texture_bits_for_game(board: &[Card], game_type: GameType) -> u32 {
     if board.len() < 3 || board[..3].iter().any(|c| !c.is_valid()) {
         return 0;
     }
+    let is_sd = game_type == GameType::ShortDeck;
     let flop = [board[0], board[1], board[2]];
     let fc = classify_flop(&flop);
 
@@ -1197,13 +1496,21 @@ pub fn compute_board_texture_bits(board: &[Card]) -> u32 {
     if flop_broadway >= 2 {
         bits |= board_bits::FLOP_BROADWAY_2PLUS;
     }
-    if fc.sd {
+    let flop_rmask = flop.iter().fold(0u16, |m, c| m | (1u16 << c.rank()));
+    let (flop_sd, flop_conn, flop_scattered) = if is_sd {
+        let conn = sd_flop_connectivity(&flop);
+        let scat = sd_is_scattered(&[flop[0].rank(), flop[1].rank(), flop[2].rank()]);
+        (straight_pairs_short_deck(flop_rmask) > 0, conn, scat)
+    } else {
+        (fc.sd, fc.connectivity, fc.scattered)
+    };
+    if flop_sd {
         bits |= board_bits::FLOP_STRAIGHT_DRAW;
     }
-    if fc.connectivity >= 2 {
+    if flop_conn >= 2 {
         bits |= board_bits::FLOP_CONNECTED;
     }
-    if fc.scattered {
+    if flop_scattered {
         bits |= board_bits::FLOP_SCATTERED;
     }
 
@@ -1223,7 +1530,16 @@ pub fn compute_board_texture_bits(board: &[Card]) -> u32 {
             if tf.b_suit_max >= 4 {
                 bits |= board_bits::TURN_FOUR_FLUSH;
             }
-            if tf.nc_straight || tf.nc_straight_up {
+            let turn_st_change = if is_sd {
+                let prev_m = flop_rmask;
+                let cur_m = prev_m | (1u16 << board[3].rank());
+                let before = straight_pairs_short_deck(prev_m);
+                let cur = if tf.b_suit_max >= 5 { 0 } else { straight_pairs_short_deck(cur_m) };
+                (before == 0 && cur > 0) || (before > 0 && cur >= before.saturating_add(3))
+            } else {
+                tf.nc_straight || tf.nc_straight_up
+            };
+            if turn_st_change {
                 bits |= board_bits::TURN_STRAIGHT_CHANGE;
             }
             if tf.b_paired >= 2 {
@@ -1251,11 +1567,24 @@ pub fn compute_board_texture_bits(board: &[Card]) -> u32 {
             if rf.b_suit_max >= 4 {
                 bits |= board_bits::RIVER_FOUR_FLUSH;
             }
-            if rf.nc_straight || rf.nc_straight_up {
+            let rmask = board.iter().fold(0u16, |m, c| m | (1u16 << c.rank()));
+            let river_st_change = if is_sd {
+                let prev_m = board[..4].iter().fold(0u16, |m, c| m | (1u16 << c.rank()));
+                let before = straight_pairs_short_deck(prev_m);
+                let cur = if rf.b_suit_max >= 5 { 0 } else { straight_pairs_short_deck(rmask) };
+                (before == 0 && cur > 0) || (before > 0 && cur >= before.saturating_add(3))
+            } else {
+                rf.nc_straight || rf.nc_straight_up
+            };
+            if river_st_change {
                 bits |= board_bits::RIVER_STRAIGHT_CHANGE;
             }
-            let rmask = board.iter().fold(0u16, |m, c| m | (1u16 << c.rank()));
-            if one_card_straights_from_mask(rmask) > 0 {
+            let four_st = if is_sd {
+                one_card_straights_short_deck(rmask) > 0
+            } else {
+                one_card_straights_from_mask(rmask) > 0
+            };
+            if four_st {
                 bits |= board_bits::RIVER_FOUR_STRAIGHT;
             }
             if rf.b_paired >= 2 || rf.b_trips {
@@ -1277,10 +1606,16 @@ pub fn enrich_hand(hand: &mut CanonicalHand) {
     }
     let board = &board_cards[..b0_len];
 
-    hand.hand_rec.board_texture_bits = compute_board_texture_bits(board);
-
     let game_type = GameType::from_u8(hand.hand_rec.game_type);
+    hand.hand_rec.board_texture_bits = compute_board_texture_bits_for_game(board, game_type);
     let expected_hole = game_type.hole_card_count() as usize;
+    let classify_for = |h: &[Card], b: &[Card]| -> Option<HandFeatures> {
+        if game_type == GameType::ShortDeck && h.len() == 2 {
+            classify_short_deck_hand([h[0], h[1]], b)
+        } else {
+            classify_hand(h, b)
+        }
+    };
 
     for p in &mut hand.players {
         p.rec.flop_hand_class = hand_class_bits::NONE;
@@ -1316,17 +1651,17 @@ pub fn enrich_hand(hand: &mut CanonicalHand) {
             );
 
         if saw_flop {
-            if let Some(f) = classify_hand(hole, &board[..3]) {
+            if let Some(f) = classify_for(hole, &board[..3]) {
                 p.rec.flop_hand_class = f.packed;
             }
         }
         if saw_turn {
-            if let Some(f) = classify_hand(hole, &board[..4]) {
+            if let Some(f) = classify_for(hole, &board[..4]) {
                 p.rec.turn_hand_class = f.packed;
             }
         }
         if saw_river {
-            if let Some(f) = classify_hand(hole, &board[..5]) {
+            if let Some(f) = classify_for(hole, &board[..5]) {
                 p.rec.river_hand_class = f.packed;
             }
         }
@@ -1385,5 +1720,196 @@ mod p1_09_tests {
         )
         .unwrap();
         assert_ne!(f_ctrl.packed & hand_class_bits::HAS_GUTSHOT, 0);
+    }
+
+    #[test]
+    fn short_deck_evaluator_parity_and_hand_classification() {
+        use crate::allin_ev::{compute_allin_ev_with_config, eval_short_deck_7_r4s, AllinEvConfig, EvMethod};
+        use pd_model::pot_layers::eval_short_deck_7;
+        use pd_model::{ActionKind, Currency, GameFormat, RawEvent, RawParsedHand, RawSeat, Room};
+
+        // 1) Explicit ranking checks: Flush > Full House, Straight > Trips, A-6-7-8-9 wheel
+        let c = |s: &str| Card::parse(s).unwrap();
+        let flush = eval_short_deck_7_r4s(&[c("6d").0, c("8d").0, c("Td").0, c("Kd").0, c("Qd").0, c("As").0, c("Ah").0]);
+        let fh = eval_short_deck_7_r4s(&[c("As").0, c("Ah").0, c("Ad").0, c("Kc").0, c("Kh").0, c("6s").0, c("7d").0]);
+        assert_eq!((flush >> 20) & 0x0F, 6);
+        assert_eq!((fh >> 20) & 0x0F, 5);
+        assert!(flush > fh, "Short Deck Flush must beat Full House");
+
+        let wheel = eval_short_deck_7_r4s(&[c("As").0, c("6d").0, c("7h").0, c("8c").0, c("9s").0, c("Kd").0, c("Qd").0]);
+        let trips = eval_short_deck_7_r4s(&[c("As").0, c("Ah").0, c("Ad").0, c("Kc").0, c("Qh").0, c("Js").0, c("9d").0]);
+        assert_eq!((wheel >> 20) & 0x0F, 4);
+        assert_eq!((trips >> 20) & 0x0F, 3);
+        assert!(wheel > trips, "Short Deck wheel straight must beat Trips");
+        let wheel_sf = eval_short_deck_7_r4s(&[c("Ad").0, c("6d").0, c("7d").0, c("8d").0, c("9d").0, c("Kc").0, c("Qh").0]);
+        assert_eq!((wheel_sf >> 20) & 0x0F, 8);
+
+        // 2) Bit-exact parity against pd_model::pot_layers::eval_short_deck_7 across 20,000 random 7-card hands
+        let mut deck: Vec<u8> = (16..52u8).collect();
+        let mut seed = 0x5D36_CAFE_1234_5678u64;
+        for _ in 0..20_000 {
+            for step in 0..7usize {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let j = step + ((seed >> 33) as usize % (36 - step));
+                deck.swap(step, j);
+            }
+            let h7 = [deck[0], deck[1], deck[2], deck[3], deck[4], deck[5], deck[6]];
+            let fast = eval_short_deck_7_r4s(&h7);
+            let ref_sc = eval_short_deck_7(
+                [Card(h7[0]), Card(h7[1])],
+                [Card(h7[2]), Card(h7[3]), Card(h7[4]), Card(h7[5]), Card(h7[6])],
+            )
+            .unwrap();
+            assert_eq!(fast, ref_sc, "Mismatch on {:?}", h7);
+        }
+
+        // 3) Hand & draw classification on 36-card deck
+        let f_wheel = classify_short_deck_hand(
+            [c("As"), c("6d")],
+            &[c("7h"), c("8c"), c("9s")],
+        ).unwrap();
+        assert_eq!(f_wheel.hand_class, HandClass::Straight);
+        assert_eq!(f_wheel.category, PostflopCategory::Monster);
+
+        let f_flush_paired = classify_short_deck_hand(
+            [c("Ad"), c("Jd")],
+            &[c("Kd"), c("Qd"), c("6d"), c("Ks"), c("Kh")],
+        ).unwrap();
+        assert_eq!(f_flush_paired.hand_class, HandClass::Flush);
+        assert_eq!(f_flush_paired.made_cat, 6);
+
+        let f_gut = classify_short_deck_hand(
+            [c("As"), c("6d")],
+            &[c("7h"), c("8c"), c("Ks")],
+        ).unwrap();
+        assert_eq!(f_gut.straight_ranks, 1, "A-6-7-8 needs only 9 in 36-card Short Deck");
+        assert_ne!(f_gut.packed & hand_class_bits::HAS_GUTSHOT, 0);
+
+        let f_oesd = classify_short_deck_hand(
+            [c("6s"), c("7d")],
+            &[c("8h"), c("9c"), c("Ks")],
+        ).unwrap();
+        assert_eq!(f_oesd.straight_ranks, 2, "6-7-8-9 needs T or A in 36-card Short Deck");
+        assert_ne!(f_oesd.packed & hand_class_bits::HAS_OESD, 0);
+
+        let f_no_five = classify_short_deck_hand(
+            [c("6s"), c("7d")],
+            &[c("8h"), c("Kc"), c("Qs")],
+        ).unwrap();
+        assert_eq!(f_no_five.straight_ranks, 0, "6-7 on 8-K-Q has zero straight outs without 5s");
+
+        // 3b) P2 #5: board-plays straight with pocket pair must NOT be classified as Set (#3617660026)
+        let f_bp = classify_short_deck_hand(
+            [c("7s"), c("7c")],
+            &[c("8d"), c("7h"), c("6s"), c("9c"), c("Ah")],
+        ).unwrap();
+        assert!(f_bp.board_plays);
+        assert_eq!(f_bp.hand_class, HandClass::Air);
+
+        // 3c) P2 #6: A-6-7 flop texture is CONNECTED, not SCATTERED (#2996860191)
+        let tex_a67 = compute_board_texture_bits_for_game(
+            &[c("7d"), c("As"), c("6s")],
+            GameType::ShortDeck,
+        );
+        assert_ne!(tex_a67 & board_bits::FLOP_CONNECTED, 0);
+        assert_eq!(tex_a67 & board_bits::FLOP_SCATTERED, 0);
+
+        // 3d) P2 #9: duplicate card rejected by eval_short_deck_r4s / classify_short_deck_hand
+        assert_eq!(
+            eval_short_deck_7_r4s(&[c("Ad").0, c("Ad").0, c("Kd").0, c("Qd").0, c("Jd").0, c("Td").0, c("9d").0]),
+            0
+        );
+        assert!(classify_short_deck_hand([c("Ad"), c("Ks")], &[c("Ad"), c("Qd"), c("Jd")]).is_none());
+
+        // 4) Exact 28-card turn All-in EV (Flush vs Full House draw on 36-card deck)
+        // Board turn: Kd Qd Td 6s (4 cards), Hero: Ad Jd (flush already made, KQJT6 vs pocket KK set)
+        // Wait: Hero Ad Jd vs Villain Kh Kc on Kd Qd Td 6s:
+        // Remaining 28 cards:
+        //   - Td/6d -> Straight Flush or Flush beats everything; wait Kc is KQJT6 + pair.
+        //   - Pair the board (Ks, 6h/6c, Qh/Qc/Qs, Th/Tc/Ts) -> Villain makes Quads (1) or FH (9),
+        //     Hero ALREADY HAS FLUSH (and on 6d/Kd? no, board has Kd, Qd, Td, 6s -> Hero has Ad Jd = Royal SF on Qd? No, Q is on board!
+        //     Wait, Ad Jd + Kd Qd Td = ROYAL FLUSH! Use 9d 8d vs Kh Kc on Kd Qd Td 6s instead:
+        //     On 6h/6c/Qh/Qs/Qc/Th/Ts/Tc (8 cards) Villain makes FH -> still LOSES to Short Deck Flush!
+        //     Only Ks (1 card) gives Villain Quads (beats Flush)!
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "sd_ev_1".into(),
+            tournament_id: None,
+            table_name: "SDTest".into(),
+            game_type: GameType::ShortDeck,
+            format: GameFormat::Cash,
+            currency: Currency::Eur,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1700000000,
+            sb_units: 0,
+            bb_units: 1000,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Chips,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(20000),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Hero".into(),
+                    starting_stack: 10000,
+                    bounty: 0,
+                    hole_cards: pd_model::HoleCards::parse_tokens("[9d 8d]"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "Villain".into(),
+                    starting_stack: 10000,
+                    bounty: 0,
+                    hole_cards: pd_model::HoleCards::parse_tokens("[Kh Kc]"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(1, pd_model::Street::Preflop, ActionKind::PostBb, 1000),
+                RawEvent::simple(2, pd_model::Street::Preflop, ActionKind::Call, 1000),
+                RawEvent::simple(1, pd_model::Street::Preflop, ActionKind::Check, 0),
+                RawEvent::simple(2, pd_model::Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, pd_model::Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(2, pd_model::Street::Turn, ActionKind::AllIn, 9000),
+                RawEvent::simple(1, pd_model::Street::Turn, ActionKind::Call, 9000),
+                RawEvent::simple(1, pd_model::Street::Showdown, ActionKind::Collect, 20000),
+            ],
+            boards: {
+                let mut b = pd_model::BoardSet::EMPTY;
+                b.set_board(0, &[c("Kd"), c("Qd"), c("Td"), c("6s"), c("6h")]);
+                b
+            },
+            raw_text: String::new(),
+        };
+        let mut ch = pd_model::canonicalize_and_verify(raw, 1, 1).expect("canonicalize SD turn all-in");
+        let outcome = compute_allin_ev_with_config(&mut ch, &AllinEvConfig::default());
+        assert!(outcome.applied);
+        assert_eq!(outcome.method, EvMethod::Exact);
+        // 28 remaining cards in 36-card deck: only Ks (1/28) makes quads to beat flush; 27/28 Hero wins
+        // (even on 6h/6c/Qh/Qs/Qc/Th/Ts/Tc full house!)
+        let expected_hero_col = (20000.0f64 * 27.0 / 28.0).round() as i64;
+        assert_eq!(outcome.expected_collected[0], expected_hero_col);
+        assert_eq!(outcome.expected_collected[1], 20000 - expected_hero_col);
     }
 }

@@ -2,7 +2,7 @@ use crate::binary::{EventV2Rec, HandRec, PlayerHandRec};
 use crate::card::{Card, NO_CARD};
 use crate::event::{ev_flags, ActionKind, Street};
 use crate::hand::{hand_flags, pf_flags, HandAccounting, Position, QuarantineReason, RawParsedHand};
-use crate::room::{compute_hand_dedup_key, GameFormat, Room, Units};
+use crate::room::{compute_hand_dedup_key, GameFormat, GameType, Room, Units};
 
 /// Fully verified and enriched canonical hand ready for storage and EV calculation.
 #[derive(Clone, Debug)]
@@ -90,16 +90,23 @@ fn assign_positions(raw: &RawParsedHand) -> (Vec<Position>, Vec<u64>, bool, bool
 
     if is_hu {
         let btn_idx = order[btn_ord];
-        let bb_idx = order[(btn_ord + 1) % 2];
-        positions[btn_idx] = Position::Btn;
-        positions[bb_idx] = Position::Bb;
-        extra[btn_idx] |= pf_flags::HU_TABLE | pf_flags::SB_ON_BTN;
-        extra[bb_idx] |= pf_flags::HU_TABLE;
-        // Detect rare BB-on-BTN in HU (e.g. 888)
+        let other_idx = order[(btn_ord + 1) % 2];
         let bb_posted_by_btn = raw
             .events
             .iter()
             .any(|e| e.action == ActionKind::PostBb && e.actor_seat == raw.seats[btn_idx].seat_no);
+        if raw.game_type == GameType::ShortDeck && bb_posted_by_btn && !has_sb_post {
+            positions[btn_idx] = Position::Btn;
+            positions[other_idx] = Position::Co;
+            extra[btn_idx] |= pf_flags::HU_TABLE | pf_flags::BB_ON_BTN;
+            extra[other_idx] |= pf_flags::HU_TABLE;
+            return (positions, extra, true, false);
+        }
+        positions[btn_idx] = Position::Btn;
+        positions[other_idx] = Position::Bb;
+        extra[btn_idx] |= pf_flags::HU_TABLE | pf_flags::SB_ON_BTN;
+        extra[other_idx] |= pf_flags::HU_TABLE;
+        // Detect rare BB-on-BTN in HU (e.g. 888)
         if bb_posted_by_btn {
             extra[btn_idx] |= pf_flags::BB_ON_BTN;
             extra[btn_idx] &= !pf_flags::SB_ON_BTN;
@@ -130,6 +137,20 @@ fn assign_positions(raw: &RawParsedHand) -> (Vec<Position>, Vec<u64>, bool, bool
         .events
         .iter()
         .any(|e| e.action == ActionKind::PostSb && e.actor_seat == raw.seats[ring[0]].seat_no);
+
+    let btn_posted_bb = raw
+        .events
+        .iter()
+        .any(|e| e.action == ActionKind::PostBb && e.actor_seat == raw.seats[ring[0]].seat_no);
+
+    if raw.game_type == GameType::ShortDeck && btn_posted_bb && !has_sb_post {
+        // Short Deck (6+) button-blind format: BTN posts the live button blind and acts last,
+        // remaining seats are UTG..CO with zero SB/BB positions.
+        positions[ring[0]] = Position::Btn;
+        extra[ring[0]] |= pf_flags::BB_ON_BTN;
+        assign_non_blind_positions(&ring[1..], &mut positions);
+        return (positions, extra, false, false);
+    }
 
     let two_slot_blinds = bb_ring_pos == Some(1) && (!has_sb_post || sb_posted_by_btn);
 
@@ -1164,7 +1185,11 @@ pub fn canonicalize_and_verify(
         && !preflop_limp_seen
     {
         for i in 0..n {
-            if participated[i] && !sitting_out[i] && !folded[i] && positions[i] == Position::Bb {
+            if participated[i]
+                && !sitting_out[i]
+                && !folded[i]
+                && (positions[i] == Position::Bb || (pf_bits[i] & pf_flags::BB_ON_BTN) != 0)
+            {
                 pf_bits[i] |= pf_flags::BB_WALK;
             }
         }
@@ -1911,5 +1936,160 @@ fn raw_text_collect_has_same_pot_split(raw_text: &str) -> Option<(bool, bool)> {
         Some((explicit_split, saw_untagged))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod short_deck_position_tests {
+    use super::*;
+    use crate::{BoardSet, Currency, HoleCards, RawEvent, RawSeat};
+
+    #[test]
+    fn short_deck_button_blind_assigns_btn_and_no_sb_bb() {
+        let mut raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "sd_pos_1".into(),
+            tournament_id: None,
+            table_name: "SD6".into(),
+            game_type: GameType::ShortDeck,
+            format: GameFormat::Cash,
+            currency: Currency::Eur,
+            table_max: 6,
+            button_seat: 5,
+            timestamp_utc: 1700000000,
+            sb_units: 0,
+            bb_units: 1000,
+            ante_units: 1000,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Chips,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: (1..=6u8)
+                .map(|sno| RawSeat {
+                    seat_no: sno,
+                    player_name: format!("P{sno}"),
+                    starting_stack: 100_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: sno == 5,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                })
+                .collect(),
+            events: vec![
+                RawEvent::simple(5, Street::Preflop, ActionKind::PostBb, 1000),
+                // Seat 3 newly seated posting an extra button/big blind must NOT turn ring[1..2] into SB/BB!
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 1000),
+            ],
+            boards: BoardSet::EMPTY,
+            raw_text: String::new(),
+        };
+        for sno in 1..=6u8 {
+            raw.events.push(RawEvent::simple(sno, Street::Preflop, ActionKind::PostAnte, 1000));
+        }
+        let (positions, extra, is_hu, dead_sb) = assign_positions(&raw);
+        assert!(!is_hu);
+        assert!(!dead_sb);
+        // Seat 5 (idx 4) = BTN with BB_ON_BTN; clockwise: 6=UTG, 1=UTG1, 2=LJ, 3=HJ, 4=CO
+        assert_eq!(positions[4], Position::Btn);
+        assert_ne!(extra[4] & pf_flags::BB_ON_BTN, 0);
+        assert_eq!(positions[5], Position::Utg);
+        assert_eq!(positions[0], Position::Utg1);
+        assert_eq!(positions[1], Position::Lj);
+        assert_eq!(positions[2], Position::Hj);
+        assert_eq!(positions[3], Position::Co);
+        assert!(!positions.contains(&Position::Sb));
+        assert!(!positions.contains(&Position::Bb));
+    }
+
+    #[test]
+    fn short_deck_hu_assigns_btn_co_and_marks_walk() {
+        let raw = RawParsedHand {
+            room: Room::CoinPoker,
+            room_hand_id: "sd_hu_walk".into(),
+            tournament_id: None,
+            table_name: "SDHU".into(),
+            game_type: GameType::ShortDeck,
+            format: GameFormat::Cash,
+            currency: Currency::Usdt,
+            table_max: 6,
+            button_seat: 2,
+            timestamp_utc: 1700000000,
+            sb_units: 0,
+            bb_units: 2000,
+            ante_units: 2000,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Chips,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(6000),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "COPlayer".into(),
+                    starting_stack: 100_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "Hero".into(),
+                    starting_stack: 100_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostAnte, 2000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, 2000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 2000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Collect, 6000),
+            ],
+            boards: BoardSet::EMPTY,
+            raw_text: String::new(),
+        };
+        let (positions, extra, is_hu, _) = assign_positions(&raw);
+        assert!(is_hu);
+        assert_eq!(positions[0], Position::Co);
+        assert_eq!(positions[1], Position::Btn);
+        assert_ne!(extra[1] & pf_flags::BB_ON_BTN, 0);
+        assert_eq!(extra[1] & pf_flags::SB_ON_BTN, 0);
+        let ch = canonicalize_and_verify(raw, 1, 1).expect("canonicalize HU SD walk");
+        assert_eq!(ch.players[0].rec.position, Position::Co as u8);
+        assert_eq!(ch.players[1].rec.position, Position::Btn as u8);
+        assert_ne!(ch.players[1].rec.preflop_flags & pf_flags::BB_WALK, 0);
     }
 }

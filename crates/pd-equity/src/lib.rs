@@ -5,16 +5,19 @@ pub mod plo;
 
 pub use allin_ev::{
     build_side_pot_layers, canonical_preflop_hu_key, compute_allin_ev, compute_allin_ev_in_place,
-    compute_allin_ev_with_config, eval_realized_payouts, last_decision_board_len, AllinEvConfig,
-    AllinEvOutcome, EvMethod, RakeDeductionMode, SidePotLayer,
+    compute_allin_ev_with_config, eval_realized_payouts, eval_short_deck_r4s,
+    last_decision_board_len, AllinEvConfig, AllinEvOutcome, EvMethod, RakeDeductionMode,
+    SidePotLayer,
 };
 pub use classify::{
     board_bits, board_features, classify_flop, classify_hand, classify_nlh_hand,
-    classify_omaha_hand, classify_omaha_made, compute_board_texture_bits, enrich_hand,
+    classify_omaha_hand, classify_omaha_made, classify_short_deck_hand,
+    compute_board_texture_bits, compute_board_texture_bits_for_game, enrich_hand,
     flop_connectivity, hand_class_bits, is_scattered, omaha_draws, one_card_straights_from_mask,
-    pack_hand_class, straight_pairs_from_mask, unpack_draws, unpack_hand_class,
-    unpack_postflop_category, BoardFeatures, FlopClass, FlopClassification, HandClass,
-    HandFeatures, OmahaMade, PostflopCategory, RankPattern,
+    one_card_straights_short_deck, pack_hand_class, straight_pairs_from_mask,
+    straight_pairs_short_deck, unpack_draws, unpack_hand_class, unpack_postflop_category,
+    BoardFeatures, FlopClass, FlopClassification, HandClass, HandFeatures, OmahaMade,
+    PostflopCategory, RankPattern,
 };
 pub use ffi::{
     board_info_cards, board_info_r4s, combo_index_r4s, ensure_init, equity_exact_hu,

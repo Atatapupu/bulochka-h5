@@ -1204,20 +1204,44 @@ fn find_gg_stakes_parens(rest: &str) -> Option<(Units, Units, Units, &str)> {
         }
         scan = &after_open[close + 1..];
     }
-    // Pass 2: GG Short Deck single-ante/button-blind format, e.g. `ShortDeck No Limit - Level14(1,000)`
-    // or `6+ Hold'em No Limit ($2)`
+    // Pass 2: GG Short Deck button-blind/ante formats:
+    // - `ShortDeck No Limit - Level14(1,000)` or `6+ Hold'em No Limit ($2)`
+    // - `ShortDeck No Limit ($0.05($0.05))` (nested parens: outer=ante, inner=button blind)
     let mut scan2 = rest;
+    let is_sd = detect_game_type(rest) == GameType::ShortDeck;
     while let Some(open) = scan2.find('(') {
         let after_open = &scan2[open + 1..];
-        let Some(close) = after_open.find(')') else {
+        let mut depth = 1usize;
+        let mut close_opt = None;
+        for (i, ch) in after_open.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_opt = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close_opt else {
             break;
         };
         let inside = after_open[..close].trim();
         let before = &scan2[..open];
-        let is_level_or_sd = before.contains("Level")
-            || detect_game_type(rest) == GameType::ShortDeck;
+        let is_level_or_sd = before.contains("Level") || is_sd;
         if is_level_or_sd && !inside.is_empty() && !inside.contains('/') {
-            if let Some(u) = parse_units(inside) {
+            if let Some(inner_open) = inside.find('(') {
+                let outer = inside[..inner_open].trim();
+                let inner = inside[inner_open + 1..].trim().trim_end_matches(')').trim();
+                if let (Some(ante_u), Some(bb_u)) = (parse_units(outer), parse_units(inner)) {
+                    if ante_u > 0 && bb_u > 0 {
+                        return Some((0, bb_u, ante_u, inside));
+                    }
+                }
+            } else if let Some(u) = parse_units(inside) {
                 if u > 0 {
                     return Some((0, u, u, inside));
                 }
